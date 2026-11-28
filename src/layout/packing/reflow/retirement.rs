@@ -587,10 +587,11 @@ impl AspectBalance<'_> {
     }
 
     fn correction(&self, tile: Tile) -> Option<f32> {
+        const REPAIR_MARGIN_PX: f32 = 0.01;
         let extent = tile.pixels();
         let cross = extent[1 - self.axis];
-        let min = minimum_tile_span(cross) + TILE_SPAN_EPSILON_PX;
-        let max = cross * super::super::BOUND - TILE_SPAN_EPSILON_PX;
+        let min = minimum_tile_span(cross) + REPAIR_MARGIN_PX;
+        let max = cross * super::super::BOUND - REPAIR_MARGIN_PX;
         if min > max || cross < MIN_TILE_SIDE_PX {
             return None;
         }
@@ -1026,6 +1027,36 @@ mod tests {
         assert_eq!(
             closed.tiles[1].unwrap().low.y.to_bits(),
             closed.tiles[2].unwrap().low.y.to_bits()
+        );
+    }
+
+    #[test]
+    fn archive_aspect_correction_survives_edge_rounding_in_a_large_field() {
+        let pixels = framing::VIEWPORT * 0.5;
+        let low = Vec2::new(63.5, 0.0);
+        let tile = Tile {
+            low,
+            high: low + Vec2::new(366.0, 96.0) / pixels,
+        };
+        let from = Layout {
+            tiles: vec![Some(tile)],
+            gutters: vec![Some(tile)],
+        };
+        let repair = AspectBalance {
+            from: &from,
+            departing: 0,
+            axis: 0,
+            field: tile,
+            gutters: tile,
+            max_travel: 40.0,
+        };
+        let corrected = Tile {
+            high: tile.high + Vec2::X * repair.correction(tile).unwrap(),
+            ..tile
+        };
+        assert!(
+            corrected.is_settled_shape(),
+            "the shared 0.001 px span margin rounds past the aspect cap here: {corrected:?}"
         );
     }
 
