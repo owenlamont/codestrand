@@ -307,7 +307,8 @@ IBM Plex Mono and replace unsupported characters with a question mark.
 Contributor names use a 12-pixel screen font. Directory and touched-file labels use a
 10-pixel screen font and can end in an ellipsis when space runs out.
 
-The opening arranges repositories that were already active in bands.
+The opening shows every repository still active from before the selected range.
+These repositories are arranged in bands.
 If none are active, the first repository has a lead-in tile.
 New tiles use up to 1.5 seconds of lead-in and settle before their first commit.
 Growth can overlap for nearby arrivals. Commits retain their order.
