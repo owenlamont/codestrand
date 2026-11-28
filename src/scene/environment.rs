@@ -407,11 +407,7 @@ pub(super) fn place_tile_floor(world: &mut World, simulation: &Simulation) {
         },
     );
     let positions: Vec<_> = (0..simulation.layout().repositories.len())
-        .filter_map(|index| {
-            let tile = simulation.visible_repository_tile(index)?;
-            let (_, alpha, _) = simulation.repository_effect(index);
-            (alpha > 0.0).then_some(tile)
-        })
+        .filter_map(|index| simulation.visible_repository_tile(index))
         .flat_map(|tile| glass_positions(Some(tile)))
         .map(|[x, _, z]| {
             // Project the finish onto the floor along sightlines through the glass edges.
@@ -558,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn archived_tile_floor_disappears_when_glass_becomes_transparent() {
+    fn archived_tile_floor_follows_the_footprint_until_closure() {
         let histories = [0, 4 * 86_400, 8 * 86_400]
             .into_iter()
             .enumerate()
@@ -596,39 +592,64 @@ mod tests {
         ));
         setup(&mut world, ThemeName::Neon, Handle::default());
         let floor = world.resource::<Environment>().tile_mesh.clone();
-        let mut saw_transparent_glass = false;
+        let material = super::super::repository_glass_material(simulation.theme(), 1);
+        let opacity = material.base_color.to_srgba().alpha;
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(material);
+        let glass = world
+            .spawn((
+                super::super::RepositoryGlass(1),
+                Mesh3d::default(),
+                MeshMaterial3d(material),
+                Visibility::Hidden,
+            ))
+            .id();
+        let vertices = glass_positions(None).len();
+        let mut saw_closing_floor = false;
         for frame in 0..=simulation.frames(60).unwrap() {
             simulation.advance_to(frame, 60);
             let (_, alpha, _) = simulation.repository_effect(1);
-            if alpha <= 0.0
-                && let Some(tile) = simulation.visible_repository_tile(1)
-            {
-                place_tile_floor(&mut world, &simulation);
-                let meshes = world.resource::<Assets<Mesh>>();
-                let Some(VertexAttributeValues::Float32x3(positions)) = meshes
-                    .get(&floor)
-                    .unwrap()
-                    .attribute(Mesh::ATTRIBUTE_POSITION)
-                else {
-                    panic!("tile floor positions are missing");
-                };
-                let remaining = simulation
-                    .layout()
-                    .repositories
-                    .iter()
-                    .filter(|region| region.tile.is_some())
-                    .count()
-                    - 1;
-                assert!(remaining > 0);
-                assert_eq!(
-                    positions.len(),
-                    remaining * glass_positions(Some(tile)).len()
-                );
-                saw_transparent_glass = true;
-                break;
+            if alpha > 0.0 {
+                continue;
             }
+            place_tile_floor(&mut world, &simulation);
+            super::super::sync_repository_regions(&mut world, &simulation);
+            let meshes = world.resource::<Assets<Mesh>>();
+            let Some(VertexAttributeValues::Float32x3(positions)) = meshes
+                .get(&floor)
+                .unwrap()
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!("tile floor positions are missing");
+            };
+            let tiles = simulation
+                .layout()
+                .repositories
+                .iter()
+                .filter(|region| region.tile.is_some())
+                .count();
+            assert_eq!(positions.len(), tiles * vertices);
+            if simulation.visible_repository_tile(1).is_none() {
+                assert!(saw_closing_floor);
+                assert_eq!(world.get::<Visibility>(glass), Some(&Visibility::Hidden));
+                return;
+            }
+            assert_eq!(world.get::<Visibility>(glass), Some(&Visibility::Visible));
+            let material = &world
+                .get::<MeshMaterial3d<StandardMaterial>>(glass)
+                .unwrap()
+                .0;
+            let color = world
+                .resource::<Assets<StandardMaterial>>()
+                .get(material)
+                .unwrap()
+                .base_color
+                .to_srgba();
+            assert!((color.alpha - opacity).abs() < f32::EPSILON);
+            saw_closing_floor = true;
         }
-        assert!(saw_transparent_glass);
+        panic!("the archived tile never closed");
     }
 
     #[test]
