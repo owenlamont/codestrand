@@ -580,35 +580,21 @@ IBM Plex Mono and replace unsupported characters with a question mark.
 Contributor names use a 12-pixel screen font. Directory and touched-file labels use a
 10-pixel screen font and can end in an ellipsis when space runs out.
 
-A newcomer splits one existing tile or subtree. Placement considers how many items each
-repository holds over its lifetime. Between arrivals and exits, a reflow can change
-the split tree to relieve sustained density differences. Adjacent tiles can briefly
-shrink and leave extra space as they turn or exchange positions. The move must keep the
-tiles disjoint and the gutters connected, and fit within the reflow's motion budget.
-One tile can pass two neighbours in a single reflow. It stays compressed between the
-exchanges while the first neighbour recovers and the second makes room. The planner
-checks the same destination rectangles against the expected counts a few seconds later.
-When a large tile shrinks in place, its neighbours follow the shared cuts and keep the
-normal gutter spacing.
-Settled splits clamp to a ground-aspect range of 1:3.5 to 3.5:1, inclusive.
-When allocations are comparable, wider tiles leave more room for their titles.
-
-`--tile-stability` controls how strongly the planner favours keeping tiles in place.
-The default is `1` and the range is `0`–`2`, inclusive. At `0`, candidate moves
-carry no extra cost for changing the arrangement. At `2`, a move needs a larger
-density improvement to earn its place. The same clearance and speed limits apply
-throughout the range.
-The opening shows every repository still active from before the selected range.
+The opening arranges repositories that were already active in bands.
 If none are active, the first repository has a lead-in tile.
-Later tiles grow over 1.5 seconds. Growth can overlap when several repositories
-arrive close together. A new tile settles before its first commit. Shrinking neighbours
-can show commits during the move. A split that would enlarge a neighbour waits for
-its earlier writes to finish. Commits retain their order. Each edge eases at both ends
-and travels at steady speed in between.
-Between reflows, tiles and shared gutters partition the field.
+New tiles use up to 1.5 seconds of lead-in and settle before their first commit.
+Growth can overlap for nearby arrivals. Commits retain their order.
+
+Shared boundaries move to balance area against live file counts. Two neighbours can
+turn or exchange positions when the move improves density beyond the best boundary
+move. During an exchange, gaps can open within the pair's combined rectangle.
+Tiles stay disjoint and the gutters stay connected during the move.
+
+Settled tiles use a ground-aspect range of 1:3.5 to 3.5:1, inclusive. If an archive
+cannot close on schedule within that range, the planner uses the certified closure
+with the smallest maximum aspect ratio and tries to restore the limit later.
 `--gutter` sets spacing in 1280×720 reference pixels. The default is `4` and the
-range is `0`–`20`, inclusive. Tiles touch at `0`. When the layout needs more
-room, tiles and gutters shrink together to fit the fixed field.
+range is `0`–`20`, inclusive. Tiles touch at `0`. The camera fits the whole field.
 Contributor names prefer clear space outside the file and directory layout, with a
 small margin. Names may overlap content at tile edges when space is tight.
 Different content shapes can leave space inside a uniformly fitted tile.

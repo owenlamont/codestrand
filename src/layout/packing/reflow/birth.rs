@@ -1,4 +1,4 @@
-use super::{Layout, Space, Tile, compatible, connected, exchange, retirement};
+use super::{Layout, Space, Tile, compatible, connected, retirement, swap};
 use crate::model::{count, framing};
 use bevy::math::{FloatExt, Vec2};
 
@@ -61,7 +61,7 @@ impl Birth {
         }
         let field = space.field(framing::MARGIN);
         let gap = Vec2::splat(space.gap) / framing::VIEWPORT;
-        let speed = exchange::MAX_EDGE_STEP_PX * (1.0 - super::held::birth_ramp(ticks));
+        let speed = swap::MAX_EDGE_STEP_PX * (1.0 - super::held::birth_ramp(ticks));
         let max_travel = speed * count(ticks);
         let mut best = None;
         let mut cost = (true, f32::INFINITY);
@@ -136,7 +136,7 @@ impl Birth {
                 let mut end = layout.clone();
                 [end.tiles[host], end.tiles[guest]] = tiles.map(Some);
                 [end.gutters[host], end.gutters[guest]] = gutter_cells.map(Some);
-                if exchange::edge_travel(&start, &end) > max_travel
+                if swap::edge_travel(&start, &end) > max_travel
                     || !retirement::contained(&end)
                     || !compatible(&start.tiles, &end.tiles)
                     || !compatible(&start.gutters, &end.gutters)
@@ -325,7 +325,17 @@ impl BirthBatch {
         let mut members: Vec<_> = births.iter().map(|&(_, _, repo)| repo).collect();
         members.retain(|&repo| repo != host);
         members.insert(members.len() / 2, host);
-        let basis = weights(end)?[host].max(1.0);
+        sizes[host] = weights(end)?[host].max(1.0);
+        let (smallest, largest) = members
+            .iter()
+            .fold((f32::INFINITY, 0.0_f32), |(lo, hi), &repo| {
+                (lo.min(sizes[repo]), hi.max(sizes[repo]))
+            });
+        // Give comparable four-tile openings symmetric reservations for the joint motion.
+        if members.len() == 4 && largest <= smallest * super::super::BOUND {
+            sizes.fill(1.0);
+        }
+        let basis = sizes[host];
         let limit = members.len().min(12);
         let shapes =
             (0..2).flat_map(|axis| (1..=limit).map(move |bands| (axis, bands)));
@@ -431,7 +441,7 @@ impl BirthBatch {
         let mut previous = sample(start);
         for tick in start + 1..=end {
             let next = sample(tick);
-            if exchange::edge_travel(&previous, &next) > exchange::MAX_EDGE_STEP_PX
+            if swap::edge_travel(&previous, &next) > swap::MAX_EDGE_STEP_PX
                 || !retirement::fills_field(&next, field)
                 || !retirement::contained(&next)
                 || !compatible(&previous.tiles, &next.tiles)
@@ -465,6 +475,11 @@ impl BirthBatch {
 
     pub(super) fn settled(&self) -> Layout {
         self.settled.clone()
+    }
+
+    pub(super) fn has_guest(&self, repository: usize) -> bool {
+        self.opening.tiles[repository].is_none()
+            && self.settled.tiles[repository].is_some()
     }
 
     fn apply_cuts(

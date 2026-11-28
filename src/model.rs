@@ -165,7 +165,6 @@ pub(super) struct Options {
     pub avatar_max_speed: f32,
     pub avatar_size: f32,
     pub gutter: f32,
-    pub tile_stability: f32,
     /// Diff fragment speed relative to the default.
     pub fragment_speed: f32,
     pub progress: Progress,
@@ -277,7 +276,6 @@ impl Default for Options {
             avatar_max_speed: 480.0,
             avatar_size: 2.0,
             gutter: 4.0,
-            tile_stability: 1.0,
             fragment_speed: 1.0,
             progress: Progress::default(),
             trace: Trace::default(),
@@ -1024,7 +1022,6 @@ impl Simulation {
             repositories,
             &mut layout_cache,
         )?;
-        simulation.packing.tile_fresh(options.replay_everything);
         if let Some(seconds) = options.travel_window_seconds {
             let elapsed = global_started.elapsed();
             if trace.on() {
@@ -1106,7 +1103,6 @@ impl Simulation {
     }
 
     fn report_global(&self, passes: u32, elapsed: Duration) {
-        self.count_tilings();
         self.trace
             .report(Scope::Global, self.events.len(), passes, elapsed);
     }
@@ -1365,8 +1361,7 @@ impl Simulation {
                     return None;
                 }
                 let repository = self.events[birth].repository;
-                let tick = usize::try_from(write - 1).expect("bounded birth tick");
-                let growing = self.packing.expanding_neighbours(repository, tick);
+                let growing = self.packing.expanding_neighbours(repository);
                 (first..birth)
                     .rev()
                     .find(|&i| growing[self.events[i].repository])
@@ -1449,8 +1444,6 @@ impl Simulation {
             samples,
             self.repository_exits.clone(),
             self.state.gutter,
-            options.tile_stability,
-            threads,
         )?;
         self.state = SharedState(self.initial.clone());
         self.state.field_growth = self.packing.overview_growth();
@@ -1466,7 +1459,6 @@ impl Simulation {
             );
         }
         self.initial = self.state.0.clone();
-        self.count_tilings();
         Ok(snapshots)
     }
     pub(super) fn duration(&self) -> Time {

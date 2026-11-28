@@ -94,20 +94,36 @@ impl Program {
         } else {
             [Some(opening), None]
         };
-        fields.into_iter().flatten().find_map(|opening| {
-            [
-                CompilePolicy::Serial,
-                CompilePolicy::SharedArchives,
-                CompilePolicy::SharedLifecycle,
-                CompilePolicy::JointBirths,
-                CompilePolicy::ArchiveAspect,
-                CompilePolicy::JointBirthsWithArchiveAspect,
-            ]
+        let archives = events.iter().filter(|event| !event.3).count();
+        // Smaller groups can preserve shared seams when a joint closure cannot.
+        let batches = [usize::MAX, 4]
             .into_iter()
-            .find_map(|policy| {
-                Self::compile(packing, opening.clone(), &events, live_files, policy)
+            .filter(|&limit| limit == usize::MAX || archives > limit);
+        batches
+            .flat_map(|limit| {
+                fields.iter().flatten().map(move |opening| (opening, limit))
             })
-        })
+            .find_map(|(opening, limit)| {
+                [
+                    CompilePolicy::Serial,
+                    CompilePolicy::SharedArchives,
+                    CompilePolicy::SharedLifecycle,
+                    CompilePolicy::JointBirths,
+                    CompilePolicy::ArchiveAspect,
+                    CompilePolicy::JointBirthsWithArchiveAspect,
+                ]
+                .into_iter()
+                .find_map(|policy| {
+                    Self::compile(
+                        packing,
+                        opening.clone(),
+                        &events,
+                        live_files,
+                        policy,
+                        limit,
+                    )
+                })
+            })
     }
 
     fn compile(
@@ -116,6 +132,7 @@ impl Program {
         events: &[(usize, usize, usize, bool)],
         live_files: &[Vec<f32>],
         policy: CompilePolicy,
+        archive_limit: usize,
     ) -> Option<Self> {
         let mut current = opening.clone();
         let mut phases = Vec::with_capacity(events.len());
@@ -159,6 +176,7 @@ impl Program {
                     &mut events,
                     (start, end, repository),
                     policy,
+                    live_files,
                 )?;
                 current = phase.action.sample(1.0);
                 available = phase.end;
@@ -178,12 +196,11 @@ impl Program {
                 if end <= start {
                     return None;
                 }
-                let row = packing.samples.get(ready)?;
                 let action = Action::Birth(Birth::plan(
                     &current,
                     packing.space(),
                     repository,
-                    &row.weights,
+                    birth_weights(live_files, ready),
                     end - start,
                 )?);
                 Phase { start, end, action }
@@ -195,6 +212,7 @@ impl Program {
                     (requested, end, repository),
                     start,
                     policy,
+                    archive_limit,
                 )?
             };
             current = phase.action.sample(1.0);
@@ -303,6 +321,30 @@ impl Program {
             tick < phase.end
                 && matches!(phase.action, Action::Shift { .. } | Action::Swap(_))
         })
+    }
+
+    pub(in crate::layout::packing) fn expanding_neighbours(
+        &self,
+        repository: usize,
+    ) -> Vec<bool> {
+        let phase = self.phases.iter().find(|phase| match &phase.action {
+            Action::Birth(birth) => birth.guest == repository,
+            Action::Births(batch) => batch.has_guest(repository),
+            _ => false,
+        });
+        let Some(phase) = phase else {
+            return vec![false; self.opening.tiles.len()];
+        };
+        self.sample(phase.start, &[])
+            .tiles
+            .into_iter()
+            .zip(phase.action.sample(1.0).tiles)
+            .map(|(before, after)| {
+                before
+                    .zip(after)
+                    .is_some_and(|(a, b)| b.area() > a.area() + 1e-6)
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -464,6 +506,7 @@ fn batch_births(
     >,
     (start, mut end, repository): (usize, usize, usize),
     policy: CompilePolicy,
+    live_files: &[Vec<f32>],
 ) -> Option<Phase> {
     let mut group = vec![(start, end, repository)];
     let mut probe = (*events).clone();
@@ -475,12 +518,7 @@ fn batch_births(
         end = end.max(ready);
         group.push((begin.max(start), ready, guest));
     }
-    let weights = |tick: usize| {
-        packing
-            .samples
-            .get(tick)
-            .map(|sample| sample.weights.as_slice())
-    };
+    let weights = |tick| Some(birth_weights(live_files, tick));
     let space = packing.space();
     let (batch, consumed, end) = if matches!(
         policy,
@@ -508,6 +546,10 @@ fn batch_births(
     })
 }
 
+fn birth_weights(live_files: &[Vec<f32>], ready: usize) -> &[f32] {
+    &live_files[ready.saturating_add(1).min(live_files.len() - 1)]
+}
+
 fn archive_phase(
     packing: &Packing,
     current: &Layout,
@@ -515,12 +557,14 @@ fn archive_phase(
     (requested, end, repository): (usize, usize, usize),
     start: usize,
     policy: CompilePolicy,
+    archive_limit: usize,
 ) -> Option<Phase> {
     let (start, departing) = archive_members(
         events,
         (requested, end, repository),
         start,
         !matches!(policy, CompilePolicy::Serial),
+        archive_limit,
     );
     let space = packing.space();
     let ticks = end - start;
@@ -569,6 +613,7 @@ fn archive_members(
     (requested, end, repository): (usize, usize, usize),
     mut start: usize,
     share_windows: bool,
+    limit: usize,
 ) -> (usize, Vec<usize>) {
     let mut departing = vec![repository];
     while events
@@ -577,7 +622,10 @@ fn archive_members(
             let overlap = end.saturating_sub(start.max(other_start));
             !birth
                 && ((other_start, other_end) == (requested, end)
-                    || (share_windows && overlap > 0 && overlap >= other_end - end))
+                    || (share_windows
+                        && departing.len() < limit
+                        && overlap > 0
+                        && overlap >= other_end - end))
         })
     {
         let (other_start, _, other_repository, _) = events.next().unwrap();
@@ -832,7 +880,7 @@ mod tests {
             growth: 1.0,
             inputs: vec![vec![input; 3]].into(),
             samples: vec![Sample {
-                weights: counts.clone(),
+                items: counts.clone(),
                 presence: counts.clone(),
             }]
             .into(),
@@ -845,6 +893,7 @@ mod tests {
             &[(0, 240, 0, false)],
             &vec![counts; 241],
             CompilePolicy::ArchiveAspect,
+            usize::MAX,
         )
         .unwrap();
         assert_eq!(plan.counts(), (0, 1));
@@ -890,6 +939,7 @@ mod tests {
             &[],
             &vec![files.clone(); ticks + 1],
             CompilePolicy::Serial,
+            usize::MAX,
         )
         .unwrap();
         assert!(plan.exchanges(1, 0) && plan.exchanges(1, 1));
@@ -930,7 +980,7 @@ mod tests {
 
     #[test]
     fn opposite_opening_cuts_accept_independent_presentation_progress() {
-        use super::super::{exchange, retirement};
+        use super::super::{retirement, swap};
 
         let space = Space::new(4.0, 1.0);
         let field = space.field(framing::MARGIN);
@@ -940,7 +990,7 @@ mod tests {
         };
         let weights = vec![1.0; 3];
         let row = Sample {
-            weights: weights.clone(),
+            items: weights.clone(),
             presence: vec![1.0; 3],
         };
         let packing = Packing {
@@ -956,6 +1006,7 @@ mod tests {
             &events,
             &vec![weights; 158],
             CompilePolicy::SharedLifecycle,
+            usize::MAX,
         )
         .unwrap();
         assert_eq!(plan.counts(), (2, 0));
@@ -969,7 +1020,7 @@ mod tests {
                 let early = [(2, u64::try_from(tick.saturating_sub(63)).unwrap())];
                 let overrides = if presentation { &early[..] } else { &[] };
                 let current = plan.sample(tick, overrides);
-                assert!(exchange::edge_travel(&previous, &current) <= 8.0, "{tick}");
+                assert!(swap::edge_travel(&previous, &current) <= 8.0, "{tick}");
                 assert!(retirement::fills_field(&current, field), "{tick}");
                 assert!(retirement::contained(&current), "{tick}");
                 previous = current;
@@ -987,7 +1038,7 @@ mod tests {
         let (opening, space) =
             opening::bands(Space::new(4.0, 1.0), &weights, &births).unwrap();
         let row = Sample {
-            weights: weights.clone(),
+            items: weights.clone(),
             presence: vec![1.0; OPENING + 1],
         };
         let packing = Packing {
@@ -1038,9 +1089,8 @@ mod tests {
                     .collect(),
             );
         }
-        let packing =
-            Packing::from_inputs(inputs, vec![None; 3].into(), 4.0, 1.0, 1).unwrap();
-        let mut opening = packing.layout_at(0, &[], None, None);
+        let packing = Packing::from_inputs(inputs, vec![None; 3].into(), 4.0).unwrap();
+        let mut opening = packing.layout_at(0, &[]);
         inset_field(&packing, &mut opening).unwrap();
         let events = [(BIRTH - 90, BIRTH, 2, true)];
         let live_files: Vec<_> = (0..=END)
@@ -1052,6 +1102,7 @@ mod tests {
             &events,
             &live_files,
             CompilePolicy::Serial,
+            usize::MAX,
         )
         .unwrap();
         let arrival = plan.sample(BIRTH, &[]);
@@ -1096,8 +1147,7 @@ mod tests {
                     .collect(),
             );
         }
-        let packing =
-            Packing::from_inputs(inputs, vec![None; 3].into(), 4.0, 1.0, 1).unwrap();
+        let packing = Packing::from_inputs(inputs, vec![None; 3].into(), 4.0).unwrap();
         let gap = Vec2::splat(4.0) / framing::VIEWPORT;
         let edges = [-0.9, -0.3, 0.3, 0.9];
         let cells: Vec<_> = edges
@@ -1127,7 +1177,8 @@ mod tests {
                 opening.clone(),
                 &events,
                 &live_files,
-                CompilePolicy::Serial
+                CompilePolicy::Serial,
+                usize::MAX,
             )
             .is_none()
         );
@@ -1137,6 +1188,7 @@ mod tests {
             &events,
             &live_files,
             CompilePolicy::SharedArchives,
+            usize::MAX,
         )
         .unwrap();
         assert_eq!(plan.counts(), (0, 2));

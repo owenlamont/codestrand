@@ -342,16 +342,6 @@ impl Simulation {
             self.trace.count(Counter::Avatars, self.state.avatars.len());
             self.trace.count(Counter::Trips, self.travel.trip_count());
         }
-        self.count_tilings();
-    }
-
-    /// Moves the packing's tiling counts into the trace, under the open phase.
-    pub(super) fn count_tilings(&self) {
-        if self.trace.on() {
-            let (tiled, reused) = self.packing.take_tiling_counts();
-            self.trace.count(Counter::Tilings, tiled);
-            self.trace.count(Counter::TilingReuses, reused);
-        }
     }
 
     fn window_packet(&self, events: Events, ready: super::streaming::Ready) -> Self {

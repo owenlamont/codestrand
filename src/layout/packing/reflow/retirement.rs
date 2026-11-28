@@ -1,4 +1,4 @@
-use super::{Layout, Space, Tile, compatible, connected, exchange, held};
+use super::{Layout, Space, Tile, compatible, connected, held, swap};
 use crate::model::{count, framing};
 use bevy::math::Vec2;
 
@@ -42,8 +42,8 @@ impl Retirement {
             to.gutters[repo] = to.gutters[repo].and(point);
         }
         let max_travel =
-            exchange::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
-        (exchange::edge_travel(from, &to) <= max_travel).then(|| Self {
+            swap::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
+        (swap::edge_travel(from, &to) <= max_travel).then(|| Self {
             from: from.clone(),
             to,
             departing: departing.into(),
@@ -74,7 +74,7 @@ impl Retirement {
             })
             .collect();
         let max_travel =
-            exchange::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
         for (to, donors, perpendicular) in
             Self::close_candidates(&from, departing, field)?
         {
@@ -173,7 +173,7 @@ impl Retirement {
             return None;
         }
         let max_travel =
-            exchange::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
         let (to, ..) = Self::close_candidates(from, departing, field)?
             .into_iter()
             .flat_map(|(to, _, _)| {
@@ -258,7 +258,7 @@ impl Retirement {
     ) -> Option<Self> {
         let gutters = gutter_bounds(from)?;
         let max_travel =
-            exchange::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
         let mut remaining = from.clone();
         let mut ghosts = Vec::with_capacity(departing.len());
         for repository in order {
@@ -274,7 +274,7 @@ impl Retirement {
             remaining.tiles[repo] = tile;
             remaining.gutters[repo] = cell;
         }
-        (exchange::edge_travel(from, &remaining) <= max_travel
+        (swap::edge_travel(from, &remaining) <= max_travel
             && fills_sweep(from, &remaining, gutters)
             && contained(&remaining)
             && compatible(&from.tiles, &remaining.tiles)
@@ -348,7 +348,7 @@ impl Retirement {
         target.gutters[survivor] = Some(gutter_field);
         target.tiles[survivor] = Some(glass_field);
         let max_travel =
-            exchange::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
         certified_closure(&self.from, &target, departing, gutter_field, max_travel)?;
         Some(target)
     }
@@ -483,7 +483,7 @@ fn certified_closure(
     gutters: Tile,
     max_travel: f32,
 ) -> Option<f32> {
-    let travel = exchange::edge_travel(from, to);
+    let travel = swap::edge_travel(from, to);
     if travel > max_travel
         || !fills_sweep(from, to, gutters)
         || !contained(to)
@@ -626,7 +626,7 @@ pub(super) fn best_slide(
     let field = space.field(framing::MARGIN);
     let gutters = gutter_bounds(from)?;
     let max_travel =
-        exchange::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
+        swap::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
     let gap = Vec2::splat(space.gap) * 2.0 / framing::VIEWPORT;
     let density = weights.and_then(|weights| {
         let (area, total) = super::totals(&from.tiles, weights);
@@ -665,7 +665,7 @@ pub(super) fn best_slide(
                 let to = group.finish(from, None, cut, field);
                 if !to.tiles.iter().zip(&from.tiles).all(|(&after, &before)| {
                     after == before || after.is_none_or(settled)
-                }) || exchange::edge_travel(from, &to) > max_travel + EPSILON
+                }) || swap::edge_travel(from, &to) > max_travel + EPSILON
                 {
                     continue;
                 }
@@ -1235,10 +1235,7 @@ mod tests {
             assert!(fills_field(&current, field));
             assert!(contained(&current));
             assert!(compatible(&previous.tiles, &current.tiles));
-            assert!(
-                exchange::edge_travel(&previous, &current)
-                    <= exchange::MAX_EDGE_STEP_PX
-            );
+            assert!(swap::edge_travel(&previous, &current) <= swap::MAX_EDGE_STEP_PX);
             crate::model::assert_gutter_routes(
                 current.gutters.iter().flatten().copied(),
             );
