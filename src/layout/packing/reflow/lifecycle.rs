@@ -797,7 +797,7 @@ fn insert_shifts(
                 return true;
             }
             let (fit, baseline) = glyphs.get_or_init(|| {
-                let fit = opening::glyph_scales(packing, end);
+                let fit = opening::exchange_glyph_scales(packing, end);
                 let baseline = opening::glyph_spreads(without, weights, &fit);
                 (fit, baseline)
             });
@@ -1007,6 +1007,35 @@ mod tests {
         packing::{Input, Inputs, Sample, Space},
     };
     use bevy::math::Vec2;
+
+    #[test]
+    fn exchange_scoring_fits_wide_outlines_in_both_orientations() {
+        let half = Vec2::new(200.0, 560.0) / framing::VIEWPORT;
+        let tile = Tile {
+            low: -half,
+            high: half,
+        };
+        let input = Input {
+            low: Vec2::new(-4.0, -0.5),
+            high: Vec2::new(4.0, 0.5),
+            outline: outline::rectangle(Vec2::new(-4.0, -0.5), Vec2::new(4.0, 0.5))
+                .into_boxed_slice(),
+            height: 0.0,
+            live: true,
+        };
+        let mut packing = Packing {
+            growth: 1.0,
+            inputs: vec![vec![input]].into(),
+            rotated: vec![false],
+            ..Packing::default()
+        };
+        let unturned = opening::glyph_scales(&packing, 0)(0, tile);
+        let predicted = opening::exchange_glyph_scales(&packing, 0)(0, tile);
+        packing.rotated[0] = true;
+        let turned = opening::glyph_scales(&packing, 0)(0, tile);
+        assert!(turned > 2.0 * unturned);
+        assert!((predicted - turned).abs() < 1e-6);
+    }
 
     #[test]
     fn single_host_birth_wins_when_a_strip_prevents_a_capped_archive() {

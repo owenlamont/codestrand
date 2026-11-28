@@ -225,6 +225,30 @@ pub(in crate::layout::packing) fn glyph_scales(
     }
 }
 
+pub(super) fn exchange_glyph_scales(
+    packing: &Packing,
+    tick: usize,
+) -> impl Fn(usize, Tile) -> f32 + '_ {
+    let shapes: Vec<_> = packing.inputs[tick]
+        .iter()
+        .map(|input| {
+            let orientations = [false, true].map(|rotated| {
+                let shape = input.shape(rotated);
+                let center = packing.content_center(tick, &shape);
+                (shape, center)
+            });
+            (orientations, input.height)
+        })
+        .collect();
+    move |repo, tile| {
+        let (orientations, height) = &shapes[repo];
+        orientations
+            .iter()
+            .map(|(shape, center)| packing.fit_scale(tile, shape, *height, *center))
+            .fold(1e-6, f32::max)
+    }
+}
+
 pub(super) fn plan_shift(
     space: Space,
     current: &Layout,
