@@ -226,7 +226,7 @@ pub(in crate::layout::packing) fn glyph_scales(
 }
 
 pub(super) fn plan_shift(
-    packing: &Packing,
+    space: Space,
     current: &Layout,
     weights: &[f32],
     ticks: usize,
@@ -236,13 +236,13 @@ pub(super) fn plan_shift(
     }
     if aspect_excess(current) > 1e-6
         && let Some(restored) =
-            best_slide(current, packing.space(), ticks, Some(weights), |layout| {
+            best_slide(current, space, ticks, Some(weights), |layout| {
                 -aspect_excess(layout)
             })
     {
         return Some(restored);
     }
-    best_slide(current, packing.space(), ticks, Some(weights), |layout| {
+    best_slide(current, space, ticks, Some(weights), |layout| {
         -density_cost(layout, weights)
     })
 }

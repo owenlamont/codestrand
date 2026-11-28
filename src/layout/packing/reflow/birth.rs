@@ -3,12 +3,15 @@ use super::{Layout, Space, Tile, compatible, connected, retirement, swap};
 use crate::model::{count, framing};
 use bevy::math::{FloatExt, Vec2};
 
+mod strip;
+
 #[derive(Debug)]
 pub(super) struct Birth {
     start: Layout,
     end: Layout,
     pub(super) guest: usize,
     cut: Option<Cut>,
+    has_donors: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -39,6 +42,18 @@ struct JointBirth {
 }
 
 impl Birth {
+    pub(super) fn with_neighbours(
+        layout: &Layout,
+        space: Space,
+        guest: usize,
+        weights: &[f32],
+        forecast: &[f32],
+        ticks: usize,
+    ) -> Option<Self> {
+        let single = Self::plan(layout, space, guest, weights, ticks);
+        strip::plan(layout, space, guest, forecast, ticks, single.as_ref()).or(single)
+    }
+
     pub(super) fn plan(
         layout: &Layout,
         space: Space,
@@ -72,6 +87,7 @@ impl Birth {
                 end,
                 guest,
                 cut: None,
+                has_donors: false,
             });
         }
         Self::with_edges(layout, space, guest, weights, ticks, |_| true)
@@ -178,6 +194,7 @@ impl Birth {
                     end,
                     guest,
                     cut: Some(cut_recipe),
+                    has_donors: true,
                 });
             }
         }
@@ -197,7 +214,7 @@ impl Birth {
     }
 
     pub(super) fn progress(&self, elapsed: usize, duration: usize) -> f32 {
-        if self.cut.is_some() {
+        if self.has_donors {
             super::timing::birth_ease(elapsed, duration)
         } else {
             super::timing::progress(elapsed, duration)

@@ -4,6 +4,7 @@ use crate::layout::packing::{MIN_TILE_SIDE_PX, Tile, minimum_tile_span};
 
 use super::framing;
 
+#[cfg(test)]
 pub(super) fn bounds(tiles: impl Iterator<Item = Tile>) -> Tile {
     tiles.fold(
         Tile {
@@ -17,7 +18,7 @@ pub(super) fn bounds(tiles: impl Iterator<Item = Tile>) -> Tile {
     )
 }
 
-pub(super) fn minimum_area(tile: Tile, field: Tile) -> f32 {
+pub(crate) fn minimum_area(tile: Tile, field: Tile) -> f32 {
     let square = MIN_TILE_SIDE_PX * MIN_TILE_SIDE_PX;
     let spanning = (tile.low - field.low).abs().cmple(Vec2::splat(1e-5))
         & (tile.high - field.high).abs().cmple(Vec2::splat(1e-5));
@@ -31,6 +32,7 @@ pub(super) fn minimum_area(tile: Tile, field: Tile) -> f32 {
     pixels / framing::VIEWPORT.element_product()
 }
 
+#[cfg(test)]
 pub(super) fn bound(ideal: f32, actual: f32, floor: f32) -> bool {
     ideal < floor && (actual / floor - 1.0).abs() <= 5e-4
 }

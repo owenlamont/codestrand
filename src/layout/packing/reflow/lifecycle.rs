@@ -114,11 +114,19 @@ impl Program {
         let batches = [usize::MAX, 4]
             .into_iter()
             .filter(|&limit| limit == usize::MAX || archives > limit);
-        batches
-            .flat_map(|limit| {
-                fields.iter().flatten().map(move |opening| (opening, limit))
+        [true, false]
+            .into_iter()
+            .filter(|&strips| !strips || archives < events.len())
+            .flat_map(|strips| {
+                let fields = &fields;
+                batches.clone().flat_map(move |limit| {
+                    fields
+                        .iter()
+                        .flatten()
+                        .map(move |opening| (opening, limit, strips))
+                })
             })
-            .find_map(|(opening, limit)| {
+            .find_map(|(opening, limit, strips)| {
                 [
                     CompilePolicy::Serial,
                     CompilePolicy::SharedArchives,
@@ -136,6 +144,7 @@ impl Program {
                         live_files,
                         policy,
                         limit,
+                        strips,
                     )
                 })
             })
@@ -148,6 +157,7 @@ impl Program {
         live_files: &[Vec<f32>],
         policy: CompilePolicy,
         archive_limit: usize,
+        strips: bool,
     ) -> Option<Self> {
         let mut current = opening.clone();
         let mut phases = Vec::with_capacity(events.len());
@@ -192,6 +202,7 @@ impl Program {
                     packing,
                     policy,
                     live_files,
+                    strips,
                 )?
             } else {
                 archive_phase(
@@ -496,6 +507,7 @@ fn birth_phase(
     packing: &Packing,
     policy: CompilePolicy,
     live_files: &[Vec<f32>],
+    strips: bool,
 ) -> Option<Phase> {
     let LifecycleEvent {
         start,
@@ -527,13 +539,17 @@ fn birth_phase(
         next.map_or(ready, |next| ready.min(next.start))
     };
     let ticks = end.checked_sub(start).filter(|&ticks| ticks > 0)?;
-    let action = Action::Birth(Birth::plan(
-        current,
-        packing.space(),
-        repository,
-        birth_weights(live_files, ready),
-        ticks,
-    )?);
+    let weights = birth_weights(live_files, ready);
+    let space = packing.space();
+    let birth =
+        if strips && ticks == usize::try_from(BIRTH_TICKS).expect("bounded birth") {
+            let forecast =
+                &live_files[(end + timing::reflow_ticks()).min(live_files.len() - 1)];
+            Birth::with_neighbours(current, space, repository, weights, forecast, ticks)
+        } else {
+            Birth::plan(current, space, repository, weights, ticks)
+        }?;
+    let action = Action::Birth(birth);
     Some(Phase { start, end, action })
 }
 
@@ -774,7 +790,7 @@ fn plan_shift(
     weights: &[f32],
     duration: usize,
 ) -> Option<Action> {
-    let after = opening::plan_shift(packing, current, weights, duration);
+    let after = opening::plan_shift(packing.space(), current, weights, duration);
     if let Some(swap) = Swap::plan(
         current,
         after.as_ref().unwrap_or(current),
@@ -968,6 +984,7 @@ mod tests {
             &vec![counts; 241],
             CompilePolicy::ArchiveAspect,
             usize::MAX,
+            true,
         )
         .unwrap();
         assert_eq!(plan.counts(), (0, 1));
@@ -1006,7 +1023,8 @@ mod tests {
         };
         let files = vec![1.0, 4.0];
         let ticks = timing::reflow_ticks();
-        let without = opening::plan_shift(&packing, &opening, &files, ticks).unwrap();
+        let without =
+            opening::plan_shift(packing.space(), &opening, &files, ticks).unwrap();
         let plan = Program::compile(
             &packing,
             opening,
@@ -1014,6 +1032,7 @@ mod tests {
             &vec![files.clone(); ticks + 1],
             CompilePolicy::Serial,
             usize::MAX,
+            true,
         )
         .unwrap();
         assert!(plan.exchanges(1, 0) && plan.exchanges(1, 1));
@@ -1094,6 +1113,7 @@ mod tests {
             &vec![weights; 158],
             CompilePolicy::SharedLifecycle,
             usize::MAX,
+            true,
         )
         .unwrap();
         assert_eq!(plan.counts(), (2, 0));
@@ -1195,6 +1215,7 @@ mod tests {
             &live_files,
             CompilePolicy::Serial,
             usize::MAX,
+            true,
         )
         .unwrap();
         let arrival = plan.sample(BIRTH, &[]);
@@ -1284,6 +1305,7 @@ mod tests {
                 &live_files,
                 CompilePolicy::Serial,
                 usize::MAX,
+                true,
             )
             .is_none()
         );
@@ -1294,6 +1316,7 @@ mod tests {
             &live_files,
             CompilePolicy::SharedArchives,
             usize::MAX,
+            true,
         )
         .unwrap();
         assert_eq!(plan.counts(), (0, 2));
