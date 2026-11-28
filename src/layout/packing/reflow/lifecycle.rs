@@ -796,16 +796,23 @@ fn insert_shifts(
             if packing.inputs.is_empty() {
                 return true;
             }
-            let (fit, baseline) = glyphs.get_or_init(|| {
-                let fit = opening::exchange_glyph_scales(packing, end);
-                let baseline = opening::glyph_spreads(without, weights, &fit);
-                (fit, baseline)
+            let (retained, best, baseline) = glyphs.get_or_init(|| {
+                let retained = opening::glyph_scales(packing, end);
+                let best = opening::exchange_glyph_scales(packing, end);
+                let baseline = [
+                    opening::glyph_spreads(without, weights, &retained),
+                    opening::glyph_spreads(without, weights, &best),
+                ];
+                (retained, best, baseline)
             });
-            let spreads = opening::glyph_spreads(candidate, weights, fit);
-            spreads
-                .into_iter()
-                .zip(baseline)
-                .all(|(candidate, &baseline)| candidate <= baseline * (1.0 + 1e-6))
+            [
+                opening::glyph_spreads(candidate, weights, retained),
+                opening::glyph_spreads(candidate, weights, best),
+            ]
+            .into_iter()
+            .flatten()
+            .zip(baseline.iter().flatten())
+            .all(|(candidate, &baseline)| candidate <= baseline * (1.0 + 1e-6))
         };
         let exchange =
             exchange_slot(times.live_files, [&[], &[]], starts.clone(), window.end)
