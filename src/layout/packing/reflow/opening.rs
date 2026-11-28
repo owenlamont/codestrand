@@ -2,7 +2,7 @@ use super::super::{MIN_TILE_SIDE_PX, TILE_SPAN_EPSILON_PX, minimum_tile_span};
 use super::{Layout, Tile, connected, retirement::best_slide};
 use crate::{
     layout::packing::{Packing, Space},
-    model::{count, framing},
+    model::{count, framing, geometric_floor},
 };
 pub(in crate::layout::packing) fn bands(
     mut space: Space,
@@ -273,4 +273,31 @@ pub(super) fn density_cost(layout: &Layout, weights: &[f32]) -> f32 {
             })
         })
         .sum()
+}
+
+pub(super) fn settled_density_error(
+    layout: &Layout,
+    field: Tile,
+    weights: &[f32],
+) -> (f32, f32) {
+    let live_tiles = layout
+        .tiles
+        .iter()
+        .copied()
+        .zip(weights)
+        .filter_map(|(tile, &files)| Some((tile.filter(|_| files > 0.0)?, files)));
+    let (area, live) = live_tiles
+        .clone()
+        .fold((0.0, 0.0), |(a, n), (tile, files)| {
+            (a + tile.area(), n + files)
+        });
+    live_tiles
+        .map(|(tile, files)| {
+            let target =
+                geometric_floor::minimum_area(tile, field).max(area * files / live);
+            ((tile.area() / target - 1.0).abs(), files)
+        })
+        .fold((0.0, 0.0_f32), |(mean, worst), (error, files)| {
+            (mean + error * files / live, worst.max(error))
+        })
 }

@@ -2,7 +2,7 @@ use super::super::{MIN_TILE_SIDE_PX, TILE_SPAN_EPSILON_PX, minimum_tile_span};
 use super::{
     Layout, Space, Tile, compatible, connected,
     lifecycle::glass_in_cell,
-    opening::{aspect_excess, density_cost},
+    opening::{aspect_excess, density_cost, settled_density_error},
     retirement::{contained, fills_field, gutter_bounds, rectangle_bounds},
     timing,
 };
@@ -37,6 +37,8 @@ impl Swap {
         let padding = Vec2::splat(space.gap) / framing::VIEWPORT;
         let mut best = None;
         let mut cost = density_cost(without, weights);
+        let (mut mean_error, worst_error) =
+            settled_density_error(without, glass, weights);
         let pairs = from
             .gutters
             .iter()
@@ -72,10 +74,15 @@ impl Swap {
                 if score >= cost || aspect_excess(&to) > aspect_excess(without) + 1e-6 {
                     continue;
                 }
+                let (mean, worst) = settled_density_error(&to, glass, weights);
+                if mean >= mean_error || worst > worst_error {
+                    continue;
+                }
                 if let Some(swap) =
                     Self::certify(from, to, pair, union, field, glass, budget)
                 {
                     cost = score;
+                    mean_error = mean;
                     best = Some(swap);
                 }
             }

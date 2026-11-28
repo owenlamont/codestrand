@@ -5,7 +5,7 @@ use crate::{
     layout::packing::{
         BOUND, MIN_TILE_SIDE_PX, TILE_SPAN_EPSILON_PX, minimum_tile_span, timing,
     },
-    model::{BIRTH_TICKS, count, framing, geometric_floor},
+    model::{BIRTH_TICKS, count, framing},
 };
 use bevy::math::Vec2;
 
@@ -44,7 +44,11 @@ pub(super) fn plan(
     let settled_error = |birth: &Birth| {
         let tick = timing::reflow_ticks();
         let after = super::super::opening::plan_shift(space, &birth.end, weights, tick);
-        density_error(after.as_ref().unwrap_or(&birth.end), glass, weights)
+        super::super::opening::settled_density_error(
+            after.as_ref().unwrap_or(&birth.end),
+            glass,
+            weights,
+        )
     };
     let (mut mean, control_worst) =
         single.map_or((f32::INFINITY, f32::INFINITY), settled_error);
@@ -214,29 +218,6 @@ impl Motion<'_> {
             )
             .is_some()
     }
-}
-
-fn density_error(layout: &Layout, field: Tile, weights: &[f32]) -> (f32, f32) {
-    let live_tiles = layout
-        .tiles
-        .iter()
-        .copied()
-        .zip(weights)
-        .filter_map(|(tile, &files)| Some((tile.filter(|_| files > 0.0)?, files)));
-    let (area, live) = live_tiles
-        .clone()
-        .fold((0.0, 0.0), |(a, n), (tile, files)| {
-            (a + tile.area(), n + files)
-        });
-    live_tiles
-        .map(|(tile, files)| {
-            let target =
-                geometric_floor::minimum_area(tile, field).max(area * files / live);
-            ((tile.area() / target - 1.0).abs(), files)
-        })
-        .fold((0.0, 0.0_f32), |(mean, worst), (error, files)| {
-            (mean + error * files / live, worst.max(error))
-        })
 }
 
 #[cfg(test)]
