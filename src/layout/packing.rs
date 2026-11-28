@@ -1460,6 +1460,34 @@ mod tests {
     }
 
     #[test]
+    fn an_expanded_field_reopens_at_full_size_when_growth_cannot_fit() {
+        let mut row = capacity_fixture();
+        row.truncate(2);
+        row[0].items = 10_000.0;
+        row[1].items = 1.0;
+        let mut inputs = Inputs::new(500);
+        for tick in 0..500 {
+            row[0].live = tick < 300;
+            row[1].live = tick >= 450;
+            inputs.push(row.clone());
+        }
+        let exits = crate::model::exits_from_starts(&[Some(60), None]);
+        let packing = Packing::from_inputs(inputs, exits.into(), 4.0).unwrap();
+        let field = packing.space().field(framing::MARGIN);
+        assert!(field.pixels().x > 2.0 * 630.0);
+        let sample = |tick, births: &[_]| {
+            packing.sample_split(tick, tick, births, None).unwrap().0
+        };
+        assert!(sample(359, &[]).iter().all(|region| region.tile.is_none()));
+        for tick in 360..=450 {
+            let regions = sample(tick, &[]);
+            assert!(regions[0].tile.is_none());
+            assert_eq!(regions[1].tile, Some(field));
+        }
+        assert_eq!(sample(359, &[(1, 1)])[1].tile, Some(field));
+    }
+
+    #[test]
     fn flat_lifecycle_opens_a_late_repository_and_retains_the_archive_layout() {
         let mut row = capacity_fixture();
         row.truncate(3);

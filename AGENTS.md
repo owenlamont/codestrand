@@ -110,9 +110,10 @@ never reserve space for a lifetime peak.
 Births and position swaps between neighbouring tiles are exempt from ranks 4–5 until
 a settle time after they finish, with a 10 s backstop. A swap must reduce settled
 density error against not swapping. A tile is exempt from rank 2 only while entering
-or leaving. Resizes are not exempt. When an archive cannot close under full cover and
-the aspect cap, it closes on schedule and survivors may exceed the cap temporarily,
-minimised and logged, until the next certifiable change.
+or leaving, and an empty field has no cover requirement. Resizes are not exempt. When
+an archive cannot close under full cover and the aspect cap, it closes on schedule
+and survivors may exceed the cap temporarily, minimised and logged, until the next
+certifiable change.
 During a swap, uncovered ground may appear briefly inside the swapping pair's combined
 rectangle; full cover holds everywhere else. Directories may move
 smoothly within the motion speed limits, but they never jump.

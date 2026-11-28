@@ -62,7 +62,12 @@ impl Birth {
             let max_travel = swap::MAX_EDGE_STEP_PX
                 * super::timing::REFLOW_LINEAR_FRACTION
                 * count(ticks);
-            return (swap::edge_travel(&start, &end) <= max_travel).then_some(Self {
+            if swap::edge_travel(&start, &end) > max_travel {
+                // With no donor, the new tile can appear at its settled footprint.
+                start.tiles[guest] = Some(field);
+                start.gutters[guest] = Some(field);
+            }
+            return Some(Self {
                 start,
                 end,
                 guest,
