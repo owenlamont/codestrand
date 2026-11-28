@@ -766,22 +766,53 @@ fn insert_shifts(
     phases: &mut Vec<Phase>,
 ) {
     let duration = timing::reflow_ticks();
+    let mut next_exchange = phases
+        .iter()
+        .rev()
+        .find(|phase| matches!(phase.action, Action::Swap(_)))
+        .map_or(0, |phase| phase.end.saturating_add(duration));
     let mut rejected = None;
     let mut start = window.start;
     while window.end.saturating_sub(start) >= duration {
-        let end = start + duration;
+        let mut end = start + duration;
         let weights = &live_files[end];
-        if rejected != Some(weights) {
-            if let Some(action) = plan_shift(packing, current, weights, duration) {
+        let budget = exchange_budget(live_files, start, window.end, next_exchange);
+        if rejected != Some((weights, budget)) {
+            if let Some(action) =
+                plan_shift(packing, current, weights, duration, budget)
+            {
+                if let Action::Swap(swap) = &action {
+                    end = start + swap.duration();
+                    next_exchange = end + duration;
+                }
                 *current = action.sample(1.0);
                 phases.push(Phase { start, end, action });
                 rejected = None;
             } else {
-                rejected = Some(weights);
+                rejected = Some((weights, budget));
             }
         }
         start = end;
     }
+}
+
+fn exchange_budget(
+    live_files: &[Vec<f32>],
+    start: usize,
+    end: usize,
+    next: usize,
+) -> usize {
+    if start < next {
+        return 0;
+    }
+    let duration = timing::reflow_ticks();
+    let latest = end.min(start + 2 * duration);
+    let counts = &live_files[start.saturating_sub(1)];
+    let idle = live_files[start..=latest]
+        .iter()
+        .take_while(|row| *row == counts)
+        .count();
+    idle.saturating_sub(1)
 }
 
 fn plan_shift(
@@ -789,14 +820,18 @@ fn plan_shift(
     current: &Layout,
     weights: &[f32],
     duration: usize,
+    exchange_budget: usize,
 ) -> Option<Action> {
     let after = opening::plan_shift(packing.space(), current, weights, duration);
-    if let Some(swap) = Swap::plan(
-        current,
-        after.as_ref().unwrap_or(current),
-        packing.space(),
-        weights,
-    ) {
+    if exchange_budget >= duration
+        && let Some(swap) = Swap::plan(
+            current,
+            after.as_ref().unwrap_or(current),
+            packing.space(),
+            weights,
+            exchange_budget,
+        )
+    {
         return Some(Action::Swap(Box::new(swap)));
     }
     after.map(|after| Action::Shift {
@@ -997,6 +1032,17 @@ mod tests {
                 && episode.end == 240
                 && (episode.peak - 4.0).abs() < 0.01
         }));
+    }
+
+    #[test]
+    fn discretionary_exchange_waits_for_its_idle_gap_and_stops_before_a_write() {
+        let mut files = vec![vec![3.0, 4.0]; 501];
+        files[150..].fill(vec![4.0, 4.0]);
+        assert_eq!(exchange_budget(&files, 0, 500, 0), 149);
+        assert_eq!(exchange_budget(&files, 150, 500, 0), 0);
+        assert_eq!(exchange_budget(&files, 269, 500, 270), 0);
+        assert_eq!(exchange_budget(&files, 270, 500, 270), 230);
+        assert_eq!(exchange_budget(&files, 170, 500, 170), 240);
     }
 
     #[test]

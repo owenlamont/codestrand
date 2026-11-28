@@ -24,6 +24,7 @@ impl Swap {
         without: &Layout,
         space: Space,
         weights: &[f32],
+        budget: usize,
     ) -> Option<Self> {
         if space.gap < super::MOVING_GUTTER_PX {
             return None;
@@ -71,7 +72,9 @@ impl Swap {
                 if score >= cost || aspect_excess(&to) > aspect_excess(without) + 1e-6 {
                     continue;
                 }
-                if let Some(swap) = Self::certify(from, to, pair, union, field, glass) {
+                if let Some(swap) =
+                    Self::certify(from, to, pair, union, field, glass, budget)
+                {
                     cost = score;
                     best = Some(swap);
                 }
@@ -87,15 +90,16 @@ impl Swap {
         union: Tile,
         field: Tile,
         glass: Tile,
+        budget: usize,
     ) -> Option<Self> {
         if !fills_field(&to, field) || !contained(&to) {
             return None;
         }
-        let route = Exchange::plan(from, &to, pair, glass)?;
+        let route = Exchange::plan(from, &to, pair, glass, budget)?;
         let mut previous = from.clone();
         let mut peak_gap = 0.0_f32;
         let mut uncovered_ticks = 0;
-        for tick in 0..=timing::reflow_ticks() {
+        for tick in 0..=route.duration() {
             let next = route.sample(from, &to, tick);
             if edge_travel(&previous, &next) > MAX_EDGE_STEP_PX + 0.001 {
                 return None;
@@ -127,6 +131,10 @@ impl Swap {
 
     pub(super) fn repositories(&self) -> [usize; 2] {
         self.route.repositories
+    }
+
+    pub(super) fn duration(&self) -> usize {
+        self.route.duration()
     }
 }
 
@@ -239,10 +247,102 @@ impl Exchange {
         to: &Layout,
         repositories: [usize; 2],
         field: Tile,
+        budget: usize,
     ) -> Option<Self> {
-        let (mut route, phases) = Self::geometry(from, to, repositories, field)?;
-        route.allocate_time(from, to, phases)?;
-        Some(route)
+        let regular = Self::geometry(from, to, repositories, field).and_then(
+            |(mut route, phases)| {
+                route.allocate_time(from, to, phases, budget)?;
+                Some(route)
+            },
+        );
+        if regular
+            .as_ref()
+            .is_some_and(|route| route.duration() == timing::reflow_ticks())
+        {
+            return regular;
+        }
+        Self::compact(from, to, repositories, field, budget)
+            .filter(|compact| {
+                regular
+                    .as_ref()
+                    .is_none_or(|old| compact.duration() < old.duration())
+            })
+            .or(regular)
+    }
+
+    fn duration(&self) -> usize {
+        self.durations.iter().sum()
+    }
+
+    fn compact(
+        from: &Layout,
+        to: &Layout,
+        repositories: [usize; 2],
+        field: Tile,
+        budget: usize,
+    ) -> Option<Self> {
+        let [left, right] = repositories;
+        let before = [Footprint::at(from, left)?, Footprint::at(from, right)?];
+        let after = [Footprint::at(to, left)?, Footprint::at(to, right)?];
+        let axis = side_by_side(before[0].gutter, before[1].gutter)?;
+        if side_by_side(after[1].gutter, after[0].gutter) != Some(axis) {
+            return None;
+        }
+        let band = Tile {
+            low: before[0].gutter.low,
+            high: before[1].gutter.high,
+        };
+        let cross = 1 - axis;
+        let mid = band.low[cross].midpoint(band.high[cross]);
+        let widths = std::array::from_fn::<_, 2, _>(|index| {
+            let a = before[index].gutter;
+            let b = after[index].gutter;
+            (a.high[axis] - a.low[axis]).min(b.high[axis] - b.low[axis])
+        });
+        let waypoints = |reversed| {
+            let first = usize::from(reversed);
+            let low = band.low[axis] + widths[first];
+            let high = band.high[axis] - widths[1 - first];
+            (0..=4).filter_map(move |i| {
+                if low > high + f32::EPSILON {
+                    return None;
+                }
+                let cut = low + (high.max(low) - low) * (crate::model::count(i) / 4.0);
+                let spans = [
+                    [(cut - widths[first]).max(band.low[axis]), cut],
+                    [cut, (cut + widths[1 - first]).min(band.high[axis])],
+                ];
+                let lanes = [[band.low[cross], mid], [mid, band.high[cross]]];
+                Some(std::array::from_fn(|index| {
+                    let mut cell = band;
+                    [cell.low[axis], cell.high[axis]] =
+                        spans[[first, 1 - first][index]];
+                    [cell.low[cross], cell.high[cross]] = lanes[index];
+                    let mut place = before[index].inside(cell);
+                    place.tile.low = place.tile.low.max(field.low);
+                    place.tile.high = place.tile.high.min(field.high);
+                    place
+                }))
+            })
+        };
+        let mut best: Option<Self> = None;
+        for (enter, leave) in waypoints(false)
+            .flat_map(|enter| waypoints(true).map(move |leave| (enter, leave)))
+        {
+            let mut route = Self {
+                repositories,
+                waypoints: [enter, leave, enter, leave],
+                durations: [0; PHASES],
+            };
+            if route.allocate_time(from, to, 3, budget).is_some()
+                && best
+                    .as_ref()
+                    .is_none_or(|old| route.duration() < old.duration())
+            {
+                best = Some(route);
+            }
+        }
+        best
     }
 
     fn geometry(
@@ -310,6 +410,7 @@ impl Exchange {
         from: &Layout,
         to: &Layout,
         phases: usize,
+        budget: usize,
     ) -> Option<()> {
         for points in &self.waypoints[..phases - 1] {
             for (&repo, point) in self.repositories.iter().zip(points) {
@@ -319,14 +420,15 @@ impl Exchange {
                 }
             }
         }
-        let budget = timing::reflow_ticks();
         let mut before = from.clone();
         for phase in 1..=phases {
             let after = self.layout(from, to, phase, phases);
             self.durations[phase - 1] = step_ticks(&before, &after, budget)?;
             before = after;
         }
-        let extra = budget.checked_sub(self.durations.iter().sum())?;
+        let required = self.duration();
+        budget.checked_sub(required)?;
+        let extra = timing::reflow_ticks().saturating_sub(required);
         for (phase, duration) in self.durations[..phases].iter_mut().enumerate() {
             *duration += extra / phases + usize::from(phase < extra % phases);
         }
@@ -415,4 +517,50 @@ pub(super) fn side_by_side(a: Tile, b: Tile) -> Option<usize> {
             && a.low[cross].to_bits() == b.low[cross].to_bits()
             && a.high[cross].to_bits() == b.high[cross].to_bits()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wide_pair_can_exchange_in_compact_lanes_within_four_seconds() {
+        let pixels = framing::VIEWPORT * 0.5;
+        let union = Tile {
+            low: Vec2::new(-548.59, -276.08) / pixels,
+            high: Vec2::new(357.43, 193.41) / pixels,
+        };
+        let pad = Vec2::splat(4.0) / framing::VIEWPORT;
+        let divided = |cut, reversed| {
+            let mut cells = [union, union];
+            cells[0].high.x = cut / pixels.x;
+            cells[1].low.x = cut / pixels.x;
+            if reversed {
+                cells.swap(0, 1);
+            }
+            Layout {
+                gutters: cells.map(Some).into(),
+                tiles: cells
+                    .map(|cell| {
+                        Some(Tile {
+                            low: cell.low + pad,
+                            high: cell.high - pad,
+                        })
+                    })
+                    .into(),
+            }
+        };
+        let before = divided(61.48, false);
+        let after = divided(-370.35, true);
+        let glass = rectangle_bounds(&before.tiles).unwrap();
+        assert!(
+            Swap::certify(&before, after.clone(), [0, 1], union, union, glass, 120)
+                .is_none()
+        );
+        let swap =
+            Swap::certify(&before, after.clone(), [0, 1], union, union, glass, 240)
+                .unwrap();
+        assert!((121..=240).contains(&swap.duration()));
+        assert_eq!(swap.sample(swap.duration()).tiles, after.tiles);
+    }
 }
