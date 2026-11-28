@@ -484,13 +484,18 @@ pub(super) struct Plan {
     pub(super) frozen: usize,
     /// Reserved gutter spans by commit and avatar.
     pub(super) occupancy: BTreeMap<(usize, usize), Vec<(u8, Rect)>>,
-    /// Failed relocations reject the destination dock. Transfers use an empty row.
-    unreached_docks: BTreeMap<(usize, usize), Vec<slots::Dock>>,
+    unreached_docks: BTreeMap<(usize, usize), DockRejections>,
     pub stats: Statistics,
 }
 
+#[derive(Clone, Debug, Default)]
+struct DockRejections {
+    docks: Vec<slots::Dock>,
+    walk_failed: bool,
+}
+
 impl Plan {
-    pub(super) fn rejected_dock_walk(&self, commit: usize, author: usize) -> bool {
+    pub(super) fn has_dock_rejection(&self, commit: usize, author: usize) -> bool {
         self.unreached_docks.contains_key(&(commit, author))
     }
 
@@ -501,26 +506,25 @@ impl Plan {
     ) -> &[slots::Dock] {
         self.unreached_docks
             .get(&(commit, author))
-            .map_or(&[], Vec::as_slice)
+            .map_or(&[], |rejected| rejected.docks.as_slice())
     }
 
     fn reject_dock(&mut self, key: (usize, usize), dock: Option<slots::Dock>) -> bool {
-        use std::collections::btree_map::Entry;
-        match self.unreached_docks.entry(key) {
-            Entry::Vacant(row) => {
-                row.insert(dock.into_iter().collect());
-                true
-            }
-            Entry::Occupied(mut row) => {
-                let Some(dock) = dock
-                    .filter(|dock| row.get().len() < 8 && !row.get().contains(dock))
-                else {
-                    return false;
-                };
-                row.get_mut().push(dock);
-                true
-            }
+        let rejected = self.unreached_docks.entry(key).or_default();
+        let Some(dock) = dock else {
+            return !std::mem::replace(&mut rejected.walk_failed, true);
+        };
+        if rejected.docks.len() == 8 || rejected.docks.contains(&dock) {
+            return false;
         }
+        rejected.docks.push(dock);
+        true
+    }
+
+    fn unreached_walk(&self, key: (usize, usize)) -> bool {
+        self.unreached_docks
+            .get(&key)
+            .is_some_and(|rejected| rejected.walk_failed)
     }
 
     pub(super) fn replay_bytes(&self) -> u128 {
@@ -544,7 +548,9 @@ impl Plan {
         let unreachable = self
             .unreached_docks
             .values()
-            .map(|docks| (128 + docks.capacity() * size_of::<slots::Dock>()) as u128)
+            .map(|rejected| {
+                (128 + rejected.docks.capacity() * size_of::<slots::Dock>()) as u128
+            })
             .sum::<u128>();
         trips as u128
             + routes
@@ -1206,7 +1212,9 @@ impl Simulation {
         unreached_docks.retain(|&(commit, _), _| commit < self.events.len());
         for trip in trips.iter_mut().filter(|trip| {
             trip.kind != TripKind::Relocation
-                && unreached_docks.contains_key(&(trip.commit, trip.author))
+                && unreached_docks
+                    .get(&(trip.commit, trip.author))
+                    .is_some_and(|rejected| rejected.walk_failed)
         }) {
             trip.departure = trip.arrival.saturating_sub(FADE_TICKS).max(trip.free);
             trip.source = capture

@@ -399,7 +399,7 @@ impl Simulation {
             let key = (trip.commit, author);
             if trip.commit < self.travel.frozen
                 || trip.kind != super::TripKind::Relocation
-                    && self.travel.unreached_docks.contains_key(&key)
+                    && self.travel.unreached_walk(key)
             {
                 continue;
             }

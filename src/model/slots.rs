@@ -774,7 +774,7 @@ impl State {
                 choice.held_dock(
                     slot.dock,
                     avatar.transmitting,
-                    choosing && plan.rejected_dock_walk(commit, index),
+                    choosing && plan.has_dock_rejection(commit, index),
                 )
             });
             let mut chosen = held.unwrap_or_else(|| {
