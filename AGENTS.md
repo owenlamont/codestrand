@@ -135,6 +135,8 @@ rules 3 and 4 are soft. Apply them in order.
    consecutive commits to the same repository. Avoid fast reversals,
    repeated seat swaps and jitter. Keep names and titles steady and whole-view
    motion slow and rare.
+   Schedule history-driven changes as they happen within the motion limits and
+   certificates, and defer discretionary rearrangements when they compete.
 3. Move avatars to serve commits. Prefer the shortest usable gutter route, progress
    once underway and little added playback delay. An extra walk around a tile or
    a delayed departure can make room for requirements with higher priority.
