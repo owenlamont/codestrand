@@ -85,9 +85,43 @@ scene mostly planar with avatars above it. Drive export from explicit frame time
 not wall-clock rendering speed. Prototype visual readability before expanding scope.
 Explore steady neon glow without strobing; visual effects must preserve readability.
 
+### Layout targets
+
+These rules govern tiles, files and directories. Hard rules hold in every frame of the
+whole playback, including transitions, unless an exemption applies. Earlier rows win.
+Assert causes, not post-cap symptoms, and report soft figures without inventing
+thresholds.
+
+| Rank | Rule | Kind |
+| --- | --- | --- |
+| 1 | Full cover apart from gutters, disjoint tiles and connected gutters | Hard |
+| 2 | Rectangles within the 3.5:1 aspect cap and minimum side | Hard |
+| 3 | Crossing-free directory edges that keep their separation geometry | Hard |
+| 4 | Settled area per live file within ±20% of the mean, floor-clamped | Hard |
+| 5 | Glyph coverage within about 2.5× across tiles above their floor | Hard |
+| 6 | Largest glyphs the tile allows, with bounded look-ahead growth | Target |
+| 7 | Glyph width at most 2× the file-weighted median | Soft |
+| — | Pre-cap spread, mean and median px, cap cost, floor-bound share | Reported |
+
+Archives leave no uncovered ground. The density target is clamped to each tile's
+geometric floor share. Coverage is live files × glyph width² ÷ tile area. Layouts
+never reserve space for a lifetime peak.
+
+Births and position swaps between neighbouring tiles are exempt from ranks 4–5 until
+a settle time after they finish, with a 10 s backstop. A swap must reduce settled
+density error against not swapping. A tile is exempt from rank 2 only while entering
+or leaving, and an empty field has no cover requirement. Resizes are not exempt. When
+an archive cannot close under full cover and the aspect cap, it closes on schedule
+and survivors may exceed the cap temporarily, minimised and logged, until the next
+certifiable change.
+During a swap, uncovered ground may appear briefly inside the swapping pair's combined
+rectangle; full cover holds everywhere else. Directories may move
+smoothly within the motion speed limits, but they never jump.
+
 ### Motion budget
 
-Apply these priorities in order when planning contributor motion.
+These rules govern contributor appearance, motion and rays. Rules 1 and 2 are hard;
+rules 3 and 4 are soft. Apply them in order.
 
 1. Keep planning bounded and rays local. Every arriving file and directory travels
    on a visible ray for its whole flight. In world coordinates, the contributor is
@@ -97,7 +131,8 @@ Apply these priorities in order when planning contributor motion.
    limiting event if the hard constraints cannot fit within the planning bounds.
    A co-author circle casts only at full radius and holds it until its last ray
    finishes. Prefer the closest visible point on the circle that keeps the ray local.
-2. Keep motion smooth and within the configured speed. Avoid fast reversals,
+2. Keep motion smooth and within the configured speed. Never teleport between
+   consecutive commits to the same repository. Avoid fast reversals,
    repeated seat swaps and jitter. Keep names and titles steady and whole-view
    motion slow and rare.
 3. Move avatars to serve commits. Prefer the shortest usable gutter route, progress
@@ -110,3 +145,5 @@ Apply these priorities in order when planning contributor motion.
 
 Spend most motion on rays, heat and file changes. Check new motion in an exported
 movie alongside the metrics.
+Export keeps a static overview with no camera tracking or follow modes. Preview
+camera pitch stays within ±90°, with no roll and the eye above the file plane.

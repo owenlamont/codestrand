@@ -17,6 +17,9 @@ use crate::{
 
 pub(crate) mod caption;
 pub(crate) mod framing;
+#[cfg(test)]
+mod geometric_floor;
+pub(crate) mod glyph_scale;
 mod lifecycle;
 pub(crate) use lifecycle::RepositoryExit;
 #[cfg(test)]
@@ -64,7 +67,7 @@ const LEAD_IN: f32 = 0.5;
 const TAIL: f32 = 2.5;
 // Sixty-second windows beat fifteen on whole mid30 (459 vs 514 s) and tie thirty within
 // 2% over five paired runs, though thirty reaches the first frame about 2.5 s sooner.
-const WINDOW_SECONDS: f32 = 60.0;
+pub(crate) const WINDOW_SECONDS: f32 = 60.0;
 const PULSE_SECONDS: f32 = 1.3;
 /// Beam crossings per second at the default `--fragment-speed` of 1.
 const FRAGMENT_SPEED: f32 = 1.1;
@@ -162,7 +165,6 @@ pub(super) struct Options {
     pub avatar_max_speed: f32,
     pub avatar_size: f32,
     pub gutter: f32,
-    pub tile_stability: f32,
     /// Diff fragment speed relative to the default.
     pub fragment_speed: f32,
     pub progress: Progress,
@@ -274,7 +276,6 @@ impl Default for Options {
             avatar_max_speed: 480.0,
             avatar_size: 2.0,
             gutter: 4.0,
-            tile_stability: 1.0,
             fragment_speed: 1.0,
             progress: Progress::default(),
             trace: Trace::default(),
@@ -1021,7 +1022,6 @@ impl Simulation {
             repositories,
             &mut layout_cache,
         )?;
-        simulation.packing.tile_fresh(options.replay_everything);
         if let Some(seconds) = options.travel_window_seconds {
             let elapsed = global_started.elapsed();
             if trace.on() {
@@ -1103,7 +1103,6 @@ impl Simulation {
     }
 
     fn report_global(&self, passes: u32, elapsed: Duration) {
-        self.count_tilings();
         self.trace
             .report(Scope::Global, self.events.len(), passes, elapsed);
     }
@@ -1180,11 +1179,11 @@ impl Simulation {
         repositories: &[String],
         layout_cache: &mut Option<(Vec<Time>, Layout)>,
         progress: &Progress,
-    ) -> Layout {
+    ) -> Result<Layout, crate::layout::DirectoryMotionLimit> {
         if let Some((starts, layout)) = layout_cache
             && *starts == layout_starts
         {
-            layout.clone()
+            Ok(layout.clone())
         } else {
             #[cfg(test)]
             tests::LAYOUT_COUNTS
@@ -1194,9 +1193,9 @@ impl Simulation {
                 layout_starts,
                 repositories,
                 progress,
-            );
+            )?;
             *layout_cache = Some((layout_starts.to_vec(), layout.clone()));
-            layout
+            Ok(layout)
         }
     }
 
@@ -1267,7 +1266,7 @@ impl Simulation {
                 repositories,
                 layout_cache,
                 &options.progress,
-            )
+            )?
         };
         let mut state = State::new(layout, theme.geometry(), options);
         state.apply_history(&events[..start]);
@@ -1362,8 +1361,7 @@ impl Simulation {
                     return None;
                 }
                 let repository = self.events[birth].repository;
-                let tick = usize::try_from(write - 1).expect("bounded birth tick");
-                let growing = self.packing.expanding_neighbours(repository, tick);
+                let growing = self.packing.expanding_neighbours(repository);
                 (first..birth)
                     .rev()
                     .find(|&i| growing[self.events[i].repository])
@@ -1388,8 +1386,8 @@ impl Simulation {
                 .map(|sample| sample.regions(labels, geometry))
                 .collect()
         });
-        for regions in regions {
-            samples.push(regions);
+        for (regions, files) in regions {
+            samples.push_with_files(regions, files);
         }
         pending.clear();
     }
@@ -1446,8 +1444,6 @@ impl Simulation {
             samples,
             self.repository_exits.clone(),
             self.state.gutter,
-            options.tile_stability,
-            threads,
         )?;
         self.state = SharedState(self.initial.clone());
         self.state.field_growth = self.packing.overview_growth();
@@ -1463,7 +1459,6 @@ impl Simulation {
             );
         }
         self.initial = self.state.0.clone();
-        self.count_tilings();
         Ok(snapshots)
     }
     pub(super) fn duration(&self) -> Time {
@@ -4577,6 +4572,40 @@ mod tests {
     }
 
     #[test]
+    fn a_birth_reopens_the_field_after_the_only_tile_archives() {
+        let (mut events, labels) = short_repository_history(2);
+        events.truncate(2);
+        let mut simulation = Simulation::with_repositories(
+            events,
+            &Options {
+                seconds_per_day: 20.0,
+                max_idle_seconds: 20.0,
+                repository_archived: vec![true, false],
+                repository_ends: vec![None; 2],
+                ..Default::default()
+            },
+            &Theme::neon(),
+            &Mappings::default(),
+            &labels,
+        );
+        let opening = simulation.visible_repository_tile(0).unwrap();
+        let mut saw_empty = false;
+        let mut saw_opening = false;
+        for frame in 0..=simulation.frames(60).unwrap() {
+            simulation.advance_to(frame, 60);
+            let first = simulation.visible_repository_tile(0);
+            let second = simulation.visible_repository_tile(1);
+            saw_empty |= first.is_none() && second.is_none();
+            if let Some(tile) = second {
+                assert!(saw_empty && first.is_none());
+                saw_opening |= tile.area() < opening.area();
+            }
+        }
+        assert!(saw_opening);
+        assert_eq!(simulation.visible_repository_tile(1), Some(opening));
+    }
+
+    #[test]
     fn reserved_ground_is_drawn_before_the_first_write() {
         let mut simulation = Simulation::two_synthetic_repositories();
         let mut saw_reservation = false;
@@ -5849,12 +5878,13 @@ mod tests {
                 &Mappings::default(),
                 &names,
             );
-            let first_write = if start == 1 {
-                tick_time(BIRTH_TICKS + 1)
-            } else {
-                Time::seconds(LEAD_IN)
-            };
-            assert_eq!(simulation.duration(), first_write + TAIL);
+            let expected = options.selected_range(events.len()).len();
+            assert_eq!(simulation.events.len(), expected);
+            let final_write = simulation.schedule.starts.last().copied();
+            assert_eq!(
+                simulation.duration(),
+                final_write.unwrap_or(Time::seconds(LEAD_IN)) + TAIL
+            );
         }
         events[1].seconds = events[0].seconds;
         assert!(

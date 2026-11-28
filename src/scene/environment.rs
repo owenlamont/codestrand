@@ -554,6 +554,105 @@ mod tests {
     }
 
     #[test]
+    fn archived_tile_floor_follows_the_footprint_until_closure() {
+        let histories = [0, 4 * 86_400, 8 * 86_400]
+            .into_iter()
+            .enumerate()
+            .map(|(repository, start)| {
+                let mut events = crate::timeline::synthetic();
+                for (index, event) in events.iter_mut().enumerate() {
+                    event.seconds = start + i64::try_from(index).unwrap();
+                }
+                crate::repositories::namespace(&mut events, repository);
+                events
+            })
+            .collect();
+        let mut simulation = Simulation::with_repositories(
+            crate::repositories::merge(histories),
+            &crate::model::Options {
+                seconds_per_day: 0.05,
+                max_idle_seconds: 0.1,
+                repository_archived: vec![false, true, false],
+                repository_ends: vec![None; 3],
+                ..default()
+            },
+            &crate::theme::Theme::neon(),
+            &crate::contributors::Mappings::default(),
+            &["One".into(), "Two".into(), "Three".into()],
+        );
+        simulation.repository_boundary = Boundary::Glass;
+        let mut world = World::new();
+        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<Mesh>>();
+        world.spawn((
+            SceneCamera,
+            Projection::Perspective(PerspectiveProjection::default()),
+            Transform::from_xyz(0.0, 60.0, 0.0),
+        ));
+        setup(&mut world, ThemeName::Neon, Handle::default());
+        let floor = world.resource::<Environment>().tile_mesh.clone();
+        let material = super::super::repository_glass_material(simulation.theme(), 1);
+        let opacity = material.base_color.to_srgba().alpha;
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(material);
+        let glass = world
+            .spawn((
+                super::super::RepositoryGlass(1),
+                Mesh3d::default(),
+                MeshMaterial3d(material),
+                Visibility::Hidden,
+            ))
+            .id();
+        let vertices = glass_positions(None).len();
+        let mut saw_closing_floor = false;
+        for frame in 0..=simulation.frames(60).unwrap() {
+            simulation.advance_to(frame, 60);
+            let (_, alpha, _) = simulation.repository_effect(1);
+            if alpha > 0.0 {
+                continue;
+            }
+            place_tile_floor(&mut world, &simulation);
+            super::super::sync_repository_regions(&mut world, &simulation);
+            let meshes = world.resource::<Assets<Mesh>>();
+            let Some(VertexAttributeValues::Float32x3(positions)) = meshes
+                .get(&floor)
+                .unwrap()
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!("tile floor positions are missing");
+            };
+            let tiles = simulation
+                .layout()
+                .repositories
+                .iter()
+                .filter(|region| region.tile.is_some())
+                .count();
+            assert_eq!(positions.len(), tiles * vertices);
+            if simulation.visible_repository_tile(1).is_none() {
+                assert!(saw_closing_floor);
+                assert_eq!(world.get::<Visibility>(glass), Some(&Visibility::Hidden));
+                return;
+            }
+            assert_eq!(world.get::<Visibility>(glass), Some(&Visibility::Visible));
+            let material = &world
+                .get::<MeshMaterial3d<StandardMaterial>>(glass)
+                .unwrap()
+                .0;
+            let color = world
+                .resource::<Assets<StandardMaterial>>()
+                .get(material)
+                .unwrap()
+                .base_color
+                .to_srgba();
+            assert!((color.alpha - opacity).abs() < f32::EPSILON);
+            saw_closing_floor = true;
+        }
+        panic!("the archived tile never closed");
+    }
+
+    #[test]
     fn ground_stays_below_glass_and_sunset_stays_world_aligned_as_camera_turns() {
         let mut world = World::new();
         world.init_resource::<Assets<StandardMaterial>>();

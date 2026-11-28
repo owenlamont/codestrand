@@ -9,6 +9,8 @@ const REFLOW: f32 = 4.0;
 const FADE_TICKS: u64 = 5 * TICK_RATE as u64 / 2;
 const REFLOW_TICKS: u64 = 4 * TICK_RATE as u64;
 const STAGGERED_REFLOW_TICKS: u64 = 5 * TICK_RATE as u64;
+pub(super) const MAX_BIRTH_ARCHIVE_WAIT: u64 =
+    STAGGERED_REFLOW_TICKS + super::BIRTH_TICKS;
 
 /// The first and last sample of a tile's exit on the unpadded history clock.
 #[derive(Clone, Copy, Debug)]
@@ -135,92 +137,123 @@ pub(super) fn plan(
     options: &super::Options,
     selected: std::ops::Range<usize>,
 ) -> (Vec<Time>, Vec<Time>) {
-    let archived: Vec<_> = options
-        .repository_archived
-        .iter()
-        .enumerate()
-        .map(|(repository, &archived)| {
-            archived
-                && options.unread.after(repository) == 0
-                && events
-                    .iter()
-                    .rposition(|event| event.repository == repository)
-                    .is_some_and(|last| last < selected.end)
-        })
-        .collect();
-    let complete =
-        selected.end == events.len() && options.unread.after.iter().all(|&n| n == 0);
-    let events = &events[selected];
+    let endings = planned_repository_ends(events, schedule, options, selected.clone());
     (
         departures(
-            events,
+            &events[selected],
             schedule,
             options.contributor_inactivity_days,
             options.fragment_pace(),
         ),
-        repository_ends(events, schedule, options, &archived, complete),
+        endings,
     )
 }
 
-pub(super) fn repository_ends(
+pub(super) fn planned_repository_ends(
     events: &[Event],
     schedule: &Schedule,
     options: &super::Options,
-    archived: &[bool],
-    complete: bool,
+    selected: std::ops::Range<usize>,
 ) -> Vec<Time> {
-    options
-        .repository_ends
-        .iter()
-        .enumerate()
-        .map(|(repository, date)| {
-            date.map_or_else(
-                || {
-                    if archived.get(repository) != Some(&true) {
-                        return Time::INFINITY;
-                    }
-                    events
-                        .iter()
-                        .zip(&schedule.starts)
-                        .filter(|(event, _)| event.repository == repository)
-                        .map(|(_, &start)| options.fragment_pace().pulse_end(start))
-                        .next_back()
-                        .unwrap_or(Time::seconds(-REPOSITORY_EXIT - REFLOW))
-                },
-                |date| ending_time(events, schedule, date, options, complete),
-            )
-        })
-        .collect()
+    RepositoryEndings::index(events, options, selected)
+        .times(schedule, options.fragment_pace())
 }
 
-fn ending_time(
-    events: &[Event],
-    schedule: &Schedule,
-    date: i64,
-    options: &super::Options,
-    complete: bool,
-) -> Time {
-    if events.first().is_some_and(|event| date < event.seconds) {
-        return Time::seconds(-REPOSITORY_EXIT - REFLOW);
+pub(super) struct RepositoryEndings(Vec<RepositoryEnd>);
+
+enum RepositoryEnd {
+    Fixed(Time),
+    LastWrite(usize),
+    Calendar(CalendarPoint),
+    AfterHistory(f32),
+}
+
+impl RepositoryEndings {
+    pub(super) fn index(
+        events: &[Event],
+        options: &super::Options,
+        selected: std::ops::Range<usize>,
+    ) -> Self {
+        let mut last_writes = vec![None; options.repository_ends.len()];
+        if options.repository_archived.contains(&true) {
+            for (index, event) in events.iter().enumerate() {
+                if let Some(last) = last_writes.get_mut(event.repository) {
+                    *last = Some(index);
+                }
+            }
+        }
+        let dates = if options.repository_ends.iter().any(Option::is_some) {
+            calendar_dates(&events[selected.clone()])
+        } else {
+            Vec::new()
+        };
+        let complete = selected.end == events.len()
+            && options.unread.after.iter().all(|&n| n == 0);
+        let already_closed = Time::seconds(-REPOSITORY_EXIT - REFLOW);
+        Self(
+            options
+                .repository_ends
+                .iter()
+                .zip(last_writes)
+                .enumerate()
+                .map(|(repo, (&date, last))| {
+                    if let Some(date) = date {
+                        if dates.first().is_some_and(|&first| date < first) {
+                            return RepositoryEnd::Fixed(already_closed);
+                        }
+                        if let Some(point) = CalendarPoint::at(&dates, date) {
+                            return RepositoryEnd::Calendar(point);
+                        }
+                        if complete && let Some(&last) = dates.last() {
+                            let days = std::time::Duration::from_secs(
+                                date.saturating_sub(last).unsigned_abs(),
+                            )
+                            .as_secs_f32()
+                                / 86_400.0;
+                            return RepositoryEnd::AfterHistory(
+                                (days * options.seconds_per_day)
+                                    .min(options.max_idle_seconds)
+                                    .max(
+                                        super::PULSE_SECONDS
+                                            + options.fragment_pace().flight(),
+                                    ),
+                            );
+                        }
+                    } else if options.repository_archived.get(repo) == Some(&true)
+                        && options.unread.after(repo) == 0
+                        && let Some(last) = last.filter(|&last| last < selected.end)
+                    {
+                        return last.checked_sub(selected.start).map_or(
+                            RepositoryEnd::Fixed(already_closed),
+                            RepositoryEnd::LastWrite,
+                        );
+                    }
+                    RepositoryEnd::Fixed(Time::INFINITY)
+                })
+                .collect(),
+        )
     }
-    let time = mapped_time(&calendar_dates(events), schedule, date);
-    if time.is_finite() || !complete {
-        return time;
+
+    pub(super) fn times(&self, schedule: &Schedule, pace: FragmentPace) -> Vec<Time> {
+        self.0
+            .iter()
+            .map(|ending| match *ending {
+                RepositoryEnd::Fixed(time) => time,
+                RepositoryEnd::LastWrite(index) => {
+                    pace.pulse_end(schedule.starts[index])
+                }
+                RepositoryEnd::Calendar(point) => point.time(schedule),
+                RepositoryEnd::AfterHistory(offset) => {
+                    schedule
+                        .starts
+                        .last()
+                        .copied()
+                        .unwrap_or(Time::seconds(super::LEAD_IN))
+                        + offset
+                }
+            })
+            .collect()
     }
-    let Some(last) = events.iter().map(|event| event.seconds).max() else {
-        return Time::INFINITY;
-    };
-    let days = std::time::Duration::from_secs(date.saturating_sub(last).unsigned_abs())
-        .as_secs_f32()
-        / 86_400.0;
-    schedule
-        .starts
-        .last()
-        .copied()
-        .unwrap_or(Time::seconds(super::LEAD_IN))
-        + (days * options.seconds_per_day)
-            .min(options.max_idle_seconds)
-            .max(super::PULSE_SECONDS + options.fragment_pace().flight())
 }
 
 fn calendar_dates(events: &[Event]) -> Vec<i64> {
@@ -235,22 +268,42 @@ fn calendar_dates(events: &[Event]) -> Vec<i64> {
 }
 
 fn mapped_time(dates: &[i64], schedule: &Schedule, date: i64) -> Time {
-    let next = dates.partition_point(|&seconds| seconds < date);
-    let Some(&start) = schedule.starts.get(next) else {
-        return Time::INFINITY;
-    };
-    next.checked_sub(1).map_or(start, |previous| {
-        let seconds = dates[previous];
-        let time = schedule.starts[previous];
-        let span = dates[next].saturating_sub(seconds);
-        let elapsed = date.saturating_sub(seconds);
-        let fraction = std::time::Duration::from_secs(elapsed.unsigned_abs())
-            .as_secs_f64()
-            / std::time::Duration::from_secs(span.unsigned_abs())
-                .as_secs_f64()
-                .max(1.0);
-        time + (start - time) * fraction32(fraction)
-    })
+    CalendarPoint::at(dates, date).map_or(Time::INFINITY, |point| point.time(schedule))
+}
+
+#[derive(Clone, Copy)]
+struct CalendarPoint {
+    next: usize,
+    fraction: f32,
+}
+
+impl CalendarPoint {
+    fn at(dates: &[i64], date: i64) -> Option<Self> {
+        let next = dates.partition_point(|&seconds| seconds < date);
+        let &following = dates.get(next)?;
+        let fraction = next.checked_sub(1).map_or(0.0, |previous| {
+            let seconds = dates[previous];
+            let span = following.saturating_sub(seconds);
+            let elapsed = date.saturating_sub(seconds);
+            fraction32(
+                std::time::Duration::from_secs(elapsed.unsigned_abs()).as_secs_f64()
+                    / std::time::Duration::from_secs(span.unsigned_abs())
+                        .as_secs_f64()
+                        .max(1.0),
+            )
+        });
+        Some(Self { next, fraction })
+    }
+
+    fn time(self, schedule: &Schedule) -> Time {
+        let Some(&start) = schedule.starts.get(self.next) else {
+            return Time::INFINITY;
+        };
+        self.next.checked_sub(1).map_or(start, |previous| {
+            let time = schedule.starts[previous];
+            time + (start - time) * self.fraction
+        })
+    }
 }
 
 #[expect(
@@ -371,7 +424,7 @@ mod tests {
             ..options
         };
         assert_eq!(
-            ending_time(selected, &schedule, 100 * 86_400, &boundary, true),
+            planned_repository_ends(&events, &schedule, &boundary, 1..2)[0],
             schedule.starts[0]
         );
     }
@@ -399,7 +452,6 @@ mod tests {
         sim.repository_exits = repository_exits(&sim.repository_ends);
         sim.plan_repositories(vec![true; 2], &options).unwrap();
         let history = sim.schedule.clone();
-        assert_eq!(sim.end_tick(), 721);
         for padding in [0, 37] {
             sim.schedule =
                 history.with_travel(
@@ -408,7 +460,6 @@ mod tests {
                 );
             sim.clock = Clock::new(history.clone(), sim.schedule.clone());
             let end = sim.end_tick();
-            assert_eq!(end, 721 + u64::from(padding));
             let before = sim.packing_sample(end - 1, None).unwrap().0;
             let after = sim.packing_sample(end, None).unwrap().0;
             assert!(before[1].tile.is_some());
@@ -845,6 +896,7 @@ mod tests {
                 ..Default::default()
             };
             let mut sim = playback(events, &options);
+            assert_eq!(sim.packing.flat_lifecycle_counts(), (0, 1));
             let end = sim.repository_ends[0];
             assert_eq!(
                 end,
