@@ -197,6 +197,7 @@ pub(crate) struct Inputs {
     rows: Vec<Vec<Input>>,
     items: Vec<Vec<f32>>,
     live_files: Vec<Vec<f32>>,
+    writes: Vec<usize>,
 }
 
 impl Inputs {
@@ -206,7 +207,14 @@ impl Inputs {
             rows: Vec::with_capacity(ticks),
             items: Vec::with_capacity(ticks),
             live_files: Vec::with_capacity(ticks),
+            writes: Vec::new(),
         }
+    }
+
+    pub(crate) fn set_writes(&mut self, ticks: impl Iterator<Item = u64>) {
+        self.writes = ticks
+            .map(|tick| usize::try_from(tick).expect("bounded write tick"))
+            .collect();
     }
 
     #[cfg(test)]
@@ -366,6 +374,7 @@ impl Packing {
             rows: regions,
             items,
             live_files,
+            writes,
         } = inputs;
         let Some(first) = regions.first().filter(|r| !r.is_empty()) else {
             return Ok(Self::default());
@@ -476,8 +485,16 @@ impl Packing {
             let (opening, grown) =
                 reflow::opening::bands(packing.space(), &first.items, &active)?;
             packing.growth = grown.growth;
-            reflow::lifecycle::Program::plan(&packing, opening, &windows, &live_files)
-                .ok_or_else(|| {
+            reflow::lifecycle::Program::plan(
+                &packing,
+                opening,
+                &windows,
+                reflow::lifecycle::ReflowTimes {
+                    live_files: &live_files,
+                    writes: &writes,
+                },
+            )
+            .ok_or_else(|| {
                 anyhow::anyhow!("repository lifecycle has no certified flat schedule")
             })?
         };

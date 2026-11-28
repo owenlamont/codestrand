@@ -11,6 +11,12 @@ use crate::{
     model::{BIRTH_TICKS, framing},
 };
 
+#[derive(Clone, Copy)]
+pub(in crate::layout::packing) struct ReflowTimes<'a> {
+    pub live_files: &'a [Vec<f32>],
+    pub writes: &'a [usize],
+}
+
 #[derive(Debug)]
 pub(in crate::layout::packing) struct Program {
     opening: Layout,
@@ -85,10 +91,12 @@ impl Program {
         packing: &Packing,
         mut opening: Layout,
         windows: &[(usize, usize)],
-        live_files: &[Vec<f32>],
+        times: ReflowTimes<'_>,
     ) -> Option<Self> {
         let mut events = lifecycle_events(packing, windows)?;
-        if events.is_empty() && live_files.windows(2).all(|rows| rows[0] == rows[1]) {
+        if events.is_empty()
+            && times.live_files.windows(2).all(|rows| rows[0] == rows[1])
+        {
             return Some(Self::stationary(opening));
         }
         events.sort_unstable_by_key(|event| {
@@ -114,7 +122,7 @@ impl Program {
         let batches = [usize::MAX, 4]
             .into_iter()
             .filter(|&limit| limit == usize::MAX || archives > limit);
-        [true, false]
+        let candidates = [true, false]
             .into_iter()
             .filter(|&strips| !strips || archives < events.len())
             .flat_map(|strips| {
@@ -125,40 +133,46 @@ impl Program {
                         .flatten()
                         .map(move |opening| (opening, limit, strips))
                 })
-            })
-            .find_map(|(opening, limit, strips)| {
-                [
-                    CompilePolicy::Serial,
-                    CompilePolicy::SharedArchives,
-                    CompilePolicy::SharedLifecycle,
-                    CompilePolicy::JointBirths,
-                    CompilePolicy::ArchiveAspect,
-                    CompilePolicy::JointBirthsWithArchiveAspect,
-                ]
-                .into_iter()
-                .find_map(|policy| {
+            });
+        let policy_groups: [&[_]; 2] = [
+            &[
+                CompilePolicy::Serial,
+                CompilePolicy::SharedArchives,
+                CompilePolicy::SharedLifecycle,
+                CompilePolicy::JointBirths,
+            ],
+            &[
+                CompilePolicy::ArchiveAspect,
+                CompilePolicy::JointBirthsWithArchiveAspect,
+            ],
+        ];
+        policy_groups.into_iter().find_map(|policies| {
+            candidates.clone().find_map(|(opening, limit, strips)| {
+                policies.iter().find_map(|&policy| {
                     Self::compile(
                         packing,
                         opening.clone(),
                         &events,
-                        live_files,
+                        times,
                         policy,
                         limit,
                         strips,
                     )
                 })
             })
+        })
     }
 
     fn compile(
         packing: &Packing,
         opening: Layout,
         events: &[LifecycleEvent],
-        live_files: &[Vec<f32>],
+        times: ReflowTimes<'_>,
         policy: CompilePolicy,
         archive_limit: usize,
         strips: bool,
     ) -> Option<Self> {
+        let live_files = times.live_files;
         let mut current = opening.clone();
         let mut phases = Vec::with_capacity(events.len());
         let mut available = 0;
@@ -170,13 +184,7 @@ impl Program {
                 repository,
                 birth,
             } = event;
-            insert_shifts(
-                packing,
-                live_files,
-                available..start,
-                &mut current,
-                &mut phases,
-            );
+            insert_shifts(packing, times, available..start, &mut current, &mut phases);
             if birth && start == 0 && current.tiles[repository].is_some() {
                 continue;
             }
@@ -221,7 +229,7 @@ impl Program {
         }
         insert_shifts(
             packing,
-            live_files,
+            times,
             available..live_files.len() - 1,
             &mut current,
             &mut phases,
@@ -760,12 +768,13 @@ fn lifecycle_events(
 
 fn insert_shifts(
     packing: &Packing,
-    live_files: &[Vec<f32>],
+    times: ReflowTimes<'_>,
     window: std::ops::Range<usize>,
     current: &mut Layout,
     phases: &mut Vec<Phase>,
 ) {
     let duration = timing::reflow_ticks();
+    let space = packing.space();
     let mut next_exchange = phases
         .iter()
         .rev()
@@ -775,16 +784,36 @@ fn insert_shifts(
     let mut start = window.start;
     while window.end.saturating_sub(start) >= duration {
         let mut end = start + duration;
-        let weights = &live_files[end];
-        let budget = exchange_budget(live_files, start, window.end, next_exchange);
+        let weights = &times.live_files[end];
+        let slot = exchange_slot(times, start.max(next_exchange)..end, window.end);
+        let budget = slot.map(|(_, budget)| budget);
         if rejected != Some((weights, budget)) {
-            if let Some(action) =
-                plan_shift(packing, current, weights, duration, budget)
-            {
-                if let Action::Swap(swap) = &action {
-                    end = start + swap.duration();
-                    next_exchange = end + duration;
+            let after = opening::plan_shift(space, current, weights, duration);
+            let exchange = slot.and_then(|(at, budget)| {
+                if at > start && after.is_some() {
+                    return None;
                 }
+                Swap::plan(
+                    current,
+                    after.as_ref().unwrap_or(current),
+                    space,
+                    weights,
+                    budget,
+                )
+                .map(|swap| (at, swap))
+            });
+            let action = if let Some((at, swap)) = exchange {
+                start = at;
+                end = start + swap.duration();
+                next_exchange = end + duration;
+                Some(Action::Swap(Box::new(swap)))
+            } else {
+                after.map(|after| Action::Shift {
+                    before: current.clone(),
+                    after,
+                })
+            };
+            if let Some(action) = action {
                 *current = action.sample(1.0);
                 phases.push(Phase { start, end, action });
                 rejected = None;
@@ -796,48 +825,35 @@ fn insert_shifts(
     }
 }
 
-fn exchange_budget(
-    live_files: &[Vec<f32>],
-    start: usize,
+fn exchange_slot(
+    times: ReflowTimes<'_>,
+    starts: std::ops::Range<usize>,
     end: usize,
-    next: usize,
-) -> usize {
-    if start < next {
-        return 0;
-    }
+) -> Option<(usize, usize)> {
     let duration = timing::reflow_ticks();
-    let latest = end.min(start + 2 * duration);
-    let counts = &live_files[start.saturating_sub(1)];
-    let idle = live_files[start..=latest]
-        .iter()
-        .take_while(|row| *row == counts)
-        .count();
-    idle.saturating_sub(1)
-}
-
-fn plan_shift(
-    packing: &Packing,
-    current: &Layout,
-    weights: &[f32],
-    duration: usize,
-    exchange_budget: usize,
-) -> Option<Action> {
-    let after = opening::plan_shift(packing.space(), current, weights, duration);
-    if exchange_budget >= duration
-        && let Some(swap) = Swap::plan(
-            current,
-            after.as_ref().unwrap_or(current),
-            packing.space(),
-            weights,
-            exchange_budget,
-        )
-    {
-        return Some(Action::Swap(Box::new(swap)));
+    let mut start = starts.start;
+    while start < starts.end && end.saturating_sub(start) >= duration {
+        let latest = end.min(start + 2 * duration);
+        let write = times
+            .writes
+            .get(times.writes.partition_point(|&tick| tick < start));
+        let write = write.copied().unwrap_or(latest + 1);
+        if write <= start + duration {
+            start = write + 1;
+            continue;
+        }
+        let latest = latest.min(write - 1);
+        let counts = &times.live_files[start.saturating_sub(1)];
+        let blocked = times.live_files[start..=latest]
+            .iter()
+            .position(|row| row != counts)
+            .map_or(latest + 1, |offset| start + offset);
+        if blocked > start + duration {
+            return Some((start, blocked - start - 1));
+        }
+        start = blocked + 1;
     }
-    after.map(|after| Action::Shift {
-        before: current.clone(),
-        after,
-    })
+    None
 }
 
 fn inset_field(packing: &Packing, layout: &mut Layout) -> Option<()> {
@@ -964,6 +980,84 @@ mod tests {
     use bevy::math::Vec2;
 
     #[test]
+    fn single_host_birth_wins_when_a_strip_prevents_a_capped_archive() {
+        let half = Vec2::new(480.0, 209.6) / framing::VIEWPORT;
+        let field = Tile {
+            low: -half,
+            high: half,
+        };
+        let mut donors = [field; 2];
+        donors[0].high.x = 0.0;
+        donors[1].low.x = 0.0;
+        let space = Space::new(4.0, 1.0);
+        let padding = Vec2::splat(space.gap) / framing::VIEWPORT;
+        let donor_tiles = donors.map(|cell| glass_in_cell(cell, field, field, padding));
+        let opening = Layout {
+            tiles: vec![Some(donor_tiles[0]), Some(donor_tiles[1]), None],
+            gutters: vec![Some(donors[0]), Some(donors[1]), None],
+        };
+        let ready = [10.0, 10.0, 1.0];
+        let single = Birth::plan(&opening, space, 2, &ready, 90)
+            .unwrap()
+            .sample(1.0);
+        let departing = donor_tiles
+            .iter()
+            .enumerate()
+            .find(|&(index, &tile)| single.tiles[index] == Some(tile))
+            .unwrap()
+            .0;
+        let mut exits = vec![None; 3];
+        exits[departing] = Some(crate::model::RepositoryExit {
+            start: 90,
+            end: 330,
+        });
+        let input = Input {
+            low: -Vec2::ONE,
+            high: Vec2::ONE,
+            outline: outline::rectangle(-Vec2::ONE, Vec2::ONE).into_boxed_slice(),
+            height: 0.1,
+            live: true,
+        };
+        let packing = Packing {
+            growth: 1.0,
+            gutter_scale: 4.0,
+            exits: exits.into(),
+            inputs: vec![vec![input; 3]].into(),
+            samples: vec![Sample {
+                items: ready.into(),
+                presence: vec![1.0; 3],
+            }]
+            .into(),
+            rotated: vec![false; 3],
+            ..Packing::default()
+        };
+        let windows = [(0, 0), (0, 0), (0, 90)];
+        let mut files = vec![ready.to_vec(); 331];
+        files[210..].fill(vec![10.0, 10.0, 80.0]);
+        let times = ReflowTimes {
+            live_files: &files,
+            writes: &[],
+        };
+        let events = lifecycle_events(&packing, &windows).unwrap();
+        assert!(
+            Program::compile(
+                &packing,
+                opening.clone(),
+                &events,
+                times,
+                CompilePolicy::Serial,
+                usize::MAX,
+                true,
+            )
+            .is_none()
+        );
+        let plan = Program::plan(&packing, opening, &windows, times).unwrap();
+        assert_eq!(plan.sample(90, &[]).tiles, single.tiles);
+        assert!(plan.sample(330, &[]).tiles[departing].is_none());
+        assert!(plan.aspect_episodes(330).is_empty());
+    }
+
+    #[test]
     fn left_tile_exits_beside_two_stacked_tiles() {
         let half = Vec2::new(800.0, 400.0) / framing::VIEWPORT;
         let field = Tile {
@@ -1016,7 +1110,10 @@ mod tests {
                 repository: 0,
                 birth: false,
             }],
-            &vec![counts; 241],
+            ReflowTimes {
+                live_files: &vec![counts; 241],
+                writes: &[],
+            },
             CompilePolicy::ArchiveAspect,
             usize::MAX,
             true,
@@ -1036,13 +1133,15 @@ mod tests {
 
     #[test]
     fn discretionary_exchange_waits_for_its_idle_gap_and_stops_before_a_write() {
-        let mut files = vec![vec![3.0, 4.0]; 501];
-        files[150..].fill(vec![4.0, 4.0]);
-        assert_eq!(exchange_budget(&files, 0, 500, 0), 149);
-        assert_eq!(exchange_budget(&files, 150, 500, 0), 0);
-        assert_eq!(exchange_budget(&files, 269, 500, 270), 0);
-        assert_eq!(exchange_budget(&files, 270, 500, 270), 230);
-        assert_eq!(exchange_budget(&files, 170, 500, 170), 240);
+        let files = vec![vec![3.0, 4.0]; 501];
+        let times = ReflowTimes {
+            live_files: &files,
+            writes: &[1, 123],
+        };
+        assert_eq!(exchange_slot(times, 0..120, 500), Some((2, 120)));
+        assert_eq!(exchange_slot(times, 3..120, 500), None);
+        assert_eq!(exchange_slot(times, 120..240, 500), Some((124, 240)));
+        assert_eq!(exchange_slot(times, 270..390, 500), Some((270, 230)));
     }
 
     #[test]
@@ -1075,7 +1174,10 @@ mod tests {
             &packing,
             opening,
             &[],
-            &vec![files.clone(); ticks + 1],
+            ReflowTimes {
+                live_files: &vec![files.clone(); ticks + 1],
+                writes: &[],
+            },
             CompilePolicy::Serial,
             usize::MAX,
             true,
@@ -1091,6 +1193,22 @@ mod tests {
             opening::density_cost(&settled, &files)
                 < opening::density_cost(&without, &files)
         );
+
+        let delayed = Program::compile(
+            &packing,
+            without,
+            &[],
+            ReflowTimes {
+                live_files: &vec![files; ticks + 4],
+                writes: &[1, ticks + 3],
+            },
+            CompilePolicy::Serial,
+            usize::MAX,
+            true,
+        )
+        .unwrap();
+        let (start, end, ..) = delayed.swap_gaps().next().unwrap();
+        assert_eq!((start, end), (2, ticks + 2));
     }
 
     #[test]
@@ -1156,7 +1274,10 @@ mod tests {
             &packing,
             opening,
             &events,
-            &vec![weights; 158],
+            ReflowTimes {
+                live_files: &vec![weights; 158],
+                writes: &[],
+            },
             CompilePolicy::SharedLifecycle,
             usize::MAX,
             true,
@@ -1204,7 +1325,16 @@ mod tests {
         let mut windows = vec![(0, 1); OPENING];
         windows.push((2, READY));
         let live_files = vec![weights; READY + 1];
-        let plan = Program::plan(&packing, opening, &windows, &live_files).unwrap();
+        let plan = Program::plan(
+            &packing,
+            opening,
+            &windows,
+            ReflowTimes {
+                live_files: &live_files,
+                writes: &[],
+            },
+        )
+        .unwrap();
         assert_eq!(plan.counts(), (1, 0));
         assert!(plan.sample(0, &[]).tiles[OPENING].is_none());
         let settled = plan.sample(READY, &[]);
@@ -1258,7 +1388,10 @@ mod tests {
             &packing,
             opening,
             &events,
-            &live_files,
+            ReflowTimes {
+                live_files: &live_files,
+                writes: &[],
+            },
             CompilePolicy::Serial,
             usize::MAX,
             true,
@@ -1348,7 +1481,10 @@ mod tests {
                 &packing,
                 opening.clone(),
                 &events,
-                &live_files,
+                ReflowTimes {
+                    live_files: &live_files,
+                    writes: &[]
+                },
                 CompilePolicy::Serial,
                 usize::MAX,
                 true,
@@ -1359,7 +1495,10 @@ mod tests {
             &packing,
             opening,
             &events,
-            &live_files,
+            ReflowTimes {
+                live_files: &live_files,
+                writes: &[],
+            },
             CompilePolicy::SharedArchives,
             usize::MAX,
             true,

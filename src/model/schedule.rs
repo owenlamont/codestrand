@@ -489,7 +489,6 @@ impl Schedule {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn commit_ticks(&self) -> impl Iterator<Item = u64> + '_ {
         self.services.iter().map(|service| service.tick)
     }
