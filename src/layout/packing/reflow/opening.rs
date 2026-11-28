@@ -1,7 +1,5 @@
-use super::{
-    Layout, Tile, connected,
-    retirement::{best_slide, settled},
-};
+use super::super::{MIN_TILE_SIDE_PX, TILE_SPAN_EPSILON_PX, minimum_tile_span};
+use super::{Layout, Tile, connected, retirement::best_slide};
 use crate::{
     layout::packing::{Packing, Space},
     model::{count, framing},
@@ -107,7 +105,7 @@ pub(super) fn build_bands(
     let pixels = glass.pixels();
     let gap = space.gap;
     let thickness = (pixels[cross] - count(bands - 1) * gap) / count(bands);
-    if thickness < 16.0 {
+    if thickness < MIN_TILE_SIDE_PX {
         return None;
     }
     let mut layout = Layout {
@@ -118,8 +116,8 @@ pub(super) fn build_bands(
     for band in 0..bands {
         let members = active.len() / bands + usize::from(band < active.len() % bands);
         let length = pixels[axis] - count(members - 1) * gap;
-        let min = (thickness / BOUND).max(16.0) + 0.001;
-        let max = thickness * BOUND - 0.001;
+        let min = minimum_tile_span(thickness) + TILE_SPAN_EPSILON_PX;
+        let max = thickness * BOUND - TILE_SPAN_EPSILON_PX;
         let repos = &active[offset..offset + members];
         let spans = if weighted {
             weighted_spans(repos, weights, length, min, max)?
@@ -161,7 +159,12 @@ pub(super) fn build_bands(
         }
         offset += members;
     }
-    (layout.tiles.iter().flatten().copied().all(settled)
+    (layout
+        .tiles
+        .iter()
+        .flatten()
+        .copied()
+        .all(Tile::is_settled_shape)
         && super::retirement::fills_field(&layout, field)
         && super::retirement::contained(&layout)
         && connected(&layout, &layout, false))

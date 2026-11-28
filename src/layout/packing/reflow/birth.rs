@@ -1,3 +1,4 @@
+use super::super::{TILE_SPAN_EPSILON_PX, minimum_tile_span};
 use super::{Layout, Space, Tile, compatible, connected, retirement, swap};
 use crate::model::{count, framing};
 use bevy::math::{FloatExt, Vec2};
@@ -7,7 +8,7 @@ pub(super) struct Birth {
     start: Layout,
     end: Layout,
     pub(super) guest: usize,
-    cut: Cut,
+    cut: Option<Cut>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +46,29 @@ impl Birth {
         weights: &[f32],
         ticks: usize,
     ) -> Option<Self> {
+        if layout.tiles.iter().all(Option::is_none) {
+            let field = space.field(framing::MARGIN);
+            let centre = field.low.midpoint(field.high);
+            let mut start = layout.clone();
+            let point = Some(Tile {
+                low: centre,
+                high: centre,
+            });
+            start.tiles[guest] = point;
+            start.gutters[guest] = point;
+            let mut end = layout.clone();
+            end.tiles[guest] = Some(field);
+            end.gutters[guest] = Some(field);
+            let max_travel = swap::MAX_EDGE_STEP_PX
+                * super::timing::REFLOW_LINEAR_FRACTION
+                * count(ticks);
+            return (swap::edge_travel(&start, &end) <= max_travel).then_some(Self {
+                start,
+                end,
+                guest,
+                cut: None,
+            });
+        }
         Self::with_edges(layout, space, guest, weights, ticks, |_| true)
     }
 
@@ -61,7 +85,7 @@ impl Birth {
         }
         let field = space.field(framing::MARGIN);
         let gap = Vec2::splat(space.gap) / framing::VIEWPORT;
-        let speed = swap::MAX_EDGE_STEP_PX * (1.0 - super::held::birth_ramp(ticks));
+        let speed = swap::MAX_EDGE_STEP_PX * (1.0 - super::timing::birth_ramp(ticks));
         let max_travel = speed * count(ticks);
         let mut best = None;
         let mut cost = (true, f32::INFINITY);
@@ -76,9 +100,8 @@ impl Birth {
             let cuts = [(0, false), (0, true), (1, false), (1, true)]
                 .into_iter()
                 .flat_map(|(axis, high)| {
-                    let min_px = (tile.pixels()[1 - axis] / super::super::BOUND)
-                        .max(16.0)
-                        + 0.001;
+                    let min_px = minimum_tile_span(tile.pixels()[1 - axis])
+                        + TILE_SPAN_EPSILON_PX;
                     let inset = if high {
                         cell.high[axis] - tile.high[axis]
                     } else {
@@ -108,7 +131,7 @@ impl Birth {
                 let tiles = halves(tile, axis, high, cut - gap[axis], cut + gap[axis]);
                 let gutter_cells = halves(cell, axis, high, cut, cut);
                 let [host_tile, guest_tile] = tiles;
-                if !retirement::settled(host_tile) || !retirement::settled(guest_tile) {
+                if !host_tile.is_settled_shape() || !guest_tile.is_settled_shape() {
                     continue;
                 }
                 let ratio = gutter_cells[1].area() / cell.area();
@@ -149,7 +172,7 @@ impl Birth {
                     start,
                     end,
                     guest,
-                    cut: cut_recipe,
+                    cut: Some(cut_recipe),
                 });
             }
         }
@@ -166,6 +189,14 @@ impl Birth {
             layout.gutters[self.guest] = None;
         }
         layout
+    }
+
+    pub(super) fn progress(&self, elapsed: usize, duration: usize) -> f32 {
+        if self.cut.is_some() {
+            super::timing::birth_ease(elapsed, duration)
+        } else {
+            super::timing::progress(elapsed, duration)
+        }
     }
 }
 
@@ -208,7 +239,7 @@ impl BirthBatch {
                 break;
             };
             current = birth.end;
-            cuts.push((start, end, birth.cut));
+            cuts.push((start, end, birth.cut?));
             processed += 1;
         }
         let births = &births[..processed];
@@ -257,7 +288,7 @@ impl BirthBatch {
             }
             let birth =
                 Birth::plan(&settled, space, guest, weights(ready)?, end - start)?;
-            let cut = birth.cut;
+            let cut = birth.cut?;
             let host_tile = ghosts.tiles[cut.host]?;
             let host_cell = ghosts.gutters[cut.host]?;
             let side = |rect: Tile| {
@@ -274,7 +305,7 @@ impl BirthBatch {
             cuts.push((start, end, cut));
         }
         Self::certify(&opening, births, start, end, |tick| {
-            let progress = super::held::birth_ease(tick - start, end - start);
+            let progress = super::timing::birth_ease(tick - start, end - start);
             if tick == end {
                 settled.clone()
             } else {
@@ -423,7 +454,7 @@ impl BirthBatch {
             } else {
                 ghosts.blend_edges(
                     &settled,
-                    super::held::birth_ease(tick - start, end - start),
+                    super::timing::birth_ease(tick - start, end - start),
                 )
             }
         })?;
@@ -467,7 +498,7 @@ impl BirthBatch {
                 return self.settled();
             }
             let progress =
-                super::held::birth_ease(tick - joint.start, joint.end - joint.start);
+                super::timing::birth_ease(tick - joint.start, joint.end - joint.start);
             return joint.collapsed.blend_edges(&self.settled, progress);
         }
         Self::apply_cuts(&self.opening, &self.cuts, self.gap, tick, overrides)
@@ -495,7 +526,12 @@ impl BirthBatch {
                 .iter()
                 .find(|&&(repo, _)| repo == cut.guest)
                 .map_or_else(
-                    || super::held::birth_ease(tick.saturating_sub(start), end - start),
+                    || {
+                        super::timing::birth_ease(
+                            tick.saturating_sub(start),
+                            end - start,
+                        )
+                    },
                     |&(_, elapsed)| crate::layout::packing::birth_presence(elapsed),
                 );
             if progress > 0.0 {

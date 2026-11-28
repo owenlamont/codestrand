@@ -1,4 +1,4 @@
-use super::{Space, Tile, held};
+use super::{Space, Tile, timing};
 
 mod birth;
 pub(super) mod lifecycle;

@@ -1,6 +1,6 @@
 use bevy::math::Vec2;
 
-use crate::layout::packing::{BOUND, Tile};
+use crate::layout::packing::{MIN_TILE_SIDE_PX, Tile, minimum_tile_span};
 
 use super::framing;
 
@@ -18,13 +18,13 @@ pub(super) fn bounds(tiles: impl Iterator<Item = Tile>) -> Tile {
 }
 
 pub(super) fn minimum_area(tile: Tile, field: Tile) -> f32 {
-    let square = 16.0 * 16.0;
+    let square = MIN_TILE_SIDE_PX * MIN_TILE_SIDE_PX;
     let spanning = (tile.low - field.low).abs().cmple(Vec2::splat(1e-5))
         & (tile.high - field.high).abs().cmple(Vec2::splat(1e-5));
     let size = field.pixels();
     let pixels = match (spanning.x, spanning.y) {
-        (true, false) => size.x * (size.x / BOUND).max(16.0),
-        (false, true) => size.y * (size.y / BOUND).max(16.0),
+        (true, false) => size.x * minimum_tile_span(size.x),
+        (false, true) => size.y * minimum_tile_span(size.y),
         _ => square,
     }
     .max(square);

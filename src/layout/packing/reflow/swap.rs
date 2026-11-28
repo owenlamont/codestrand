@@ -1,8 +1,10 @@
+use super::super::{MIN_TILE_SIDE_PX, TILE_SPAN_EPSILON_PX, minimum_tile_span};
 use super::{
-    Layout, Space, Tile, compatible, connected, held,
+    Layout, Space, Tile, compatible, connected,
     lifecycle::glass_in_cell,
     opening::{aspect_excess, density_cost},
-    retirement::{contained, fills_field, gutter_bounds, rectangle_bounds, settled},
+    retirement::{contained, fills_field, gutter_bounds, rectangle_bounds},
+    timing,
 };
 use crate::model::framing;
 use bevy::math::Vec2;
@@ -93,7 +95,7 @@ impl Swap {
         let mut previous = from.clone();
         let mut peak_gap = 0.0_f32;
         let mut uncovered_ticks = 0;
-        for tick in 0..=held::reflow_ticks() {
+        for tick in 0..=timing::reflow_ticks() {
             let next = route.sample(from, &to, tick);
             if edge_travel(&previous, &next) > MAX_EDGE_STEP_PX + 0.001 {
                 return None;
@@ -157,11 +159,11 @@ fn split(
     let size = contents.pixels();
     let span = size[axis] - gap;
     let cross = size[1 - axis];
-    let minimum = (cross / super::super::BOUND).max(16.0) + 0.001;
-    let maximum = cross * super::super::BOUND - 0.001;
+    let minimum = minimum_tile_span(cross) + TILE_SPAN_EPSILON_PX;
+    let maximum = cross * super::super::BOUND - TILE_SPAN_EPSILON_PX;
     let low = minimum.max(span - maximum);
     let high = maximum.min(span - minimum);
-    if low > high || cross < 16.0 || first <= 0.0 || second <= 0.0 {
+    if low > high || cross < MIN_TILE_SIDE_PX || first <= 0.0 || second <= 0.0 {
         return None;
     }
     let length = (span * first / (first + second)).clamp(low, high);
@@ -182,7 +184,7 @@ fn covered_area(layout: &Layout, [a, b]: [usize; 2], union: Tile) -> Option<f32>
     };
     let inside = |repo: usize, cell: Tile| {
         layout.tiles[repo].is_some_and(|tile| {
-            settled(tile)
+            tile.is_settled_shape()
                 && tile.low.cmpge(cell.low).all()
                 && tile.high.cmple(cell.high).all()
         })
@@ -196,7 +198,6 @@ fn covered_area(layout: &Layout, [a, b]: [usize; 2], union: Tile) -> Option<f32>
 }
 
 pub(super) const MAX_EDGE_STEP_PX: f32 = 8.0;
-const MIN_SIDE_PX: f32 = 16.0;
 const PHASES: usize = 5;
 
 #[derive(Clone, Copy, Debug)]
@@ -318,7 +319,7 @@ impl Exchange {
                 }
             }
         }
-        let budget = held::reflow_ticks();
+        let budget = timing::reflow_ticks();
         let mut before = from.clone();
         for phase in 1..=phases {
             let after = self.layout(from, to, phase, phases);
@@ -367,7 +368,7 @@ impl Exchange {
             if elapsed < duration {
                 return self.layout(from, to, phase, phases).blend_edges(
                     &self.layout(from, to, phase + 1, phases),
-                    held::progress(elapsed, duration),
+                    timing::progress(elapsed, duration),
                 );
             }
             elapsed -= duration;
@@ -377,8 +378,7 @@ impl Exchange {
 }
 
 fn has_room(tile: Tile, start: Tile, end: Tile) -> bool {
-    tile.pixels().min_element() >= MIN_SIDE_PX
-        && tile.area() >= 0.49 * start.area().min(end.area())
+    tile.is_settled_shape() && tile.area() >= 0.49 * start.area().min(end.area())
 }
 
 fn step_ticks(from: &Layout, to: &Layout, budget: usize) -> Option<usize> {
@@ -390,7 +390,7 @@ fn step_ticks(from: &Layout, to: &Layout, budget: usize) -> Option<usize> {
         travel
             <= MAX_EDGE_STEP_PX
                 * crate::model::count(ticks)
-                * held::REFLOW_LINEAR_FRACTION
+                * timing::REFLOW_LINEAR_FRACTION
     })
 }
 

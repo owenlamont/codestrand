@@ -1,12 +1,13 @@
 use super::{
     Layout,
     birth::{Birth, BirthBatch},
-    held, opening,
+    opening,
     retirement::Retirement,
     swap::Swap,
+    timing,
 };
 use crate::{
-    layout::packing::{Packing, Tile, birth_presence},
+    layout::packing::{Packing, Tile},
     model::{BIRTH_TICKS, framing},
 };
 
@@ -29,6 +30,14 @@ struct Phase {
     start: usize,
     end: usize,
     action: Action,
+}
+
+#[derive(Clone, Copy)]
+struct LifecycleEvent {
+    start: usize,
+    end: usize,
+    repository: usize,
+    birth: bool,
 }
 
 #[derive(Debug)]
@@ -66,9 +75,9 @@ impl Program {
         (std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>()) as u128
             + layout
             + repositories * std::mem::size_of::<usize>() as u128
-            + (2 * repositories + ticks / held::reflow_ticks() as u128)
+            + (2 * repositories + ticks / timing::reflow_ticks() as u128)
                 * (std::mem::size_of::<Phase>() as u128 + 2 * layout)
-            + (ticks / held::reflow_ticks() as u128)
+            + (ticks / timing::reflow_ticks() as u128)
                 * std::mem::size_of::<Swap>() as u128
     }
 
@@ -82,8 +91,14 @@ impl Program {
         if events.is_empty() && live_files.windows(2).all(|rows| rows[0] == rows[1]) {
             return Some(Self::stationary(opening));
         }
-        events.sort_unstable_by_key(|&(start, end, repo, birth)| {
-            (if birth { start } else { end }, start, end, repo)
+        events.sort_unstable_by_key(|event| {
+            let LifecycleEvent {
+                start,
+                end,
+                repository,
+                birth,
+            } = *event;
+            (if birth { start } else { end }, start, end, repository)
         });
         let mut inset = opening.clone();
         let fields = if packing.labels.len() > 1 {
@@ -94,7 +109,7 @@ impl Program {
         } else {
             [Some(opening), None]
         };
-        let archives = events.iter().filter(|event| !event.3).count();
+        let archives = events.iter().filter(|event| !event.birth).count();
         // Smaller groups can preserve shared seams when a joint closure cannot.
         let batches = [usize::MAX, 4]
             .into_iter()
@@ -129,7 +144,7 @@ impl Program {
     fn compile(
         packing: &Packing,
         opening: Layout,
-        events: &[(usize, usize, usize, bool)],
+        events: &[LifecycleEvent],
         live_files: &[Vec<f32>],
         policy: CompilePolicy,
         archive_limit: usize,
@@ -138,8 +153,13 @@ impl Program {
         let mut phases = Vec::with_capacity(events.len());
         let mut available = 0;
         let mut events = events.iter().copied().peekable();
-        while let Some((start, end, repository, birth)) = events.next() {
-            let requested = start;
+        while let Some(event) = events.next() {
+            let LifecycleEvent {
+                start,
+                end,
+                repository,
+                birth,
+            } = event;
             insert_shifts(
                 packing,
                 live_files,
@@ -164,52 +184,21 @@ impl Program {
             if start >= end {
                 return None;
             }
-            if birth
-                && overlap
-                && events
-                    .peek()
-                    .is_some_and(|&(next, _, _, birth)| birth && next < end)
-            {
-                let phase = batch_births(
-                    packing,
-                    current,
+            let phase = if birth {
+                birth_phase(
+                    &current,
                     &mut events,
-                    (start, end, repository),
+                    LifecycleEvent { start, ..event },
+                    packing,
                     policy,
                     live_files,
-                )?;
-                current = phase.action.sample(1.0);
-                available = phase.end;
-                phases.push(phase);
-                continue;
-            }
-            let ready = end;
-            let end = if birth {
-                events
-                    .peek()
-                    .filter(|&&(_, _, _, birth)| birth)
-                    .map_or(end, |&(next_start, _, _, _)| end.min(next_start))
-            } else {
-                end
-            };
-            let phase = if birth {
-                if end <= start {
-                    return None;
-                }
-                let action = Action::Birth(Birth::plan(
-                    &current,
-                    packing.space(),
-                    repository,
-                    birth_weights(live_files, ready),
-                    end - start,
-                )?);
-                Phase { start, end, action }
+                )?
             } else {
                 archive_phase(
                     packing,
                     &current,
                     &mut events,
-                    (requested, end, repository),
+                    event,
                     start,
                     policy,
                     archive_limit,
@@ -405,7 +394,9 @@ impl Program {
             return batch.sample(tick, births);
         }
         if let Some((birth, elapsed)) = self.overridden_birth(tick, index, births) {
-            return birth.sample(birth_presence(elapsed));
+            let elapsed = usize::try_from(elapsed).expect("bounded birth");
+            let duration = usize::try_from(BIRTH_TICKS).expect("bounded birth");
+            return birth.sample(birth.progress(elapsed, duration));
         }
         let Some(phase) = self.phases[..index].last() else {
             return self.opening.clone();
@@ -425,13 +416,13 @@ impl Program {
         } else {
             let elapsed = tick.saturating_sub(phase.start);
             let duration = phase.end - phase.start;
-            match phase.action {
-                Action::Birth(_) => held::birth_ease(elapsed, duration),
+            match &phase.action {
+                Action::Birth(birth) => birth.progress(elapsed, duration),
                 Action::Births(_) | Action::Swap(_) => {
                     unreachable!("sampled at its own phase ticks")
                 }
                 Action::Archive(_) | Action::Shift { .. } => {
-                    held::progress(elapsed, duration)
+                    timing::progress(elapsed, duration)
                 }
             }
         };
@@ -498,13 +489,64 @@ fn observe_aspects(
     }
 }
 
+fn birth_phase(
+    current: &Layout,
+    events: &mut std::iter::Peekable<impl Iterator<Item = LifecycleEvent> + Clone>,
+    event: LifecycleEvent,
+    packing: &Packing,
+    policy: CompilePolicy,
+    live_files: &[Vec<f32>],
+) -> Option<Phase> {
+    let LifecycleEvent {
+        start,
+        end: ready,
+        repository,
+        ..
+    } = event;
+    let empty = current.tiles.iter().all(Option::is_none);
+    let next = events.peek().filter(|next| next.birth);
+    if !empty
+        && !matches!(
+            policy,
+            CompilePolicy::Serial | CompilePolicy::SharedArchives
+        )
+        && next.is_some_and(|next| next.start < ready)
+    {
+        return batch_births(
+            packing,
+            current.clone(),
+            events,
+            event,
+            policy,
+            live_files,
+        );
+    }
+    let end = if empty {
+        ready
+    } else {
+        next.map_or(ready, |next| ready.min(next.start))
+    };
+    let ticks = end.checked_sub(start).filter(|&ticks| ticks > 0)?;
+    let action = Action::Birth(Birth::plan(
+        current,
+        packing.space(),
+        repository,
+        birth_weights(live_files, ready),
+        ticks,
+    )?);
+    Some(Phase { start, end, action })
+}
+
 fn batch_births(
     packing: &Packing,
     opening: Layout,
-    events: &mut std::iter::Peekable<
-        impl Iterator<Item = (usize, usize, usize, bool)> + Clone,
-    >,
-    (start, mut end, repository): (usize, usize, usize),
+    events: &mut std::iter::Peekable<impl Iterator<Item = LifecycleEvent> + Clone>,
+    LifecycleEvent {
+        start,
+        mut end,
+        repository,
+        ..
+    }: LifecycleEvent,
     policy: CompilePolicy,
     live_files: &[Vec<f32>],
 ) -> Option<Phase> {
@@ -512,9 +554,14 @@ fn batch_births(
     let mut probe = (*events).clone();
     while probe
         .peek()
-        .is_some_and(|&(next, _, _, birth)| birth && next < end)
+        .is_some_and(|next| next.birth && next.start < end)
     {
-        let (begin, ready, guest, _) = probe.next()?;
+        let LifecycleEvent {
+            start: begin,
+            end: ready,
+            repository: guest,
+            ..
+        } = probe.next()?;
         end = end.max(ready);
         group.push((begin.max(start), ready, guest));
     }
@@ -553,15 +600,18 @@ fn birth_weights(live_files: &[Vec<f32>], ready: usize) -> &[f32] {
 fn archive_phase(
     packing: &Packing,
     current: &Layout,
-    events: &mut std::iter::Peekable<impl Iterator<Item = (usize, usize, usize, bool)>>,
-    (requested, end, repository): (usize, usize, usize),
+    events: &mut std::iter::Peekable<impl Iterator<Item = LifecycleEvent>>,
+    event: LifecycleEvent,
     start: usize,
     policy: CompilePolicy,
     archive_limit: usize,
 ) -> Option<Phase> {
+    let LifecycleEvent {
+        end, repository, ..
+    } = event;
     let (start, departing) = archive_members(
         events,
-        (requested, end, repository),
+        event,
         start,
         !matches!(policy, CompilePolicy::Serial),
         archive_limit,
@@ -609,16 +659,25 @@ fn archive_phase(
 }
 
 fn archive_members(
-    events: &mut std::iter::Peekable<impl Iterator<Item = (usize, usize, usize, bool)>>,
-    (requested, end, repository): (usize, usize, usize),
+    events: &mut std::iter::Peekable<impl Iterator<Item = LifecycleEvent>>,
+    LifecycleEvent {
+        start: requested,
+        end,
+        repository,
+        ..
+    }: LifecycleEvent,
     mut start: usize,
     share_windows: bool,
     limit: usize,
 ) -> (usize, Vec<usize>) {
     let mut departing = vec![repository];
-    while events
-        .peek()
-        .is_some_and(|&(other_start, other_end, _, birth)| {
+    while events.peek().is_some_and(
+        |&LifecycleEvent {
+             start: other_start,
+             end: other_end,
+             birth,
+             ..
+         }| {
             let overlap = end.saturating_sub(start.max(other_start));
             !birth
                 && ((other_start, other_end) == (requested, end)
@@ -626,11 +685,11 @@ fn archive_members(
                         && departing.len() < limit
                         && overlap > 0
                         && overlap >= other_end - end))
-        })
-    {
-        let (other_start, _, other_repository, _) = events.next().unwrap();
-        start = start.max(other_start);
-        departing.push(other_repository);
+        },
+    ) {
+        let other = events.next().unwrap();
+        start = start.max(other.start);
+        departing.push(other.repository);
     }
     (start, departing)
 }
@@ -656,23 +715,28 @@ impl Action {
 fn lifecycle_events(
     packing: &Packing,
     windows: &[(usize, usize)],
-) -> Option<Vec<(usize, usize, usize, bool)>> {
+) -> Option<Vec<LifecycleEvent>> {
     let mut events = Vec::new();
     for (repo, &(start, end)) in windows.iter().enumerate() {
         if start < end {
-            events.push((start, end, repo, true));
+            events.push(LifecycleEvent {
+                start,
+                end,
+                repository: repo,
+                birth: true,
+            });
         }
     }
     for (repo, &exit) in packing.exits.iter().enumerate() {
         if let Some(exit) = exit
             && exit.start < exit.end
         {
-            events.push((
-                usize::try_from(exit.start).ok()?,
-                usize::try_from(exit.end).ok()?,
-                repo,
-                false,
-            ));
+            events.push(LifecycleEvent {
+                start: usize::try_from(exit.start).ok()?,
+                end: usize::try_from(exit.end).ok()?,
+                repository: repo,
+                birth: false,
+            });
         }
     }
     Some(events)
@@ -685,7 +749,7 @@ fn insert_shifts(
     current: &mut Layout,
     phases: &mut Vec<Phase>,
 ) {
-    let duration = held::reflow_ticks();
+    let duration = timing::reflow_ticks();
     let mut rejected = None;
     let mut start = window.start;
     while window.end.saturating_sub(start) >= duration {
@@ -726,7 +790,7 @@ fn plan_shift(
 }
 
 fn inset_field(packing: &Packing, layout: &mut Layout) -> Option<()> {
-    use super::retirement::{gutter_bounds, rectangle_bounds, settled};
+    use super::retirement::{gutter_bounds, rectangle_bounds};
     use bevy::math::Vec2;
 
     let outer = gutter_bounds(layout)?;
@@ -751,12 +815,12 @@ fn inset_field(packing: &Packing, layout: &mut Layout) -> Option<()> {
         .iter()
         .flatten()
         .copied()
-        .all(settled)
+        .all(Tile::is_settled_shape)
         .then_some(())
 }
 
 fn clip_gutters(packing: &Packing, layout: &mut Layout) -> Option<()> {
-    use super::retirement::{contained, fills_field, settled};
+    use super::retirement::{contained, fills_field};
     use bevy::math::Vec2;
     let space = packing.space();
     let field = space.field(framing::MARGIN);
@@ -770,7 +834,12 @@ fn clip_gutters(packing: &Packing, layout: &mut Layout) -> Option<()> {
     }
     (fills_field(layout, field)
         && contained(layout)
-        && layout.tiles.iter().flatten().copied().all(settled))
+        && layout
+            .tiles
+            .iter()
+            .flatten()
+            .copied()
+            .all(Tile::is_settled_shape))
     .then_some(())
 }
 
@@ -890,7 +959,12 @@ mod tests {
         let plan = Program::compile(
             &packing,
             opening,
-            &[(0, 240, 0, false)],
+            &[LifecycleEvent {
+                start: 0,
+                end: 240,
+                repository: 0,
+                birth: false,
+            }],
             &vec![counts; 241],
             CompilePolicy::ArchiveAspect,
             usize::MAX,
@@ -931,7 +1005,7 @@ mod tests {
             ..Packing::default()
         };
         let files = vec![1.0, 4.0];
-        let ticks = held::reflow_ticks();
+        let ticks = timing::reflow_ticks();
         let without = opening::plan_shift(&packing, &opening, &files, ticks).unwrap();
         let plan = Program::compile(
             &packing,
@@ -999,7 +1073,20 @@ mod tests {
             samples: vec![row; 158].into(),
             ..Packing::default()
         };
-        let events = [(59, 149, 1, true), (67, 157, 2, true)];
+        let events = [
+            LifecycleEvent {
+                start: 59,
+                end: 149,
+                repository: 1,
+                birth: true,
+            },
+            LifecycleEvent {
+                start: 67,
+                end: 157,
+                repository: 2,
+                birth: true,
+            },
+        ];
         let plan = Program::compile(
             &packing,
             opening,
@@ -1092,7 +1179,12 @@ mod tests {
         let packing = Packing::from_inputs(inputs, vec![None; 3].into(), 4.0).unwrap();
         let mut opening = packing.layout_at(0, &[]);
         inset_field(&packing, &mut opening).unwrap();
-        let events = [(BIRTH - 90, BIRTH, 2, true)];
+        let events = [LifecycleEvent {
+            start: BIRTH - 90,
+            end: BIRTH,
+            repository: 2,
+            birth: true,
+        }];
         let live_files: Vec<_> = (0..=END)
             .map(|tick| vec![25.0, 25.0, if tick < IMPORT { 1.0 } else { 100.0 }])
             .collect();
@@ -1169,7 +1261,20 @@ mod tests {
                 .collect(),
             gutters: cells.into_iter().map(Some).collect(),
         };
-        let events = [(20, 260, 0, false), (23, 263, 2, false)];
+        let events = [
+            LifecycleEvent {
+                start: 20,
+                end: 260,
+                repository: 0,
+                birth: false,
+            },
+            LifecycleEvent {
+                start: 23,
+                end: 263,
+                repository: 2,
+                birth: false,
+            },
+        ];
         let live_files = vec![vec![20.0; 3]; 264];
         assert!(
             Program::compile(

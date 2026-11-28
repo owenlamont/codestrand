@@ -7,12 +7,18 @@ use crate::model::{BIRTH_TICKS, caption, framing};
 
 mod aspect;
 mod fit;
-mod held;
 mod reflow;
+mod timing;
 
 pub(crate) const BOUND: f32 = 3.5;
+pub(crate) const MIN_TILE_SIDE_PX: f32 = 16.0;
 pub(crate) const DENSITY_TOLERANCE: f32 = 0.25;
 const FIELD_GROWTH_STEP: f32 = 1.125;
+const TILE_SPAN_EPSILON_PX: f32 = 0.001;
+
+pub(crate) fn minimum_tile_span(cross_px: f32) -> f32 {
+    (cross_px / BOUND).max(MIN_TILE_SIDE_PX)
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Space {
@@ -43,6 +49,13 @@ pub(crate) struct Tile {
 }
 
 impl Tile {
+    fn is_settled_shape(self) -> bool {
+        const ASPECT_EPSILON: f32 = 1e-6;
+        let aspects = (1.0 / BOUND - ASPECT_EPSILON)..=(BOUND + ASPECT_EPSILON);
+        self.pixels().min_element() >= MIN_TILE_SIDE_PX
+            && aspects.contains(&self.ground_aspect())
+    }
+
     pub(crate) fn viewport() -> Self {
         Self::inset(framing::MARGIN)
     }
@@ -103,7 +116,7 @@ impl Tile {
 pub(crate) const AVATAR_GUTTER: f32 = 16.0;
 
 fn birth_presence(elapsed: u64) -> f32 {
-    held::birth_ease(
+    timing::birth_ease(
         usize::try_from(elapsed).expect("bounded birth"),
         usize::try_from(BIRTH_TICKS).expect("bounded birth"),
     )
@@ -116,7 +129,7 @@ fn exit_presence(tick: u64, exit: crate::model::RepositoryExit) -> f32 {
     let elapsed =
         usize::try_from(tick.saturating_sub(exit.start)).expect("bounded exit");
     let duration = usize::try_from(exit.end - exit.start).expect("bounded exit");
-    1.0 - held::progress(elapsed, duration)
+    1.0 - timing::progress(elapsed, duration)
 }
 
 fn log_density_error(tile: Tile, files: f32, density: f32) -> f32 {
@@ -408,7 +421,7 @@ impl Packing {
                         } else if tick <= start {
                             0.0
                         } else {
-                            held::birth_ease(tick - start, end - start)
+                            timing::birth_ease(tick - start, end - start)
                         }
                     })
                     .collect();
@@ -1559,7 +1572,7 @@ mod tests {
         assert_eq!(program.field(), packing.space().field(GUTTER_MARGIN));
         assert!(packing.settled_glass_error_px() < 0.001);
         assert!(layout.tiles.iter().flatten().all(|tile| {
-            tile.pixels().min_element() >= 16.0
+            tile.pixels().min_element() >= MIN_TILE_SIDE_PX
                 && (1.0 / BOUND..=BOUND).contains(&tile.ground_aspect())
         }));
         assert_eq!(opening, cells(9));

@@ -1,4 +1,5 @@
-use super::{Layout, Space, Tile, compatible, connected, held, swap};
+use super::super::{MIN_TILE_SIDE_PX, TILE_SPAN_EPSILON_PX, minimum_tile_span};
+use super::{Layout, Space, Tile, compatible, connected, swap, timing};
 use crate::model::{count, framing};
 use bevy::math::Vec2;
 
@@ -42,7 +43,7 @@ impl Retirement {
             to.gutters[repo] = to.gutters[repo].and(point);
         }
         let max_travel =
-            swap::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         (swap::edge_travel(from, &to) <= max_travel).then(|| Self {
             from: from.clone(),
             to,
@@ -74,7 +75,7 @@ impl Retirement {
             })
             .collect();
         let max_travel =
-            swap::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         for (to, donors, perpendicular) in
             Self::close_candidates(&from, departing, field)?
         {
@@ -173,7 +174,7 @@ impl Retirement {
             return None;
         }
         let max_travel =
-            swap::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         let (to, ..) = Self::close_candidates(from, departing, field)?
             .into_iter()
             .flat_map(|(to, _, _)| {
@@ -258,7 +259,7 @@ impl Retirement {
     ) -> Option<Self> {
         let gutters = gutter_bounds(from)?;
         let max_travel =
-            swap::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         let mut remaining = from.clone();
         let mut ghosts = Vec::with_capacity(departing.len());
         for repository in order {
@@ -348,7 +349,7 @@ impl Retirement {
         target.gutters[survivor] = Some(gutter_field);
         target.tiles[survivor] = Some(glass_field);
         let max_travel =
-            swap::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         certified_closure(&self.from, &target, departing, gutter_field, max_travel)?;
         Some(target)
     }
@@ -422,7 +423,9 @@ fn settled_changes(from: &Layout, to: &Layout, departing: usize) -> bool {
         .zip(&from.tiles)
         .enumerate()
         .all(|(repo, (&after, &before))| {
-            repo == departing || after == before || after.is_none_or(settled)
+            repo == departing
+                || after == before
+                || after.is_none_or(Tile::is_settled_shape)
         })
 }
 
@@ -430,7 +433,7 @@ fn survivor_peak(layout: &Layout, departing: &[usize]) -> Option<f32> {
     let mut peak = 1.0_f32;
     for (repo, tile) in layout.tiles.iter().enumerate() {
         if let Some(tile) = tile.filter(|_| !departing.contains(&repo)) {
-            if tile.pixels().min_element() < 16.0 {
+            if tile.pixels().min_element() < MIN_TILE_SIDE_PX {
                 return None;
             }
             let aspect = tile.ground_aspect();
@@ -552,7 +555,7 @@ impl AspectBalance<'_> {
             .enumerate()
             .filter_map(|(repo, &tile)| {
                 let tile = tile?;
-                (Some(tile) != self.from.tiles[repo] && !settled(tile))
+                (Some(tile) != self.from.tiles[repo] && !tile.is_settled_shape())
                     .then_some((repo, tile))
             })
             .peekable();
@@ -586,9 +589,9 @@ impl AspectBalance<'_> {
     fn correction(&self, tile: Tile) -> Option<f32> {
         let extent = tile.pixels();
         let cross = extent[1 - self.axis];
-        let min = (cross / super::super::BOUND).max(16.0) + 0.01;
-        let max = cross * super::super::BOUND - 0.01;
-        if min > max || cross < 16.0 {
+        let min = minimum_tile_span(cross) + TILE_SPAN_EPSILON_PX;
+        let max = cross * super::super::BOUND - TILE_SPAN_EPSILON_PX;
+        if min > max || cross < MIN_TILE_SIDE_PX {
             return None;
         }
         let span = extent[self.axis];
@@ -607,7 +610,7 @@ impl AspectBalance<'_> {
         let offset = if high { distance } else { -distance };
         let cut = group.cut + offset;
         let moved = group.finish(to, None, cut, self.field);
-        (settled(moved.tiles[repository]?)
+        (moved.tiles[repository]?.is_settled_shape()
             && fills_field(&moved, self.gutters)
             && contained(&moved))
         .then(|| (moved, group.move_ghost(ghost, cut)))
@@ -626,7 +629,7 @@ pub(super) fn best_slide(
     let field = space.field(framing::MARGIN);
     let gutters = gutter_bounds(from)?;
     let max_travel =
-        swap::MAX_EDGE_STEP_PX * held::REFLOW_LINEAR_FRACTION * count(ticks);
+        swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
     let gap = Vec2::splat(space.gap) * 2.0 / framing::VIEWPORT;
     let density = weights.and_then(|weights| {
         let (area, total) = super::totals(&from.tiles, weights);
@@ -664,7 +667,7 @@ pub(super) fn best_slide(
                 let cut = cut.clamp(low, high);
                 let to = group.finish(from, None, cut, field);
                 if !to.tiles.iter().zip(&from.tiles).all(|(&after, &before)| {
-                    after == before || after.is_none_or(settled)
+                    after == before || after.is_none_or(Tile::is_settled_shape)
                 }) || swap::edge_travel(from, &to) > max_travel + EPSILON
                 {
                     continue;
@@ -807,8 +810,8 @@ impl Group {
             let size = layout.tiles[member.repo]?.pixels();
             let cross = size[1 - self.axis];
             let length = size[self.axis];
-            let minimum = (cross / super::super::BOUND).max(16.0) + 0.001;
-            let maximum = cross * super::super::BOUND - 0.001;
+            let minimum = minimum_tile_span(cross) + TILE_SPAN_EPSILON_PX;
+            let maximum = cross * super::super::BOUND - TILE_SPAN_EPSILON_PX;
             let bounds = if member.high {
                 (minimum - length, maximum - length)
             } else {
@@ -920,12 +923,6 @@ fn set_edge(tile: &mut Tile, axis: usize, high: bool, value: f32) {
     } else {
         tile.low[axis] = value;
     }
-}
-
-pub(super) fn settled(tile: Tile) -> bool {
-    let bounds =
-        (1.0 / super::super::BOUND - EPSILON)..=(super::super::BOUND + EPSILON);
-    tile.pixels().min_element() >= 16.0 && bounds.contains(&tile.ground_aspect())
 }
 
 pub(super) fn gutter_bounds(layout: &Layout) -> Option<Tile> {
@@ -1089,7 +1086,7 @@ mod tests {
         assert!(fills_field(&stale_ghost, gutters));
         assert!(!fills_sweep(&from, &stale_ghost, gutters));
         for tick in 0..=240 {
-            let layout = from.blend_edges(&closed, held::progress(tick, 240));
+            let layout = from.blend_edges(&closed, timing::progress(tick, 240));
             assert!(fills_field(&layout, gutters));
             assert!(contained(&layout));
         }
@@ -1126,7 +1123,7 @@ mod tests {
             Retirement::plan(from, 1, space, 240, |_, tile| tile.area().sqrt())
                 .unwrap();
         for tick in 0..=240 {
-            let layout = closure.sample(1.0 - held::progress(tick, 240));
+            let layout = closure.sample(1.0 - timing::progress(tick, 240));
             assert!(compatible(&layout.tiles, &layout.tiles));
             crate::model::assert_gutter_routes(
                 layout.gutters.iter().flatten().copied(),
@@ -1178,7 +1175,7 @@ mod tests {
             1.0,
         )
         .unwrap();
-        assert!(!settled(unbalanced.tiles[1].unwrap()));
+        assert!(!unbalanced.tiles[1].unwrap().is_settled_shape());
         let repair = AspectBalance {
             from: &from,
             departing,
@@ -1223,7 +1220,14 @@ mod tests {
                 .into(),
             gutters: cells.map(Some).into(),
         };
-        assert!(layout.tiles.iter().flatten().copied().all(settled));
+        assert!(
+            layout
+                .tiles
+                .iter()
+                .flatten()
+                .copied()
+                .all(Tile::is_settled_shape)
+        );
         let closure = Retirement::plan(layout.clone(), 0, space, 240, |_, tile| {
             tile.area().sqrt()
         })
@@ -1231,7 +1235,7 @@ mod tests {
         let field = gutter_bounds(&layout).unwrap();
         let mut previous = layout;
         for tick in 1..=240 {
-            let current = closure.sample(1.0 - held::progress(tick, 240));
+            let current = closure.sample(1.0 - timing::progress(tick, 240));
             assert!(fills_field(&current, field));
             assert!(contained(&current));
             assert!(compatible(&previous.tiles, &current.tiles));
@@ -1242,7 +1246,14 @@ mod tests {
             previous = current;
         }
         assert!(previous.tiles[0].is_none());
-        assert!(previous.tiles.iter().flatten().copied().all(settled));
+        assert!(
+            previous
+                .tiles
+                .iter()
+                .flatten()
+                .copied()
+                .all(Tile::is_settled_shape)
+        );
         let [grown_left, grown_right] =
             [previous.gutters[1].unwrap(), previous.gutters[2].unwrap()];
         assert_eq!(grown_left.low.y, archived.low.y);
@@ -1290,7 +1301,7 @@ mod tests {
         .unwrap();
         let mut previous = layout.clone();
         for tick in 1..=240 {
-            let current = archive.sample(1.0 - held::progress(tick, 240));
+            let current = archive.sample(1.0 - timing::progress(tick, 240));
             assert!(fills_field(&current, field));
             assert!(contained(&current));
             assert!(compatible(&previous.tiles, &current.tiles));
@@ -1346,7 +1357,7 @@ mod tests {
         assert!(target.gutters[0].unwrap().high.y > cells[3].low.y);
         assert_eq!(opening.tiles[2..], target.tiles[2..]);
         for tick in 0..=100 {
-            let layout = opening.blend_edges(&target, held::progress(tick, 100));
+            let layout = opening.blend_edges(&target, timing::progress(tick, 100));
             assert!(fills_field(&layout, field));
             assert!(contained(&layout));
             crate::model::assert_gutter_routes(layout.gutters.into_iter().flatten());
@@ -1440,7 +1451,7 @@ mod tests {
             .collect();
         let mut previous = before;
         for tick in 0..=240 {
-            let current = change.sample(1.0 - held::progress(tick, 240));
+            let current = change.sample(1.0 - timing::progress(tick, 240));
             assert_eq!(current.tiles[4].is_some(), tick < 240);
             assert!(fills_field(&current, field));
             assert!(contained(&current));

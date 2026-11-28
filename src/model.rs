@@ -4572,6 +4572,40 @@ mod tests {
     }
 
     #[test]
+    fn a_birth_reopens_the_field_after_the_only_tile_archives() {
+        let (mut events, labels) = short_repository_history(2);
+        events.truncate(2);
+        let mut simulation = Simulation::with_repositories(
+            events,
+            &Options {
+                seconds_per_day: 20.0,
+                max_idle_seconds: 20.0,
+                repository_archived: vec![true, false],
+                repository_ends: vec![None; 2],
+                ..Default::default()
+            },
+            &Theme::neon(),
+            &Mappings::default(),
+            &labels,
+        );
+        let opening = simulation.visible_repository_tile(0).unwrap();
+        let mut saw_empty = false;
+        let mut saw_opening = false;
+        for frame in 0..=simulation.frames(60).unwrap() {
+            simulation.advance_to(frame, 60);
+            let first = simulation.visible_repository_tile(0);
+            let second = simulation.visible_repository_tile(1);
+            saw_empty |= first.is_none() && second.is_none();
+            if let Some(tile) = second {
+                assert!(saw_empty && first.is_none());
+                saw_opening |= tile.area() < opening.area();
+            }
+        }
+        assert!(saw_opening);
+        assert_eq!(simulation.visible_repository_tile(1), Some(opening));
+    }
+
+    #[test]
     fn reserved_ground_is_drawn_before_the_first_write() {
         let mut simulation = Simulation::two_synthetic_repositories();
         let mut saw_reservation = false;
