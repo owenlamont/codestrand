@@ -14,7 +14,7 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(in crate::layout::packing) struct ReflowTimes<'a> {
     pub live_files: &'a [Vec<f32>],
-    pub writes: &'a [usize],
+    pub writes: &'a [Vec<usize>],
 }
 
 #[derive(Debug)]
@@ -237,14 +237,12 @@ impl Program {
         Some(Self { opening, phases })
     }
 
-    pub(in crate::layout::packing) fn shifts(
+    pub(in crate::layout::packing) fn seam_shifts(
         &self,
     ) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.phases
             .iter()
-            .filter(|phase| {
-                matches!(phase.action, Action::Shift { .. } | Action::Swap(_))
-            })
+            .filter(|phase| matches!(phase.action, Action::Shift { .. }))
             .map(|phase| {
                 (
                     u64::try_from(phase.start).expect("bounded shift tick"),
@@ -780,53 +778,82 @@ fn insert_shifts(
         .rev()
         .find(|phase| matches!(phase.action, Action::Swap(_)))
         .map_or(0, |phase| phase.end.saturating_add(duration));
-    let mut rejected = None;
+    let mut settled_weights = None;
     let mut start = window.start;
     while window.end.saturating_sub(start) >= duration {
         let mut end = start + duration;
         let weights = &times.live_files[end];
-        let slot = exchange_slot(times, start.max(next_exchange)..end, window.end);
-        let budget = slot.map(|(_, budget)| budget);
-        if rejected != Some((weights, budget)) {
-            let after = opening::plan_shift(space, current, weights, duration);
-            let exchange = slot.and_then(|(at, budget)| {
-                if at > start && after.is_some() {
-                    return None;
-                }
-                Swap::plan(
-                    current,
-                    after.as_ref().unwrap_or(current),
-                    space,
-                    weights,
-                    budget,
-                )
-                .map(|swap| (at, swap))
-            });
-            let action = if let Some((at, swap)) = exchange {
-                start = at;
-                end = start + swap.duration();
-                next_exchange = end + duration;
-                Some(Action::Swap(Box::new(swap)))
-            } else {
-                after.map(|after| Action::Shift {
-                    before: current.clone(),
-                    after,
-                })
-            };
-            if let Some(action) = action {
-                *current = action.sample(1.0);
-                phases.push(Phase { start, end, action });
-                rejected = None;
-            } else {
-                rejected = Some((weights, budget));
+        let after = if settled_weights == Some(weights) {
+            None
+        } else {
+            opening::plan_shift(space, current, weights, duration)
+        };
+        let limit = if after.is_some() { start + 1 } else { end };
+        let starts = start.max(next_exchange)..limit;
+        let without = after.as_ref().unwrap_or(current);
+        let glyphs = std::cell::OnceCell::new();
+        let acceptable = |candidate: &Layout| {
+            if packing.inputs.is_empty() {
+                return true;
             }
+            let (fit, baseline) = glyphs.get_or_init(|| {
+                let fit = opening::glyph_scales(packing, end);
+                let baseline = opening::glyph_spreads(without, weights, &fit);
+                (fit, baseline)
+            });
+            let spreads = opening::glyph_spreads(candidate, weights, fit);
+            spreads
+                .into_iter()
+                .zip(baseline)
+                .all(|(candidate, &baseline)| candidate <= baseline * (1.0 + 1e-6))
+        };
+        let exchange =
+            exchange_slot(times.live_files, [&[], &[]], starts.clone(), window.end)
+                .and_then(|_| {
+                    Swap::plan(
+                        current,
+                        without,
+                        space,
+                        weights,
+                        |pair| {
+                            let writes = pair.map(|repo| {
+                                times.writes.get(repo).map_or(&[][..], Vec::as_slice)
+                            });
+                            exchange_slot(
+                                times.live_files,
+                                writes,
+                                starts.clone(),
+                                window.end,
+                            )
+                        },
+                        acceptable,
+                    )
+                });
+        let action = if let Some((at, swap)) = exchange {
+            start = at;
+            end = start + swap.duration();
+            next_exchange = end + duration;
+            Some(Action::Swap(Box::new(swap)))
+        } else {
+            after.map(|after| Action::Shift {
+                before: current.clone(),
+                after,
+            })
+        };
+        if let Some(action) = action {
+            *current = action.sample(1.0);
+            phases.push(Phase { start, end, action });
+            settled_weights = None;
+        } else {
+            settled_weights = Some(weights);
         }
         start = end;
     }
 }
 
 fn exchange_slot(
-    times: ReflowTimes<'_>,
+    live_files: &[Vec<f32>],
+    writes: [&[usize]; 2],
     starts: std::ops::Range<usize>,
     end: usize,
 ) -> Option<(usize, usize)> {
@@ -834,17 +861,19 @@ fn exchange_slot(
     let mut start = starts.start;
     while start < starts.end && end.saturating_sub(start) >= duration {
         let latest = end.min(start + 2 * duration);
-        let write = times
-            .writes
-            .get(times.writes.partition_point(|&tick| tick < start));
-        let write = write.copied().unwrap_or(latest + 1);
+        let write = writes
+            .iter()
+            .filter_map(|ticks| ticks.get(ticks.partition_point(|&tick| tick < start)))
+            .copied()
+            .min()
+            .unwrap_or(latest + 1);
         if write <= start + duration {
             start = write + 1;
             continue;
         }
         let latest = latest.min(write - 1);
-        let counts = &times.live_files[start.saturating_sub(1)];
-        let blocked = times.live_files[start..=latest]
+        let counts = &live_files[start.saturating_sub(1)];
+        let blocked = live_files[start..=latest]
             .iter()
             .position(|row| row != counts)
             .map_or(latest + 1, |offset| start + offset);
@@ -1133,15 +1162,23 @@ mod tests {
 
     #[test]
     fn discretionary_exchange_waits_for_its_idle_gap_and_stops_before_a_write() {
-        let files = vec![vec![3.0, 4.0]; 501];
-        let times = ReflowTimes {
-            live_files: &files,
-            writes: &[1, 123],
-        };
-        assert_eq!(exchange_slot(times, 0..120, 500), Some((2, 120)));
-        assert_eq!(exchange_slot(times, 3..120, 500), None);
-        assert_eq!(exchange_slot(times, 120..240, 500), Some((124, 240)));
-        assert_eq!(exchange_slot(times, 270..390, 500), Some((270, 230)));
+        let mut files = vec![vec![3.0, 4.0]; 501];
+        let writes = [&[1, 123][..], &[][..]];
+        assert_eq!(exchange_slot(&files, writes, 0..120, 500), Some((2, 120)));
+        assert_eq!(exchange_slot(&files, writes, 3..120, 500), None);
+        assert_eq!(
+            exchange_slot(&files, writes, 120..240, 500),
+            Some((124, 240))
+        );
+        assert_eq!(
+            exchange_slot(&files, [&[], &[]], 0..120, 500),
+            Some((0, 240))
+        );
+        files[150..].fill(vec![4.0, 4.0]);
+        assert_eq!(
+            exchange_slot(&files, [&[], &[]], 0..120, 500),
+            Some((0, 149))
+        );
     }
 
     #[test]
@@ -1200,7 +1237,7 @@ mod tests {
             &[],
             ReflowTimes {
                 live_files: &vec![files; ticks + 4],
-                writes: &[1, ticks + 3],
+                writes: &[vec![1, ticks + 3], vec![]],
             },
             CompilePolicy::Serial,
             usize::MAX,
@@ -1209,6 +1246,7 @@ mod tests {
         .unwrap();
         let (start, end, ..) = delayed.swap_gaps().next().unwrap();
         assert_eq!((start, end), (2, ticks + 2));
+        assert!(delayed.seam_shifts().next().is_none());
     }
 
     #[test]

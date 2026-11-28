@@ -1418,7 +1418,13 @@ impl Simulation {
         let mut samples = crate::layout::packing::Inputs::new(
             usize::try_from(ticks).expect("bounded packing ticks") + 1,
         );
-        samples.set_writes(self.schedule.commit_ticks());
+        samples.set_writes(
+            active.len(),
+            self.events
+                .iter()
+                .map(|event| event.repository)
+                .zip(self.schedule.commit_ticks()),
+        );
         let labels = self.layout().region_labels();
         let mut pending = vec![self.layout().region_sample(&active)];
         let files = self.file_motion(FileMotion::Glide);

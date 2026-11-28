@@ -24,8 +24,9 @@ impl Swap {
         without: &Layout,
         space: Space,
         weights: &[f32],
-        budget: usize,
-    ) -> Option<Self> {
+        slot: impl Fn([usize; 2]) -> Option<(usize, usize)>,
+        accepts_glyphs: impl Fn(&Layout) -> bool,
+    ) -> Option<(usize, Self)> {
         if space.gap < super::MOVING_GUTTER_PX {
             return None;
         }
@@ -49,6 +50,9 @@ impl Swap {
                 right.filter_map(move |(b, other)| neighbours((a, cell?), (b, other?)))
             });
         for (pair, union, along) in pairs {
+            let Some((start, budget)) = slot(pair) else {
+                continue;
+            };
             let contents = glass_in_cell(union, field, glass, padding);
             let candidates = [
                 (along, [pair[1], pair[0]]),
@@ -75,7 +79,10 @@ impl Swap {
                     continue;
                 }
                 let (mean, worst) = settled_density_error(&to, glass, weights);
-                if mean >= mean_error || worst > worst_error {
+                if mean + 1e-6 >= mean_error
+                    || worst > worst_error
+                    || !accepts_glyphs(&to)
+                {
                     continue;
                 }
                 if let Some(swap) =
@@ -83,7 +90,7 @@ impl Swap {
                 {
                     cost = score;
                     mean_error = mean;
-                    best = Some(swap);
+                    best = Some((start, swap));
                 }
             }
         }

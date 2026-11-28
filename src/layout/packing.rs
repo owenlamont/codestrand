@@ -197,7 +197,7 @@ pub(crate) struct Inputs {
     rows: Vec<Vec<Input>>,
     items: Vec<Vec<f32>>,
     live_files: Vec<Vec<f32>>,
-    writes: Vec<usize>,
+    writes: Vec<Vec<usize>>,
 }
 
 impl Inputs {
@@ -211,10 +211,16 @@ impl Inputs {
         }
     }
 
-    pub(crate) fn set_writes(&mut self, ticks: impl Iterator<Item = u64>) {
-        self.writes = ticks
-            .map(|tick| usize::try_from(tick).expect("bounded write tick"))
-            .collect();
+    pub(crate) fn set_writes(
+        &mut self,
+        repositories: usize,
+        writes: impl Iterator<Item = (usize, u64)>,
+    ) {
+        self.writes = vec![Vec::new(); repositories];
+        for (repository, tick) in writes {
+            self.writes[repository]
+                .push(usize::try_from(tick).expect("bounded write tick"));
+        }
     }
 
     #[cfg(test)]
@@ -564,7 +570,11 @@ impl Packing {
             .iter()
             .flatten()
             .map(|exit| (exit.start, exit.end))
-            .chain(self.lifecycle.iter().flat_map(|program| program.shifts()))
+            .chain(
+                self.lifecycle
+                    .iter()
+                    .flat_map(|program| program.seam_shifts()),
+            )
     }
 
     pub(crate) fn exchanging(&self, tick: u64, repository: usize) -> bool {
@@ -1181,7 +1191,7 @@ mod tests {
             .collect();
         let packing = Packing::before_service(&rows);
         let program = packing.lifecycle.as_ref().unwrap();
-        let (start, end) = program.shifts().last().unwrap();
+        let (start, end) = program.seam_shifts().last().unwrap();
         let share = |tick| {
             let (regions, _, _) = packing.sample_split(tick, tick, &[], None).unwrap();
             let areas: Vec<_> = regions
