@@ -49,14 +49,14 @@ struct Service {
 pub(super) struct Clock {
     pub(super) history: Schedule,
     presentation: Schedule,
-    rebalances: Vec<(u64, u64)>,
+    rebalances: Vec<(u64, u64, u64)>,
 }
 
 impl Clock {
     pub(super) fn replay_bytes(&self) -> u128 {
         self.history.replay_bytes()
             + self.presentation.replay_bytes()
-            + super::checkpoint_memory::buffer_bytes::<(u64, u64)>(
+            + super::checkpoint_memory::buffer_bytes::<(u64, u64, u64)>(
                 self.rebalances.capacity(),
             )
     }
@@ -73,7 +73,21 @@ impl Clock {
         &mut self,
         intervals: impl Iterator<Item = (u64, u64)>,
     ) {
-        self.rebalances = intervals.collect();
+        self.rebalances = intervals
+            .map(|(start, end)| {
+                let previous = self
+                    .history
+                    .services
+                    .partition_point(|service| service.tick <= start)
+                    .min(self.presentation.services.len())
+                    .checked_sub(1);
+                let shown = previous.map_or(start, |index| {
+                    start + self.presentation.services[index].tick
+                        - self.history.services[index].tick
+                });
+                (start, end, shown)
+            })
+            .collect();
     }
 
     pub(super) fn rows(&self, tick: u64) -> (u64, u64) {
@@ -100,21 +114,20 @@ impl Clock {
                 )
             },
         );
-        let next_rebalance = self.rebalances.partition_point(|&(_, end)| end <= tiles);
-        if let Some(&(start, end)) = self.rebalances.get(next_rebalance)
-            && start <= tiles
-        {
-            let previous = self
-                .history
-                .services
-                .partition_point(|service| service.tick <= start)
-                .min(self.presentation.services.len())
-                .checked_sub(1);
-            let shown = previous.map_or(start, |index| {
-                start + self.presentation.services[index].tick
-                    - self.history.services[index].tick
-            });
-            tiles = start + tick.saturating_sub(shown).min(end - start);
+        let next_rebalance = self
+            .rebalances
+            .partition_point(|&(_, _, shown)| shown <= tick);
+        if let Some(previous) = next_rebalance.checked_sub(1) {
+            let (start, end, shown) = self.rebalances[previous];
+            let running = start + tick - shown;
+            tiles = if running <= end {
+                running
+            } else {
+                tiles.clamp(end, running)
+            };
+        }
+        if let Some(&(start, _, _)) = self.rebalances.get(next_rebalance) {
+            tiles = tiles.min(start);
         }
         (tiles, content)
     }
@@ -889,6 +902,37 @@ mod tests {
         }
         assert!(clock.rows(end).1 < write);
         assert_eq!(clock.rows(end + 121).0, end + 1);
+    }
+
+    #[test]
+    fn a_protected_seam_cannot_skip_a_rebalance_or_its_waiting_write() {
+        let mut events = crate::timeline::synthetic();
+        events.truncate(2);
+        events[1].repository = events[0].repository;
+        let mut history = Schedule::new(&events, 1.0, 1.0);
+        history.starts = [700, 725].map(tick_time).to_vec();
+        for (service, tick) in history.services.iter_mut().zip([700, 725]) {
+            service.tick = tick;
+            service.birth = false;
+        }
+        history.protect_tile_motion(std::iter::once((720, 840)), &events, &[]);
+        let presentation =
+            history.with_travel(2, |index| if index == 1 { 60 } else { 0 });
+        assert_eq!(presentation.services[1].tick, 840);
+        let mut clock = Clock::new(history, presentation);
+        clock.set_rebalances([(120, 250), (730, 820)].into_iter());
+        let finish = (700..=1000)
+            .find(|&tick| clock.rows(tick).0 >= 820)
+            .unwrap();
+        assert!((730..=820).contains(&clock.rows(finish).1));
+        for tick in 700..1000 {
+            let before = clock.rows(tick).0;
+            let after = clock.rows(tick + 1).0;
+            assert!(
+                after >= before && after - before <= 1,
+                "tick {tick}: {before}->{after}"
+            );
+        }
     }
 
     #[test]
