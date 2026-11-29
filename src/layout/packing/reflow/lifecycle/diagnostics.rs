@@ -715,30 +715,24 @@ fn replay_rebalance(
     live: &[Vec<f32>],
     start: usize,
 ) -> anyhow::Result<()> {
-    use super::super::{glide::Glide, partition};
     let from = read_layout_at(path, saved, start)?;
-    let mut remaining = super::super::glide::CANDIDATES;
-    let glide = partition::candidates(
+    let horizon = saved
+        .events
+        .iter()
+        .filter(|event| event.end > start)
+        .map(|event| event.start)
+        .min()
+        .unwrap_or(saved.end);
+    let glide = super::plan_rebalance(
+        &packing,
+        ReflowTimes {
+            live_files: live,
+            writes: &saved.writes,
+        },
         &from,
-        &live[start],
-        &packing.labels,
-        packing.gutter_scale,
+        start,
+        horizon,
     )
-    .into_iter()
-    .filter_map(|to| Glide::plan(&from, to, &mut remaining))
-    .find(|route| {
-        let end = start + route.duration();
-        end < live.len()
-            && partition::admits(
-                &from,
-                &route.sample(route.duration()),
-                &live[start..=end],
-            )
-            && saved
-                .events
-                .iter()
-                .all(|event| event.end <= start || event.start >= end)
-    })
     .context("no history-compatible rebalance")?;
     let end = start + glide.duration();
     let target = glide.sample(glide.duration());

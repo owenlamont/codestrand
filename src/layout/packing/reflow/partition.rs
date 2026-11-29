@@ -11,12 +11,6 @@ pub(super) fn admits(from: &Layout, to: &Layout, live: &[Vec<f32>]) -> bool {
         .enumerate()
         .filter_map(|(i, t)| t.map(|_| i))
         .collect();
-    let before = from
-        .tiles
-        .iter()
-        .flatten()
-        .map(|t| f64::from(t.area()))
-        .sum::<f64>();
     let after = to
         .tiles
         .iter()
@@ -28,21 +22,21 @@ pub(super) fn admits(from: &Layout, to: &Layout, live: &[Vec<f32>]) -> bool {
         .map(|&i| f64::from(live.last().expect("history window")[i]))
         .collect();
     let pixels = f64::from(crate::model::framing::VIEWPORT.element_product());
-    let targets = shares(&weights, after * pixels);
-    active.iter().zip(targets).all(|(&i, target)| {
-        let (Some(a), Some(b)) = (from.tiles[i], to.tiles[i]) else {
-            return false;
-        };
-        let target = target / pixels / after;
-        let grew = live.windows(2).any(|rows| rows[1][i] > rows[0][i]);
-        let floor = if grew {
-            (f64::from(a.area()) / before).min(1.2 * target)
-        } else {
-            0.0
-        };
-        let share = f64::from(b.area()) / after;
-        share + 1e-6 >= (0.8 * target).max(floor) && share <= 1.2 * target + 1e-6
-    })
+    let growth = growth_shares(from, &active, live);
+    let (targets, lower) = settled_bounds(&weights, &growth, after * pixels);
+    active
+        .iter()
+        .zip(targets)
+        .zip(lower)
+        .all(|((&i, target), floor)| {
+            let Some(b) = to.tiles[i] else {
+                return false;
+            };
+            let target = target / pixels / after;
+            let floor = floor / pixels / after;
+            let share = f64::from(b.area()) / after;
+            share + 1e-6 >= floor && share <= 1.2 * target + 1e-6
+        })
 }
 
 pub(super) fn needed(layout: &Layout, weights: &[f32], growth: f32) -> bool {
@@ -127,15 +121,104 @@ fn seed(ids: &[usize], weights: &[f64], field: Rect, axis: usize, cells: &mut [R
     seed(&ids[cut.0..], weights, b, longer_axis(b), cells);
 }
 
-fn valid(cells: &[Rect], field: Rect, weights: &[f64], gap: f64) -> bool {
-    let tiles: Vec<_> = cells.iter().map(|&r| glass(r, field, gap)).collect();
-    let targets = shares(weights, tiles.iter().map(|&r| area(r)).sum());
-    tiles.iter().zip(targets).all(|(&r, target)| {
-        let side = r.high - r.low;
-        side.min_element() >= 16.0
-            && side.max_element() <= 3.5 * side.min_element()
-            && (0.8..=1.2).contains(&(area(r) / target))
-    })
+struct Target<'a> {
+    field: Rect,
+    gap: f64,
+    weights: &'a [f64],
+    growth_shares: &'a [f64],
+}
+
+fn settled_bounds(weights: &[f64], growth: &[f64], total: f64) -> (Vec<f64>, Vec<f64>) {
+    let fair = shares(weights, total);
+    let claims: Vec<_> = fair
+        .iter()
+        .zip(growth)
+        .map(|(&target, &share)| {
+            ((share * total).min(1.2 * target) - 0.8 * target).max(0.0)
+        })
+        .collect();
+    let claimed = claims.iter().sum::<f64>();
+    let available = (total - 0.8 * fair.iter().sum::<f64>()).max(0.0);
+    let fraction = if claimed > 0.0 {
+        (available / claimed).min(1.0)
+    } else {
+        1.0
+    };
+    let lower = fair
+        .iter()
+        .zip(claims)
+        .map(|(&target, claim)| 0.8 * target + fraction * claim)
+        .collect();
+    (fair, lower)
+}
+
+fn growth_shares(from: &Layout, active: &[usize], live: &[Vec<f32>]) -> Vec<f64> {
+    let total = from
+        .tiles
+        .iter()
+        .flatten()
+        .map(|tile| f64::from(tile.area()))
+        .sum::<f64>();
+    active
+        .iter()
+        .map(|&index| {
+            if live.windows(2).any(|rows| rows[1][index] > rows[0][index]) {
+                f64::from(from.tiles[index].expect("active tile").area()) / total
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+impl Target<'_> {
+    fn areas(&self, total: f64) -> Vec<f64> {
+        let (fair, lower) = settled_bounds(self.weights, self.growth_shares, total);
+        let extra = fair
+            .iter()
+            .zip(&lower)
+            .map(|(&a, &b)| (b - a).max(0.0))
+            .sum::<f64>();
+        let spare = fair
+            .iter()
+            .zip(&lower)
+            .map(|(&a, &b)| (a - b).max(0.0))
+            .sum::<f64>();
+        let fraction = if spare > 0.0 {
+            (extra / spare).min(1.0)
+        } else {
+            0.0
+        };
+        fair.iter()
+            .zip(lower)
+            .map(|(&target, floor)| {
+                target.max(floor) - fraction * (target - floor).max(0.0)
+            })
+            .collect()
+    }
+
+    fn valid(&self, cells: &[Rect]) -> bool {
+        let tiles: Vec<_> = cells
+            .iter()
+            .map(|&r| glass(r, self.field, self.gap))
+            .collect();
+        let (fair, lower) = settled_bounds(
+            self.weights,
+            self.growth_shares,
+            tiles.iter().map(|&r| area(r)).sum(),
+        );
+        tiles
+            .iter()
+            .zip(fair)
+            .zip(lower)
+            .all(|((&r, target), floor)| {
+                let side = r.high - r.low;
+                side.min_element() >= 16.0
+                    && side.max_element() <= 3.5 * side.min_element()
+                    && area(r) + 1e-6 >= floor
+                    && area(r) <= 1.2 * target + 1e-6
+            })
+    }
 }
 
 fn windmill(field: Rect, areas: [f64; 5]) -> Option<[Rect; 5]> {
@@ -183,13 +266,7 @@ fn windmill(field: Rect, areas: [f64; 5]) -> Option<[Rect; 5]> {
     None
 }
 
-fn recut(
-    cells: &mut [Rect],
-    field: Rect,
-    weights: &[f64],
-    gap: f64,
-    remaining: &mut usize,
-) -> bool {
+fn recut(cells: &mut [Rect], target: &Target<'_>, remaining: &mut usize) -> bool {
     let count = cells.len();
     let pairs = (0..count).flat_map(|a| (a + 1..count).map(move |b| (a, b)));
     let triples = pairs.flat_map(|(a, b)| (b + 1..count).map(move |c| (a, b, c)));
@@ -222,7 +299,7 @@ fn recut(
                 for (index, part) in order.into_iter().zip(parts) {
                     trial[ids[index]] = part;
                 }
-                if valid(&trial, field, weights, gap) {
+                if target.valid(&trial) {
                     cells.copy_from_slice(&trial);
                     return true;
                 }
@@ -247,9 +324,7 @@ fn assign(
     from: &Layout,
     active: &[usize],
     cells: &mut [Rect],
-    counts: &[f64],
-    field: Rect,
-    gap: f64,
+    target: &Target<'_>,
     remaining: &mut usize,
 ) {
     let score = |cells: &[Rect]| {
@@ -257,7 +332,7 @@ fn assign(
         let mut sum = 0.0;
         for (&id, &rect) in active.iter().zip(cells) {
             let old = Rect::from_tile(from.tiles[id].expect("active tile"));
-            let to = glass(rect, field, gap);
+            let to = glass(rect, target.field, target.gap);
             maximum = maximum.max(
                 (old.low - to.low)
                     .abs()
@@ -280,7 +355,7 @@ fn assign(
                 let mut trial = cells.to_vec();
                 trial.swap(first, second);
                 let next = score(&trial);
-                if next < cost && valid(&trial, field, counts, gap) {
+                if next < cost && target.valid(&trial) {
                     best = trial;
                     cost = next;
                 }
@@ -295,10 +370,13 @@ fn assign(
 
 pub(super) fn candidates(
     from: &Layout,
-    weights: &[f32],
+    live: &[Vec<f32>],
     labels: &[String],
     gap: f32,
 ) -> Vec<Layout> {
+    let Some(weights) = live.last() else {
+        return Vec::new();
+    };
     let Some(field) = gutter_bounds(from).map(Rect::from_tile) else {
         return Vec::new();
     };
@@ -312,10 +390,14 @@ pub(super) fn candidates(
         return Vec::new();
     }
     active.sort_by(|&a, &b| labels[a].cmp(&labels[b]));
-    let counts: Vec<_> = active
-        .iter()
-        .map(|&i| f64::from(weights[i].max(1.0)))
-        .collect();
+    let counts: Vec<_> = active.iter().map(|&i| f64::from(weights[i])).collect();
+    let growth_shares = growth_shares(from, &active, live);
+    let target = Target {
+        field,
+        gap: f64::from(gap),
+        weights: &counts,
+        growth_shares: &growth_shares,
+    };
     let mut results = Vec::new();
     for reverse in [false, true] {
         for axis in 0..2 {
@@ -331,14 +413,15 @@ pub(super) fn candidates(
                 .then(a.cmp(&b))
             });
             let mut cells = vec![field; active.len()];
-            let mut areas = shares(&counts, area(field));
+            let mut areas = target.areas(area(field));
             for _ in 0..64 {
                 seed(&order, &areas, field, axis, &mut cells);
                 let total = cells
                     .iter()
                     .map(|&r| area(glass(r, field, f64::from(gap))))
                     .sum();
-                areas = shares(&counts, total)
+                let desired = target.areas(total);
+                areas = desired
                     .iter()
                     .zip(&cells)
                     .map(|(&target, &r)| {
@@ -346,21 +429,13 @@ pub(super) fn candidates(
                     })
                     .collect();
             }
-            if !valid(&cells, field, &counts, f64::from(gap)) {
+            if !target.valid(&cells) {
                 continue;
             }
             if cells.len() >= 5 {
-                recut(&mut cells, field, &counts, f64::from(gap), &mut remaining);
+                recut(&mut cells, &target, &mut remaining);
             }
-            assign(
-                from,
-                &active,
-                &mut cells,
-                &counts,
-                field,
-                f64::from(gap),
-                &mut remaining,
-            );
+            assign(from, &active, &mut cells, &target, &mut remaining);
             let mut layout = from.clone();
             for (&id, &cell) in active.iter().zip(&cells) {
                 layout.gutters[id] = Some(cell.tile());
@@ -411,7 +486,7 @@ mod tests {
             tiles,
         };
         let labels: Vec<_> = (0..5).map(|index| index.to_string()).collect();
-        let targets = candidates(&from, &[1.0; 5], &labels, 4.0);
+        let targets = candidates(&from, &[vec![1.0; 5]], &labels, 4.0);
         assert!(!targets.is_empty());
         assert!(
             targets
@@ -419,6 +494,42 @@ mod tests {
                 .all(|target| admits(&from, target, &[vec![1.0; 5]]))
         );
     }
+    #[test]
+    fn settlement_targets_preserve_a_growing_tiles_share() {
+        let from = divided(0.5);
+        let live = vec![vec![7.0, 3.0], vec![7.0, 4.0]];
+        let labels = vec!["first".into(), "second".into()];
+        let targets = candidates(&from, &live, &labels, 4.0);
+        assert!(!targets.is_empty());
+        assert!(targets.iter().all(|target| admits(&from, target, &live)));
+    }
+
+    #[test]
+    fn admission_uses_the_same_pixel_floor_as_targets() {
+        let from = divided(0.5);
+        assert!(!admits(&from, &divided(0.005), &[vec![1.0, 1000.0]]));
+        assert!(admits(&from, &divided(0.0128), &[vec![1.0, 1000.0]]));
+    }
+
+    #[test]
+    fn growth_floors_yield_to_fair_shares_when_they_cannot_all_fit() {
+        let from = divided(0.85);
+        let live = vec![vec![6.0, 3.0], vec![7.0, 3.0]];
+        let labels = vec!["first".into(), "second".into()];
+        let targets = candidates(&from, &live, &labels, 4.0);
+        assert!(!targets.is_empty());
+        for target in targets {
+            assert!(admits(&from, &target, &live));
+            let total = target
+                .tiles
+                .iter()
+                .flatten()
+                .map(|tile| tile.area())
+                .sum::<f32>();
+            assert!((target.tiles[0].unwrap().area() / total - 0.76).abs() < 1e-5);
+        }
+    }
+
     #[test]
     fn own_file_growth_gets_a_floor_capped_by_fair_entitlement() {
         let from = divided(0.5);

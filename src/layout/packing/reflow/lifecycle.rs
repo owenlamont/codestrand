@@ -1004,25 +1004,39 @@ fn plan_rebalance(
     if packing.gutter_scale < super::MOVING_GUTTER_PX || packing.labels.is_empty() {
         return None;
     }
-    let mut remaining = super::glide::CANDIDATES;
-    super::partition::candidates(
-        from,
-        &times.live_files[start],
-        &packing.labels,
-        packing.gutter_scale,
-    )
-    .into_iter()
-    .filter_map(|to| Glide::plan(from, to, &mut remaining))
-    .find(|glide| {
-        let end = start + glide.duration();
-        end <= horizon
-            && end < times.live_files.len()
-            && super::partition::admits(
+    let mut remaining = super::glide::Budget::default();
+    let mut settlement = start;
+    for _ in 0..3 {
+        let mut retry = None;
+        for to in super::partition::candidates(
+            from,
+            &times.live_files[start..=settlement],
+            &packing.labels,
+            packing.gutter_scale,
+        ) {
+            let Some(glide) = Glide::plan(from, &to, &mut remaining) else {
+                continue;
+            };
+            let end = start + glide.duration();
+            if end > horizon || end >= times.live_files.len() {
+                continue;
+            }
+            if super::partition::admits(
                 from,
                 &glide.sample(glide.duration()),
                 &times.live_files[start..=end],
-            )
-    })
+            ) {
+                return Some(glide);
+            }
+            retry = Some(end);
+        }
+        let next = retry?;
+        if next == settlement {
+            break;
+        }
+        settlement = next;
+    }
+    None
 }
 
 fn inset_field(packing: &Packing, layout: &mut Layout) -> Option<()> {

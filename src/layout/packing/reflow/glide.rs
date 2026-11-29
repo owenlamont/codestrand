@@ -4,7 +4,21 @@ use super::{Layout, Tile, retirement::rectangle_bounds};
 use crate::model::framing;
 
 const LIMIT: usize = 480;
-pub(super) const CANDIDATES: usize = 4_096;
+const CANDIDATES: usize = 4_096;
+
+pub(super) struct Budget {
+    roomy: usize,
+    compact: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            roomy: CANDIDATES / 4,
+            compact: CANDIDATES,
+        }
+    }
+}
 pub(super) const MAX_EDGE_STEP_PX: f32 = 8.0;
 
 pub(super) fn edge_travel(from: &Layout, to: &Layout) -> f32 {
@@ -44,9 +58,9 @@ impl Rect {
         }
     }
 
-    fn compact(self) -> Self {
+    fn compact(self, side: f64) -> Self {
         let centre = (self.low + self.high) * 0.5;
-        let half = (self.high - self.low).min(DVec2::splat(16.02)) * 0.5;
+        let half = (self.high - self.low).min(DVec2::splat(side)) * 0.5;
         Self {
             low: centre - half,
             high: centre + half,
@@ -224,8 +238,18 @@ impl Glide {
     }
     pub(super) fn plan(
         from: &Layout,
-        target: Layout,
+        target: &Layout,
+        budget: &mut Budget,
+    ) -> Option<Self> {
+        Self::with_compact_side(from, target, &mut budget.roomy, 32.02).or_else(|| {
+            Self::with_compact_side(from, target, &mut budget.compact, 16.02)
+        })
+    }
+    fn with_compact_side(
+        from: &Layout,
+        target: &Layout,
         remaining: &mut usize,
+        side: f64,
     ) -> Option<Self> {
         let field = Rect::from_tile(rectangle_bounds(&from.tiles)?);
         let pairs: Vec<_> = from
@@ -250,30 +274,32 @@ impl Glide {
         }
         let shrink = pairs
             .iter()
-            .map(|(_, a, _)| a.duration(a.compact()))
+            .map(|(_, a, _)| a.duration(a.compact(side)))
             .max()?;
         let grow = pairs
             .iter()
-            .map(|(_, _, b)| b.compact().duration(*b))
+            .map(|(_, _, b)| b.compact(side).duration(*b))
             .max()?;
         let budget = LIMIT.checked_sub(shrink + grow)?;
         for reverse in [true, false] {
             let mut order: Vec<_> = (0..pairs.len()).collect();
-            order.sort_by_key(|&i| pairs[i].1.compact().duration(pairs[i].2.compact()));
+            order.sort_by_key(|&i| {
+                pairs[i].1.compact(side).duration(pairs[i].2.compact(side))
+            });
             if reverse {
                 order.reverse();
             }
             let mut paths: Vec<_> = pairs
                 .iter()
                 .map(|(_, a, _)| Path {
-                    points: vec![a.compact(); 2],
+                    points: vec![a.compact(side); 2],
                     spans: vec![budget],
                 })
                 .collect();
             let mut accepted = 0;
             for index in order {
-                let start = pairs[index].1.compact();
-                let end = pairs[index].2.compact();
+                let start = pairs[index].1.compact(side);
+                let end = pairs[index].2.compact(side);
                 let Some(route) =
                     find_path(start, end, field, budget, &paths, index, remaining)
                 else {
@@ -290,7 +316,7 @@ impl Glide {
                 let wait = travel - path.duration();
                 path.points.insert(0, from);
                 path.spans.insert(0, shrink);
-                path.points.extend([to.compact(), to]);
+                path.points.extend([to.compact(side), to]);
                 path.spans.extend([wait, grow]);
             }
             if paths
@@ -303,7 +329,7 @@ impl Glide {
             return Some(Self {
                 paths: pairs.iter().map(|p| p.0).zip(paths).collect(),
                 from: from.clone(),
-                target,
+                target: target.clone(),
                 duration: shrink + travel + grow,
             });
         }
@@ -429,8 +455,8 @@ mod tests {
         };
         let from = layout(false);
         let to = layout(true);
-        let mut remaining = CANDIDATES;
-        let glide = Glide::plan(&from, to.clone(), &mut remaining).expect("warm route");
+        let mut remaining = Budget::default();
+        let glide = Glide::plan(&from, &to, &mut remaining).expect("warm route");
         assert!(glide.duration() <= LIMIT);
         assert_eq!(glide.sample(0).tiles, from.tiles);
         assert_eq!(glide.sample(glide.duration()).tiles, to.tiles);
@@ -459,12 +485,12 @@ mod tests {
             })
             .collect();
         let candidates =
-            super::super::partition::candidates(&from, &weights, &labels, 4.0);
+            super::super::partition::candidates(&from, &[weights], &labels, 4.0);
         eprintln!("warm generated endpoints={}", candidates.len());
-        remaining = CANDIDATES;
+        remaining = Budget::default();
         let generated = candidates
             .into_iter()
-            .find_map(|target| Glide::plan(&from, target, &mut remaining))
+            .find_map(|target| Glide::plan(&from, &target, &mut remaining))
             .expect("generated endpoint and route");
         eprintln!("warm generated route ticks={}", generated.duration());
         Ok(())
