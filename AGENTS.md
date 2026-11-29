@@ -103,9 +103,9 @@ thresholds.
 | 7 | Glyph width at most 2× the file-weighted median | Soft |
 | — | Pre-cap spread, mean and median px, cap cost, floor-bound share | Reported |
 
-Archives leave no uncovered ground. The density target is clamped to each tile's
-geometric floor share. Coverage is live files × glyph width² ÷ tile area. Layouts
-never reserve space for a lifetime peak.
+Archives leave no uncovered ground. Density uses topology-free live-file shares,
+floor-clamped only by minimum side and aspect. Coverage is live files × glyph width² ÷
+tile area. Layouts never reserve space for a lifetime peak.
 
 Births and position swaps between neighbouring tiles are exempt from ranks 4–5 until
 a settle time after they finish, with a 10 s backstop. A swap must reduce settled

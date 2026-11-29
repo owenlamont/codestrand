@@ -266,58 +266,81 @@ fn windmill(field: Rect, areas: [f64; 5]) -> Option<[Rect; 5]> {
     None
 }
 
-fn recut(cells: &mut [Rect], target: &Target<'_>, remaining: &mut usize) -> bool {
-    let count = cells.len();
-    let pairs = (0..count).flat_map(|a| (a + 1..count).map(move |b| (a, b)));
-    let triples = pairs.flat_map(|(a, b)| (b + 1..count).map(move |c| (a, b, c)));
-    let fours = triples.flat_map(|(a, b, c)| (c + 1..count).map(move |d| [a, b, c, d]));
-    for ids in fours
-        .flat_map(|[a, b, c, d]| (d + 1..count).map(move |e| [a, b, c, d, e]))
-        .take(4_096)
-    {
-        let union = ids.iter().fold(cells[ids[0]], |mut rect, &index| {
-            rect.low = rect.low.min(cells[index].low);
-            rect.high = rect.high.max(cells[index].high);
-            rect
-        });
-        if (area(union) - ids.iter().map(|&index| area(cells[index])).sum::<f64>())
-            .abs()
-            > 0.01
-        {
-            continue;
-        }
-        let mut order = [0, 1, 2, 3, 4];
-        loop {
-            let Some(next) = remaining.checked_sub(1) else {
-                return false;
-            };
-            *remaining = next;
-            if let Some(parts) =
-                windmill(union, order.map(|index| area(cells[ids[index]])))
-            {
-                let mut trial = cells.to_vec();
-                for (index, part) in order.into_iter().zip(parts) {
-                    trial[ids[index]] = part;
-                }
-                if target.valid(&trial) {
-                    cells.copy_from_slice(&trial);
-                    return true;
-                }
+fn grouped(target: &Target<'_>) -> Vec<Vec<Rect>> {
+    let mut ids: Vec<_> = (0..target.weights.len()).collect();
+    if ids.len() < 5 {
+        return Vec::new();
+    }
+    ids.sort_by(|&a, &b| {
+        target.weights[b]
+            .total_cmp(&target.weights[a])
+            .then(a.cmp(&b))
+    });
+    let centre = ids.pop().expect("at least five tiles");
+    let mut groups: [Vec<usize>; 4] = std::array::from_fn(|_| Vec::new());
+    let mut totals = [0.0_f64; 4];
+    for id in ids {
+        let group = (0..4)
+            .min_by(|&a, &b| totals[a].total_cmp(&totals[b]).then(a.cmp(&b)))
+            .expect("four groups");
+        groups[group].push(id);
+        totals[group] += target.weights[id].max(1.0);
+    }
+    let mut results = Vec::new();
+    let mut order = [0, 1, 2, 3];
+    loop {
+        let mut areas = target.areas(area(target.field));
+        let mut cells = vec![target.field; target.weights.len()];
+        for _ in 0..64 {
+            let mut arms = [areas[centre]; 5];
+            for (arm, &group) in order.iter().enumerate() {
+                arms[arm] = groups[group].iter().map(|&id| areas[id]).sum();
             }
-            let Some(pivot) =
-                (0..4).rev().find(|&index| order[index] < order[index + 1])
-            else {
+            let Some(parts) = windmill(target.field, arms) else {
                 break;
             };
-            let next = (pivot + 1..5)
-                .rev()
-                .find(|&index| order[index] > order[pivot])
-                .expect("permutation successor");
-            order.swap(pivot, next);
-            order[pivot + 1..].reverse();
+            cells[centre] = parts[4];
+            for (&group, part) in order.iter().zip(parts) {
+                let size = part.high - part.low;
+                seed(
+                    &groups[group],
+                    &areas,
+                    part,
+                    usize::from(size.y > size.x),
+                    &mut cells,
+                );
+            }
+            if target.valid(&cells) {
+                results.push(cells);
+                break;
+            }
+            let total = cells
+                .iter()
+                .map(|&r| area(glass(r, target.field, target.gap)))
+                .sum();
+            areas = target
+                .areas(total)
+                .iter()
+                .zip(&cells)
+                .map(|(&desired, &r)| {
+                    desired + area(r) - area(glass(r, target.field, target.gap))
+                })
+                .collect();
         }
+        if results.len() == 4 {
+            break;
+        }
+        let Some(pivot) = (0..3).rev().find(|&i| order[i] < order[i + 1]) else {
+            break;
+        };
+        let next = (pivot + 1..4)
+            .rev()
+            .find(|&i| order[i] > order[pivot])
+            .expect("permutation successor");
+        order.swap(pivot, next);
+        order[pivot + 1..].reverse();
     }
-    false
+    results
 }
 
 fn assign(
@@ -398,6 +421,14 @@ pub(super) fn candidates(
         weights: &counts,
         growth_shares: &growth_shares,
     };
+    let layout = |cells: &[Rect]| {
+        let mut layout = from.clone();
+        for (&id, &cell) in active.iter().zip(cells) {
+            layout.gutters[id] = Some(cell.tile());
+            layout.tiles[id] = Some(glass(cell, field, f64::from(gap)).tile());
+        }
+        layout
+    };
     let mut results = Vec::new();
     for reverse in [false, true] {
         for axis in 0..2 {
@@ -432,17 +463,12 @@ pub(super) fn candidates(
             if !target.valid(&cells) {
                 continue;
             }
-            if cells.len() >= 5 {
-                recut(&mut cells, &target, &mut remaining);
-            }
             assign(from, &active, &mut cells, &target, &mut remaining);
-            let mut layout = from.clone();
-            for (&id, &cell) in active.iter().zip(&cells) {
-                layout.gutters[id] = Some(cell.tile());
-                layout.tiles[id] = Some(glass(cell, field, f64::from(gap)).tile());
-            }
-            results.push(layout);
+            results.push(layout(&cells));
         }
+    }
+    if results.is_empty() {
+        results.extend(grouped(&target).iter().map(|cells| layout(cells)));
     }
     results
 }
@@ -493,6 +519,37 @@ mod tests {
                 .iter()
                 .all(|target| admits(&from, target, &[vec![1.0; 5]]))
         );
+    }
+
+    #[test]
+    fn a_small_tile_can_settle_inside_a_grouped_partition() {
+        let tiles: Vec<_> = (0..6)
+            .map(|index| {
+                Some(
+                    Rect {
+                        low: DVec2::new(f64::from(index) * 300.0, 0.0),
+                        high: DVec2::new(f64::from(index + 1) * 300.0, 900.0),
+                    }
+                    .tile(),
+                )
+            })
+            .collect();
+        let from = Layout {
+            gutters: tiles.clone(),
+            tiles,
+        };
+        let live = vec![vec![23.0, 38.0, 20.0, 24.0, 29.0, 1.0]];
+        let labels = (0..6).map(|index| index.to_string()).collect::<Vec<_>>();
+        let targets = candidates(&from, &live, &labels, 4.0);
+        assert!(!targets.is_empty());
+        assert!(targets.iter().all(|target| admits(&from, target, &live)));
+        assert!(targets.iter().all(|target| {
+            target
+                .tiles
+                .iter()
+                .flatten()
+                .all(|tile| tile.is_settled_shape())
+        }));
     }
     #[test]
     fn settlement_targets_preserve_a_growing_tiles_share() {
