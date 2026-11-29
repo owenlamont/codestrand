@@ -654,6 +654,41 @@ pub(super) fn best_slide(
     slide(from, space, ticks, weights, false, score)
 }
 
+pub(super) fn best_partial_slide(
+    from: &Layout,
+    space: Space,
+    ticks: usize,
+    weights: &[f32],
+) -> Option<Layout> {
+    use std::cmp::Reverse;
+
+    let mut survivors: Vec<_> = from
+        .tiles
+        .iter()
+        .enumerate()
+        .filter_map(|(repository, &tile)| {
+            let excess = super::opening::tile_aspect_excess(tile?);
+            (excess > EPSILON).then_some((repository, excess))
+        })
+        .collect();
+    survivors.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let excess = super::opening::aspect_excess(from);
+    slide(from, space, ticks, Some(weights), true, |layout| {
+        let reduction = excess - super::opening::aspect_excess(layout);
+        if reduction <= EPSILON {
+            return None;
+        }
+        survivors
+            .iter()
+            .enumerate()
+            .find_map(|(rank, &(repository, before))| {
+                let gain = before
+                    - super::opening::tile_aspect_excess(layout.tiles[repository]?);
+                (gain > EPSILON).then_some((Reverse(rank), gain, reduction))
+            })
+    })
+}
+
 #[cfg(test)]
 pub(super) fn probe_partial_repair(
     from: &Layout,
@@ -665,13 +700,13 @@ pub(super) fn probe_partial_repair(
     slide(from, space, ticks, Some(weights), true, score)
 }
 
-fn slide(
+fn slide<Score: PartialOrd>(
     from: &Layout,
     space: Space,
     ticks: usize,
     weights: Option<&[f32]>,
     partial: bool,
-    score: impl Fn(&Layout) -> f32,
+    score: impl Fn(&Layout) -> Score,
 ) -> Option<Layout> {
     let mut best_score = score(from);
     let mut best = None;
@@ -1105,6 +1140,52 @@ mod tests {
             closed.tiles[1].unwrap().low.y.to_bits(),
             closed.tiles[2].unwrap().low.y.to_bits()
         );
+    }
+
+    #[test]
+    fn recovery_takes_a_speed_limited_step_until_the_survivor_fits() {
+        use super::super::opening::{aspect_excess, plan_shift};
+
+        let pixels = framing::VIEWPORT * 0.5;
+        let cells =
+            [(-725.0, 175.0), (175.0, 475.0), (475.0, 725.0)].map(|(low, high)| {
+                Some(Tile {
+                    low: Vec2::new(low, -100.0) / pixels,
+                    high: Vec2::new(high, 100.0) / pixels,
+                })
+            });
+        let mut layout = Layout {
+            tiles: cells.into(),
+            gutters: cells.into(),
+        };
+        let gutters = gutter_bounds(&layout).unwrap();
+        let space = Space::new(0.0, 1.5);
+        let weights = [1.0; 3];
+        let ticks = 10;
+        assert!(
+            best_slide(&layout, space, ticks, Some(&weights), |layout| {
+                -aspect_excess(layout)
+            })
+            .is_none()
+        );
+        for _ in 0..3 {
+            let repaired = plan_shift(space, &layout, &weights, ticks).unwrap();
+            assert!(aspect_excess(&repaired) < aspect_excess(&layout));
+            let mut previous = layout.clone();
+            for tick in 1..=ticks {
+                let sample =
+                    layout.blend_edges(&repaired, timing::progress(tick, ticks));
+                assert!(fills_field(&sample, gutters));
+                assert!(contained(&sample));
+                assert!(
+                    swap::edge_travel(&previous, &sample)
+                        <= swap::MAX_EDGE_STEP_PX + 0.001
+                );
+                previous = sample;
+            }
+            layout = repaired;
+        }
+        assert!(aspect_excess(&layout) <= EPSILON);
     }
 
     #[test]

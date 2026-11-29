@@ -316,11 +316,12 @@ pub(in crate::layout::packing) fn finish(
             &path.join("phases.json"),
             &phase_signatures(program, saved.cursor.tick, saved.end),
         )?;
-        let mut geometry = BufWriter::new(File::create(path.join("geometry.bin"))?);
-        for tick in saved.cursor.tick..=saved.end {
-            geometry.write_all(&geometry_at(program, tick))?;
-        }
-        geometry.flush()?;
+        write_geometry(
+            &path.join("geometry.bin"),
+            program,
+            saved.cursor.tick,
+            saved.end,
+        )?;
     }
     Err(Captured.into())
 }
@@ -608,6 +609,12 @@ fn replay_window(path: &Path, verify: bool) -> anyhow::Result<()> {
             &path.join("candidate-phases.json"),
             &phase_trace(&packing, &program, &live_files),
         )?;
+        write_geometry(
+            &path.join("candidate-geometry.bin"),
+            &program,
+            saved.cursor.tick,
+            saved.end,
+        )?;
     }
     let seconds = started.elapsed().as_secs_f64();
     eprintln!(
@@ -672,6 +679,20 @@ fn geometry_at(program: &Program, tick: usize) -> Vec<u8> {
         }
     }
     bytes
+}
+
+fn write_geometry(
+    path: &Path,
+    program: &Program,
+    start: usize,
+    end: usize,
+) -> anyhow::Result<()> {
+    let mut geometry = BufWriter::new(File::create(path)?);
+    for tick in start..=end {
+        geometry.write_all(&geometry_at(program, tick))?;
+    }
+    geometry.flush()?;
+    Ok(())
 }
 
 fn phase_trace(

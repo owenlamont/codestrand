@@ -842,13 +842,17 @@ fn insert_shifts(
     current: &mut Layout,
     phases: &mut Vec<Phase>,
 ) {
-    let duration = timing::reflow_ticks();
+    let idle = timing::reflow_ticks();
     let space = packing.space();
-    while cursor.tick < stop && horizon.saturating_sub(cursor.tick) >= duration {
+    while cursor.tick < stop {
+        let excess = opening::aspect_excess(current);
+        let duration = if excess > 1e-6 { idle / 2 } else { idle };
+        if horizon.saturating_sub(cursor.tick) < duration {
+            break;
+        }
         #[cfg(test)]
         diagnostics::checkpoint(*cursor, current);
-        let mut start = cursor.tick;
-        let mut end = start + duration;
+        let (mut start, mut end) = (cursor.tick, cursor.tick + duration);
         let weights = &times.live_files[end];
         let after = if cursor
             .settled_at
@@ -861,7 +865,14 @@ fn insert_shifts(
             opening::plan_shift(space, current, weights, duration)
         };
         let limit = if after.is_some() { start + 1 } else { end };
-        let starts = start.max(cursor.next_exchange)..limit;
+        let recovery = after
+            .as_ref()
+            .is_some_and(|after| excess - opening::aspect_excess(after) > 1e-6);
+        let starts = if recovery {
+            limit
+        } else {
+            start.max(cursor.next_exchange)
+        }..limit;
         let without = after.as_ref().unwrap_or(current);
         let glyphs = std::cell::OnceCell::new();
         let acceptable = |candidate: &Layout| {
@@ -911,7 +922,7 @@ fn insert_shifts(
         let action = if let Some((at, swap)) = exchange {
             start = at;
             end = start + swap.duration();
-            cursor.next_exchange = end + duration;
+            cursor.next_exchange = end + idle;
             Some(Action::Swap(Box::new(swap)))
         } else {
             after.map(|after| Action::Shift {
