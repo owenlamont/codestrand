@@ -21,6 +21,7 @@ pub(super) struct Swap {
 impl Swap {
     pub(super) fn plan(
         from: &Layout,
+        without: &Layout,
         space: Space,
         weights: &[f32],
         slot: impl Fn([usize; 2]) -> Option<(usize, usize)>,
@@ -36,8 +37,9 @@ impl Swap {
         }
         let padding = Vec2::splat(space.gap) / framing::VIEWPORT;
         let mut best = None;
-        let mut cost = density_cost(from, weights);
-        let (mut mean_error, worst_error) = settled_density_error(from, glass, weights);
+        let mut cost = density_cost(without, weights);
+        let (mut mean_error, worst_error) =
+            settled_density_error(without, glass, weights);
         let pairs = from
             .gutters
             .iter()
@@ -73,7 +75,7 @@ impl Swap {
                     to.tiles[repo] = Some(glass_in_cell(cell, field, glass, padding));
                 }
                 let score = density_cost(&to, weights);
-                if score >= cost || aspect_excess(&to) > aspect_excess(from) + 1e-6 {
+                if score >= cost || aspect_excess(&to) > aspect_excess(without) + 1e-6 {
                     continue;
                 }
                 let (mean, worst) = settled_density_error(&to, glass, weights);
