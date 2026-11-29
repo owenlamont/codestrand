@@ -62,75 +62,7 @@ impl Birth {
         ticks: usize,
     ) -> Option<Self> {
         let single = Self::plan(layout, space, guest, weights, ticks);
-        let Some(strip) =
-            strip::plan(layout, space, guest, forecast, ticks, single.as_ref())
-        else {
-            return single;
-        };
-        let Some(single) = single else {
-            return Some(strip);
-        };
-        let field = retirement::rectangle_bounds(&layout.tiles)?;
-        let (area, files) = super::totals(&layout.tiles, forecast);
-        let target = area * forecast[guest] / (files + forecast[guest]);
-        let floor = |birth: &Self| {
-            crate::model::geometric_floor::minimum_area(
-                birth.end.tiles[guest].expect("birth has a settled tile"),
-                field,
-            )
-        };
-        let limit = target.max(floor(&single));
-        if floor(&strip) <= limit {
-            return Some(strip);
-        }
-        let limits = super::area_limit::AreaLimits::new(layout, forecast);
-        Self::compact_host(layout, space, guest, weights, forecast, ticks)
-            .filter(|birth| {
-                floor(birth) <= limit
-                    && (limits.allows(&birth.end) || !limits.allows(&single.end))
-            })
-            .or(Some(single))
-    }
-
-    fn compact_host(
-        layout: &Layout,
-        space: Space,
-        guest: usize,
-        weights: &[f32],
-        forecast: &[f32],
-        ticks: usize,
-    ) -> Option<Self> {
-        let site = Self::plan(layout, space, guest, forecast, ticks)?.cut?;
-        let cell = layout.gutters[site.host]?;
-        let cross = 1 - site.axis;
-        let beside = |high| {
-            let boundary = if high { cell.high } else { cell.low };
-            layout
-                .gutters
-                .iter()
-                .zip(forecast)
-                .filter_map(|(&peer, &files)| {
-                    let peer = peer?;
-                    let facing = if high { peer.low } else { peer.high };
-                    let overlap = peer.high[cross].min(cell.high[cross])
-                        - peer.low[cross].max(cell.low[cross]);
-                    ((facing[site.axis] - boundary[site.axis]).abs() <= f32::EPSILON
-                        && overlap > 0.0)
-                        .then_some(
-                            files * overlap / (peer.high[cross] - peer.low[cross]),
-                        )
-                })
-                .sum::<f32>()
-        };
-        let high = beside(true) > beside(false);
-        Self::with_edges(layout, space, guest, weights, ticks, |cut| {
-            cut.host == site.host && cut.axis == site.axis && cut.high == high
-        })
-        .or_else(|| {
-            Self::with_edges(layout, space, guest, weights, ticks, |cut| {
-                cut.host == site.host && cut.axis == site.axis
-            })
-        })
+        strip::plan(layout, space, guest, forecast, ticks, single.as_ref()).or(single)
     }
 
     pub(super) fn plan(
@@ -188,8 +120,7 @@ impl Birth {
         let speed = swap::MAX_EDGE_STEP_PX * (1.0 - super::timing::birth_ramp(ticks));
         let max_travel = speed * count(ticks);
         let mut best = None;
-        let mut cost = (true, true, f32::INFINITY);
-        let area_limits = super::area_limit::AreaLimits::new(layout, weights);
+        let mut cost = (true, f32::INFINITY);
         for (host, (&tile, &cell)) in
             layout.tiles.iter().zip(&layout.gutters).enumerate()
         {
@@ -201,7 +132,17 @@ impl Birth {
             let cuts = [(0, false), (0, true), (1, false), (1, true)]
                 .into_iter()
                 .flat_map(|(axis, high)| {
-                    cut_fractions(tile, cell, gap, axis, high)
+                    let min_px = minimum_tile_span(tile.pixels()[1 - axis])
+                        + TILE_SPAN_EPSILON_PX;
+                    let inset = if high {
+                        cell.high[axis] - tile.high[axis]
+                    } else {
+                        tile.low[axis] - cell.low[axis]
+                    };
+                    let minimum =
+                        (min_px * 2.0 / framing::VIEWPORT[axis] + inset + gap[axis])
+                            / (cell.high[axis] - cell.low[axis]);
+                    [0.15, 0.20, 0.25, 1.0 / 3.0, 0.5, minimum]
                         .into_iter()
                         .enumerate()
                         .map(move |(index, fraction)| {
@@ -239,7 +180,9 @@ impl Birth {
                         tile.low[axis] - edge
                     },
                 };
-                if !available(cut_recipe) {
+                let candidate_cost =
+                    (at_minimum, (ratio - share).abs() + fraction * 0.1);
+                if candidate_cost >= cost || !available(cut_recipe) {
                     continue;
                 }
                 let mut start = layout.clone();
@@ -248,13 +191,7 @@ impl Birth {
                 let mut end = layout.clone();
                 [end.tiles[host], end.tiles[guest]] = tiles.map(Some);
                 [end.gutters[host], end.gutters[guest]] = gutter_cells.map(Some);
-                let candidate_cost = (
-                    !area_limits.allows(&end),
-                    at_minimum,
-                    (ratio - share).abs() + fraction * 0.1,
-                );
-                if candidate_cost >= cost
-                    || swap::edge_travel(&start, &end) > max_travel
+                if swap::edge_travel(&start, &end) > max_travel
                     || !retirement::contained(&end)
                     || !compatible(&start.tiles, &end.tiles)
                     || !compatible(&start.gutters, &end.gutters)
@@ -294,24 +231,6 @@ impl Birth {
             super::timing::progress(elapsed, duration)
         }
     }
-}
-
-fn cut_fractions(
-    tile: Tile,
-    cell: Tile,
-    gap: Vec2,
-    axis: usize,
-    high: bool,
-) -> [f32; 6] {
-    let min_px = minimum_tile_span(tile.pixels()[1 - axis]) + TILE_SPAN_EPSILON_PX;
-    let inset = if high {
-        cell.high[axis] - tile.high[axis]
-    } else {
-        tile.low[axis] - cell.low[axis]
-    };
-    let minimum = (min_px * 2.0 / framing::VIEWPORT[axis] + inset + gap[axis])
-        / (cell.high[axis] - cell.low[axis]);
-    [0.15, 0.20, 0.25, 1.0 / 3.0, 0.5, minimum]
 }
 
 impl BirthBatch {

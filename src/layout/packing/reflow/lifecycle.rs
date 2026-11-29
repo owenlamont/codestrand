@@ -282,8 +282,8 @@ impl Program {
                     &mut events,
                     event,
                     start,
-                    choice,
-                    live_files,
+                    choice.policy,
+                    choice.archive_limit,
                 )?
             };
             current = phase.action.sample(1.0);
@@ -614,7 +614,7 @@ fn birth_phase(
         next.map_or(ready, |next| ready.min(next.start))
     };
     let ticks = end.checked_sub(start).filter(|&ticks| ticks > 0)?;
-    let weights = weights_after(live_files, ready);
+    let weights = birth_weights(live_files, ready);
     let space = packing.space();
     let birth =
         if strips && ticks == usize::try_from(BIRTH_TICKS).expect("bounded birth") {
@@ -656,7 +656,7 @@ fn batch_births(
         end = end.max(ready);
         group.push((begin.max(start), ready, guest));
     }
-    let weights = |tick| Some(weights_after(live_files, tick));
+    let weights = |tick| Some(birth_weights(live_files, tick));
     let space = packing.space();
     let (batch, consumed, end) = if matches!(
         policy,
@@ -684,7 +684,7 @@ fn batch_births(
     })
 }
 
-fn weights_after(live_files: &[Vec<f32>], ready: usize) -> &[f32] {
+fn birth_weights(live_files: &[Vec<f32>], ready: usize) -> &[f32] {
     &live_files[ready.saturating_add(1).min(live_files.len() - 1)]
 }
 
@@ -694,14 +694,9 @@ fn archive_phase(
     events: &mut std::iter::Peekable<impl Iterator<Item = LifecycleEvent>>,
     event: LifecycleEvent,
     start: usize,
-    choice: CompileChoice,
-    live_files: &[Vec<f32>],
+    policy: CompilePolicy,
+    archive_limit: usize,
 ) -> Option<Phase> {
-    let CompileChoice {
-        policy,
-        archive_limit,
-        ..
-    } = choice;
     let LifecycleEvent {
         end, repository, ..
     } = event;
@@ -714,39 +709,33 @@ fn archive_phase(
     );
     let space = packing.space();
     let ticks = end - start;
-    let weights = weights_after(live_files, end);
     let fit = opening::glyph_scales(packing, start.min(packing.samples.len() - 1));
     let motion = if current.tiles.iter().flatten().count() == departing.len() {
         Retirement::close_all(current, &departing, ticks)?
     } else if departing.len() == 1 {
-        Retirement::plan(current.clone(), repository, space, ticks, weights, fit)
-            .or_else(|| {
-                matches!(
-                    policy,
-                    CompilePolicy::ArchiveAspect
-                        | CompilePolicy::JointBirthsWithArchiveAspect
-                )
-                .then(|| {
-                    Retirement::lowest_peak(current, repository, space, ticks, weights)
-                })
-                .flatten()
-            })?
-    } else {
-        Retirement::together(current, &departing, space, ticks, weights, fit).or_else(
+        Retirement::plan(current.clone(), repository, space, ticks, fit).or_else(
             || {
                 matches!(
                     policy,
                     CompilePolicy::ArchiveAspect
                         | CompilePolicy::JointBirthsWithArchiveAspect
                 )
-                .then(|| {
-                    Retirement::together_lowest_peak(
-                        current, &departing, space, ticks, weights,
-                    )
-                })
+                .then(|| Retirement::lowest_peak(current, repository, space, ticks))
                 .flatten()
             },
         )?
+    } else {
+        Retirement::together(current, &departing, space, ticks, fit).or_else(|| {
+            matches!(
+                policy,
+                CompilePolicy::ArchiveAspect
+                    | CompilePolicy::JointBirthsWithArchiveAspect
+            )
+            .then(|| {
+                Retirement::together_lowest_peak(current, &departing, space, ticks)
+            })
+            .flatten()
+        })?
     };
     let motion = if events.peek().is_none() {
         motion.finish_in_field(space, ticks)
@@ -931,12 +920,8 @@ fn plan_exchange(
     exchange_slot(times.live_files, [&[], &[]], starts.clone(), horizon)?;
     let horizon = exchange_horizon(space, current, times.live_files, end, horizon);
     let weights = &times.live_files[end];
-    let area_limits = super::area_limit::AreaLimits::new(current, weights);
     let glyphs = std::cell::OnceCell::new();
     let acceptable = |candidate: &Layout| {
-        if !area_limits.allows(candidate) {
-            return false;
-        }
         if packing.inputs.is_empty() {
             return true;
         }

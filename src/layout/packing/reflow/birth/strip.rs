@@ -43,13 +43,8 @@ pub(super) fn plan(
             weights,
         )
     };
-    let area_limits = super::super::area_limit::AreaLimits::new(from, weights);
-    let (mean, control_worst) =
+    let (mut mean, control_worst) =
         single.map_or((f32::INFINITY, f32::INFINITY), settled_error);
-    let mut score = (
-        single.is_none_or(|birth| !area_limits.allows(&birth.end)),
-        mean,
-    );
     let pad = Vec2::splat(space.gap) / framing::VIEWPORT;
     let motion = Motion {
         from,
@@ -91,12 +86,11 @@ pub(super) fn plan(
                     continue;
                 };
                 let (candidate_mean, worst) = settled_error(&birth);
-                let candidate_score = (!area_limits.allows(&birth.end), candidate_mean);
-                if candidate_score < score
+                if candidate_mean < mean
                     && worst <= control_worst * WORST_ERROR_FACTOR
                     && motion.certifies(&birth)
                 {
-                    score = candidate_score;
+                    mean = candidate_mean;
                     best = Some(birth);
                 }
             }
@@ -245,7 +239,7 @@ mod tests {
             gutters: vec![Some(donors[0]), Some(donors[1]), None],
         };
         let ready = [10.0, 10.0, 1.0];
-        let forecast = [40.0, 40.0, 80.0];
+        let forecast = [81.0, 10.0, 80.0];
         let birth =
             Birth::with_neighbours(&opening, space, 2, &ready, &forecast, 90).unwrap();
         let single = Birth::plan(&opening, space, 2, &ready, 90).unwrap();
@@ -271,8 +265,7 @@ mod tests {
             previous = current;
         }
         let closure =
-            Retirement::plan(previous, 2, space, 240, &[], |_, tile| tile.area())
-                .unwrap();
+            Retirement::plan(previous, 2, space, 240, |_, tile| tile.area()).unwrap();
         assert!(retirement::fills_field(&closure.sample(0.0), field));
         assert!(closure.sample(0.0).tiles[2].is_none());
     }
