@@ -775,12 +775,19 @@ fn plan_shift(
     duration: usize,
 ) -> Option<Action> {
     let after = opening::plan_shift(packing, current, weights, duration);
-    if let Some(swap) = Swap::plan(
-        current,
-        after.as_ref().unwrap_or(current),
-        packing.space(),
-        weights,
-    ) {
+    let excess = opening::aspect_excess(current);
+    let recovering = excess > 1e-6
+        && after
+            .as_ref()
+            .is_some_and(|after| excess - opening::aspect_excess(after) > 1e-6);
+    if !recovering
+        && let Some(swap) = Swap::plan(
+            current,
+            after.as_ref().unwrap_or(current),
+            packing.space(),
+            weights,
+        )
+    {
         return Some(Action::Swap(Box::new(swap)));
     }
     after.map(|after| Action::Shift {
