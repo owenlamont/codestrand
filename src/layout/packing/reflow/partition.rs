@@ -346,17 +346,11 @@ pub(super) fn candidates(
                     })
                     .collect();
             }
-            if !valid(&cells, field, &counts, f64::from(gap))
-                || (cells.len() >= 5
-                    && !recut(
-                        &mut cells,
-                        field,
-                        &counts,
-                        f64::from(gap),
-                        &mut remaining,
-                    ))
-            {
+            if !valid(&cells, field, &counts, f64::from(gap)) {
                 continue;
+            }
+            if cells.len() >= 5 {
+                recut(&mut cells, field, &counts, f64::from(gap), &mut remaining);
             }
             assign(
                 from,
@@ -399,6 +393,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fair_partitions_do_not_require_a_windmill() {
+        let tiles: Vec<_> = (0..5)
+            .map(|index| {
+                Some(
+                    Rect {
+                        low: DVec2::new(f64::from(index) * 400.0, 0.0),
+                        high: DVec2::new(f64::from(index + 1) * 400.0, 1_000.0),
+                    }
+                    .tile(),
+                )
+            })
+            .collect();
+        let from = Layout {
+            gutters: tiles.clone(),
+            tiles,
+        };
+        let labels: Vec<_> = (0..5).map(|index| index.to_string()).collect();
+        let targets = candidates(&from, &[1.0; 5], &labels, 4.0);
+        assert!(!targets.is_empty());
+        assert!(
+            targets
+                .iter()
+                .all(|target| admits(&from, target, &[vec![1.0; 5]]))
+        );
+    }
     #[test]
     fn own_file_growth_gets_a_floor_capped_by_fair_entitlement() {
         let from = divided(0.5);
