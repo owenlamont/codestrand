@@ -90,6 +90,8 @@ mod terminal_tests {
     }
 }
 
+#[cfg(test)]
+use std::path::Path;
 use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -463,7 +465,11 @@ impl Source {
         #[cfg(not(test))]
         let available_memory = model::available_memory(&self.trace)?;
         #[cfg(test)]
-        let available_memory = model::Options::default().available_memory;
+        let available_memory = if layout::packing::capturing() {
+            model::available_memory(&self.trace)?
+        } else {
+            model::Options::default().available_memory
+        };
         self.load_with_memory(progress, available_memory)
     }
 
@@ -558,6 +564,12 @@ impl Source {
         progress: &Progress,
     ) -> anyhow::Result<(Vec<timeline::Event>, std::ops::Range<usize>, model::Unread)>
     {
+        #[cfg(test)]
+        if let Some(path) = std::env::var_os("CODESTRAND_PACKING_HISTORY")
+            && layout::packing::capturing()
+        {
+            return self.load_pinned_events(repositories, Path::new(&path));
+        }
         let root = cache::root();
         if self.preview_selection.is_none() {
             return self.events(root.as_deref(), repositories, progress);
@@ -574,6 +586,49 @@ impl Source {
             events[range.clone()].iter().map(|event| event.seconds),
         );
         Ok((events, range, unread))
+    }
+
+    #[cfg(test)]
+    fn load_pinned_events(
+        &self,
+        repositories: &[repositories::Repository],
+        path: &Path,
+    ) -> anyhow::Result<(Vec<timeline::Event>, std::ops::Range<usize>, model::Unread)>
+    {
+        use anyhow::Context;
+
+        let sources: Vec<(PathBuf, Option<String>)> =
+            serde_json::from_reader(std::fs::File::open(path)?)?;
+        anyhow::ensure!(
+            sources.len() == repositories.len(),
+            "pinned repository count"
+        );
+        let histories = sources
+            .into_iter()
+            .zip(repositories)
+            .enumerate()
+            .map(|(index, ((path, tip), repository))| {
+                let mut events: Vec<timeline::Event> = if let Some(tip) = tip {
+                    cache::read_pinned(&path, &tip).with_context(|| {
+                        format!("invalid snapshot for {}", repository.name())
+                    })?
+                } else {
+                    serde_json::from_reader(std::fs::File::open(path)?)?
+                };
+                repositories::namespace(&mut events, index);
+                if self.no_diff_samples {
+                    for change in events.iter_mut().flat_map(|event| &mut event.changes)
+                    {
+                        change.samples.clear();
+                    }
+                }
+                Ok(events)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let events = repositories::merge(histories);
+        let dates = events.iter().map(|event| event.seconds).collect::<Vec<_>>();
+        let range = self.resolve_range(&dates)?;
+        Ok((events, range, model::Unread::default()))
     }
 
     fn report_preview_selection(
@@ -1044,6 +1099,26 @@ fn gutter_pixels(value: &str) -> Result<f32, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "captures or replays developer-supplied layout-quality inputs"]
+    fn packing_windows() -> anyhow::Result<()> {
+        use super::*;
+
+        if let Some(directory) = std::env::var_os("CODESTRAND_PACKING_REPLAY") {
+            let verify = std::env::var_os("CODESTRAND_PACKING_EXPERIMENT").as_deref()
+                != Some(std::ffi::OsStr::new("1"));
+            return layout::packing::replay(Path::new(&directory), verify);
+        }
+        let specification = std::env::var("CODESTRAND_PACKING_CAPTURE")?;
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("CODESTRAND_PACKING_ARGUMENTS")?)?;
+        let cli = Cli::try_parse_from(args)?;
+        anyhow::ensure!(matches!(cli.command, Some(Command::LayoutQuality { .. })));
+        layout::packing::capture(Path::new(&specification), || {
+            dispatch(cli, Instant::now())
+        })
+    }
+
     #[test]
     fn date_cli_rejects_positions_and_invalid_dates() {
         for command in [

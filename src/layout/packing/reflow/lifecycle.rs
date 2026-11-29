@@ -11,6 +11,9 @@ use crate::{
     model::{BIRTH_TICKS, framing},
 };
 
+#[cfg(test)]
+pub(in crate::layout::packing) mod diagnostics;
+
 #[derive(Clone, Copy)]
 pub(in crate::layout::packing) struct ReflowTimes<'a> {
     pub live_files: &'a [Vec<f32>],
@@ -39,6 +42,7 @@ struct Phase {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
 struct LifecycleEvent {
     start: usize,
     end: usize,
@@ -56,6 +60,7 @@ enum Action {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
 enum CompilePolicy {
     Serial,
     SharedArchives,
@@ -63,6 +68,23 @@ enum CompilePolicy {
     JointBirths,
     ArchiveAspect,
     JointBirthsWithArchiveAspect,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
+struct CompileChoice {
+    policy: CompilePolicy,
+    archive_limit: usize,
+    strips: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
+struct Cursor {
+    available: usize,
+    tick: usize,
+    next_exchange: usize,
+    settled_at: Option<usize>,
 }
 
 impl Program {
@@ -172,10 +194,38 @@ impl Program {
         archive_limit: usize,
         strips: bool,
     ) -> Option<Self> {
+        let choice = CompileChoice {
+            policy,
+            archive_limit,
+            strips,
+        };
+        #[cfg(test)]
+        diagnostics::attempt(choice, events, &packing.labels);
+        Self::compile_from(
+            packing,
+            opening,
+            events,
+            times,
+            choice,
+            Cursor::default(),
+            usize::MAX,
+        )
+    }
+
+    fn compile_from(
+        packing: &Packing,
+        opening: Layout,
+        events: &[LifecycleEvent],
+        times: ReflowTimes<'_>,
+        choice: CompileChoice,
+        mut cursor: Cursor,
+        stop: usize,
+    ) -> Option<Self> {
         let live_files = times.live_files;
         let mut current = opening.clone();
         let mut phases = Vec::with_capacity(events.len());
-        let mut available = 0;
+        #[cfg(test)]
+        let event_count = events.len();
         let mut events = events.iter().copied().peekable();
         while let Some(event) = events.next() {
             let LifecycleEvent {
@@ -184,21 +234,34 @@ impl Program {
                 repository,
                 birth,
             } = event;
-            insert_shifts(packing, times, available..start, &mut current, &mut phases);
+            #[cfg(test)]
+            diagnostics::pending_event(event_count - events.len() - 1);
+            insert_shifts(
+                packing,
+                times,
+                start,
+                stop,
+                &mut cursor,
+                &mut current,
+                &mut phases,
+            );
+            if start.max(cursor.available) >= stop {
+                return Some(Self { opening, phases });
+            }
             if birth && start == 0 && current.tiles[repository].is_some() {
                 continue;
             }
             let overlap = matches!(
-                policy,
+                choice.policy,
                 CompilePolicy::SharedLifecycle
                     | CompilePolicy::JointBirths
                     | CompilePolicy::ArchiveAspect
                     | CompilePolicy::JointBirthsWithArchiveAspect
             );
-            if birth && available > start && !overlap {
+            if birth && cursor.available > start && !overlap {
                 return None;
             }
-            let start = start.max(available);
+            let start = start.max(cursor.available);
             if start >= end {
                 return None;
             }
@@ -208,9 +271,9 @@ impl Program {
                     &mut events,
                     LifecycleEvent { start, ..event },
                     packing,
-                    policy,
+                    choice.policy,
                     live_files,
-                    strips,
+                    choice.strips,
                 )?
             } else {
                 archive_phase(
@@ -219,18 +282,24 @@ impl Program {
                     &mut events,
                     event,
                     start,
-                    policy,
-                    archive_limit,
+                    choice.policy,
+                    choice.archive_limit,
                 )?
             };
             current = phase.action.sample(1.0);
-            available = phase.end;
+            cursor.available = phase.end;
+            cursor.tick = phase.end;
+            cursor.settled_at = None;
             phases.push(phase);
         }
+        #[cfg(test)]
+        diagnostics::pending_event(event_count);
         insert_shifts(
             packing,
             times,
-            available..live_files.len() - 1,
+            live_files.len() - 1,
+            stop,
+            &mut cursor,
             &mut current,
             &mut phases,
         );
@@ -767,29 +836,32 @@ fn lifecycle_events(
 fn insert_shifts(
     packing: &Packing,
     times: ReflowTimes<'_>,
-    window: std::ops::Range<usize>,
+    horizon: usize,
+    stop: usize,
+    cursor: &mut Cursor,
     current: &mut Layout,
     phases: &mut Vec<Phase>,
 ) {
     let duration = timing::reflow_ticks();
     let space = packing.space();
-    let mut next_exchange = phases
-        .iter()
-        .rev()
-        .find(|phase| matches!(phase.action, Action::Swap(_)))
-        .map_or(0, |phase| phase.end.saturating_add(duration));
-    let mut settled_weights = None;
-    let mut start = window.start;
-    while window.end.saturating_sub(start) >= duration {
+    while cursor.tick < stop && horizon.saturating_sub(cursor.tick) >= duration {
+        #[cfg(test)]
+        diagnostics::checkpoint(*cursor, current);
+        let mut start = cursor.tick;
         let mut end = start + duration;
         let weights = &times.live_files[end];
-        let after = if settled_weights == Some(weights) {
+        let after = if cursor
+            .settled_at
+            .is_some_and(|tick| &times.live_files[tick] == weights)
+        {
             None
         } else {
+            #[cfg(test)]
+            diagnostics::repair_opportunity(start, current, space, weights, duration);
             opening::plan_shift(space, current, weights, duration)
         };
         let limit = if after.is_some() { start + 1 } else { end };
-        let starts = start.max(next_exchange)..limit;
+        let starts = start.max(cursor.next_exchange)..limit;
         let without = after.as_ref().unwrap_or(current);
         let glyphs = std::cell::OnceCell::new();
         let acceptable = |candidate: &Layout| {
@@ -815,7 +887,7 @@ fn insert_shifts(
             .all(|(candidate, &baseline)| candidate <= baseline * (1.0 + 1e-6))
         };
         let exchange =
-            exchange_slot(times.live_files, [&[], &[]], starts.clone(), window.end)
+            exchange_slot(times.live_files, [&[], &[]], starts.clone(), horizon)
                 .and_then(|_| {
                     Swap::plan(
                         current,
@@ -830,7 +902,7 @@ fn insert_shifts(
                                 times.live_files,
                                 writes,
                                 starts.clone(),
-                                window.end,
+                                horizon,
                             )
                         },
                         acceptable,
@@ -839,7 +911,7 @@ fn insert_shifts(
         let action = if let Some((at, swap)) = exchange {
             start = at;
             end = start + swap.duration();
-            next_exchange = end + duration;
+            cursor.next_exchange = end + duration;
             Some(Action::Swap(Box::new(swap)))
         } else {
             after.map(|after| Action::Shift {
@@ -850,12 +922,15 @@ fn insert_shifts(
         if let Some(action) = action {
             *current = action.sample(1.0);
             phases.push(Phase { start, end, action });
-            settled_weights = None;
+            cursor.settled_at = None;
         } else {
-            settled_weights = Some(weights);
+            cursor.settled_at = Some(end);
         }
-        start = end;
+        cursor.tick = end;
     }
+    #[cfg(test)]
+    diagnostics::checkpoint(*cursor, current);
+    cursor.settled_at = None;
 }
 
 fn exchange_slot(

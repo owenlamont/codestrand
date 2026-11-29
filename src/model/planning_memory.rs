@@ -9,7 +9,6 @@ use crate::{
 /// Available physical RAM in bytes at run startup, including memory the OS can
 /// reclaim without swapping. Swap is excluded. The snapshot is reused for every
 /// padded schedule and window; it is not a reservation against other processes.
-#[cfg(not(test))]
 pub(crate) fn available(trace: &super::Trace) -> anyhow::Result<u64> {
     use anyhow::Context;
     let mut system = sysinfo::System::new()

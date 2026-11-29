@@ -52,7 +52,6 @@ mod travel;
 pub(crate) use travel::assert_gutter_routes;
 mod windows;
 pub(super) use names::rect as label_rect;
-#[cfg(not(test))]
 pub(super) use planning_memory::available as available_memory;
 use schedule::Schedule;
 pub(crate) use time::Time;

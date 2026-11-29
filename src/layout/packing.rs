@@ -115,6 +115,9 @@ impl Tile {
 /// Width of the gutter avatars travel along, in reference pixels.
 pub(crate) const AVATAR_GUTTER: f32 = 16.0;
 
+#[cfg(test)]
+pub(crate) use reflow::lifecycle::diagnostics::{capture, capturing, replay};
+
 fn birth_presence(elapsed: u64) -> f32 {
     timing::birth_ease(
         usize::try_from(elapsed).expect("bounded birth"),
@@ -504,6 +507,15 @@ impl Packing {
                 anyhow::anyhow!("repository lifecycle has no certified flat schedule")
             })?
         };
+        #[cfg(test)]
+        reflow::lifecycle::diagnostics::finish(
+            &packing,
+            &program,
+            reflow::lifecycle::ReflowTimes {
+                live_files: &live_files,
+                writes: &writes,
+            },
+        )?;
         packing.rotated = rotations(&program, &packing.inputs);
         packing.lifecycle = Some(Arc::new(program));
         if let Some(program) = &packing.lifecycle {

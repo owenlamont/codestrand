@@ -42,6 +42,17 @@ struct JointBirth {
 }
 
 impl Birth {
+    #[cfg(test)]
+    pub(super) fn trace_cut(&self) -> (&'static str, Option<usize>) {
+        if let Some(cut) = self.cut {
+            ("host_birth", Some(cut.host))
+        } else if self.has_donors {
+            ("strip_birth", None)
+        } else {
+            ("field_birth", None)
+        }
+    }
+
     pub(super) fn with_neighbours(
         layout: &Layout,
         space: Space,

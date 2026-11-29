@@ -625,6 +625,28 @@ pub(super) fn best_slide(
     weights: Option<&[f32]>,
     score: impl Fn(&Layout) -> f32,
 ) -> Option<Layout> {
+    slide(from, space, ticks, weights, false, score)
+}
+
+#[cfg(test)]
+pub(super) fn probe_partial_repair(
+    from: &Layout,
+    space: Space,
+    ticks: usize,
+    weights: &[f32],
+    score: impl Fn(&Layout) -> f32,
+) -> Option<Layout> {
+    slide(from, space, ticks, Some(weights), true, score)
+}
+
+fn slide(
+    from: &Layout,
+    space: Space,
+    ticks: usize,
+    weights: Option<&[f32]>,
+    partial: bool,
+    score: impl Fn(&Layout) -> f32,
+) -> Option<Layout> {
     let mut best_score = score(from);
     let mut best = None;
     let field = space.field(framing::MARGIN);
@@ -655,7 +677,8 @@ pub(super) fn best_slide(
             let proportional = density.and_then(|(weights, area, total)| {
                 group.density_target(from, weights, area, total)
             });
-            let Some((low, high)) = group.slide_limits(from, max_travel) else {
+            let Some((low, high)) = group.slide_limits(from, max_travel, partial)
+            else {
                 continue;
             };
             let limits = density.map(|_| [low, high]).into_iter().flatten();
@@ -667,9 +690,12 @@ pub(super) fn best_slide(
             {
                 let cut = cut.clamp(low, high);
                 let to = group.finish(from, None, cut, field);
-                if !to.tiles.iter().zip(&from.tiles).all(|(&after, &before)| {
-                    after == before || after.is_none_or(Tile::is_settled_shape)
-                }) || swap::edge_travel(from, &to) > max_travel + EPSILON
+                if !to
+                    .tiles
+                    .iter()
+                    .zip(&from.tiles)
+                    .all(|(&after, &before)| legal_slide_shape(before, after, partial))
+                    || swap::edge_travel(from, &to) > max_travel + EPSILON
                 {
                     continue;
                 }
@@ -688,6 +714,22 @@ pub(super) fn best_slide(
         }
     }
     best
+}
+
+fn legal_slide_shape(before: Option<Tile>, after: Option<Tile>, partial: bool) -> bool {
+    if after == before || after.is_none_or(Tile::is_settled_shape) {
+        return true;
+    }
+    partial
+        && before.zip(after).is_some_and(|(before, after)| {
+            let aspect = |tile: Tile| {
+                let ratio = tile.ground_aspect();
+                ratio.max(ratio.recip())
+            };
+            aspect(before) > super::super::BOUND
+                && aspect(after) <= aspect(before)
+                && after.pixels().min_element() >= super::super::MIN_TILE_SIDE_PX
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -802,7 +844,12 @@ impl Group {
         })
     }
 
-    fn slide_limits(&self, layout: &Layout, max_travel: f32) -> Option<(f32, f32)> {
+    fn slide_limits(
+        &self,
+        layout: &Layout,
+        max_travel: f32,
+        partial: bool,
+    ) -> Option<(f32, f32)> {
         let pixels_per_unit = framing::VIEWPORT[self.axis] * 0.5;
         let max_offset = max_travel / pixels_per_unit;
         let mut low = -max_offset;
@@ -811,8 +858,12 @@ impl Group {
             let size = layout.tiles[member.repo]?.pixels();
             let cross = size[1 - self.axis];
             let length = size[self.axis];
-            let minimum = minimum_tile_span(cross) + TILE_SPAN_EPSILON_PX;
-            let maximum = cross * super::super::BOUND - TILE_SPAN_EPSILON_PX;
+            let mut minimum = minimum_tile_span(cross) + TILE_SPAN_EPSILON_PX;
+            let mut maximum = cross * super::super::BOUND - TILE_SPAN_EPSILON_PX;
+            if partial {
+                minimum = minimum.min(length);
+                maximum = maximum.max(length);
+            }
             let bounds = if member.high {
                 (minimum - length, maximum - length)
             } else {
