@@ -4,6 +4,12 @@ fn area(rect: Rect) -> f64 {
     (rect.high - rect.low).element_product()
 }
 
+pub(super) fn admits_window(from: &Layout, to: &Layout, live: &[Vec<f32>]) -> bool {
+    live.iter().enumerate().all(|(index, row)| {
+        (index > 0 && row == &live[index - 1]) || admits(from, to, &live[..=index])
+    })
+}
+
 pub(super) fn admits(from: &Layout, to: &Layout, live: &[Vec<f32>]) -> bool {
     let active: Vec<_> = from
         .tiles
@@ -562,6 +568,16 @@ mod tests {
         let from = divided(0.5);
         assert!(!admits(&from, &divided(0.005), &[vec![1.0, 1000.0]]));
         assert!(admits(&from, &divided(0.0128), &[vec![1.0, 1000.0]]));
+    }
+
+    #[test]
+    fn settlement_cannot_depend_on_a_write_still_waiting_for_its_avatar() {
+        let from = divided(0.5);
+        let live = vec![vec![10.0, 10.0], vec![90.0, 10.0]];
+        let target = divided(0.88);
+        assert!(admits(&from, &target, &live));
+        assert!(!admits_window(&from, &target, &live));
+        assert!(admits_window(&from, &from, &vec![vec![10.0, 10.0]; 2]));
     }
 
     #[test]

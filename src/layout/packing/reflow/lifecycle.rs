@@ -1021,7 +1021,7 @@ fn plan_rebalance(
             if end > horizon || end >= times.live_files.len() {
                 continue;
             }
-            if super::partition::admits(
+            if super::partition::admits_window(
                 from,
                 &glide.sample(glide.duration()),
                 &times.live_files[start..=end],

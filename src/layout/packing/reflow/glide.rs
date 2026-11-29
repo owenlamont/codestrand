@@ -104,8 +104,12 @@ impl Path {
         self.spans.iter().sum()
     }
 
-    fn sample(&self, mut tick: f64) -> Rect {
-        for (pair, &span) in self.points.windows(2).zip(&self.spans) {
+    fn sample(&self, tick: f64) -> Rect {
+        self.sample_with(tick, |index| self.points[index])
+    }
+
+    fn sample_with(&self, mut tick: f64, point: impl Fn(usize) -> Rect) -> Rect {
+        for (index, &span) in self.spans.iter().enumerate() {
             let span = tick_value(span);
             if tick < span {
                 let phase = tick / span;
@@ -118,13 +122,13 @@ impl Path {
                     1.0 - integral
                 };
                 return Rect {
-                    low: pair[0].low.lerp(pair[1].low, fraction),
-                    high: pair[0].high.lerp(pair[1].high, fraction),
+                    low: point(index).low.lerp(point(index + 1).low, fraction),
+                    high: point(index).high.lerp(point(index + 1).high, fraction),
                 };
             }
             tick -= span;
         }
-        *self.points.last().expect("a path has endpoints")
+        point(self.points.len() - 1)
     }
 
     fn clear_interval(&self, other: &Self, low: f64, high: f64, depth: usize) -> bool {
@@ -274,11 +278,18 @@ impl Glide {
         }
         let shrink = pairs
             .iter()
-            .map(|(_, a, _)| a.duration(a.compact(side)))
+            .map(|(id, a, _)| {
+                Rect::from_tile(from.gutters[*id].expect("active gutter"))
+                    .duration(a.compact(side))
+            })
             .max()?;
         let grow = pairs
             .iter()
-            .map(|(_, _, b)| b.compact(side).duration(*b))
+            .map(|(id, _, b)| {
+                b.compact(side).duration(Rect::from_tile(
+                    target.gutters[*id].expect("active gutter"),
+                ))
+            })
             .max()?;
         let budget = LIMIT.checked_sub(shrink + grow)?;
         for reverse in [true, false] {
@@ -384,7 +395,20 @@ impl Glide {
         for (id, path) in &self.paths {
             let tile = path.sample(tick_value(tick)).tile();
             frame.tiles[*id] = Some(tile);
-            frame.gutters[*id] = Some(tile);
+            frame.gutters[*id] = Some(
+                path.sample_with(tick_value(tick), |index| {
+                    if index == 0 {
+                        Rect::from_tile(self.from.gutters[*id].expect("active gutter"))
+                    } else if index + 1 == path.points.len() {
+                        Rect::from_tile(
+                            self.target.gutters[*id].expect("active gutter"),
+                        )
+                    } else {
+                        path.points[index]
+                    }
+                })
+                .tile(),
+            );
         }
         frame
     }
@@ -417,6 +441,43 @@ mod tests {
             spans: vec![100],
         };
         assert!(a.clear(&stationary));
+    }
+
+    #[test]
+    fn wide_gutters_shrink_and_regrow_within_the_edge_speed_limit() {
+        let cells = [0.0, 200.0].map(|x| Rect {
+            low: DVec2::new(x, 0.0),
+            high: DVec2::new(x + 200.0, 200.0),
+        });
+        let from = Layout {
+            gutters: cells.iter().map(|cell| Some(cell.tile())).collect(),
+            tiles: cells
+                .iter()
+                .map(|cell| {
+                    Some(
+                        Rect {
+                            low: cell.low + DVec2::splat(10.0),
+                            high: cell.high - DVec2::splat(10.0),
+                        }
+                        .tile(),
+                    )
+                })
+                .collect(),
+        };
+        let glide = Glide::plan(&from, &from, &mut Budget::default()).unwrap();
+        let mut previous = glide.sample(0);
+        for tick in 1..=glide.duration() {
+            let frame = glide.sample(tick);
+            assert!(edge_travel(&previous, &frame) <= MAX_EDGE_STEP_PX + 1e-4);
+            for (tile, gutter) in frame.tiles.iter().zip(&frame.gutters) {
+                assert!(
+                    Rect::from_tile(gutter.unwrap())
+                        .contains(Rect::from_tile(tile.unwrap()))
+                );
+            }
+            previous = frame;
+        }
+        assert_eq!(previous.gutters, from.gutters);
     }
 
     #[test]
