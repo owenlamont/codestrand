@@ -86,7 +86,7 @@ cargo install --locked codestrand
 ```
 
 Building from source compiles Bevy and can take several minutes. A checkout uses
-Rust 1.99.1, pinned in `rust-toolchain.toml`.
+Rust 1.100.1, pinned in `rust-toolchain.toml`.
 
 ## GitHub releases
 

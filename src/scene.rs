@@ -549,8 +549,7 @@ fn fade(world: &mut World, entity: Entity, grey: f32, alpha: f32) {
 fn lifecycle_material(world: &mut World, entity: Entity, grey: f32, alpha: f32) {
     let children = world
         .get::<Children>(entity)
-        .map(|children| children.to_vec())
-        .unwrap_or_default();
+        .map_or_default(|children| children.to_vec());
     for child in children {
         lifecycle_material(world, child, grey, alpha);
     }
