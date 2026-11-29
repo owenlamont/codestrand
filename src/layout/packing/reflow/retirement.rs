@@ -4,6 +4,8 @@ use super::{Layout, Space, Tile, compatible, connected, swap, timing};
 use crate::model::{count, framing};
 use bevy::math::Vec2;
 
+mod projection;
+
 const EPSILON: f32 = 1e-6;
 const MAX_ASPECT_CORRECTIONS: usize = 6;
 const ASPECT_SEARCH_BUDGET: usize = 256;
@@ -91,20 +93,34 @@ impl Retirement {
         }
         if closures.is_empty() {
             let mut budget = ASPECT_SEARCH_BUDGET;
-            closures.extend(blocked_shapes.into_iter().filter_map(
-                |(to, donors, axis)| {
-                    let repair = AspectBalance {
-                        from: &from,
-                        departing: &[departing],
-                        axis,
-                        field,
-                        gutters,
-                        max_travel,
-                    };
-                    let (to, travel) = repair.plan(to, &mut budget)?;
-                    Some((to, donors, travel))
-                },
-            ));
+            closures.extend(blocked_shapes.iter().filter_map(|(to, donors, axis)| {
+                let repair = AspectBalance {
+                    from: &from,
+                    departing: &[departing],
+                    axis: *axis,
+                    field,
+                    gutters,
+                    max_travel,
+                };
+                let (to, travel) = repair.plan(to.clone(), &mut budget)?;
+                Some((to, *donors, travel))
+            }));
+        }
+        if closures.is_empty() {
+            for (to, donors, _) in blocked_shapes {
+                if !fills_field(&to, gutters) {
+                    continue;
+                }
+                let Some(to) = projection::project(&to, departing, gutters) else {
+                    continue;
+                };
+                if settled_changes(&from, &to, departing)
+                    && let Some(travel) =
+                        certified_closure(&from, &to, &[departing], gutters, max_travel)
+                {
+                    closures.push((to, donors, travel));
+                }
+            }
         }
         let area_limits = AreaLimits::new(&from, weights);
         let (to, ..) = closures
@@ -122,14 +138,16 @@ impl Retirement {
                             .then(|| size.recip() - glyph_size(repo, after).recip())
                     })
                     .sum::<f32>();
+                let excess = survivor_excess(&to, &[departing]);
                 let exceeds_area = !area_limits.allows(&to);
-                (to, exceeds_area, gain, donors, travel)
+                (to, excess, exceeds_area, gain, donors, travel)
             })
             .min_by(|a, b| {
-                a.1.cmp(&b.1)
-                    .then_with(|| b.2.total_cmp(&a.2))
-                    .then_with(|| a.3.cmp(&b.3))
-                    .then_with(|| a.4.total_cmp(&b.4))
+                a.1.total_cmp(&b.1)
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| b.3.total_cmp(&a.3))
+                    .then_with(|| a.4.cmp(&b.4))
+                    .then_with(|| a.5.total_cmp(&b.5))
             })?;
         Some(Self {
             from,
@@ -228,10 +246,10 @@ impl Retirement {
         let area_limits = AreaLimits::new(from, weights);
         let forward =
             Self::assemble(from, departing, departing.iter().copied(), ticks, close);
-        if forward
-            .as_ref()
-            .is_some_and(|motion| area_limits.allows(&motion.to))
-        {
+        if forward.as_ref().is_some_and(|motion| {
+            survivor_excess(&motion.to, departing) <= EPSILON
+                && area_limits.allows(&motion.to)
+        }) {
             return forward;
         }
         let reverse = Self::assemble(
@@ -241,9 +259,11 @@ impl Retirement {
             ticks,
             close,
         );
-        reverse
-            .filter(|motion| forward.is_none() || area_limits.allows(&motion.to))
-            .or(forward)
+        forward.into_iter().chain(reverse).min_by(|a, b| {
+            survivor_excess(&a.to, departing)
+                .total_cmp(&survivor_excess(&b.to, departing))
+                .then_with(|| area_limits.allows(&b.to).cmp(&area_limits.allows(&a.to)))
+        })
     }
 
     pub(super) fn together_lowest_peak(
@@ -472,6 +492,18 @@ fn settled_changes(from: &Layout, to: &Layout, departing: usize) -> bool {
                 || after == before
                 || after.is_none_or(Tile::is_settled_shape)
         })
+}
+
+fn survivor_excess(layout: &Layout, departing: &[usize]) -> f32 {
+    layout
+        .tiles
+        .iter()
+        .enumerate()
+        .filter_map(|(repo, &tile)| {
+            tile.filter(|_| !departing.contains(&repo))
+                .map(super::opening::tile_aspect_excess)
+        })
+        .sum()
 }
 
 fn survivor_peak(layout: &Layout, departing: &[usize]) -> Option<f32> {
@@ -807,8 +839,14 @@ fn slide<Score: PartialOrd>(
                 {
                     continue;
                 }
-                let rank = (within_area, score(&to));
-                if rank.1 > baseline_score
+                let excess = if before_excess > EPSILON {
+                    super::opening::aspect_excess(&to)
+                } else {
+                    0.0
+                };
+                let candidate_score = score(&to);
+                let rank = (-excess, within_area, candidate_score);
+                if rank.2 > baseline_score
                     && best.as_ref().is_none_or(|(_, best)| rank > *best)
                     && contained(&to)
                     && fills_field(&to, gutters)
@@ -1160,6 +1198,42 @@ pub(super) fn contained(layout: &Layout) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_repairs_a_whole_row_of_narrow_survivors() {
+        let pixels = framing::VIEWPORT * 0.5;
+        let tile = |left, bottom, right, top| Tile {
+            low: Vec2::new(left, bottom) / pixels,
+            high: Vec2::new(right, top) / pixels,
+        };
+        let mut cells = vec![Some(tile(-500.0, -90.0, 500.0, 200.0))];
+        let mut left = -500.0;
+        for width in [380.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0, 380.0] {
+            cells.push(Some(tile(left, -200.0, left + width, -90.0)));
+            left += width;
+        }
+        let from = Layout {
+            tiles: cells.clone(),
+            gutters: cells,
+        };
+        let space = Space::new(0.0, 1.0);
+        let bounds = gutter_bounds(&from).unwrap();
+        let field = space.field(framing::MARGIN);
+        let (closed, ..) = Retirement::close_candidates(&from, 0, field)
+            .unwrap()
+            .into_iter()
+            .find(|(layout, _, _)| fills_field(layout, bounds))
+            .unwrap();
+        assert!(!settled_changes(&from, &closed, 0));
+
+        let repaired = projection::project(&closed, 0, bounds).unwrap();
+        assert!(settled_changes(&from, &repaired, 0));
+        assert!(certified_closure(&from, &repaired, &[0], bounds, 500.0).is_some());
+
+        let archive =
+            Retirement::plan(from, 0, space, 300, &[], |_, tile| tile.area()).unwrap();
+        assert!(archive.over_cap_survivors().next().is_none());
+    }
 
     #[test]
     fn exterior_archive_leaves_a_straight_visible_field_edge() {
