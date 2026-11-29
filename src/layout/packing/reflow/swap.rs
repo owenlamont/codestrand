@@ -1,6 +1,6 @@
 use super::super::{MIN_TILE_SIDE_PX, TILE_SPAN_EPSILON_PX, minimum_tile_span};
 use super::{
-    Layout, Space, Tile, compatible, connected,
+    Layout, Space, Tile, blend_tile, compatible, connected,
     lifecycle::glass_in_cell,
     opening::{aspect_excess, density_cost, settled_density_error},
     retirement::{contained, fills_field, gutter_bounds, rectangle_bounds},
@@ -21,7 +21,7 @@ pub(super) struct Swap {
 impl Swap {
     pub(super) fn plan(
         from: &Layout,
-        without: &Layout,
+        resize: Option<(&Layout, usize)>,
         space: Space,
         weights: &[f32],
         slot: impl Fn([usize; 2]) -> Option<(usize, usize)>,
@@ -37,6 +37,7 @@ impl Swap {
         }
         let padding = Vec2::splat(space.gap) / framing::VIEWPORT;
         let mut best = None;
+        let without = resize.map_or(from, |(after, _)| after);
         let mut cost = density_cost(without, weights);
         let (mut mean_error, worst_error) =
             settled_density_error(without, glass, weights);
@@ -53,6 +54,7 @@ impl Swap {
             let Some((start, budget)) = slot(pair) else {
                 continue;
             };
+            let budget = resize.map_or(budget, |(_, deadline)| budget.min(deadline));
             let contents = glass_in_cell(union, field, glass, padding);
             let candidates = [
                 (along, [pair[1], pair[0]]),
@@ -85,8 +87,10 @@ impl Swap {
                 {
                     continue;
                 }
-                if let Some(swap) =
-                    Self::certify(from, to, pair, union, field, glass, budget)
+                if fills_field(&to, field)
+                    && contained(&to)
+                    && let Some(swap) =
+                        Self::certify(from, to, pair, union, glass, budget, resize)
                 {
                     cost = score;
                     mean_error = mean;
@@ -102,19 +106,26 @@ impl Swap {
         to: Layout,
         pair: [usize; 2],
         union: Tile,
-        field: Tile,
         glass: Tile,
         budget: usize,
+        resize: Option<(&Layout, usize)>,
     ) -> Option<Self> {
-        if !fills_field(&to, field) || !contained(&to) {
-            return None;
-        }
         let route = Exchange::plan(from, &to, pair, glass, budget)?;
         let mut previous = from.clone();
         let mut peak_gap = 0.0_f32;
         let mut uncovered_ticks = 0;
-        for tick in 0..=route.duration() {
+        let duration = route.duration();
+        let through = resize.map_or(duration, |(_, deadline)| deadline);
+        for tick in 0..=through {
             let next = route.sample(from, &to, tick);
+            if resize.is_some_and(|(after, deadline)| {
+                !preserves_resize(from, after, &next, pair, tick, deadline)
+            }) {
+                return None;
+            }
+            if tick > duration {
+                continue;
+            }
             if edge_travel(&previous, &next) > MAX_EDGE_STEP_PX + 0.001 {
                 return None;
             }
@@ -150,6 +161,32 @@ impl Swap {
     pub(super) fn duration(&self) -> usize {
         self.route.duration()
     }
+}
+
+fn preserves_resize(
+    from: &Layout,
+    after: &Layout,
+    exchange: &Layout,
+    pair: [usize; 2],
+    tick: usize,
+    deadline: usize,
+) -> bool {
+    pair.into_iter().all(|repo| {
+        let (before, after) = (from.tiles[repo], after.tiles[repo]);
+        if before == after {
+            return true;
+        }
+        before.zip(after).zip(exchange.tiles[repo]).is_some_and(
+            |((before, after), actual)| {
+                let expected = if tick == deadline {
+                    after
+                } else {
+                    blend_tile(before, after, timing::progress(tick, deadline))
+                };
+                actual.area() + 1e-6 >= expected.area()
+            },
+        )
+    })
 }
 
 fn neighbours(
@@ -568,11 +605,11 @@ mod tests {
         let after = divided(-370.35, true);
         let glass = rectangle_bounds(&before.tiles).unwrap();
         assert!(
-            Swap::certify(&before, after.clone(), [0, 1], union, union, glass, 120)
+            Swap::certify(&before, after.clone(), [0, 1], union, glass, 120, None)
                 .is_none()
         );
         let swap =
-            Swap::certify(&before, after.clone(), [0, 1], union, union, glass, 240)
+            Swap::certify(&before, after.clone(), [0, 1], union, glass, 240, None)
                 .unwrap();
         assert!((121..=240).contains(&swap.duration()));
         assert_eq!(swap.sample(swap.duration()).tiles, after.tiles);

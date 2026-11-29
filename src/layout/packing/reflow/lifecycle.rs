@@ -951,7 +951,7 @@ fn plan_exchange(
     };
     Swap::plan(
         current,
-        without,
+        after.map(|after| (after, end - starts.start)),
         packing.space(),
         weights,
         |pair| {
@@ -1429,7 +1429,91 @@ mod tests {
     }
 
     #[test]
-    fn same_pair_exchange_can_serve_a_resize_that_misses_the_target() {
+    fn exchange_cannot_delay_growth_after_a_commit() {
+        let pixels = framing::VIEWPORT * 0.5;
+        let field = Tile {
+            low: Vec2::new(-700.0, -235.0) / pixels,
+            high: Vec2::new(700.0, 235.0) / pixels,
+        };
+        let mut cells = [field, field];
+        cells[0].high.x = 322.0 / pixels.x;
+        cells[1].low.x = cells[0].high.x;
+        let padding = Vec2::splat(4.0) / framing::VIEWPORT;
+        let opening = Layout {
+            tiles: cells
+                .map(|cell| Some(glass_in_cell(cell, field, field, padding)))
+                .into(),
+            gutters: cells.map(Some).into(),
+        };
+        let start = 2;
+        let deadline = start + timing::reflow_ticks();
+        let horizon = deadline + timing::reflow_ticks();
+        let input = |extent: f32| {
+            let low = Vec2::splat(-extent);
+            let high = Vec2::splat(extent);
+            crate::layout::packing::Input {
+                low,
+                high,
+                outline: [
+                    low,
+                    Vec2::new(high.x, low.y),
+                    high,
+                    Vec2::new(low.x, high.y),
+                ]
+                .into(),
+                height: 0.1,
+                live: true,
+            }
+        };
+        let packing = Packing {
+            gutter_scale: 4.0,
+            growth: 1.0,
+            inputs: vec![vec![input(0.3), input(2.0)]; horizon + 1].into(),
+            rotated: vec![false; 2],
+            ..Packing::default()
+        };
+        let mut live_files = vec![vec![1.0, 7.0]; horizon + 1];
+        live_files[0][1] = 1.0;
+        let compile = |writes| {
+            Program::compile_from(
+                &packing,
+                opening.clone(),
+                &[],
+                ReflowTimes {
+                    live_files: &live_files,
+                    writes,
+                },
+                CompileChoice {
+                    policy: CompilePolicy::Serial,
+                    archive_limit: usize::MAX,
+                    strips: true,
+                },
+                Cursor {
+                    tick: start,
+                    available: start,
+                    ..Cursor::default()
+                },
+                usize::MAX,
+            )
+            .unwrap()
+        };
+        let fenced_writes = [vec![start], vec![1]];
+        let fenced = compile(&fenced_writes);
+        let actual_writes = [vec![], vec![1]];
+        let actual = compile(&actual_writes);
+        assert_eq!(fenced.seam_shifts().next(), Some((2, 122)));
+        for tick in start..=deadline {
+            let expected = fenced.sample(tick, &[]).tiles[1].unwrap().area();
+            let actual = actual.sample(tick, &[]).tiles[1].unwrap().area();
+            assert!(
+                actual + 1e-6 >= expected,
+                "tick {tick}: area {actual} fell below {expected}"
+            );
+        }
+        assert_eq!(actual.seam_shifts().next(), Some((2, 122)));
+    }
+    #[test]
+    fn an_exchange_that_shrinks_the_growing_tile_waits_for_its_seam() {
         let pixels = framing::VIEWPORT * 0.5;
         let field = Tile {
             low: Vec2::new(-180.0, -280.0) / pixels,
@@ -1470,19 +1554,9 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(plan.seam_shifts().next().is_none());
-        assert!(plan.exchanges(1, 0) && plan.exchanges(1, 1));
-        let (start, end, pair, gap, uncovered) = plan.swap_gaps().next().unwrap();
-        assert_eq!((start, end), (0, ticks));
-        assert!(pair.contains(&0) && pair.contains(&1));
-        assert!((0.49..=0.51).contains(&gap) && uncovered < ticks);
-        let settled = plan.sample(end, &[]);
-        assert!(settled.tiles[1].unwrap().area() >= target);
-        assert!(super::super::retirement::fills_field(&settled, field));
-        assert!(
-            opening::density_cost(&settled, &files)
-                < opening::density_cost(&without, &files)
-        );
+        assert_eq!(plan.seam_shifts().next(), Some((0, 120)));
+        assert!(plan.swap_gaps().next().is_none());
+        assert_eq!(plan.sample(ticks, &[]).tiles, without.tiles);
 
         let delayed = Program::compile(
             &packing,
