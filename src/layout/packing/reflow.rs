@@ -4,6 +4,7 @@ mod area_limit;
 mod birth;
 pub(super) mod lifecycle;
 pub(super) mod opening;
+mod relocation;
 mod retirement;
 mod swap;
 

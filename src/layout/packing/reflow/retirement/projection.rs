@@ -10,9 +10,9 @@ const RESIDUAL_PX: f64 = 0.000_01;
 
 // Coordinates shared by several seams move together, preserving their order
 // and the existing tiling. A shape limit becomes a linear constraint on the cuts.
-pub(super) fn project(
+pub(in super::super) fn project(
     layout: &Layout,
-    departing: usize,
+    departing: Option<usize>,
     field: Tile,
 ) -> Option<Layout> {
     let axes: [Vec<f32>; 2] = std::array::from_fn(|axis| {
@@ -60,7 +60,7 @@ pub(super) fn project(
         let (Some(tile), Some(cell)) = (tile, cell) else {
             continue;
         };
-        if repo == departing {
+        if Some(repo) == departing {
             continue;
         }
         let size = tile.pixels();

@@ -9,13 +9,23 @@ use super::{
 use crate::model::framing;
 use bevy::math::Vec2;
 
+pub(super) mod band;
+
 #[derive(Debug)]
 pub(super) struct Swap {
     from: Layout,
     to: Layout,
-    route: Exchange,
+    route: Route,
     pub(super) peak_gap: f32,
     pub(super) uncovered_ticks: usize,
+    #[cfg(test)]
+    pub(super) path_summary: Option<[usize; 2]>,
+}
+
+#[derive(Debug)]
+enum Route {
+    Pair(Box<Exchange>),
+    Band(band::Reband),
 }
 
 impl Swap {
@@ -92,6 +102,55 @@ impl Swap {
         best
     }
 
+    pub(super) fn reverse(
+        from: &Layout,
+        space: Space,
+        [mover, neighbour]: [usize; 2],
+        weights: &[f32],
+        budget: usize,
+    ) -> Option<Self> {
+        let field = gutter_bounds(from)?;
+        let glass = rectangle_bounds(&from.tiles)?;
+        let (pair, union, axis) = neighbours(
+            (mover, from.gutters[mover]?),
+            (neighbour, from.gutters[neighbour]?),
+        )?;
+        let padding = Vec2::splat(space.gap) / framing::VIEWPORT;
+        let contents = glass_in_cell(union, field, glass, padding);
+        let order = [pair[1], pair[0]];
+        let cells = split(
+            contents,
+            union,
+            axis,
+            order.map(|repo| weights[repo]),
+            space.gap,
+        )?;
+        let mut to = from.clone();
+        for (repo, cell) in order.into_iter().zip(cells) {
+            to.gutters[repo] = Some(cell);
+            to.tiles[repo] = Some(glass_in_cell(cell, field, glass, padding));
+        }
+        let regular = Exchange::plan(from, &to, pair, glass, budget);
+        let alternates = [0.5, 0.3, 0.4, 0.6, 0.7].into_iter().filter_map(|lane| {
+            let (mut route, phases) = Exchange::geometry(from, &to, pair, glass, lane)?;
+            route.allocate_time(from, &to, phases, budget)?;
+            Some(route)
+        });
+        regular.into_iter().chain(alternates).find_map(|route| {
+            Self::certify_route(from, to.clone(), pair, union, field, route)
+        })
+    }
+
+    pub(super) fn adjacent(from: &Layout, repository: usize, other: usize) -> bool {
+        from.gutters[repository]
+            .zip(from.gutters[other])
+            .is_some_and(|(tile, other)| {
+                side_by_side(tile, other)
+                    .or_else(|| side_by_side(other, tile))
+                    .is_some()
+            })
+    }
+
     fn certify(
         from: &Layout,
         to: Layout,
@@ -101,10 +160,21 @@ impl Swap {
         glass: Tile,
         budget: usize,
     ) -> Option<Self> {
+        let route = Exchange::plan(from, &to, pair, glass, budget)?;
+        Self::certify_route(from, to, pair, union, field, route)
+    }
+
+    fn certify_route(
+        from: &Layout,
+        to: Layout,
+        pair: [usize; 2],
+        union: Tile,
+        field: Tile,
+        route: Exchange,
+    ) -> Option<Self> {
         if !fills_field(&to, field) || !contained(&to) {
             return None;
         }
-        let route = Exchange::plan(from, &to, pair, glass, budget)?;
         let mut previous = from.clone();
         let mut peak_gap = 0.0_f32;
         let mut uncovered_ticks = 0;
@@ -124,26 +194,45 @@ impl Swap {
         Some(Self {
             from: from.clone(),
             to,
-            route,
+            route: Route::Pair(Box::new(route)),
             peak_gap,
             uncovered_ticks,
+            #[cfg(test)]
+            path_summary: None,
         })
     }
 
     pub(super) fn sample(&self, elapsed: usize) -> Layout {
-        self.route.sample(&self.from, &self.to, elapsed)
+        match &self.route {
+            Route::Pair(route) => route.sample(&self.from, &self.to, elapsed),
+            Route::Band(route) => route.sample(&self.from, &self.to, elapsed),
+        }
     }
 
     pub(super) fn settled(&self) -> Layout {
         self.to.clone()
     }
 
-    pub(super) fn repositories(&self) -> [usize; 2] {
-        self.route.repositories
+    pub(super) fn repositories(&self) -> &[usize] {
+        match &self.route {
+            Route::Pair(route) => &route.repositories,
+            Route::Band(route) => &route.repositories,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn displaced(&self) -> impl Iterator<Item = usize> + '_ {
+        self.repositories()
+            .iter()
+            .copied()
+            .filter(|&repo| self.from.tiles[repo] != self.to.tiles[repo])
     }
 
     pub(super) fn duration(&self) -> usize {
-        self.route.duration()
+        match &self.route {
+            Route::Pair(route) => route.duration(),
+            Route::Band(route) => route.duration(),
+        }
     }
 }
 
@@ -258,7 +347,7 @@ impl Exchange {
         field: Tile,
         budget: usize,
     ) -> Option<Self> {
-        let regular = Self::geometry(from, to, repositories, field).and_then(
+        let regular = Self::geometry(from, to, repositories, field, 0.5).and_then(
             |(mut route, phases)| {
                 route.allocate_time(from, to, phases, budget)?;
                 Some(route)
@@ -359,6 +448,7 @@ impl Exchange {
         to: &Layout,
         mut repositories: [usize; 2],
         field: Tile,
+        lane_fraction: f32,
     ) -> Option<(Self, usize)> {
         let [a, b] = repositories;
         let (mut a, mut b) = (Footprint::at(from, a)?, Footprint::at(from, b)?);
@@ -368,7 +458,13 @@ impl Exchange {
             side_by_side(a.gutter, b.gutter)
         })?;
         let lane = 1 - axis;
-        let cut = a.gutter.low[lane].midpoint(a.gutter.high[lane]);
+        let low = a.gutter.low[lane];
+        let high = a.gutter.high[lane];
+        let cut = if lane_fraction.to_bits() == 0.5_f32.to_bits() {
+            low.midpoint(high)
+        } else {
+            low + (high - low) * lane_fraction
+        };
         let [left, right] = repositories;
         let (target_a, target_b) = (to.gutters[left]?, to.gutters[right]?);
         let turn = if side_by_side(target_a, target_b) == Some(lane) {

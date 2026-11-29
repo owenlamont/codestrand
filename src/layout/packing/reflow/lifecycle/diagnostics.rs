@@ -342,6 +342,10 @@ pub(in crate::layout::packing) fn finish(
         })
         .collect();
     write_json(&directory.join("archive-episodes.json"), &episodes)?;
+    write_json(
+        &directory.join("oversize-episodes.json"),
+        &oversize_episodes(packing, program, times.live_files, 0..=last),
+    )?;
     for (window, (requested, seed)) in
         recorder.specification.windows.iter().zip(attempt.windows)
     {
@@ -790,7 +794,15 @@ fn trace_phase(
         ),
         Action::Archive(archive) => ("archive", archive.departing().to_vec(), None),
         Action::Shift { .. } => ("seam", Vec::new(), None),
-        Action::Swap(swap) => ("exchange", swap.repositories().to_vec(), None),
+        Action::Swap(swap) => {
+            let members = swap.repositories();
+            let kind = if members.len() == 2 {
+                "exchange"
+            } else {
+                "reband"
+            };
+            (kind, members.to_vec(), None)
+        }
     };
     let after_files = &live[(*end).min(live.len() - 1)];
     let before_files = &live[before_tick];
@@ -823,14 +835,68 @@ fn trace_phase(
             "inward_depth_px": depth,
         }))
     }).collect();
+    let motion = match action {
+        Action::Swap(swap) => Some(serde_json::json!({
+            "peak_gap": swap.peak_gap,
+            "gap_ticks": swap.uncovered_ticks,
+            "relocation_steps_displaced": swap.path_summary,
+        })),
+        _ => None,
+    };
     serde_json::json!({
         "kind": kind, "start": start, "end": end, "before_tick": before_tick,
+        "motion": motion,
         "members": members.iter().map(|&repo| &packing.labels[repo]).collect::<Vec<_>>(),
         "host": host.map(|repo| &packing.labels[repo]),
         "before_error_mean_worst": density(&before_frame, before_files),
         "settled_error_mean_worst": density(&actual_after, after_files),
         "changes": changes,
     })
+}
+
+fn oversize_episodes(
+    packing: &Packing,
+    program: &Program,
+    live: &[Vec<f32>],
+    range: std::ops::RangeInclusive<usize>,
+) -> Vec<serde_json::Value> {
+    use crate::layout::packing::reflow::relocation::{OVERSIZE_LIMIT, Targets};
+    let limit = 6 * super::super::timing::reflow_ticks();
+    let end = *range.end();
+    let mut open = vec![None::<(usize, f32)>; packing.labels.len()];
+    let mut episodes = Vec::new();
+    let mut close = |repository: usize, finish: usize, (start, peak)| {
+        if finish - start > limit {
+            episodes.push(serde_json::json!({
+                "repository": packing.labels[repository],
+                "start": start,
+                "end_exclusive": finish,
+                "peak": peak,
+            }));
+        }
+    };
+    for tick in range {
+        let layout = program.sample(tick, &[]);
+        let weights = &live[tick];
+        let targets = Targets::new(&layout, weights);
+        for (repo, episode) in open.iter_mut().enumerate() {
+            let ratio = layout.tiles[repo]
+                .filter(|_| weights[repo] > 0.0)
+                .map_or(0.0, |tile| tile.area() / targets.area(repo));
+            if ratio > OVERSIZE_LIMIT {
+                let (_, peak) = episode.get_or_insert((tick, ratio));
+                *peak = peak.max(ratio);
+            } else if let Some(episode) = episode.take() {
+                close(repo, tick, episode);
+            }
+        }
+    }
+    for (repo, episode) in open.into_iter().enumerate() {
+        if let Some(episode) = episode {
+            close(repo, end + 1, episode);
+        }
+    }
+    episodes
 }
 
 fn density(layout: &Layout, files: &[f32]) -> (f32, f32) {
