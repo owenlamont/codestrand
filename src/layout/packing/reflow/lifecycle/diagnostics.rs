@@ -17,15 +17,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use super::{
     Action, CompileChoice, Cursor, Layout, LifecycleEvent, Phase, Program, ReflowTimes,
 };
-use crate::layout::packing::{
-    Input, Packing, Sample, Space, Tile,
-    reflow::{opening, retirement},
-};
+use crate::layout::packing::{Input, Packing, Sample, Tile, reflow::opening};
 
 thread_local! {
     static EXCHANGES_DISABLED: Cell<bool> = const { Cell::new(false) };
     static CAPTURE: RefCell<Option<Recorder>> = const { RefCell::new(None) };
-    static REPAIR_PROBE: RefCell<Option<Vec<RepairOpportunity>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn without_exchanges<T>(run: impl FnOnce() -> T) -> T {
@@ -42,88 +38,6 @@ pub(crate) fn without_exchanges<T>(run: impl FnOnce() -> T) -> T {
 
 pub(super) fn exchanges_enabled() -> bool {
     !EXCHANGES_DISABLED.get()
-}
-
-#[derive(Serialize)]
-struct RepairOpportunity {
-    tick: usize,
-    aspect_excess: f32,
-    complete_excess: Option<f32>,
-    partial_excess: Option<f32>,
-    over_cap: Vec<(usize, f32)>,
-    partial_survivors: Vec<(usize, f32)>,
-    targeted_partial: Vec<(usize, f32)>,
-}
-
-pub(super) fn repair_opportunity(
-    tick: usize,
-    layout: &Layout,
-    space: Space,
-    weights: &[f32],
-    duration: usize,
-) {
-    REPAIR_PROBE.with_borrow_mut(|probe| {
-        let Some(probe) = probe else {
-            return;
-        };
-        let aspect_excess = opening::aspect_excess(layout);
-        if aspect_excess <= 1e-6 {
-            return;
-        }
-        let complete =
-            retirement::best_slide(layout, space, duration, Some(weights), |layout| {
-                -opening::aspect_excess(layout)
-            });
-        let partial = retirement::probe_partial_repair(
-            layout,
-            space,
-            duration,
-            weights,
-            |layout| -opening::aspect_excess(layout),
-        );
-        let survivors = over_cap(layout);
-        let targeted_partial = survivors
-            .iter()
-            .filter_map(|&(repository, _)| {
-                let aspect =
-                    |layout: &Layout| layout.tiles[repository].map_or(1.0, tile_aspect);
-                let repaired = retirement::probe_partial_repair(
-                    layout,
-                    space,
-                    duration,
-                    weights,
-                    |layout| -aspect(layout),
-                )?;
-                Some((repository, aspect(&repaired)))
-            })
-            .collect();
-        probe.push(RepairOpportunity {
-            tick,
-            aspect_excess,
-            complete_excess: complete.as_ref().map(opening::aspect_excess),
-            partial_excess: partial.as_ref().map(opening::aspect_excess),
-            over_cap: survivors,
-            partial_survivors: partial.as_ref().map_or_else(Vec::new, over_cap),
-            targeted_partial,
-        });
-    });
-}
-
-fn tile_aspect(tile: Tile) -> f32 {
-    let ratio = tile.ground_aspect();
-    ratio.max(ratio.recip())
-}
-
-fn over_cap(layout: &Layout) -> Vec<(usize, f32)> {
-    layout
-        .tiles
-        .iter()
-        .enumerate()
-        .filter_map(|(repo, tile)| {
-            let aspect = tile_aspect((*tile)?);
-            (aspect > super::super::super::BOUND).then_some((repo, aspect))
-        })
-        .collect()
 }
 
 #[derive(Deserialize)]
@@ -289,24 +203,7 @@ pub(in crate::layout::packing) fn finish(
         .context("no lifecycle compiler attempt to capture")?;
     let directory = &recorder.specification.output;
     fs::create_dir_all(directory)?;
-    write_json(
-        &directory.join("phases.json"),
-        &phase_trace(packing, program, times.live_files),
-    )?;
     let last = times.live_files.len() - 1;
-    let episodes: Vec<_> = program
-        .aspect_episodes(last)
-        .into_iter()
-        .map(|episode| {
-            serde_json::json!({
-                "repository": packing.labels[episode.repository],
-                "start": episode.start,
-                "end": episode.end,
-                "peak": episode.peak,
-            })
-        })
-        .collect();
-    write_json(&directory.join("archive-episodes.json"), &episodes)?;
     for (window, (requested, seed)) in
         recorder.specification.windows.iter().zip(attempt.windows)
     {
@@ -606,7 +503,6 @@ fn replay_window(path: &Path, verify: bool) -> anyhow::Result<()> {
             start.to_string_lossy().parse()?,
         );
     }
-    REPAIR_PROBE.set(Some(Vec::new()));
     let program = Program::compile_from(
         &packing,
         Layout::from(&saved.layout),
@@ -619,22 +515,13 @@ fn replay_window(path: &Path, verify: bool) -> anyhow::Result<()> {
         saved.cursor,
         saved.end + 1,
     );
-    let repair = REPAIR_PROBE.take().expect("active repair probe");
     let program = program.context("restart has no certified flat schedule")?;
     let phases = phase_signatures(&program, saved.cursor.tick, saved.end);
     if verify {
         verify_reference(path, &program, &phases, saved.cursor.tick, saved.end)?;
-        write_json(&path.join("repair-opportunities.json"), &repair)?;
-        write_json(
-            &path.join("replayed-phases.json"),
-            &phase_trace(&packing, &program, &live_files),
-        )?;
+        write_json(&path.join("replayed-phases.json"), &phase_trace(&program))?;
     } else {
-        write_json(&path.join("candidate-repair-opportunities.json"), &repair)?;
-        write_json(
-            &path.join("candidate-phases.json"),
-            &phase_trace(&packing, &program, &live_files),
-        )?;
+        write_json(&path.join("candidate-phases.json"), &phase_trace(&program))?;
         write_geometry(
             &path.join("candidate-geometry.bin"),
             &program,
@@ -783,10 +670,7 @@ fn replay_rebalance(
         start,
         saved.end,
     )?;
-    write_json(
-        &path.join("rebalance-phases.json"),
-        &phase_trace(&packing, &suffix, live),
-    )?;
+    write_json(&path.join("rebalance-phases.json"), &phase_trace(&suffix))?;
     packing.lifecycle = Some(std::sync::Arc::new(suffix));
     ensure!(
         saved.first_row == 0,
@@ -876,110 +760,22 @@ fn write_geometry(
     Ok(())
 }
 
-fn phase_trace(
-    packing: &Packing,
-    program: &Program,
-    live: &[Vec<f32>],
-) -> Vec<serde_json::Value> {
+fn phase_trace(program: &Program) -> Vec<serde_json::Value> {
     program
         .phases
         .iter()
-        .map(|phase| trace_phase(packing, program, live, phase))
+        .map(|phase| {
+            let kind = match &phase.action {
+                Action::Birth(birth) => birth.trace_cut().0,
+                Action::Births(_) => "batch_birth",
+                Action::Archive(_) => "archive",
+                Action::Shift { .. } => "seam",
+                Action::Glide(_) => "rebalance",
+            };
+            serde_json::json!({"kind": kind, "start": phase.start, "end": phase.end})
+        })
         .collect()
 }
-
-fn trace_phase(
-    packing: &Packing,
-    program: &Program,
-    live: &[Vec<f32>],
-    phase: &Phase,
-) -> serde_json::Value {
-    let Phase { start, end, action } = phase;
-    let before_tick = start.saturating_sub(1);
-    let before_frame = program.sample(before_tick, &[]);
-    let before = program.sample(*start, &[]);
-    let settled = action.sample(1.0);
-    let (kind, members, host) = match action {
-        Action::Birth(birth) => {
-            let (kind, host) = birth.trace_cut();
-            (kind, vec![birth.guest], host)
-        }
-        Action::Births(_) => (
-            "batch_birth",
-            settled
-                .tiles
-                .iter()
-                .zip(&before.tiles)
-                .enumerate()
-                .filter_map(|(repo, (settled, before))| {
-                    (settled.is_some() && before.is_none()).then_some(repo)
-                })
-                .collect(),
-            None,
-        ),
-        Action::Archive(archive) => ("archive", archive.departing().to_vec(), None),
-        Action::Shift { .. } => ("seam", Vec::new(), None),
-        Action::Glide(_) => ("rebalance", Vec::new(), None),
-    };
-    let after_files = &live[(*end).min(live.len() - 1)];
-    let before_files = &live[before_tick];
-    let actual_after = program.sample(*end, &[]);
-    let (before_area, before_count) = packing_totals(&before, before_files);
-    let (settled_area, _) = packing_totals(&settled, after_files);
-    let field = retirement::rectangle_bounds(&before.tiles);
-    let changes: Vec<_> = before.tiles.iter().copied().zip(settled.tiles.iter().copied()).enumerate().filter_map(|(repository, (before, settled))| {
-        if before == settled { return None; }
-        let edges = |tile: Tile| [tile.low.to_array(), tile.high.to_array()];
-        let depth = before.zip(settled).map(|(a, b)| {
-            let scale = crate::model::framing::VIEWPORT * 0.5;
-            [(b.low - a.low).max(Vec2::ZERO) * scale, (a.high - b.high).max(Vec2::ZERO) * scale].map(|edge| edge.to_array())
-        });
-        let target = before.zip(field).filter(|_| before_count > 0.0).map(|(tile, field)| {
-            crate::model::geometric_floor::minimum_area(tile, field)
-                .max(before_area * before_files[repository] / before_count)
-        });
-        Some(serde_json::json!({
-            "repository": packing.labels[repository],
-            "before": before.map(edges),
-            "settled": settled.map(edges),
-            "before_area": before.map(Tile::area),
-            "settled_area": settled.map(Tile::area),
-            "before_share": before.filter(|_| before_area > 0.0).map(|tile| tile.area() / before_area),
-            "settled_share": settled.filter(|_| settled_area > 0.0).map(|tile| tile.area() / settled_area),
-            "before_files": before_files[repository],
-            "settled_files": after_files[repository],
-            "before_target_area": target,
-            "inward_depth_px": depth,
-        }))
-    }).collect();
-    serde_json::json!({
-        "kind": kind, "start": start, "end": end, "before_tick": before_tick,
-        "members": members.iter().map(|&repo| &packing.labels[repo]).collect::<Vec<_>>(),
-        "host": host.map(|repo| &packing.labels[repo]),
-        "before_error_mean_worst": density(&before_frame, before_files),
-        "settled_error_mean_worst": density(&actual_after, after_files),
-        "changes": changes,
-    })
-}
-
-fn density(layout: &Layout, files: &[f32]) -> (f32, f32) {
-    retirement::rectangle_bounds(&layout.tiles).map_or((0.0, 0.0), |field| {
-        opening::settled_density_error(layout, field, files)
-    })
-}
-
-fn packing_totals(layout: &Layout, files: &[f32]) -> (f32, f32) {
-    layout
-        .tiles
-        .iter()
-        .zip(files)
-        .filter_map(|(tile, &files)| {
-            tile.filter(|_| files > 0.0)
-                .map(|tile| (tile.area(), files))
-        })
-        .fold((0.0, 0.0), |(area, total), (a, n)| (area + a, total + n))
-}
-
 fn read_json<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     let reader = BufReader::new(File::open(path)?);
     serde_json::from_reader(reader)

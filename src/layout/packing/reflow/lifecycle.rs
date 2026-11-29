@@ -967,8 +967,6 @@ fn insert_shifts(
         {
             None
         } else {
-            #[cfg(test)]
-            diagnostics::repair_opportunity(start, current, space, weights, duration);
             opening::plan_shift(space, current, weights, duration)
         };
         if let Some(after) = after {

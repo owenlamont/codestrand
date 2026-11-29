@@ -776,17 +776,6 @@ pub(super) fn best_partial_slide(
     })
 }
 
-#[cfg(test)]
-pub(super) fn probe_partial_repair(
-    from: &Layout,
-    space: Space,
-    ticks: usize,
-    weights: &[f32],
-    score: impl Fn(&Layout) -> f32,
-) -> Option<Layout> {
-    slide(from, space, ticks, Some(weights), true, score)
-}
-
 fn slide<Score: PartialOrd>(
     from: &Layout,
     space: Space,
