@@ -1925,6 +1925,12 @@ fn sync_directory_edges(
             let parent = layout.dir(dir.parent?);
             let width = simulation.theme().directory_edge_width(dir.depth)
                 * pools.glyph_scale.scale(dir.repository, dir.scale);
+            let width = if dir.depth == 1 {
+                let boost_limit = 2.0 * model::framing::WORLD_UNITS_PER_REFERENCE_PIXEL;
+                width.max((3.0 * width).min(boost_limit))
+            } else {
+                width
+            };
             let height =
                 palette.directory_edge_height(pools.hues.slots[index], dir.depth);
             Some((
