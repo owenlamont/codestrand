@@ -521,24 +521,13 @@ impl Packing {
         packing.rotated = rotations(&program, &packing.inputs);
         packing.lifecycle = Some(Arc::new(program));
         if let Some(program) = &packing.lifecycle {
-            for (start, end, members, peak, gap_ticks) in program.swap_gaps() {
-                let labels = members
-                    .iter()
-                    .map(|&repo| {
-                        format!("{:?}", crate::terminal_escape(&packing.labels[repo]))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let ticks =
-                    u64::try_from(gap_ticks).expect("bounded rearrangement gap");
+            for (start, end, pair, peak, gap_ticks) in program.swap_gaps() {
+                let [first, second] =
+                    pair.map(|repo| crate::terminal_escape(&packing.labels[repo]));
+                let ticks = u64::try_from(gap_ticks).expect("bounded swap gap");
                 let seconds = crate::model::tick_time(ticks).lossy_secs_f32();
-                let kind = if members.len() == 2 {
-                    "swap"
-                } else {
-                    "re-band"
-                };
                 eprintln!(
-                    "tile {kind} repositories={labels} start_tick={start} end_tick={end} peak_gap={peak:.4} gap_seconds={seconds:.3}"
+                    "tile swap repositories={first:?},{second:?} start_tick={start} end_tick={end} peak_gap={peak:.4} gap_seconds={seconds:.3}"
                 );
             }
             let end = program.last_tick().max(packing.samples.len() - 1);

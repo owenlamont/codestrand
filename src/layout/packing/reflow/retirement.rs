@@ -4,7 +4,7 @@ use super::{Layout, Space, Tile, compatible, connected, swap, timing};
 use crate::model::{count, framing};
 use bevy::math::Vec2;
 
-pub(super) mod projection;
+mod projection;
 
 const EPSILON: f32 = 1e-6;
 const MAX_ASPECT_CORRECTIONS: usize = 6;
@@ -111,8 +111,7 @@ impl Retirement {
                 if !fills_field(&to, gutters) {
                     continue;
                 }
-                let Some(to) = projection::project(&to, Some(departing), gutters)
-                else {
+                let Some(to) = projection::project(&to, departing, gutters) else {
                     continue;
                 };
                 if settled_changes(&from, &to, departing)
@@ -1227,7 +1226,7 @@ mod tests {
             .unwrap();
         assert!(!settled_changes(&from, &closed, 0));
 
-        let repaired = projection::project(&closed, Some(0), bounds).unwrap();
+        let repaired = projection::project(&closed, 0, bounds).unwrap();
         assert!(settled_changes(&from, &repaired, 0));
         assert!(certified_closure(&from, &repaired, &[0], bounds, 500.0).is_some());
 

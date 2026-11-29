@@ -107,16 +107,16 @@ Archives leave no uncovered ground. The density target is clamped to each tile's
 geometric floor share. Coverage is live files × glyph width² ÷ tile area. Layouts
 never reserve space for a lifetime peak.
 
-Births, neighbour swaps and local re-bands are exempt from ranks 4–5 until a settle
-time after they finish, with a 10 s backstop. A rearrangement or certified relocation
-path must reduce settled density error from its starting layout. A tile is exempt
-from rank 2 only while entering or leaving, and an empty field has no cover requirement.
-Resizes are not exempt. When an archive cannot close under full cover and the aspect
-cap, it closes on schedule and survivors may exceed the cap temporarily, minimised and
-logged, until the next certifiable change.
-During a swap or re-band, uncovered ground may appear briefly inside the participating
-pair's or group's combined rectangle. Full cover holds everywhere else. Directories
-may move smoothly within the motion speed limits, but they never jump.
+Births and position swaps between neighbouring tiles are exempt from ranks 4–5 until
+a settle time after they finish, with a 10 s backstop. A swap must reduce settled
+density error against not swapping. A tile is exempt from rank 2 only while entering
+or leaving, and an empty field has no cover requirement. Resizes are not exempt. When
+an archive cannot close under full cover and the aspect cap, it closes on schedule
+and survivors may exceed the cap temporarily, minimised and logged, until the next
+certifiable change.
+During a swap, uncovered ground may appear briefly inside the swapping pair's combined
+rectangle; full cover holds everywhere else. Directories may move
+smoothly within the motion speed limits, but they never jump.
 
 ### Motion budget
 

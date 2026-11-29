@@ -18,10 +18,6 @@ pub(super) fn bounds(tiles: impl Iterator<Item = Tile>) -> Tile {
     )
 }
 
-pub(crate) fn minimum_area_anywhere() -> f32 {
-    MIN_TILE_SIDE_PX.powi(2) / framing::VIEWPORT.element_product()
-}
-
 pub(crate) fn minimum_area(tile: Tile, field: Tile) -> f32 {
     let square = MIN_TILE_SIDE_PX * MIN_TILE_SIDE_PX;
     let spanning = (tile.low - field.low).abs().cmple(Vec2::splat(1e-5))

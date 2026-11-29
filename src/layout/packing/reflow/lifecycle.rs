@@ -333,7 +333,7 @@ impl Program {
 
     pub(in crate::layout::packing) fn swap_gaps(
         &self,
-    ) -> impl Iterator<Item = (usize, usize, &[usize], f32, usize)> + '_ {
+    ) -> impl Iterator<Item = (usize, usize, [usize; 2], f32, usize)> + '_ {
         self.phases.iter().filter_map(|phase| {
             let Action::Swap(swap) = &phase.action else {
                 return None;
@@ -890,22 +890,20 @@ fn insert_shifts(
         cursor.tick = end;
         let starts = start.max(cursor.next_exchange)..end;
         if excess <= 1e-6
-            && let Some(moves) =
+            && let Some((start, swap)) =
                 plan_exchange(packing, times, current, starts, end, horizon)
         {
-            for (start, swap) in moves {
-                let swap_end = start + swap.duration();
-                // Keep the seam grid when the move ends between its boundaries.
-                cursor.tick = end + swap_end.saturating_sub(end).div_ceil(idle) * idle;
-                cursor.next_exchange = swap_end + idle;
-                let action = Action::Swap(Box::new(swap));
-                *current = action.sample(1.0);
-                phases.push(Phase {
-                    start,
-                    end: swap_end,
-                    action,
-                });
-            }
+            let swap_end = start + swap.duration();
+            // Keep the seam grid when the exchange ends between its boundaries.
+            cursor.tick += swap_end.saturating_sub(end).div_ceil(idle) * idle;
+            cursor.next_exchange = swap_end + idle;
+            let action = Action::Swap(Box::new(swap));
+            *current = action.sample(1.0);
+            phases.push(Phase {
+                start,
+                end: swap_end,
+                action,
+            });
             cursor.settled_at = None;
         }
     }
@@ -921,7 +919,7 @@ fn plan_exchange(
     starts: std::ops::Range<usize>,
     end: usize,
     horizon: usize,
-) -> Option<Vec<(usize, Swap)>> {
+) -> Option<(usize, Swap)> {
     #[cfg(test)]
     if !diagnostics::exchanges_enabled() {
         return None;
@@ -931,18 +929,14 @@ fn plan_exchange(
         return None;
     }
     exchange_slot(times.live_files, [&[], &[]], starts.clone(), horizon)?;
-    let pair_horizon = exchange_horizon(
-        space,
-        current,
-        times.live_files,
-        end,
-        horizon,
-        MAX_EXCHANGE_WINDOWS,
-    );
+    let horizon = exchange_horizon(space, current, times.live_files, end, horizon);
     let weights = &times.live_files[end];
     let area_limits = super::area_limit::AreaLimits::new(current, weights);
     let glyphs = std::cell::OnceCell::new();
-    let accepts_glyphs = |candidate: &Layout| {
+    let acceptable = |candidate: &Layout| {
+        if !area_limits.allows(candidate) {
+            return false;
+        }
         if packing.inputs.is_empty() {
             return true;
         }
@@ -971,59 +965,13 @@ fn plan_exchange(
         |pair| {
             let writes =
                 pair.map(|repo| times.writes.get(repo).map_or(&[][..], Vec::as_slice));
-            exchange_slot(times.live_files, writes, starts.clone(), pair_horizon)
+            exchange_slot(times.live_files, writes, starts.clone(), horizon)
         },
-        |candidate| area_limits.allows(candidate) && accepts_glyphs(candidate),
+        acceptable,
     )
-    .map(|motion| vec![motion])
-    .or_else(|| {
-        let earliest = starts.start;
-        let slots = current.tiles.iter().flatten().count();
-        let search_ticks =
-            slots.saturating_mul((MAX_RELOCATION_WINDOWS + 2) * timing::reflow_ticks());
-        let last = horizon.min(end.saturating_add(search_ticks));
-        let epoch_end = times.live_files[end..=last]
-            .iter()
-            .position(|row| row != weights)
-            .map_or(last, |offset| end + offset - 1);
-        super::relocation::plan(
-            current,
-            space,
-            weights,
-            earliest,
-            |layout, group, start| {
-                let deadline = exchange_horizon(
-                    space,
-                    layout,
-                    times.live_files,
-                    end,
-                    epoch_end,
-                    MAX_RELOCATION_WINDOWS,
-                );
-                let latest = if start == earliest {
-                    starts.end
-                } else {
-                    start.saturating_add(timing::reflow_ticks()).min(deadline)
-                };
-                let writes = group
-                    .iter()
-                    .map(|&repo| times.writes.get(repo).map_or(&[][..], Vec::as_slice))
-                    .collect::<Vec<_>>();
-                rearrangement_slot(
-                    times.live_files,
-                    &writes,
-                    start..latest,
-                    deadline,
-                    MAX_RELOCATION_WINDOWS,
-                )
-            },
-            accepts_glyphs,
-        )
-    })
 }
 
 const MAX_EXCHANGE_WINDOWS: usize = 2;
-const MAX_RELOCATION_WINDOWS: usize = 4;
 
 fn exchange_horizon(
     space: super::Space,
@@ -1031,10 +979,9 @@ fn exchange_horizon(
     live_files: &[Vec<f32>],
     end: usize,
     horizon: usize,
-    windows: usize,
 ) -> usize {
     let duration = timing::reflow_ticks();
-    (end..end + windows * duration)
+    (end..end + MAX_EXCHANGE_WINDOWS * duration)
         .step_by(duration)
         .take_while(|&start| start + duration <= horizon)
         .find(|&start| {
@@ -1050,20 +997,10 @@ fn exchange_slot(
     starts: std::ops::Range<usize>,
     end: usize,
 ) -> Option<(usize, usize)> {
-    rearrangement_slot(live_files, &writes, starts, end, MAX_EXCHANGE_WINDOWS)
-}
-
-fn rearrangement_slot(
-    live_files: &[Vec<f32>],
-    writes: &[&[usize]],
-    starts: std::ops::Range<usize>,
-    end: usize,
-    max_windows: usize,
-) -> Option<(usize, usize)> {
     let duration = timing::reflow_ticks();
     let mut start = starts.start;
     while start < starts.end && end.saturating_sub(start) >= duration {
-        let latest = end.min(start + max_windows * duration);
+        let latest = end.min(start + MAX_EXCHANGE_WINDOWS * duration);
         let write = writes
             .iter()
             .filter_map(|ticks| ticks.get(ticks.partition_point(|&tick| tick < start)))
@@ -1390,17 +1327,6 @@ mod tests {
                 && episode.end == 240
                 && (episode.peak - 4.0).abs() < 0.01
         }));
-    }
-
-    #[test]
-    fn a_reband_reserves_every_participating_repository_write() {
-        let mut files = vec![vec![10.0, 20.0, 30.0]; 501];
-        let writes = [&[][..], &[][..], &[80, 380][..]];
-        files[240..].fill(vec![10.0, 21.0, 30.0]);
-        assert_eq!(
-            rearrangement_slot(&files, &writes, 0..120, 500, MAX_RELOCATION_WINDOWS),
-            Some((81, 158))
-        );
     }
 
     #[test]
