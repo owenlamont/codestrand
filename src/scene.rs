@@ -1040,9 +1040,7 @@ fn setup_caption(world: &mut World, camera: Entity, repository_labels: usize) {
 }
 fn repository_glass_material(theme: &Theme, index: usize) -> StandardMaterial {
     StandardMaterial {
-        base_color: theme.glass[index % theme.glass.len()]
-            .base_color
-            .with_alpha(0.055),
+        base_color: theme.repository_tint(index),
         alpha_mode: AlphaMode::Blend,
         unlit: true,
         ..default()
@@ -3650,12 +3648,14 @@ mod tests {
     fn repository_glass_blends_without_writing_depth_in_every_theme() {
         for name in crate::theme::ThemeName::ALL {
             let theme = name.build();
-            let material = repository_glass_material(&theme, 0);
+            let material = repository_glass_material(&theme, 1);
             assert_eq!(material.alpha_mode, AlphaMode::Blend, "{name:?}");
-            assert_eq!(
-                material.base_color,
-                theme.glass[0].base_color.with_alpha(0.055)
-            );
+            let expected = if name == crate::theme::ThemeName::Neon {
+                Color::srgb_u8(0x17, 0x43, 0xac).with_alpha(0.30)
+            } else {
+                theme.glass[1].base_color.with_alpha(0.055)
+            };
+            assert_eq!(material.base_color, expected);
         }
     }
     #[test]
