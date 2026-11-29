@@ -580,6 +580,13 @@ impl Packing {
     }
 
     #[cfg(test)]
+    pub(crate) fn exchange_count(&self) -> usize {
+        self.lifecycle
+            .as_deref()
+            .map_or(0, |program| program.swap_gaps().count())
+    }
+
+    #[cfg(test)]
     pub(crate) fn history_motion(
         &self,
     ) -> Vec<reflow::lifecycle::diagnostics::HistoryMotion> {

@@ -852,7 +852,7 @@ fn insert_shifts(
         }
         #[cfg(test)]
         diagnostics::checkpoint(*cursor, current);
-        let (mut start, mut end) = (cursor.tick, cursor.tick + duration);
+        let (start, end) = (cursor.tick, cursor.tick + duration);
         let weights = &times.live_files[end];
         let after = if cursor
             .settled_at
@@ -875,23 +875,26 @@ fn insert_shifts(
             cursor.tick = end;
             continue;
         }
+        cursor.settled_at = Some(end);
+        cursor.tick = end;
         let starts = start.max(cursor.next_exchange)..end;
-        let mut resume = end;
         if excess <= 1e-6
-            && let Some((at, swap)) =
+            && let Some((start, swap)) =
                 plan_exchange(packing, times, current, starts, end, horizon)
         {
-            start = at;
-            end = start + swap.duration();
+            let swap_end = start + swap.duration();
             // Keep the seam grid when the exchange ends between its boundaries.
-            resume += end.saturating_sub(resume).div_ceil(idle) * idle;
-            cursor.next_exchange = end + idle;
+            cursor.tick += swap_end.saturating_sub(end).div_ceil(idle) * idle;
+            cursor.next_exchange = swap_end + idle;
             let action = Action::Swap(Box::new(swap));
             *current = action.sample(1.0);
-            phases.push(Phase { start, end, action });
+            phases.push(Phase {
+                start,
+                end: swap_end,
+                action,
+            });
+            cursor.settled_at = None;
         }
-        cursor.settled_at = Some(resume.min(horizon));
-        cursor.tick = resume;
     }
     #[cfg(test)]
     diagnostics::checkpoint(*cursor, current);
@@ -1342,8 +1345,7 @@ mod tests {
         actual
     }
 
-    #[test]
-    fn off_grid_exchange_cannot_move_the_next_resize_window() {
+    fn off_grid_exchange_program(grown_files: f32) -> impl Fn() -> Program {
         let field = Tile {
             low: Vec2::new(-180.0, -280.0) * 2.0 / framing::VIEWPORT,
             high: Vec2::new(180.0, 280.0) * 2.0 / framing::VIEWPORT,
@@ -1364,17 +1366,16 @@ mod tests {
             ..Packing::default()
         };
         let mut live_files = vec![vec![1.0, 4.0]; 423];
-        live_files[180..].fill(vec![4.0, 4.0]);
-        let times = ReflowTimes {
-            live_files: &live_files,
-            writes: &[vec![25, 180], vec![]],
-        };
-        let compile = || {
+        live_files[180..].fill(vec![grown_files, 4.0]);
+        move || {
             Program::compile_from(
                 &packing,
                 opening.clone(),
                 &[],
-                times,
+                ReflowTimes {
+                    live_files: &live_files,
+                    writes: &[vec![25, 180], vec![]],
+                },
                 CompileChoice {
                     policy: CompilePolicy::Serial,
                     archive_limit: usize::MAX,
@@ -1388,9 +1389,34 @@ mod tests {
                 usize::MAX,
             )
             .unwrap()
-        };
-        let actual = assert_history_timing(compile);
+        }
+    }
+
+    #[test]
+    fn off_grid_exchange_cannot_move_the_next_resize_window() {
+        let actual = assert_history_timing(off_grid_exchange_program(4.0));
         assert_eq!(actual.seam_shifts().next(), Some((122, 242)));
+    }
+
+    #[test]
+    fn file_growth_after_an_exchange_is_checked_against_the_new_layout() {
+        let compile = off_grid_exchange_program(2.0);
+        let control = diagnostics::without_exchanges(&compile);
+        assert!(control.seam_shifts().next().is_none());
+
+        let plan = compile();
+        assert_eq!(
+            plan.swap_gaps().next().map(|(start, end, ..)| (start, end)),
+            Some((26, 146))
+        );
+        assert_eq!(plan.seam_shifts().collect::<Vec<_>>(), [(242, 362)]);
+        let settled = plan.sample(362, &[]);
+        let areas = settled.tiles.iter().map(|tile| tile.unwrap().area());
+        let share = settled.tiles[0].unwrap().area() / areas.sum::<f32>();
+        assert!(
+            (share - 1.0 / 3.0).abs() < 1e-6,
+            "A's settled share: {share}"
+        );
     }
     #[test]
     fn unrelated_exchange_cannot_replace_a_resize_after_file_growth() {

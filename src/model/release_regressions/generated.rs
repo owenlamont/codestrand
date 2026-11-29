@@ -579,44 +579,76 @@ fn settled_layout_meets_density_and_coverage_limits() {
         .unwrap_or_else(|error| panic!("layout quality seed {seed:?}: {error}"));
 }
 
+fn exchange_timing_scenario(write_delay: i64) -> (Vec<Event>, Vec<String>, Options) {
+    let history = History {
+        repositories: 6,
+        files_per_repo: 2,
+        skew: Skew::ChangingRank,
+        archive: 2,
+        shared_contributor: true,
+        writes: vec![1, 3, 0],
+    };
+    let (mut events, labels, mut options) = history.scenario(None);
+    events.pop();
+    events.last_mut().unwrap().seconds += write_delay;
+    options.seconds_per_day = 4.0;
+    options.max_idle_seconds = 4.0;
+    (events, labels, options)
+}
+
+fn check_exchange_timing(
+    (events, labels, mut options): (Vec<Event>, Vec<String>, Options),
+) -> Result<usize, TestCaseError> {
+    options.eager_windows = true;
+    let plan = || {
+        Simulation::try_with_repositories(
+            events.clone(),
+            &options,
+            &Theme::neon(),
+            &Mappings::default(),
+            &labels,
+        )
+        .map_err(|error| TestCaseError::fail(format!("initial planning: {error:#}")))
+    };
+    let control = crate::layout::packing::without_exchanges(plan)?;
+    let exchanged = plan()?;
+    prop_assert_eq!(
+        exchanged.packing.history_motion(),
+        control.packing.history_motion(),
+        "history motion"
+    );
+    prop_assert_eq!(
+        exchanged.schedule.commit_ticks().collect::<Vec<_>>(),
+        control.schedule.commit_ticks().collect::<Vec<_>>(),
+        "write presentation"
+    );
+    Ok(exchanged.packing.exchange_count())
+}
+
 #[test]
 fn exchanges_preserve_generated_history_timing() {
     let config = property_config(8);
     let seed = config.rng_seed;
+    let exchanges = std::cell::Cell::new(0);
+    let scenarios = (histories(2..=5, 1..=8, 0..=2, 6..=12), 0..=2_880_i64);
     TestRunner::new(config)
-        .run(&histories(2..=5, 1..=8, 0..=2, 6..=12), |history| {
-            let (events, labels, mut options) = history.scenario(None);
-            options.eager_windows = true;
-            let plan = || {
-                Simulation::try_with_repositories(
-                    events.clone(),
-                    &options,
-                    &Theme::neon(),
-                    &Mappings::default(),
-                    &labels,
-                )
-                .map_err(|error| {
-                    TestCaseError::fail(format!("initial planning: {error:#}"))
-                })
-            };
-            let control = crate::layout::packing::without_exchanges(plan)?;
-            let exchanged = plan()?;
-            prop_assert_eq!(
-                exchanged.packing.history_motion(),
-                control.packing.history_motion(),
-                "history motion"
-            );
-            prop_assert!(
-                exchanged
-                    .schedule
-                    .commit_ticks()
-                    .eq(control.schedule.commit_ticks()),
-                "write presentation"
-            );
+        .run(&scenarios, |(history, write_delay)| {
+            let regular = check_exchange_timing(history.scenario(None))?;
+            let idle = check_exchange_timing(exchange_timing_scenario(write_delay))?;
+            exchanges.set(exchanges.get() + regular + idle);
             Ok(())
         })
         .unwrap_or_else(|error| panic!("history timing seed {seed:?}: {error}"));
+    assert!(
+        exchanges.get() > 0,
+        "history timing seed {seed:?}: no exchanges"
+    );
+    println!(
+        "Generated timing histories accepted {} exchanges",
+        exchanges.get()
+    );
 }
+
 #[test]
 fn short_histories_preserve_playback_invariants() {
     let config = property_config(8);
