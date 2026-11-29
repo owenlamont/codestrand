@@ -586,19 +586,19 @@ fn exchange_timing_scenario(write_delay: i64) -> (Vec<Event>, Vec<String>, Optio
         skew: Skew::ChangingRank,
         archive: 2,
         shared_contributor: true,
-        writes: vec![1, 3, 0],
+        writes: vec![5, 3, 4, 3, 2, 2],
     };
     let (mut events, labels, mut options) = history.scenario(None);
-    events.pop();
+    events.truncate(12);
     events.last_mut().unwrap().seconds += write_delay;
-    options.seconds_per_day = 4.0;
-    options.max_idle_seconds = 4.0;
+    options.seconds_per_day = 3.5;
+    options.max_idle_seconds = 3.5;
     (events, labels, options)
 }
 
 fn check_exchange_timing(
     (events, labels, mut options): (Vec<Event>, Vec<String>, Options),
-) -> Result<usize, TestCaseError> {
+) -> Result<(usize, usize), TestCaseError> {
     options.eager_windows = true;
     let plan = || {
         Simulation::try_with_repositories(
@@ -612,17 +612,27 @@ fn check_exchange_timing(
     };
     let control = crate::layout::packing::without_exchanges(plan)?;
     let exchanged = plan()?;
-    prop_assert_eq!(
-        exchanged.packing.history_motion(),
-        control.packing.history_motion(),
+    prop_assert!(
+        exchanged.packing.preserves_history(&control.packing),
         "history motion"
     );
-    prop_assert_eq!(
-        exchanged.schedule.commit_ticks().collect::<Vec<_>>(),
-        control.schedule.commit_ticks().collect::<Vec<_>>(),
-        "write presentation"
-    );
-    Ok(exchanged.packing.exchange_count())
+    let actual: Vec<_> = exchanged.schedule.commit_ticks().collect();
+    let expected: Vec<_> = control.schedule.commit_ticks().collect();
+    prop_assert_eq!(actual.len(), expected.len(), "write count");
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        prop_assert!(
+            actual.checked_sub(expected).is_some_and(|delay| {
+                delay <= crate::layout::packing::MAX_EXCHANGE_HISTORY_DELAY_TICKS as u64
+            }),
+            "write presentation tick {} versus {}",
+            actual,
+            expected
+        );
+    }
+    Ok((
+        exchanged.packing.exchange_count(),
+        exchanged.packing.strip_birth_count(),
+    ))
 }
 
 #[test]
@@ -630,12 +640,14 @@ fn exchanges_preserve_generated_history_timing() {
     let config = property_config(8);
     let seed = config.rng_seed;
     let exchanges = std::cell::Cell::new(0);
+    let strips = std::cell::Cell::new(0);
     let scenarios = (histories(2..=5, 1..=8, 0..=2, 6..=12), 0..=2_880_i64);
     TestRunner::new(config)
         .run(&scenarios, |(history, write_delay)| {
             let regular = check_exchange_timing(history.scenario(None))?;
             let idle = check_exchange_timing(exchange_timing_scenario(write_delay))?;
-            exchanges.set(exchanges.get() + regular + idle);
+            exchanges.set(exchanges.get() + regular.0 + idle.0);
+            strips.set(strips.get() + regular.1 + idle.1);
             Ok(())
         })
         .unwrap_or_else(|error| panic!("history timing seed {seed:?}: {error}"));
@@ -643,9 +655,14 @@ fn exchanges_preserve_generated_history_timing() {
         exchanges.get() > 0,
         "history timing seed {seed:?}: no exchanges"
     );
+    assert!(
+        strips.get() > 0,
+        "history timing seed {seed:?}: no strip births"
+    );
     println!(
-        "Generated timing histories accepted {} exchanges",
-        exchanges.get()
+        "Generated timing histories accepted {} exchanges and {} strip births",
+        exchanges.get(),
+        strips.get()
     );
 }
 

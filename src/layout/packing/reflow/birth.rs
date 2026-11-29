@@ -1,6 +1,6 @@
 use super::super::{TILE_SPAN_EPSILON_PX, minimum_tile_span};
 use super::{Layout, Space, Tile, compatible, connected, retirement, swap};
-use crate::model::{count, framing};
+use crate::model::{count, framing, geometric_floor};
 use bevy::math::{FloatExt, Vec2};
 
 mod strip;
@@ -41,6 +41,54 @@ struct JointBirth {
     collapsed: Layout,
 }
 
+fn floor_limit(layout: &Layout, guest: usize, forecast: &[f32]) -> f32 {
+    let (area, live) = super::totals(&layout.tiles, forecast);
+    let arriving = forecast[guest];
+    let total = if layout.tiles[guest].is_some() {
+        live
+    } else {
+        live + arriving
+    };
+    (area * arriving / total).max(geometric_floor::minimum_area_anywhere()) * 3.0
+}
+
+fn floor_preference(tile: Tile, field: Tile, limit: f32) -> f32 {
+    let floor = geometric_floor::minimum_area(tile, field);
+    if floor <= limit { 0.0 } else { floor / limit }
+}
+
+fn cut_fractions(
+    tile: Tile,
+    cell: Tile,
+    gap: Vec2,
+) -> impl Iterator<Item = (usize, bool, f32, bool)> {
+    [(0, false), (0, true), (1, false), (1, true)]
+        .into_iter()
+        .flat_map(move |(axis, high)| {
+            let span =
+                minimum_tile_span(tile.pixels()[1 - axis]) + TILE_SPAN_EPSILON_PX;
+            let inset = if high {
+                cell.high[axis] - tile.high[axis]
+            } else {
+                tile.low[axis] - cell.low[axis]
+            };
+            let minimum = (span * 2.0 / framing::VIEWPORT[axis] + inset + gap[axis])
+                / (cell.high[axis] - cell.low[axis]);
+            [0.15, 0.20, 0.25, 1.0 / 3.0, 0.5, minimum]
+                .into_iter()
+                .enumerate()
+                .map(move |(index, fraction)| (axis, high, fraction, index == 5))
+        })
+}
+
+fn spread_band_members(members: &[usize], sizes: &[f32], bands: usize) -> Vec<usize> {
+    let mut by_size = members.to_vec();
+    by_size.sort_by(|&a, &b| sizes[b].total_cmp(&sizes[a]));
+    (0..bands)
+        .flat_map(|band| by_size.iter().skip(band).step_by(bands).copied())
+        .collect()
+}
+
 impl Birth {
     #[cfg(test)]
     pub(super) fn trace_cut(&self) -> (&'static str, Option<usize>) {
@@ -61,7 +109,7 @@ impl Birth {
         forecast: &[f32],
         ticks: usize,
     ) -> Option<Self> {
-        let single = Self::plan(layout, space, guest, weights, ticks);
+        let single = Self::plan(layout, space, guest, weights, forecast, ticks);
         strip::plan(layout, space, guest, forecast, ticks, single.as_ref()).or(single)
     }
 
@@ -70,6 +118,7 @@ impl Birth {
         space: Space,
         guest: usize,
         weights: &[f32],
+        forecast: &[f32],
         ticks: usize,
     ) -> Option<Self> {
         if layout.tiles.iter().all(Option::is_none) {
@@ -101,7 +150,15 @@ impl Birth {
                 has_donors: false,
             });
         }
-        Self::with_edges(layout, space, guest, weights, ticks, |_| true)
+        Self::with_edges(
+            layout,
+            space,
+            guest,
+            weights,
+            floor_limit(layout, guest, forecast),
+            ticks,
+            |_| true,
+        )
     }
 
     fn with_edges(
@@ -109,6 +166,7 @@ impl Birth {
         space: Space,
         guest: usize,
         weights: &[f32],
+        max_floor: f32,
         ticks: usize,
         available: impl Fn(Cut) -> bool,
     ) -> Option<Self> {
@@ -120,7 +178,8 @@ impl Birth {
         let speed = swap::MAX_EDGE_STEP_PX * (1.0 - super::timing::birth_ramp(ticks));
         let max_travel = speed * count(ticks);
         let mut best = None;
-        let mut cost = (true, f32::INFINITY);
+        let mut cost = (f32::INFINITY, true, f32::INFINITY);
+        let glass = retirement::rectangle_bounds(&layout.tiles)?;
         for (host, (&tile, &cell)) in
             layout.tiles.iter().zip(&layout.gutters).enumerate()
         {
@@ -129,27 +188,7 @@ impl Birth {
             };
             let share = weights[guest].max(1.0)
                 / (weights[host].max(1.0) + weights[guest].max(1.0));
-            let cuts = [(0, false), (0, true), (1, false), (1, true)]
-                .into_iter()
-                .flat_map(|(axis, high)| {
-                    let min_px = minimum_tile_span(tile.pixels()[1 - axis])
-                        + TILE_SPAN_EPSILON_PX;
-                    let inset = if high {
-                        cell.high[axis] - tile.high[axis]
-                    } else {
-                        tile.low[axis] - cell.low[axis]
-                    };
-                    let minimum =
-                        (min_px * 2.0 / framing::VIEWPORT[axis] + inset + gap[axis])
-                            / (cell.high[axis] - cell.low[axis]);
-                    [0.15, 0.20, 0.25, 1.0 / 3.0, 0.5, minimum]
-                        .into_iter()
-                        .enumerate()
-                        .map(move |(index, fraction)| {
-                            (axis, high, fraction, index == 5)
-                        })
-                });
-            for (axis, high, fraction, at_minimum) in cuts {
+            for (axis, high, fraction, at_minimum) in cut_fractions(tile, cell, gap) {
                 let edge = if high {
                     cell.high[axis]
                 } else {
@@ -180,8 +219,11 @@ impl Birth {
                         tile.low[axis] - edge
                     },
                 };
-                let candidate_cost =
-                    (at_minimum, (ratio - share).abs() + fraction * 0.1);
+                let candidate_cost = (
+                    floor_preference(guest_tile, glass, max_floor),
+                    at_minimum,
+                    (ratio - share).abs() + fraction * 0.1,
+                );
                 if candidate_cost >= cost || !available(cut_recipe) {
                     continue;
                 }
@@ -258,6 +300,11 @@ impl BirthBatch {
                 space,
                 guest,
                 weights(end)?,
+                floor_limit(
+                    &current,
+                    guest,
+                    weights(end.saturating_add(super::timing::reflow_ticks()))?,
+                ),
                 duration,
                 |cut| {
                     opening.tiles[cut.host].is_some()
@@ -319,8 +366,14 @@ impl BirthBatch {
             if settled.tiles[guest].is_some() {
                 continue;
             }
-            let birth =
-                Birth::plan(&settled, space, guest, weights(ready)?, end - start)?;
+            let birth = Birth::plan(
+                &settled,
+                space,
+                guest,
+                weights(ready)?,
+                weights(ready.saturating_add(super::timing::reflow_ticks()))?,
+                end - start,
+            )?;
             let cut = birth.cut?;
             let host_tile = ghosts.tiles[cut.host]?;
             let host_cell = ghosts.gutters[cut.host]?;
@@ -403,37 +456,84 @@ impl BirthBatch {
         let limit = members.len().min(12);
         let shapes =
             (0..2).flat_map(|axis| (1..=limit).map(move |bands| (axis, bands)));
+        let candidate = |axis, bands, order: &[usize], sizes: &[f32], excess| {
+            let settled =
+                super::opening::build_bands(space, sizes, order, axis, bands, true)?;
+            let preference =
+                Self::settled_floor_preference(&settled, births, &weights)?;
+            if preference >= excess {
+                return None;
+            }
+            let (settled, collapsed) = Self::certify_bands(
+                opening,
+                settled,
+                births,
+                host,
+                axis,
+                (start, end),
+            )?;
+            let batch = Self {
+                opening: opening.clone(),
+                settled,
+                cuts: Vec::new(),
+                gap: space.gap,
+                joint: Some(JointBirth {
+                    start,
+                    end,
+                    collapsed,
+                }),
+            };
+            Some((preference, batch))
+        };
+        let mut best = None;
+        let mut excess = f32::INFINITY;
         for scale in [1.0, 1.5, 2.0, 3.0, 4.0] {
             sizes[host] = basis * scale;
-            let candidate = shapes.clone().find_map(|(axis, bands)| {
-                let settled = super::opening::build_bands(
-                    space, &sizes, &members, axis, bands, true,
-                )?;
-                let (settled, collapsed) = Self::certify_bands(
-                    opening,
-                    settled,
-                    births,
-                    host,
-                    axis,
-                    (start, end),
-                )?;
-                Some(Self {
-                    opening: opening.clone(),
-                    settled,
-                    cuts: Vec::new(),
-                    gap: space.gap,
-                    joint: Some(JointBirth {
-                        start,
-                        end,
-                        collapsed,
-                    }),
-                })
+            let orders = shapes.clone().flat_map(|(axis, bands)| {
+                // Separate large repositories so a band can shrink after a deletion.
+                let spread = (bands > 1 && largest > smallest * super::super::BOUND)
+                    .then(|| spread_band_members(&members, &sizes, bands));
+                spread
+                    .into_iter()
+                    .map(Some)
+                    .chain([None])
+                    .map(move |order| (axis, bands, order))
             });
-            if candidate.is_some() {
-                return candidate;
+            for (axis, bands, spread) in orders {
+                let order = spread.as_deref().unwrap_or(&members);
+                let Some((preference, batch)) =
+                    candidate(axis, bands, order, &sizes, excess)
+                else {
+                    continue;
+                };
+                excess = preference;
+                best = Some(batch);
+                if preference == 0.0 {
+                    return best;
+                }
             }
         }
-        None
+        best
+    }
+
+    fn settled_floor_preference<'a>(
+        settled: &Layout,
+        births: &[(usize, usize, usize)],
+        weights: &impl Fn(usize) -> Option<&'a [f32]>,
+    ) -> Option<f32> {
+        let glass = retirement::rectangle_bounds(&settled.tiles)?;
+        let mut worst: f32 = 0.0;
+        for &(_, ready, guest) in births {
+            let tile = settled.tiles[guest]?;
+            let forecast =
+                weights(ready.saturating_add(super::timing::reflow_ticks()))?;
+            worst = worst.max(floor_preference(
+                tile,
+                glass,
+                floor_limit(settled, guest, forecast),
+            ));
+        }
+        Some(worst)
     }
 
     fn certify_bands(

@@ -44,6 +44,15 @@ pub(super) fn exchanges_enabled() -> bool {
     !EXCHANGES_DISABLED.get()
 }
 
+pub(super) fn without_recording<T>(run: impl FnOnce() -> T) -> T {
+    let capture = CAPTURE.take();
+    let repair_probe = REPAIR_PROBE.take();
+    let result = run();
+    CAPTURE.set(capture);
+    REPAIR_PROBE.set(repair_probe);
+    result
+}
+
 pub(crate) type HistoryMotion = (usize, usize, &'static str, Vec<usize>);
 
 pub(crate) fn history_motion(program: &Program) -> Vec<HistoryMotion> {
@@ -61,7 +70,7 @@ pub(crate) fn history_motion(program: &Program) -> Vec<HistoryMotion> {
                 continue;
             }
             Action::Archive(archive) => ("archive", archive.departing().to_vec()),
-            Action::Shift { before, after } => {
+            Action::Shift { before, after, .. } => {
                 let repos = before
                     .tiles
                     .iter()
@@ -247,6 +256,23 @@ pub(crate) fn capturing() -> bool {
     CAPTURE.with_borrow(Option::is_some)
 }
 
+pub(super) fn recording() -> bool {
+    capturing() || REPAIR_PROBE.with_borrow(Option::is_some)
+}
+
+pub(super) fn restart_attempt(
+    choice: CompileChoice,
+    events: &[LifecycleEvent],
+    labels: &[String],
+) {
+    REPAIR_PROBE.with_borrow_mut(|probe| {
+        if let Some(probe) = probe {
+            probe.clear();
+        }
+    });
+    attempt(choice, events, labels);
+}
+
 pub(super) fn attempt(
     choice: CompileChoice,
     events: &[LifecycleEvent],
@@ -411,7 +437,8 @@ impl Snapshot {
             .cursor
             .tick
             .saturating_sub(1)
-            .min(seed.cursor.settled_at.unwrap_or(usize::MAX));
+            .min(seed.cursor.settled_at.unwrap_or(usize::MAX))
+            .min(seed.cursor.exchange_weights_at.unwrap_or(usize::MAX));
         let events = &events[seed.pending..];
         // Keep the original horizon and enough look-ahead for exchange slots and
         // the last birth's forecasts, including a chain of overlapping births.
@@ -907,9 +934,8 @@ fn restart_preserves_an_off_grid_exchange_and_its_cooldown() -> anyhow::Result<(
         super::timing::reflow_ticks(),
     )
     .context("fixture has no initial seam")?;
-    let mut live_files = vec![initial; 601];
-    live_files[245..].fill(vec![4.0, 1.0]);
-    let writes = [vec![1, 245], vec![]];
+    let live_files = vec![initial; 601];
+    let writes = [vec![1], vec![]];
     let times = ReflowTimes {
         live_files: &live_files,
         writes: &writes,

@@ -9,6 +9,8 @@ mod aspect;
 mod fit;
 mod reflow;
 mod timing;
+#[cfg(test)]
+pub(crate) use timing::MAX_EXCHANGE_HISTORY_DELAY_TICKS;
 
 pub(crate) const BOUND: f32 = 3.5;
 pub(crate) const MIN_TILE_SIDE_PX: f32 = 16.0;
@@ -343,7 +345,8 @@ impl Packing {
     }
 
     pub(crate) fn reflow_bytes(ticks: u128, repositories: u128) -> u128 {
-        reflow::lifecycle::Program::retained_bytes(repositories, ticks)
+        // The compiler can hold an exchange candidate and a history-only reference.
+        2 * reflow::lifecycle::Program::retained_bytes(repositories, ticks)
     }
     #[cfg(test)]
     pub(crate) fn before_service(regions: &[Vec<RepositoryRegion>]) -> Self {
@@ -587,12 +590,19 @@ impl Packing {
     }
 
     #[cfg(test)]
-    pub(crate) fn history_motion(
-        &self,
-    ) -> Vec<reflow::lifecycle::diagnostics::HistoryMotion> {
+    pub(crate) fn strip_birth_count(&self) -> usize {
         self.lifecycle
-            .as_deref()
-            .map_or_else(Vec::new, reflow::lifecycle::diagnostics::history_motion)
+            .as_ref()
+            .map_or(0, |program| program.strip_birth_count())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preserves_history(&self, reference: &Self) -> bool {
+        match (&self.lifecycle, &reference.lifecycle) {
+            (Some(actual), Some(expected)) => actual.preserves_history(expected),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn motion_intervals(&self) -> impl Iterator<Item = (u64, u64)> + '_ {

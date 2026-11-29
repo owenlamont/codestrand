@@ -27,10 +27,12 @@ pub(super) fn plan(
     let glass = retirement::rectangle_bounds(&from.tiles)?;
     let (area, live) = super::super::totals(&from.tiles, weights);
     let target = area * weights[guest] / (live + weights[guest]);
-    if single
-        .and_then(|birth| birth.end.tiles[guest])
-        .is_some_and(|tile| tile.area() >= target)
-    {
+    let limit = super::floor_limit(from, guest, weights);
+    let single_tile = single.and_then(|birth| birth.end.tiles[guest]);
+    let single_floor = single_tile.map_or(f32::INFINITY, |tile| {
+        super::floor_preference(tile, glass, limit)
+    });
+    if single_floor == 0.0 && single_tile.is_some_and(|tile| tile.area() >= target) {
         return None;
     }
     let mut best = None;
@@ -43,8 +45,9 @@ pub(super) fn plan(
             weights,
         )
     };
-    let (mut mean, control_worst) =
+    let (mean, control_worst) =
         single.map_or((f32::INFINITY, f32::INFINITY), settled_error);
+    let mut score = (single_floor, mean);
     let pad = Vec2::splat(space.gap) / framing::VIEWPORT;
     let motion = Motion {
         from,
@@ -85,12 +88,16 @@ pub(super) fn plan(
                 let Some(birth) = motion.candidate(side, band, &donors) else {
                     continue;
                 };
+                let tile = birth.end.tiles[guest]?;
+                let floor = super::floor_preference(tile, glass, limit);
                 let (candidate_mean, worst) = settled_error(&birth);
-                if candidate_mean < mean
-                    && worst <= control_worst * WORST_ERROR_FACTOR
+                let candidate_score = (floor, candidate_mean);
+                if candidate_score < score
+                    && (floor < single_floor
+                        || worst <= control_worst * WORST_ERROR_FACTOR)
                     && motion.certifies(&birth)
                 {
-                    mean = candidate_mean;
+                    score = candidate_score;
                     best = Some(birth);
                 }
             }
@@ -242,7 +249,7 @@ mod tests {
         let forecast = [81.0, 10.0, 80.0];
         let birth =
             Birth::with_neighbours(&opening, space, 2, &ready, &forecast, 90).unwrap();
-        let single = Birth::plan(&opening, space, 2, &ready, 90).unwrap();
+        let single = Birth::plan(&opening, space, 2, &ready, &forecast, 90).unwrap();
         assert!(
             birth.end.tiles[2].unwrap().area()
                 > 2.0 * single.end.tiles[2].unwrap().area()
