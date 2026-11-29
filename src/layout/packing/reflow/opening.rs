@@ -239,6 +239,14 @@ pub(super) fn plan_shift(
             best_slide(current, packing.space(), ticks, Some(weights), |layout| {
                 -aspect_excess(layout)
             })
+            .or_else(|| {
+                super::retirement::best_partial_slide(
+                    current,
+                    packing.space(),
+                    ticks,
+                    weights,
+                )
+            })
     {
         return Some(restored);
     }
@@ -252,11 +260,14 @@ pub(super) fn aspect_excess(layout: &Layout) -> f32 {
         .tiles
         .iter()
         .flatten()
-        .map(|tile| {
-            let ratio = tile.ground_aspect();
-            (ratio.max(ratio.recip()) - super::super::BOUND).max(0.0)
-        })
+        .copied()
+        .map(tile_aspect_excess)
         .sum()
+}
+
+pub(super) fn tile_aspect_excess(tile: Tile) -> f32 {
+    let ratio = tile.ground_aspect();
+    (ratio.max(ratio.recip()) - super::super::BOUND).max(0.0)
 }
 
 pub(super) fn density_cost(layout: &Layout, weights: &[f32]) -> f32 {
