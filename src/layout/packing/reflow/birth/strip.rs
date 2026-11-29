@@ -20,14 +20,7 @@ pub(super) fn plan(
     ticks: usize,
     single: Option<&Birth>,
 ) -> Option<Birth> {
-    if from.tiles[guest].is_some()
-        || weights[guest] <= 0.0
-        || from
-            .tiles
-            .iter()
-            .zip(weights)
-            .any(|(tile, &files)| tile.is_some() && files >= weights[guest])
-    {
+    if from.tiles[guest].is_some() || weights[guest] <= 0.0 {
         return None;
     }
     let field = retirement::gutter_bounds(from)?;
@@ -229,7 +222,7 @@ mod tests {
     };
 
     #[test]
-    fn a_large_birth_claims_space_from_both_aligned_donors() {
+    fn a_birth_smaller_than_an_incumbent_can_claim_an_aligned_strip() {
         let half = Vec2::new(480.0, 320.0) / framing::VIEWPORT;
         let field = Tile {
             low: -half,
@@ -246,7 +239,7 @@ mod tests {
             gutters: vec![Some(donors[0]), Some(donors[1]), None],
         };
         let ready = [10.0, 10.0, 1.0];
-        let forecast = [10.0, 10.0, 80.0];
+        let forecast = [81.0, 10.0, 80.0];
         let birth =
             Birth::with_neighbours(&opening, space, 2, &ready, &forecast, 90).unwrap();
         let single = Birth::plan(&opening, space, 2, &ready, 90).unwrap();
