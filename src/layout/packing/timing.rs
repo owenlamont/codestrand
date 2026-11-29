@@ -5,7 +5,7 @@ use crate::model::{TICK_RATE, count};
 #[cfg(test)]
 pub(crate) const MAX_EXCHANGE_HISTORY_DELAY_TICKS: usize = TICK_RATE as usize;
 
-const RAMP_FRACTION: f32 = 0.125;
+pub(super) const RAMP_FRACTION: f32 = 0.125;
 pub(super) const REFLOW_LINEAR_FRACTION: f32 = 1.0 - RAMP_FRACTION;
 
 pub(super) fn reflow_ticks() -> usize {
@@ -27,7 +27,7 @@ pub(super) fn birth_ramp(duration: usize) -> f32 {
     }
 }
 
-fn ease(elapsed: usize, duration: usize, ramp_fraction: f32) -> f32 {
+pub(super) fn ease(elapsed: usize, duration: usize, ramp_fraction: f32) -> f32 {
     let phase = count(elapsed.min(duration)) / count(duration);
     let integrate = |phase: f32| {
         let ramp = phase.min(ramp_fraction);

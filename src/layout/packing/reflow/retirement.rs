@@ -281,6 +281,77 @@ impl Retirement {
             })
             .min_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(motion, _)| motion)
+            .or_else(|| Self::close_edge_strip(from, departing, space, ticks))
+    }
+
+    fn close_edge_strip(
+        from: &Layout,
+        departing: &[usize],
+        space: Space,
+        ticks: usize,
+    ) -> Option<Self> {
+        let field = gutter_bounds(from)?;
+        let glass = rectangle_bounds(&from.tiles)?;
+        let max_travel =
+            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+        (0..2)
+            .filter_map(|axis| {
+                let cross = 1 - axis;
+                let mut to = from.clone();
+                for cell in to.gutters.iter_mut().flatten() {
+                    let retained = from
+                        .gutters
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(repo, &other)| {
+                            let other = other?;
+                            (!departing.contains(&repo)
+                                && other.low[cross].to_bits()
+                                    == cell.low[cross].to_bits()
+                                && other.high[cross].to_bits()
+                                    == cell.high[cross].to_bits())
+                            .then_some(other)
+                        })
+                        .reduce(|a, b| Tile {
+                            low: a.low.min(b.low),
+                            high: a.high.max(b.high),
+                        })?;
+                    if retained.low[axis].to_bits() != field.low[axis].to_bits()
+                        && retained.high[axis].to_bits() != field.high[axis].to_bits()
+                    {
+                        return None;
+                    }
+                    let map = |value: f32| {
+                        field.low[axis]
+                            + ((value - retained.low[axis])
+                                / (retained.high[axis] - retained.low[axis]))
+                                .clamp(0.0, 1.0)
+                                * (field.high[axis] - field.low[axis])
+                    };
+                    cell.low[axis] = map(cell.low[axis]);
+                    cell.high[axis] = map(cell.high[axis]);
+                }
+                let padding = Vec2::splat(space.gap) / framing::VIEWPORT;
+                for (tile, cell) in to.tiles.iter_mut().zip(&to.gutters) {
+                    *tile = cell.map(|cell| {
+                        super::lifecycle::glass_in_cell(cell, field, glass, padding)
+                    });
+                }
+                if departing.iter().any(|&repo| {
+                    to.gutters[repo].is_some_and(|cell| cell.area() > EPSILON)
+                }) {
+                    return None;
+                }
+                certified_closure(from, &to, departing, field, max_travel)?;
+                let peak = survivor_peak(&to, departing)?;
+                Some((to, peak))
+            })
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(to, _)| Self {
+                from: from.clone(),
+                to,
+                departing: departing.into(),
+            })
     }
 
     fn assemble(

@@ -60,18 +60,6 @@ pub(super) fn needed(layout: &Layout, weights: &[f32], growth: f32) -> bool {
     visible || excess > 0.05 * total
 }
 
-fn glass(mut cell: Rect, field: Rect, gap: f64) -> Rect {
-    for axis in 0..2 {
-        if cell.low[axis] > field.low[axis] + 0.002 {
-            cell.low[axis] += gap * 0.5;
-        }
-        if cell.high[axis] < field.high[axis] - 0.002 {
-            cell.high[axis] -= gap * 0.5;
-        }
-    }
-    cell
-}
-
 fn shares(weights: &[f64], total: f64) -> Vec<f64> {
     let mut result = vec![0.0; weights.len()];
     let mut free: Vec<_> = (0..weights.len()).collect();
@@ -123,6 +111,7 @@ fn seed(ids: &[usize], weights: &[f64], field: Rect, axis: usize, cells: &mut [R
 
 struct Target<'a> {
     field: Rect,
+    visible: Rect,
     gap: f64,
     weights: &'a [f64],
     growth_shares: &'a [f64],
@@ -172,6 +161,22 @@ fn growth_shares(from: &Layout, active: &[usize], live: &[Vec<f32>]) -> Vec<f64>
 }
 
 impl Target<'_> {
+    fn glass(&self, mut cell: Rect) -> Rect {
+        for axis in 0..2 {
+            cell.low[axis] = if cell.low[axis] > self.field.low[axis] + 0.002 {
+                cell.low[axis] + self.gap * 0.5
+            } else {
+                self.visible.low[axis]
+            };
+            cell.high[axis] = if cell.high[axis] < self.field.high[axis] - 0.002 {
+                cell.high[axis] - self.gap * 0.5
+            } else {
+                self.visible.high[axis]
+            };
+        }
+        cell
+    }
+
     fn areas(&self, total: f64) -> Vec<f64> {
         let (fair, lower) = settled_bounds(self.weights, self.growth_shares, total);
         let extra = fair
@@ -198,10 +203,7 @@ impl Target<'_> {
     }
 
     fn valid(&self, cells: &[Rect]) -> bool {
-        let tiles: Vec<_> = cells
-            .iter()
-            .map(|&r| glass(r, self.field, self.gap))
-            .collect();
+        let tiles: Vec<_> = cells.iter().map(|&r| self.glass(r)).collect();
         let (fair, lower) = settled_bounds(
             self.weights,
             self.growth_shares,
@@ -314,17 +316,12 @@ fn grouped(target: &Target<'_>) -> Vec<Vec<Rect>> {
                 results.push(cells);
                 break;
             }
-            let total = cells
-                .iter()
-                .map(|&r| area(glass(r, target.field, target.gap)))
-                .sum();
+            let total = cells.iter().map(|&r| area(target.glass(r))).sum();
             areas = target
                 .areas(total)
                 .iter()
                 .zip(&cells)
-                .map(|(&desired, &r)| {
-                    desired + area(r) - area(glass(r, target.field, target.gap))
-                })
+                .map(|(&desired, &r)| desired + area(r) - area(target.glass(r)))
                 .collect();
         }
         if results.len() == 4 {
@@ -355,7 +352,7 @@ fn assign(
         let mut sum = 0.0;
         for (&id, &rect) in active.iter().zip(cells) {
             let old = Rect::from_tile(from.tiles[id].expect("active tile"));
-            let to = glass(rect, target.field, target.gap);
+            let to = target.glass(rect);
             maximum = maximum.max(
                 (old.low - to.low)
                     .abs()
@@ -372,6 +369,7 @@ fn assign(
         for first in 0..cells.len() {
             for second in first + 1..cells.len() {
                 let Some(next) = remaining.checked_sub(1) else {
+                    cells.copy_from_slice(&best);
                     return;
                 };
                 *remaining = next;
@@ -417,6 +415,9 @@ pub(super) fn candidates(
     let growth_shares = growth_shares(from, &active, live);
     let target = Target {
         field,
+        visible: Rect::from_tile(
+            super::retirement::rectangle_bounds(&from.tiles).expect("active tiles"),
+        ),
         gap: f64::from(gap),
         weights: &counts,
         growth_shares: &growth_shares,
@@ -425,7 +426,7 @@ pub(super) fn candidates(
         let mut layout = from.clone();
         for (&id, &cell) in active.iter().zip(cells) {
             layout.gutters[id] = Some(cell.tile());
-            layout.tiles[id] = Some(glass(cell, field, f64::from(gap)).tile());
+            layout.tiles[id] = Some(target.glass(cell).tile());
         }
         layout
     };
@@ -447,17 +448,12 @@ pub(super) fn candidates(
             let mut areas = target.areas(area(field));
             for _ in 0..64 {
                 seed(&order, &areas, field, axis, &mut cells);
-                let total = cells
-                    .iter()
-                    .map(|&r| area(glass(r, field, f64::from(gap))))
-                    .sum();
+                let total = cells.iter().map(|&r| area(target.glass(r))).sum();
                 let desired = target.areas(total);
                 areas = desired
                     .iter()
                     .zip(&cells)
-                    .map(|(&target, &r)| {
-                        target + area(r) - area(glass(r, field, f64::from(gap)))
-                    })
+                    .map(|(&desired, &r)| desired + area(r) - area(target.glass(r)))
                     .collect();
             }
             if !target.valid(&cells) {
@@ -617,5 +613,34 @@ mod tests {
                         <= 0.0)
             );
         }
+    }
+
+    #[test]
+    fn assignment_keeps_its_best_move_when_the_budget_expires() {
+        let mut cells: Vec<_> = (0..3)
+            .map(|index| Rect {
+                low: DVec2::new(f64::from(index) * 100.0, 0.0),
+                high: DVec2::new(f64::from(index + 1) * 100.0, 100.0),
+            })
+            .collect();
+        let tiles = [cells[1], cells[0], cells[2]]
+            .map(|cell| Some(cell.tile()))
+            .to_vec();
+        let from = Layout {
+            gutters: tiles.clone(),
+            tiles,
+        };
+        let target = Target {
+            field: Rect {
+                low: DVec2::ZERO,
+                high: DVec2::new(300.0, 100.0),
+            },
+            visible: Rect::from_tile(gutter_bounds(&from).unwrap()),
+            gap: 0.0,
+            weights: &[1.0; 3],
+            growth_shares: &[0.0; 3],
+        };
+        assign(&from, &[0, 1, 2], &mut cells, &target, &mut 1);
+        assert_eq!(cells[0].low, DVec2::new(100.0, 0.0));
     }
 }

@@ -934,3 +934,17 @@ fn a_coauthor_circle_casts_across_windows() {
     assert!(report.windows > 0);
     assert!(report.ring_seams > 0);
 }
+
+#[test]
+fn a_fair_four_repository_opening_preserves_two_archives() {
+    let history = History {
+        repositories: 4,
+        files_per_repo: 2,
+        skew: Skew::Balanced,
+        archive: 2,
+        shared_contributor: false,
+        writes: vec![0; 11],
+    };
+    check_exchange_timing(history.scenario(None)).unwrap();
+    history.replay(CI_TICK_LIMIT).unwrap();
+}
