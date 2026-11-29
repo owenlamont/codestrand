@@ -1909,6 +1909,7 @@ fn sync_directory_edges(
     simulation: &Simulation,
 ) {
     let layout = simulation.layout();
+    let field_scale = simulation.field_space().scale();
     pools.glyph_scale.sample(simulation);
     let edges: Vec<_> = layout
         .dirs()
@@ -1923,9 +1924,16 @@ fn sync_directory_edges(
             let parent = layout.dir(dir.parent?);
             let width = simulation.theme().directory_edge_width(dir.depth)
                 * pools.glyph_scale.scale(dir.repository, dir.scale);
-            let width = if dir.depth == 1 {
-                let boost_limit = 2.0 * model::framing::WORLD_UNITS_PER_REFERENCE_PIXEL;
-                width.max((3.0 * width).min(boost_limit))
+            let width = if dir.depth <= 2
+                && let Some(tile) = layout.repositories[dir.repository].tile
+            {
+                let pixels = tile.pixels() * field_scale;
+                let span = pixels.element_product().sqrt();
+                let small_tile = ((320.0 - span) / 90.0).clamp(0.0, 1.0);
+                let target_width: f32 = if dir.depth == 1 { 4.0 } else { 2.5 };
+                let floor = target_width.min(pixels.min_element() / 8.0)
+                    * model::framing::WORLD_UNITS_PER_REFERENCE_PIXEL;
+                width + small_tile * (floor - width).max(0.0)
             } else {
                 width
             };
