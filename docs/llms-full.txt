@@ -103,6 +103,9 @@ PyPI wheels, npm binaries and release ZIPs target:
 - macOS: Apple Silicon (ARM64).
 - Windows: x86-64 and ARM64.
 
+On Linux, npm binaries and release ZIPs require the Wayland client library
+(`libwayland-client.so.0`, packaged as `libwayland-client0` on Debian and Ubuntu).
+
 There is no prebuilt Intel macOS or Linux musl binary. Rendering requires a working
 graphics adapter; interactive preview also needs a windowing environment. History
 inspection does not start the renderer. See [troubleshooting](https://codestrand.pages.dev/troubleshooting/)
