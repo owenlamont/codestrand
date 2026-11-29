@@ -300,6 +300,8 @@ fn rotations(
     scores.into_iter().map(|s| s[1] > s[0] * 1.1).collect()
 }
 
+#[cfg(test)]
+pub(crate) use reflow::lifecycle::diagnostics::without_exchanges;
 impl Packing {
     pub(crate) fn for_playback(&self) -> Self {
         Self {
@@ -575,6 +577,15 @@ impl Packing {
         self.sample_rows(tiles, content, births, true, |index| {
             repositories.is_none_or(|selected| selected.contains(&index))
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_motion(
+        &self,
+    ) -> Vec<reflow::lifecycle::diagnostics::HistoryMotion> {
+        self.lifecycle
+            .as_deref()
+            .map_or_else(Vec::new, reflow::lifecycle::diagnostics::history_motion)
     }
 
     pub(crate) fn motion_intervals(&self) -> impl Iterator<Item = (u64, u64)> + '_ {

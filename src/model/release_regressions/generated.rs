@@ -291,6 +291,14 @@ impl History {
         tick_limit: u32,
         variation: Option<(TreeShape, PlaybackVariation)>,
     ) -> Result<Replay, TestCaseError> {
+        let (events, labels, options) = self.scenario(variation);
+        replay(events, &labels, &options, tick_limit, Fault::None)
+    }
+
+    fn scenario(
+        &self,
+        variation: Option<(TreeShape, PlaybackVariation)>,
+    ) -> (Vec<Event>, Vec<String>, Options) {
         let repositories = usize::from(self.repositories);
         let labels: Vec<_> = (0..repositories).map(|id| format!("Repo {id}")).collect();
         let active = self.repositories - self.archive.min(self.repositories - 2);
@@ -310,7 +318,7 @@ impl History {
             playback.apply(&mut options);
             playback.vary_contributors(&mut events, self.shared_contributor);
         }
-        replay(events, &labels, &options, tick_limit, Fault::None)
+        (events, labels, options)
     }
 
     fn events(&self, active: u8, tree: Option<TreeShape>) -> Vec<Event> {
@@ -571,6 +579,44 @@ fn settled_layout_meets_density_and_coverage_limits() {
         .unwrap_or_else(|error| panic!("layout quality seed {seed:?}: {error}"));
 }
 
+#[test]
+fn exchanges_preserve_generated_history_timing() {
+    let config = property_config(8);
+    let seed = config.rng_seed;
+    TestRunner::new(config)
+        .run(&histories(2..=5, 1..=8, 0..=2, 6..=12), |history| {
+            let (events, labels, mut options) = history.scenario(None);
+            options.eager_windows = true;
+            let plan = || {
+                Simulation::try_with_repositories(
+                    events.clone(),
+                    &options,
+                    &Theme::neon(),
+                    &Mappings::default(),
+                    &labels,
+                )
+                .map_err(|error| {
+                    TestCaseError::fail(format!("initial planning: {error:#}"))
+                })
+            };
+            let control = crate::layout::packing::without_exchanges(plan)?;
+            let exchanged = plan()?;
+            prop_assert_eq!(
+                exchanged.packing.history_motion(),
+                control.packing.history_motion(),
+                "history motion"
+            );
+            prop_assert!(
+                exchanged
+                    .schedule
+                    .commit_ticks()
+                    .eq(control.schedule.commit_ticks()),
+                "write presentation"
+            );
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("history timing seed {seed:?}: {error}"));
+}
 #[test]
 fn short_histories_preserve_playback_invariants() {
     let config = property_config(8);

@@ -541,6 +541,20 @@ impl BirthBatch {
         self.settled.clone()
     }
 
+    #[cfg(test)]
+    pub(super) fn timings(&self) -> Vec<(usize, usize, usize)> {
+        if let Some(joint) = &self.joint {
+            return (0..self.settled.tiles.len())
+                .filter(|&repo| self.has_guest(repo))
+                .map(|repo| (joint.start, joint.end, repo))
+                .collect();
+        }
+        self.cuts
+            .iter()
+            .map(|&(start, end, cut)| (start, end, cut.guest))
+            .collect()
+    }
+
     pub(super) fn has_guest(&self, repository: usize) -> bool {
         self.opening.tiles[repository].is_none()
             && self.settled.tiles[repository].is_some()

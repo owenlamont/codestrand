@@ -3,7 +3,7 @@
 //! from that state with the original planning horizon and repository indices.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -23,10 +23,62 @@ use crate::layout::packing::{
 };
 
 thread_local! {
+    static EXCHANGES_DISABLED: Cell<bool> = const { Cell::new(false) };
     static CAPTURE: RefCell<Option<Recorder>> = const { RefCell::new(None) };
     static REPAIR_PROBE: RefCell<Option<Vec<RepairOpportunity>>> = const { RefCell::new(None) };
 }
 
+pub(crate) fn without_exchanges<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXCHANGES_DISABLED.set(self.0);
+        }
+    }
+
+    let _restore = Restore(EXCHANGES_DISABLED.replace(true));
+    run()
+}
+
+pub(super) fn exchanges_enabled() -> bool {
+    !EXCHANGES_DISABLED.get()
+}
+
+pub(crate) type HistoryMotion = (usize, usize, &'static str, Vec<usize>);
+
+pub(crate) fn history_motion(program: &Program) -> Vec<HistoryMotion> {
+    let mut timings = Vec::new();
+    for Phase { start, end, action } in &program.phases {
+        let (kind, repos) = match action {
+            Action::Birth(birth) => ("birth", vec![birth.guest]),
+            Action::Births(batch) => {
+                timings.extend(
+                    batch
+                        .timings()
+                        .into_iter()
+                        .map(|(start, end, repo)| (start, end, "birth", vec![repo])),
+                );
+                continue;
+            }
+            Action::Archive(archive) => ("archive", archive.departing().to_vec()),
+            Action::Shift { before, after } => {
+                let repos = before
+                    .tiles
+                    .iter()
+                    .zip(&after.tiles)
+                    .enumerate()
+                    .filter_map(|(repo, (before, after))| {
+                        (before != after).then_some(repo)
+                    })
+                    .collect();
+                ("seam", repos)
+            }
+            Action::Swap(_) => continue,
+        };
+        timings.push((*start, *end, kind, repos));
+    }
+    timings
+}
 #[derive(Serialize)]
 struct RepairOpportunity {
     tick: usize,
@@ -822,7 +874,7 @@ fn restart_preserves_an_off_grid_exchange_and_its_cooldown() -> anyhow::Result<(
             "output": directory.path(),
             "windows": [
                 {"name": "in-exchange", "start": 3, "end": 100},
-                {"name": "after-exchange", "start": 150, "end": 359},
+                {"name": "after-exchange", "start": 241, "end": 399},
             ],
         }),
     )?;
@@ -856,8 +908,8 @@ fn restart_preserves_an_off_grid_exchange_and_its_cooldown() -> anyhow::Result<(
     )
     .context("fixture has no initial seam")?;
     let mut live_files = vec![initial; 601];
-    live_files[123..].fill(vec![4.0, 1.0]);
-    let writes = [vec![1, 123], vec![]];
+    live_files[245..].fill(vec![4.0, 1.0]);
+    let writes = [vec![1, 245], vec![]];
     let times = ReflowTimes {
         live_files: &live_files,
         writes: &writes,

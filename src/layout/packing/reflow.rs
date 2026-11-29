@@ -20,20 +20,14 @@ impl Layout {
         let blend = |rects: &mut [Option<Tile>], target: &[Option<Tile>]| {
             for (rect, goal) in rects.iter_mut().zip(target) {
                 if let (Some(rect), Some(goal)) = (rect, goal) {
-                    *rect = blend_tile(*rect, *goal, progress);
+                    rect.low += (goal.low - rect.low) * progress;
+                    rect.high += (goal.high - rect.high) * progress;
                 }
             }
         };
         blend(&mut layout.tiles, &to.tiles);
         blend(&mut layout.gutters, &to.gutters);
         layout
-    }
-}
-
-fn blend_tile(from: Tile, to: Tile, progress: f32) -> Tile {
-    Tile {
-        low: from.low + (to.low - from.low) * progress,
-        high: from.high + (to.high - from.high) * progress,
     }
 }
 
