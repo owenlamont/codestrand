@@ -864,16 +864,19 @@ fn insert_shifts(
             diagnostics::repair_opportunity(start, current, space, weights, duration);
             opening::plan_shift(space, current, weights, duration)
         };
-        let limit = if after.is_some() { start + 1 } else { end };
-        let recovery = after
-            .as_ref()
-            .is_some_and(|after| excess - opening::aspect_excess(after) > 1e-6);
-        let starts = if recovery {
-            limit
-        } else {
-            start.max(cursor.next_exchange)
-        }..limit;
-        let without = after.as_ref().unwrap_or(current);
+        // Reserve the certified seam window before scoring discretionary exchanges.
+        if let Some(after) = after {
+            let before = std::mem::replace(current, after.clone());
+            phases.push(Phase {
+                start,
+                end,
+                action: Action::Shift { before, after },
+            });
+            cursor.settled_at = None;
+            cursor.tick = end;
+            continue;
+        }
+        let starts = start.max(cursor.next_exchange)..end;
         let glyphs = std::cell::OnceCell::new();
         let acceptable = |candidate: &Layout| {
             if packing.inputs.is_empty() {
@@ -883,8 +886,8 @@ fn insert_shifts(
                 let retained = opening::glyph_scales(packing, end);
                 let best = opening::exchange_glyph_scales(packing, end);
                 let baseline = [
-                    opening::glyph_spreads(without, weights, &retained),
-                    opening::glyph_spreads(without, weights, &best),
+                    opening::glyph_spreads(current, weights, &retained),
+                    opening::glyph_spreads(current, weights, &best),
                 ];
                 (retained, best, baseline)
             });
@@ -902,7 +905,6 @@ fn insert_shifts(
                 .and_then(|_| {
                     Swap::plan(
                         current,
-                        without,
                         space,
                         weights,
                         |pair| {
@@ -919,18 +921,11 @@ fn insert_shifts(
                         acceptable,
                     )
                 });
-        let action = if let Some((at, swap)) = exchange {
+        if let Some((at, swap)) = exchange {
             start = at;
             end = start + swap.duration();
             cursor.next_exchange = end + idle;
-            Some(Action::Swap(Box::new(swap)))
-        } else {
-            after.map(|after| Action::Shift {
-                before: current.clone(),
-                after,
-            })
-        };
-        if let Some(action) = action {
+            let action = Action::Swap(Box::new(swap));
             *current = action.sample(1.0);
             phases.push(Phase { start, end, action });
             cursor.settled_at = None;
@@ -1304,6 +1299,68 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_exchange_cannot_replace_a_resize_after_file_growth() {
+        let pixels = framing::VIEWPORT * 0.5;
+        let cell = |low, high| Tile {
+            low: Vec2::from_array(low) / pixels,
+            high: Vec2::from_array(high) / pixels,
+        };
+        let field = cell([-180.0, -280.0], [180.0, 400.0]);
+        let cells = [
+            cell([-180.0, -280.0], [0.0, 280.0]),
+            cell([0.0, -280.0], [180.0, 280.0]),
+            cell([-180.0, 280.0], [0.0, 400.0]),
+            cell([0.0, 280.0], [180.0, 400.0]),
+        ];
+        let padding = Vec2::splat(4.0) / framing::VIEWPORT;
+        let opening = Layout {
+            tiles: cells
+                .map(|cell| Some(glass_in_cell(cell, field, field, padding)))
+                .into(),
+            gutters: cells.map(Some).into(),
+        };
+        let packing = Packing {
+            gutter_scale: 4.0,
+            growth: 1.0,
+            ..Packing::default()
+        };
+        let start = 2;
+        let end = start + timing::reflow_ticks();
+        let mut live_files = vec![vec![1.0, 8.0, 1.0, 4.0]; end + 1];
+        live_files[0][3] = 1.0;
+        for a_writes in [vec![], vec![start]] {
+            let plan = Program::compile_from(
+                &packing,
+                opening.clone(),
+                &[],
+                ReflowTimes {
+                    live_files: &live_files,
+                    writes: &[a_writes, vec![], vec![], vec![1]],
+                },
+                CompileChoice {
+                    policy: CompilePolicy::Serial,
+                    archive_limit: usize::MAX,
+                    strips: true,
+                },
+                Cursor {
+                    tick: start,
+                    available: start,
+                    ..Cursor::default()
+                },
+                usize::MAX,
+            )
+            .unwrap();
+            assert_eq!(plan.seam_shifts().collect::<Vec<_>>(), [(2, 122)]);
+            assert!(plan.swap_gaps().next().is_none());
+            let settled = plan.sample(end, &[]);
+            assert_eq!(settled.tiles[..2], opening.tiles[..2]);
+            assert!(
+                settled.tiles[3].unwrap().area() > opening.tiles[3].unwrap().area()
+            );
+        }
+    }
+
+    #[test]
     fn playback_exchanges_neighbours_when_a_seam_cannot_match_density() {
         let pixels = framing::VIEWPORT * 0.5;
         let field = Tile {
@@ -1334,7 +1391,7 @@ mod tests {
             opening,
             &[],
             ReflowTimes {
-                live_files: &vec![files.clone(); ticks + 1],
+                live_files: &vec![files.clone(); 2 * ticks + 1],
                 writes: &[],
             },
             CompilePolicy::Serial,
@@ -1342,11 +1399,13 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(plan.exchanges(1, 0) && plan.exchanges(1, 1));
-        let (_, _, pair, gap, uncovered) = plan.swap_gaps().next().unwrap();
+        assert_eq!(plan.seam_shifts().collect::<Vec<_>>(), [(0, 120)]);
+        assert!(plan.exchanges(ticks + 1, 0) && plan.exchanges(ticks + 1, 1));
+        let (start, end, pair, gap, uncovered) = plan.swap_gaps().next().unwrap();
+        assert_eq!((start, end), (ticks, 2 * ticks));
         assert!(pair.contains(&0) && pair.contains(&1));
         assert!((0.49..=0.51).contains(&gap) && uncovered < ticks);
-        let settled = plan.sample(ticks, &[]);
+        let settled = plan.sample(end, &[]);
         assert!(super::super::retirement::fills_field(&settled, field));
         assert!(
             opening::density_cost(&settled, &files)
