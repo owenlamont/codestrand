@@ -934,12 +934,26 @@ fn insert_shifts(
         #[cfg(test)]
         diagnostics::checkpoint(*cursor, current);
         let (start, end) = (cursor.tick, cursor.tick + duration);
+        let weights = &times.live_files[end];
+        let after = if cursor
+            .settled_at
+            .is_some_and(|tick| &times.live_files[tick] == weights)
+        {
+            None
+        } else {
+            opening::plan_shift(space, current, weights, duration)
+        };
+        let recovering = excess > 1e-6
+            && after
+                .as_ref()
+                .is_some_and(|after| excess - opening::aspect_excess(after) > 1e-6);
         let imbalanced =
             super::partition::needed(current, &times.live_files[start], packing.growth);
         if !imbalanced {
             cursor.imbalance_since = None;
         }
         if imbalanced
+            && !recovering
             && start >= *cursor.imbalance_since.get_or_insert(start) + idle
             && start >= cursor.next_exchange
             && !cursor.no_exchanges
@@ -960,15 +974,6 @@ fn insert_shifts(
             cursor.imbalance_since = None;
             continue;
         }
-        let weights = &times.live_files[end];
-        let after = if cursor
-            .settled_at
-            .is_some_and(|tick| &times.live_files[tick] == weights)
-        {
-            None
-        } else {
-            opening::plan_shift(space, current, weights, duration)
-        };
         if let Some(after) = after {
             let before = std::mem::replace(current, after.clone());
             phases.push(Phase {
@@ -1159,6 +1164,61 @@ mod tests {
         packing::{Input, Inputs, Sample, Space},
     };
     use bevy::math::Vec2;
+
+    #[test]
+    fn local_aspect_recovery_precedes_an_available_rebalance() {
+        let pixels = framing::VIEWPORT * 0.5;
+        let cells =
+            [(-725.0, 175.0), (175.0, 475.0), (475.0, 725.0)].map(|(low, high)| {
+                Some(Tile {
+                    low: Vec2::new(low, -100.0) / pixels,
+                    high: Vec2::new(high, 100.0) / pixels,
+                })
+            });
+        let mut current = Layout {
+            tiles: cells
+                .iter()
+                .map(|cell| {
+                    cell.map(|cell| Tile {
+                        low: cell.low + Vec2::splat(2.0) / pixels,
+                        high: cell.high - Vec2::splat(2.0) / pixels,
+                    })
+                })
+                .collect(),
+            gutters: cells.into(),
+        };
+        let packing = Packing {
+            growth: 1.5,
+            gutter_scale: 4.0,
+            labels: vec!["a".into(), "b".into(), "c".into()].into(),
+            ..Packing::default()
+        };
+        let live_files = vec![vec![1.0; 3]; 901];
+        let times = ReflowTimes {
+            live_files: &live_files,
+            writes: &[],
+        };
+        assert!(plan_rebalance(&packing, times, &current, 240, 900).is_some());
+        let mut cursor = Cursor {
+            tick: 240,
+            imbalance_since: Some(0),
+            ..Cursor::default()
+        };
+        let mut phases = Vec::new();
+        insert_shifts(
+            &packing,
+            times,
+            900,
+            900,
+            &mut cursor,
+            &mut current,
+            &mut phases,
+        );
+        let Action::Shift { before, after } = &phases[0].action else {
+            panic!("local repair must precede discretionary relocation");
+        };
+        assert!(opening::aspect_excess(after) < opening::aspect_excess(before));
+    }
 
     #[test]
     fn single_host_birth_wins_when_a_strip_prevents_a_capped_archive() {

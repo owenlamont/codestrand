@@ -35,7 +35,7 @@ cargo nextest run --locked --all-targets
 cargo run --locked -- --help
 ```
 
-Rust 1.99.1 is pinned with rustfmt and Clippy. Hook commands are shared with CI;
+Rust 1.100.1 is pinned with rustfmt and Clippy. Hook commands are shared with CI;
 Cargo configuration and toolchain changes must trigger the Rust checks too.
 Markdown prose wraps at 88 characters. CPU tests run without a GPU. Renderer changes
 need a local export and visual inspection.

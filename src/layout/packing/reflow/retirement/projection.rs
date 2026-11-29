@@ -8,8 +8,7 @@ const MAX_PASSES: usize = 256;
 const CLEARANCE_PX: f64 = 0.01;
 const RESIDUAL_PX: f64 = 0.000_01;
 
-// Coordinates shared by several seams move together, preserving their order
-// and the existing tiling. A shape limit becomes a linear constraint on the cuts.
+// A common variable for each coordinate keeps the projected grid ordered.
 pub(super) fn project(
     layout: &Layout,
     departing: usize,
@@ -87,8 +86,7 @@ pub(super) fn project(
     }
 
     let mut delta = vec![0.0; axes.iter().map(Vec::len).sum()];
-    // Revisit every constraint in a bounded number of passes. Keeping the
-    // previous corrections drives the cuts toward the nearest feasible layout.
+    // Retain prior corrections to converge toward the nearest feasible layout.
     if !(0..MAX_PASSES).any(|_| {
         limits
             .iter_mut()

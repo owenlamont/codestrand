@@ -549,8 +549,7 @@ fn fade(world: &mut World, entity: Entity, grey: f32, alpha: f32) {
 fn lifecycle_material(world: &mut World, entity: Entity, grey: f32, alpha: f32) {
     let children = world
         .get::<Children>(entity)
-        .map(|children| children.to_vec())
-        .unwrap_or_default();
+        .map_or_default(|children| children.to_vec());
     for child in children {
         lifecycle_material(world, child, grey, alpha);
     }
@@ -1040,9 +1039,7 @@ fn setup_caption(world: &mut World, camera: Entity, repository_labels: usize) {
 }
 fn repository_glass_material(theme: &Theme, index: usize) -> StandardMaterial {
     StandardMaterial {
-        base_color: theme.glass[index % theme.glass.len()]
-            .base_color
-            .with_alpha(0.055),
+        base_color: theme.repository_tint(index),
         alpha_mode: AlphaMode::Blend,
         unlit: true,
         ..default()
@@ -1911,6 +1908,7 @@ fn sync_directory_edges(
     simulation: &Simulation,
 ) {
     let layout = simulation.layout();
+    let field_scale = simulation.field_space().scale();
     pools.glyph_scale.sample(simulation);
     let edges: Vec<_> = layout
         .dirs()
@@ -1925,6 +1923,19 @@ fn sync_directory_edges(
             let parent = layout.dir(dir.parent?);
             let width = simulation.theme().directory_edge_width(dir.depth)
                 * pools.glyph_scale.scale(dir.repository, dir.scale);
+            let width = if dir.depth <= 2
+                && let Some(tile) = layout.repositories[dir.repository].tile
+            {
+                let pixels = tile.pixels() * field_scale;
+                let span = pixels.element_product().sqrt();
+                let small_tile = ((320.0 - span) / 90.0).clamp(0.0, 1.0);
+                let target_width: f32 = if dir.depth == 1 { 4.0 } else { 2.5 };
+                let floor = target_width.min(pixels.min_element() / 8.0)
+                    * model::framing::WORLD_UNITS_PER_REFERENCE_PIXEL;
+                width + small_tile * (floor - width).max(0.0)
+            } else {
+                width
+            };
             let height =
                 palette.directory_edge_height(pools.hues.slots[index], dir.depth);
             Some((
@@ -3650,12 +3661,14 @@ mod tests {
     fn repository_glass_blends_without_writing_depth_in_every_theme() {
         for name in crate::theme::ThemeName::ALL {
             let theme = name.build();
-            let material = repository_glass_material(&theme, 0);
+            let material = repository_glass_material(&theme, 1);
             assert_eq!(material.alpha_mode, AlphaMode::Blend, "{name:?}");
-            assert_eq!(
-                material.base_color,
-                theme.glass[0].base_color.with_alpha(0.055)
-            );
+            let expected = if name == crate::theme::ThemeName::Neon {
+                Color::srgb_u8(0x17, 0x43, 0xac).with_alpha(0.30)
+            } else {
+                theme.glass[1].base_color.with_alpha(0.055)
+            };
+            assert_eq!(material.base_color, expected);
         }
     }
     #[test]

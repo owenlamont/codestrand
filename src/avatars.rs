@@ -345,7 +345,7 @@ pub(super) fn noreply(email: &str) -> Option<Account> {
 }
 
 pub(super) fn valid_login(login: &str) -> bool {
-    let name = login.strip_suffix("[bot]").unwrap_or(login);
+    let name = login.trim_suffix("[bot]");
     !name.is_empty()
         && name.len() <= 39
         && !name.starts_with('-')
@@ -367,10 +367,7 @@ pub(super) fn github_remote(url: &str) -> Option<String> {
     if !host.rsplit('@').next()?.eq_ignore_ascii_case("github.com") {
         return None;
     }
-    let path = path
-        .trim_end_matches('/')
-        .strip_suffix(".git")
-        .unwrap_or(path.trim_end_matches('/'));
+    let path = path.trim_end_matches('/').trim_suffix(".git");
     let (owner, repo) = path.split_once('/')?;
     if [owner, repo].iter().any(|part| {
         part.is_empty()
