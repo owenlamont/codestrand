@@ -451,15 +451,20 @@ pub(super) fn apply(world: &mut World, theme: &Theme) {
         }
     }
     world.resource_scope(|world, styles: Mut<Styles>| {
-        let font = styles.fonts.iter().find(|(kind, _)| *kind == theme.font).map(|(_, handle)| handle.clone()).unwrap_or_default();
+        let font = styles
+            .fonts
+            .iter()
+            .find(|(kind, _)| *kind == theme.font)
+            .map_or_default(|(_, handle)| handle.clone());
         let code_style = match theme.font {
             FontStyle::Serif => FontStyle::Plex,
             monospace => monospace,
         };
-        let code_font = styles.fonts.iter()
+        let code_font = styles
+            .fonts
+            .iter()
             .find(|(kind, _)| *kind == code_style)
-            .map(|(_, handle)| handle.clone())
-            .unwrap_or_default();
+            .map_or_default(|(_, handle)| handle.clone());
         let fallback = styles.fonts.iter().find(|(kind, _)| *kind == FontStyle::Plex)
             .expect("embedded Plex fallback").1.clone();
         for (mut text, snippet, caption) in world

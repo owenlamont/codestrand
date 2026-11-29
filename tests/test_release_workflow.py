@@ -59,16 +59,28 @@ def test_preflight_release_guard(
 
 
 @pytest.mark.parametrize(
-    "target", ["x86_64-unknown-linux-gnu", "aarch64-pc-windows-msvc"]
+    ("target", "executable", "magic"),
+    [
+        pytest.param(
+            "x86_64-unknown-linux-gnu", "codestrand", b"\x7fELF", id="Linux ELF"
+        ),
+        pytest.param(
+            "aarch64-pc-windows-msvc", "codestrand.exe", b"MZ", id="Windows PE"
+        ),
+    ],
 )
-def test_binary_zip_compresses_and_preserves_executable_mode(
-    tmp_path: Path, target: str
+def test_binary_zip_contains_cargo_executable_with_executable_mode(
+    tmp_path: Path, target: str, executable: str, magic: bytes
 ) -> None:
-    executable = "codestrand.exe" if "windows" in target else "codestrand"
+    binary = tmp_path / "target" / target / "release" / executable
+    binary.parent.mkdir(parents=True)
+    data = magic + b"synthetic executable" * 1000
+    binary.write_bytes(data)
     (tmp_path / "dist").mkdir()
-    data = b"synthetic executable" * 1000
     with zipfile.ZipFile(tmp_path / "dist/test.whl", "w") as wheel:
-        wheel.writestr(f"codestrand.data/scripts/{executable}", data)
+        wheel.writestr(
+            f"codestrand.data/scripts/{executable}", b"#!python\nimport os\n"
+        )
     for name in (
         "LICENSE",
         "LICENSE-APACHE",
@@ -81,7 +93,7 @@ def test_binary_zip_compresses_and_preserves_executable_mode(
     (step,) = (
         step
         for step in _JOBS["wheels"]["steps"]
-        if step.get("name") == "Package standalone binary from wheel"
+        if step.get("name") == "Package standalone binary"
     )
     source = step["run"].removeprefix("python - <<'PY'\n").removesuffix("PY\n")
     script = tmp_path / "package.py"
@@ -96,6 +108,7 @@ def test_binary_zip_compresses_and_preserves_executable_mode(
     )
     with zipfile.ZipFile(tmp_path / f"binaries/codestrand-{target}.zip") as archive:
         member = archive.getinfo(executable)
+        assert member.file_size == len(data)
         assert member.compress_type == zipfile.ZIP_DEFLATED
         assert member.compress_size < member.file_size
         assert member.external_attr >> 16 == 0o100755
