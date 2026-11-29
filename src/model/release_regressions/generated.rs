@@ -581,18 +581,19 @@ fn settled_layout_meets_density_and_coverage_limits() {
 
 fn exchange_timing_scenario(write_delay: i64) -> (Vec<Event>, Vec<String>, Options) {
     let history = History {
-        repositories: 6,
-        files_per_repo: 2,
+        repositories: 8,
+        files_per_repo: 5,
         skew: Skew::ChangingRank,
-        archive: 2,
+        archive: 3,
         shared_contributor: true,
         writes: vec![1, 3, 0],
     };
     let (mut events, labels, mut options) = history.scenario(None);
     events.pop();
     events.last_mut().unwrap().seconds += write_delay;
-    options.seconds_per_day = 4.0;
-    options.max_idle_seconds = 4.0;
+    options.seconds_per_day = 5.0;
+    options.max_idle_seconds = 5.0;
+    options.gutter = 20.0;
     (events, labels, options)
 }
 

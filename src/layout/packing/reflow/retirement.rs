@@ -1,4 +1,5 @@
 use super::super::{MIN_TILE_SIDE_PX, TILE_SPAN_EPSILON_PX, minimum_tile_span};
+use super::area_limit::AreaLimits;
 use super::{Layout, Space, Tile, compatible, connected, swap, timing};
 use crate::model::{count, framing};
 use bevy::math::Vec2;
@@ -56,6 +57,7 @@ impl Retirement {
         departing: usize,
         space: Space,
         ticks: usize,
+        weights: &[f32],
         glyph_size: impl Fn(usize, Tile) -> f32,
     ) -> Option<Self> {
         let field = space.field(framing::MARGIN);
@@ -104,6 +106,7 @@ impl Retirement {
                 },
             ));
         }
+        let area_limits = AreaLimits::new(&from, weights);
         let (to, ..) = closures
             .into_iter()
             .map(|(to, donors, travel)| {
@@ -119,12 +122,14 @@ impl Retirement {
                             .then(|| size.recip() - glyph_size(repo, after).recip())
                     })
                     .sum::<f32>();
-                (to, gain, donors, travel)
+                let exceeds_area = !area_limits.allows(&to);
+                (to, exceeds_area, gain, donors, travel)
             })
             .min_by(|a, b| {
-                b.1.total_cmp(&a.1)
-                    .then_with(|| a.2.cmp(&b.2))
-                    .then_with(|| a.3.total_cmp(&b.3))
+                a.1.cmp(&b.1)
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| a.4.total_cmp(&b.4))
             })?;
         Some(Self {
             from,
@@ -167,6 +172,7 @@ impl Retirement {
         departing: usize,
         space: Space,
         ticks: usize,
+        weights: &[f32],
     ) -> Option<Self> {
         let field = space.field(framing::MARGIN);
         let gutters = gutter_bounds(from)?;
@@ -175,6 +181,7 @@ impl Retirement {
         }
         let max_travel =
             swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+        let area_limits = AreaLimits::new(from, weights);
         let (to, ..) = Self::close_candidates(from, departing, field)?
             .into_iter()
             .flat_map(|(to, _, _)| {
@@ -185,9 +192,14 @@ impl Retirement {
                 let peak = survivor_peak(&to, &[departing])?;
                 let travel =
                     certified_closure(from, &to, &[departing], gutters, max_travel)?;
-                Some((to, peak, travel))
+                let exceeds_area = !area_limits.allows(&to);
+                Some((to, peak, exceeds_area, travel))
             })
-            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)))?;
+            .min_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.total_cmp(&b.3))
+            })?;
         Some(Self {
             from: from.clone(),
             to,
@@ -200,21 +212,38 @@ impl Retirement {
         departing: &[usize],
         space: Space,
         ticks: usize,
+        weights: &[f32],
         glyph_size: impl Fn(usize, Tile) -> f32,
     ) -> Option<Self> {
         let close = |remaining: &Layout, repository| {
-            Self::plan(remaining.clone(), repository, space, ticks, &glyph_size)
+            Self::plan(
+                remaining.clone(),
+                repository,
+                space,
+                ticks,
+                weights,
+                &glyph_size,
+            )
         };
-        Self::assemble(from, departing, departing.iter().copied(), ticks, close)
-            .or_else(|| {
-                Self::assemble(
-                    from,
-                    departing,
-                    departing.iter().rev().copied(),
-                    ticks,
-                    close,
-                )
-            })
+        let area_limits = AreaLimits::new(from, weights);
+        let forward =
+            Self::assemble(from, departing, departing.iter().copied(), ticks, close);
+        if forward
+            .as_ref()
+            .is_some_and(|motion| area_limits.allows(&motion.to))
+        {
+            return forward;
+        }
+        let reverse = Self::assemble(
+            from,
+            departing,
+            departing.iter().rev().copied(),
+            ticks,
+            close,
+        );
+        reverse
+            .filter(|motion| forward.is_none() || area_limits.allows(&motion.to))
+            .or(forward)
     }
 
     pub(super) fn together_lowest_peak(
@@ -222,9 +251,10 @@ impl Retirement {
         departing: &[usize],
         space: Space,
         ticks: usize,
+        weights: &[f32],
     ) -> Option<Self> {
         let close = |remaining: &Layout, repository| {
-            Self::lowest_peak(remaining, repository, space, ticks)
+            Self::lowest_peak(remaining, repository, space, ticks, weights)
         };
         let rotations = if departing.len() <= 4 {
             departing.len()
@@ -236,6 +266,7 @@ impl Retirement {
         let gutters = gutter_bounds(from)?;
         let max_travel =
             swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+        let area_limits = AreaLimits::new(from, weights);
         (0..rotations)
             .flat_map(|start| [false, true].map(move |reverse| (start, reverse)))
             .filter_map(|(start, reverse)| {
@@ -261,10 +292,11 @@ impl Retirement {
                     motion.to = balanced;
                 }
                 let peak = survivor_peak(&motion.to, departing)?;
-                Some((motion, peak))
+                let exceeds_area = !area_limits.allows(&motion.to);
+                Some((motion, peak, exceeds_area))
             })
-            .min_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(motion, _)| motion)
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
+            .map(|(motion, ..)| motion)
     }
 
     fn assemble(
@@ -708,8 +740,9 @@ fn slide<Score: PartialOrd>(
     partial: bool,
     score: impl Fn(&Layout) -> Score,
 ) -> Option<Layout> {
-    let mut best_score = score(from);
+    let baseline_score = score(from);
     let mut best = None;
+    let before_excess = super::opening::aspect_excess(from);
     let field = space.field(framing::MARGIN);
     let gutters = gutter_bounds(from)?;
     let max_travel =
@@ -719,6 +752,7 @@ fn slide<Score: PartialOrd>(
         let (area, total) = super::totals(&from.tiles, weights);
         (total > 0.0).then_some((weights, area, total))
     });
+    let area_limits = weights.map(|weights| AreaLimits::new(from, weights));
     for (repo, cell) in from.gutters.iter().enumerate() {
         if cell.is_none() {
             continue;
@@ -742,15 +776,28 @@ fn slide<Score: PartialOrd>(
             else {
                 continue;
             };
+            let capped = area_limits.as_ref().and_then(|area_limits| {
+                group.capped_slide(from, area_limits, low, high)
+            });
             let limits = density.map(|_| [low, high]).into_iter().flatten();
             for cut in local
                 .into_iter()
                 .chain(broad)
                 .chain(proportional)
                 .chain(limits)
+                .chain(capped.into_iter().flatten())
             {
                 let cut = cut.clamp(low, high);
                 let to = group.finish(from, None, cut, field);
+                let within_area =
+                    area_limits.as_ref().is_none_or(|limits| limits.allows(&to));
+                if !within_area
+                    && (before_excess <= EPSILON
+                        || super::opening::aspect_excess(&to) + EPSILON
+                            >= before_excess)
+                {
+                    continue;
+                }
                 if !to
                     .tiles
                     .iter()
@@ -760,21 +807,21 @@ fn slide<Score: PartialOrd>(
                 {
                     continue;
                 }
-                let score = score(&to);
-                if score > best_score
+                let rank = (within_area, score(&to));
+                if rank.1 > baseline_score
+                    && best.as_ref().is_none_or(|(_, best)| rank > *best)
                     && contained(&to)
                     && fills_field(&to, gutters)
                     && compatible(&from.tiles, &to.tiles)
                     && compatible(&from.gutters, &to.gutters)
                     && connected(from, &to, false)
                 {
-                    best_score = score;
-                    best = Some(to);
+                    best = Some((to, rank));
                 }
             }
         }
     }
-    best
+    best.map(|(layout, _)| layout)
 }
 
 fn legal_slide_shape(before: Option<Tile>, after: Option<Tile>, partial: bool) -> bool {
@@ -934,6 +981,30 @@ impl Group {
             high = high.min(bounds.1 / pixels_per_unit);
         }
         (low <= high).then_some((self.cut + low, self.cut + high))
+    }
+
+    fn capped_slide(
+        &self,
+        layout: &Layout,
+        limits: &AreaLimits<'_>,
+        mut low: f32,
+        mut high: f32,
+    ) -> Option<[f32; 2]> {
+        for member in &self.members {
+            let Some(limit) = limits.area_limit(member.repo) else {
+                continue;
+            };
+            let tile = layout.tiles[member.repo]?;
+            let cross = 1 - self.axis;
+            let slope = (tile.high[cross] - tile.low[cross]) * 0.25;
+            let depth = (limit - tile.area()).max(0.0) / slope;
+            if member.high {
+                high = high.min(self.cut + depth);
+            } else {
+                low = low.max(self.cut - depth);
+            }
+        }
+        (low <= high).then_some([low, high])
     }
 
     fn density_target(
@@ -1346,7 +1417,7 @@ mod tests {
         survivors.gutters[1] = None;
         assert!(!connected(&survivors, &survivors, false));
         let closure =
-            Retirement::plan(from, 1, space, 240, |_, tile| tile.area().sqrt())
+            Retirement::plan(from, 1, space, 240, &[], |_, tile| tile.area().sqrt())
                 .unwrap();
         for tick in 0..=240 {
             let layout = closure.sample(1.0 - timing::progress(tick, 240));
@@ -1454,10 +1525,11 @@ mod tests {
                 .copied()
                 .all(Tile::is_settled_shape)
         );
-        let closure = Retirement::plan(layout.clone(), 0, space, 240, |_, tile| {
-            tile.area().sqrt()
-        })
-        .unwrap();
+        let closure =
+            Retirement::plan(layout.clone(), 0, space, 240, &[], |_, tile| {
+                tile.area().sqrt()
+            })
+            .unwrap();
         let field = gutter_bounds(&layout).unwrap();
         let mut previous = layout;
         for tick in 1..=240 {
@@ -1521,10 +1593,11 @@ mod tests {
                 .collect(),
             gutters: cells,
         };
-        let archive = Retirement::together(&layout, &[0, 2], space, 240, |_, tile| {
-            tile.area().sqrt()
-        })
-        .unwrap();
+        let archive =
+            Retirement::together(&layout, &[0, 2], space, 240, &[], |_, tile| {
+                tile.area().sqrt()
+            })
+            .unwrap();
         let mut previous = layout.clone();
         for tick in 1..=240 {
             let current = archive.sample(1.0 - timing::progress(tick, 240));
@@ -1640,7 +1713,7 @@ mod tests {
         assert!(compatible(&before.tiles, &shared.tiles));
         assert!(compatible(&before.gutters, &shared.gutters));
 
-        let change = Retirement::plan(opening, 4, space, 240, |repo, tile| {
+        let change = Retirement::plan(opening, 4, space, 240, &[], |repo, tile| {
             tile.area().sqrt() * if repo == 0 { 0.25 } else { 1.0 }
         })
         .unwrap();

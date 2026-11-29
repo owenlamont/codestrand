@@ -1,5 +1,6 @@
 use super::{Space, Tile, timing};
 
+mod area_limit;
 mod birth;
 pub(super) mod lifecycle;
 pub(super) mod opening;
