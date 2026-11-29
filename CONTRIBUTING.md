@@ -10,7 +10,7 @@ Install [rustup](https://rustup.rs/),
 [uv](https://docs.astral.sh/uv/getting-started/installation/),
 [prek](https://prek.j178.dev/), [pixi](https://pixi.sh/) and
 [cargo-nextest](https://nexte.st/).
-Rust 1.99.1, rustfmt and Clippy are pinned in `rust-toolchain.toml`.
+Rust 1.100.1, rustfmt and Clippy are pinned in `rust-toolchain.toml`.
 
 ```sh
 prek install --install-hooks --overwrite

@@ -265,7 +265,7 @@ fn layout_bytes(
     repositories: usize,
 ) -> (u128, u128, usize) {
     let mut directories = vec![HashSet::from([""]); repositories];
-    let prefixes: Vec<_> = (0..repositories).map(crate::repositories::prefix).collect();
+    let prefixes = Vec::from_fn(repositories, crate::repositories::prefix);
     for event in events {
         for change in &event.changes {
             let source = match &change.kind {
@@ -273,9 +273,7 @@ fn layout_bytes(
                 _ => None,
             };
             for path in std::iter::once(change.path.as_str()).chain(source) {
-                let mut path = path
-                    .strip_prefix(&prefixes[event.repository])
-                    .unwrap_or(path);
+                let mut path = path.trim_prefix(&prefixes[event.repository]);
                 while let Some((parent, _)) = path.rsplit_once('/') {
                     directories[event.repository].insert(parent);
                     path = parent;

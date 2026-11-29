@@ -38,7 +38,7 @@ cargo install --locked codestrand
 ```
 
 Building from source compiles Bevy and can take several minutes. A checkout uses
-Rust 1.99.1, pinned in `rust-toolchain.toml`.
+Rust 1.100.1, pinned in `rust-toolchain.toml`.
 
 ## GitHub releases
 
@@ -54,6 +54,9 @@ PyPI wheels, npm binaries and release ZIPs target:
 - Linux with glibc 2.28+: x86-64 and ARM64.
 - macOS: Apple Silicon (ARM64).
 - Windows: x86-64 and ARM64.
+
+On Linux, npm binaries and release ZIPs require the Wayland client library
+(`libwayland-client.so.0`, packaged as `libwayland-client0` on Debian and Ubuntu).
 
 There is no prebuilt Intel macOS or Linux musl binary. Rendering requires a working
 graphics adapter; interactive preview also needs a windowing environment. History
