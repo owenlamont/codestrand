@@ -155,10 +155,10 @@ fn route_anchors(
     for (leg, pair) in points.windows(2).enumerate() {
         let axis = usize::from(pair[0].y.to_bits() == pair[1].y.to_bits());
         let midpoint = pair[0].midpoint(pair[1]);
-        let on_edge = |repository: usize| {
+        let on_edge = |repository: usize, within_span: bool| {
             let tile = reference[repository].as_ref()?;
             let rect = Rect::from_corners(tile.low * HALF, tile.high * HALF);
-            if !rect.inflate(0.001).contains(midpoint) {
+            if within_span && !rect.inflate(0.001).contains(midpoint) {
                 return None;
             }
             let fraction = if (rect.min[axis] - midpoint[axis]).abs() < 0.001 {
@@ -174,13 +174,15 @@ fn route_anchors(
             })
         };
         let preferred = if leg == 0 {
-            on_edge(trip.source_repository)
+            on_edge(trip.source_repository, true)
         } else if leg + 2 == points.len() {
-            on_edge(trip.destination_repository)
+            on_edge(trip.destination_repository, true)
         } else {
             None
         };
-        let coordinate = preferred.or_else(|| (0..reference.len()).find_map(on_edge));
+        let coordinate = preferred
+            .or_else(|| (0..reference.len()).find_map(|repo| on_edge(repo, true)))
+            .or_else(|| (0..reference.len()).find_map(|repo| on_edge(repo, false)));
         let coordinate = coordinate?;
         anchors[leg][axis] = coordinate;
         anchors[leg + 1][axis] = coordinate;
@@ -865,6 +867,19 @@ pub(super) fn align_arrivals<'a>(
 mod tests {
     use super::super::{Plan, Service, Statistics, slots::Dock};
     use super::*;
+
+    #[test]
+    fn a_walk_crosses_an_open_gap_between_tile_edges() {
+        let mut capture = fixture();
+        for row in &mut capture.gutters {
+            row[0].as_mut().unwrap().high.x = -20.0 / HALF.x;
+            row[1].as_mut().unwrap().low.x = 20.0 / HALF.x;
+        }
+        let (planned, _) = trips(&capture, 480.0, crate::model::BotTravel::Walk, true);
+        assert_eq!(planned.len(), 1);
+        assert!(!planned[0].fade);
+        assert_eq!(planned[0].route.track.last(), Some(&Vec2::new(100.0, 0.0)));
+    }
 
     #[test]
     fn completed_travel_survives_the_source_repository_disappearing() {

@@ -1401,13 +1401,60 @@ fn at_tick<T>(rows: &[T], tick: u64) -> &T {
         .min(rows.len() - 1)]
 }
 
-/// Gutter tiles as reference-viewport pixel rectangles.
+/// Perimeters and clear paths across rebalance gaps, in reference pixels.
 pub(super) fn network(
     gutters: impl Iterator<Item = crate::layout::packing::Tile>,
 ) -> Vec<Rect> {
-    gutters
+    let mut cells: Vec<_> = gutters
         .map(|t| Rect::from_corners(t.low * HALF, t.high * HALF))
-        .collect()
+        .collect();
+    let Some(bounds) = cells
+        .iter()
+        .copied()
+        .reduce(|a, b| Rect::from_corners(a.min.min(b.min), a.max.max(b.max)))
+    else {
+        return cells;
+    };
+    let occupied: f32 = cells.iter().map(|r| r.width() * r.height()).sum();
+    if occupied + NETWORK_EPSILON >= bounds.width() * bounds.height() {
+        return cells;
+    }
+    if cells.len() > crate::layout::packing::MAX_REBALANCE_TILES {
+        return cells;
+    }
+    let obstacles = cells.clone();
+    for axis in 0..2 {
+        let cross = 1 - axis;
+        let mut lines: Vec<_> = obstacles
+            .iter()
+            .flat_map(|r| [r.min[axis], r.max[axis]])
+            .collect();
+        lines.sort_by(f32::total_cmp);
+        lines.dedup_by(|a, b| (*a - *b).abs() < JUNCTION_EPSILON);
+        for line in lines {
+            let mut blocked: Vec<_> = obstacles
+                .iter()
+                .filter(|r| r.min[axis] < line && line < r.max[axis])
+                .map(|r| (r.min[cross], r.max[cross]))
+                .collect();
+            blocked.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut begin = bounds.min[cross];
+            for (low, high) in blocked
+                .into_iter()
+                .chain([(bounds.max[cross], bounds.max[cross])])
+            {
+                if low > begin {
+                    let mut a = Vec2::splat(line);
+                    let mut b = a;
+                    a[cross] = begin;
+                    b[cross] = low;
+                    cells.push(Rect::from_corners(a, b));
+                }
+                begin = begin.max(high);
+            }
+        }
+    }
+    cells
 }
 
 pub(super) fn on_network(point: Vec2, cells: &[Rect]) -> bool {
@@ -1580,7 +1627,7 @@ fn junctions(
     };
     let start = address(source);
     let end = address(target);
-    // Every turn on a rectangular partition is at a tile corner or a trip endpoint.
+    // Turns occur at rectangle corners, gap connections or trip endpoints.
     let mut vertices: Vec<_> = cells
         .iter()
         .flat_map(|r| {
@@ -2098,6 +2145,31 @@ mod tests {
                 .route(Vec2::new(-100.0, 0.0), Vec2::new(100.0, 0.0), &cells)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn rebalance_gaps_connect_without_crossing_an_occupied_tile() {
+        let obstacles = [
+            Rect::from_corners(Vec2::new(-100.0, -10.0), Vec2::new(-80.0, 10.0)),
+            Rect::from_corners(Vec2::new(80.0, -10.0), Vec2::new(100.0, 10.0)),
+            Rect::from_corners(Vec2::new(-20.0, -30.0), Vec2::new(20.0, 30.0)),
+        ];
+        let cells = network(obstacles.iter().map(|r| crate::layout::packing::Tile {
+            low: r.min / HALF,
+            high: r.max / HALF,
+        }));
+        let route = Router::default()
+            .route(Vec2::new(-80.0, 0.0), Vec2::new(80.0, 0.0), &cells)
+            .unwrap();
+        for segment in route.windows(2) {
+            let middle = segment[0].midpoint(segment[1]);
+            assert!(
+                obstacles
+                    .iter()
+                    .all(|r| !(middle.cmpgt(r.min).all() && middle.cmplt(r.max).all()))
+            );
+        }
+        assert!(route.len() > 2);
     }
     #[test]
     fn uncapped_blocked_routes_receive_another_wait_instead_of_fading() {

@@ -612,18 +612,18 @@ fn check_exchange_timing(
     };
     let control = crate::layout::packing::without_exchanges(plan)?;
     let exchanged = plan()?;
-    prop_assert!(
-        exchanged.packing.preserves_history(&control.packing),
-        "history motion"
+    prop_assert_eq!(
+        exchanged.packing.flat_lifecycle_counts(),
+        control.packing.flat_lifecycle_counts(),
+        "lifecycle events"
     );
     let actual: Vec<_> = exchanged.schedule.commit_ticks().collect();
     let expected: Vec<_> = control.schedule.commit_ticks().collect();
     prop_assert_eq!(actual.len(), expected.len(), "write count");
     for (actual, expected) in actual.into_iter().zip(expected) {
         prop_assert!(
-            actual.checked_sub(expected).is_some_and(|delay| {
-                delay <= crate::layout::packing::MAX_EXCHANGE_HISTORY_DELAY_TICKS as u64
-            }),
+            actual.abs_diff(expected)
+                <= crate::layout::packing::MAX_EXCHANGE_HISTORY_DELAY_TICKS as u64,
             "write presentation tick {} versus {}",
             actual,
             expected
@@ -633,6 +633,11 @@ fn check_exchange_timing(
         exchanged.packing.exchange_count(),
         exchanged.packing.strip_birth_count(),
     ))
+}
+
+#[test]
+fn a_rebalance_keeps_shared_services_within_one_second() {
+    check_exchange_timing(exchange_timing_scenario(0)).unwrap();
 }
 
 #[test]

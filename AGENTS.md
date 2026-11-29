@@ -117,6 +117,11 @@ certifiable change.
 During a swap, uncovered ground may appear briefly inside the swapping pair's combined
 rectangle; full cover holds everywhere else. Directories may move
 smoothly within the motion speed limits, but they never jump.
+During a whole-field rebalance of at most 8 s, tiles may shrink and regrow while
+history advances, provided every event lands within 1 s of its time without rebalances,
+settled shares meet topology-free fair entitlement within ±20% and minimum-side floors,
+and each tile whose own live-file count increased ends at or above the lesser of its
+starting share and fair upper bound.
 
 ### Motion budget
 

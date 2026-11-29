@@ -1,5 +1,5 @@
 use super::super::{MIN_TILE_SIDE_PX, TILE_SPAN_EPSILON_PX, minimum_tile_span};
-use super::{Layout, Space, Tile, compatible, connected, swap, timing};
+use super::{Layout, Space, Tile, compatible, connected, glide, timing};
 use crate::model::{count, framing};
 use bevy::math::Vec2;
 
@@ -45,8 +45,8 @@ impl Retirement {
             to.gutters[repo] = to.gutters[repo].and(point);
         }
         let max_travel =
-            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
-        (swap::edge_travel(from, &to) <= max_travel).then(|| Self {
+            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+        (glide::edge_travel(from, &to) <= max_travel).then(|| Self {
             from: from.clone(),
             to,
             departing: departing.into(),
@@ -77,7 +77,7 @@ impl Retirement {
             })
             .collect();
         let max_travel =
-            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         for (to, donors, perpendicular) in
             Self::close_candidates(&from, departing, field)?
         {
@@ -190,7 +190,7 @@ impl Retirement {
             return None;
         }
         let max_travel =
-            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         let (to, ..) = Self::close_candidates(from, departing, field)?
             .into_iter()
             .flat_map(|(to, _, _)| {
@@ -251,7 +251,7 @@ impl Retirement {
         let field = space.field(framing::MARGIN);
         let gutters = gutter_bounds(from)?;
         let max_travel =
-            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         (0..rotations)
             .flat_map(|start| [false, true].map(move |reverse| (start, reverse)))
             .filter_map(|(start, reverse)| {
@@ -292,7 +292,7 @@ impl Retirement {
     ) -> Option<Self> {
         let gutters = gutter_bounds(from)?;
         let max_travel =
-            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         let mut remaining = from.clone();
         let mut ghosts = Vec::with_capacity(departing.len());
         for repository in order {
@@ -378,7 +378,7 @@ impl Retirement {
         target.gutters[survivor] = Some(gutter_field);
         target.tiles[survivor] = Some(glass_field);
         let max_travel =
-            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         certified_closure(&self.from, &target, &[departing], gutter_field, max_travel)?;
         Some(target)
     }
@@ -515,7 +515,7 @@ fn certified_closure(
     gutters: Tile,
     max_travel: f32,
 ) -> Option<f32> {
-    let travel = swap::edge_travel(from, to);
+    let travel = glide::edge_travel(from, to);
     if travel > max_travel
         || !fills_sweep(from, to, gutters)
         || !contained(to)
@@ -729,7 +729,7 @@ fn slide<Score: PartialOrd>(
     let field = space.field(framing::MARGIN);
     let gutters = gutter_bounds(from)?;
     let max_travel =
-        swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+        glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
     let gap = Vec2::splat(space.gap) * 2.0 / framing::VIEWPORT;
     let density = weights.and_then(|weights| {
         let (area, total) = super::totals(&from.tiles, weights);
@@ -772,7 +772,7 @@ fn slide<Score: PartialOrd>(
                     .iter()
                     .zip(&from.tiles)
                     .all(|(&after, &before)| legal_slide_shape(before, after, partial))
-                    || swap::edge_travel(from, &to) > max_travel + EPSILON
+                    || glide::edge_travel(from, &to) > max_travel + EPSILON
                 {
                     continue;
                 }
@@ -1230,8 +1230,8 @@ mod tests {
                 assert!(fills_field(&sample, gutters));
                 assert!(contained(&sample));
                 assert!(
-                    swap::edge_travel(&previous, &sample)
-                        <= swap::MAX_EDGE_STEP_PX + 0.001
+                    glide::edge_travel(&previous, &sample)
+                        <= glide::MAX_EDGE_STEP_PX + 0.001
                 );
                 previous = sample;
             }
@@ -1517,7 +1517,7 @@ mod tests {
             assert!(fills_field(&current, field));
             assert!(contained(&current));
             assert!(compatible(&previous.tiles, &current.tiles));
-            assert!(swap::edge_travel(&previous, &current) <= swap::MAX_EDGE_STEP_PX);
+            assert!(glide::edge_travel(&previous, &current) <= glide::MAX_EDGE_STEP_PX);
             crate::model::assert_gutter_routes(
                 current.gutters.iter().flatten().copied(),
             );

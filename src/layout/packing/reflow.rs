@@ -1,10 +1,11 @@
 use super::{Space, Tile, timing};
 
 mod birth;
+mod glide;
 pub(super) mod lifecycle;
 pub(super) mod opening;
+mod partition;
 mod retirement;
-mod swap;
 
 const MOVING_GUTTER_PX: f32 = 4.0;
 

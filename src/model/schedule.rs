@@ -49,18 +49,31 @@ struct Service {
 pub(super) struct Clock {
     pub(super) history: Schedule,
     presentation: Schedule,
+    rebalances: Vec<(u64, u64)>,
 }
 
 impl Clock {
     pub(super) fn replay_bytes(&self) -> u128 {
-        self.history.replay_bytes() + self.presentation.replay_bytes()
+        self.history.replay_bytes()
+            + self.presentation.replay_bytes()
+            + super::checkpoint_memory::buffer_bytes::<(u64, u64)>(
+                self.rebalances.capacity(),
+            )
     }
 
     pub(super) fn new(history: Schedule, presentation: Schedule) -> Self {
         Self {
             history,
             presentation,
+            rebalances: Vec::new(),
         }
+    }
+
+    pub(super) fn set_rebalances(
+        &mut self,
+        intervals: impl Iterator<Item = (u64, u64)>,
+    ) {
+        self.rebalances = intervals.collect();
     }
 
     pub(super) fn rows(&self, tick: u64) -> (u64, u64) {
@@ -71,7 +84,7 @@ impl Clock {
                 let shown = &self.presentation.services[last];
                 (floor, floor + tick - shown.tick, shown.tile_floor)
             });
-        self.history.services.get(next).map_or(
+        let (mut tiles, content) = self.history.services.get(next).map_or(
             (running.max(tile_floor), running),
             |service| {
                 let limit = self.presentation.services.get(next).map_or(
@@ -86,7 +99,24 @@ impl Clock {
                     running.min(service.tick.saturating_sub(1).max(floor)),
                 )
             },
-        )
+        );
+        let next_rebalance = self.rebalances.partition_point(|&(_, end)| end <= tiles);
+        if let Some(&(start, end)) = self.rebalances.get(next_rebalance)
+            && start <= tiles
+        {
+            let previous = self
+                .history
+                .services
+                .partition_point(|service| service.tick <= start)
+                .min(self.presentation.services.len())
+                .checked_sub(1);
+            let shown = previous.map_or(start, |index| {
+                start + self.presentation.services[index].tick
+                    - self.history.services[index].tick
+            });
+            tiles = start + tick.saturating_sub(shown).min(end - start);
+        }
+        (tiles, content)
     }
 
     pub(super) fn present(&self, history: Time) -> Time {
@@ -489,6 +519,7 @@ impl Schedule {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn commit_ticks(&self) -> impl Iterator<Item = u64> + '_ {
         self.services.iter().map(|service| service.tick)
     }
@@ -839,6 +870,25 @@ mod tests {
         let ticks: Vec<_> = presentation.commit_ticks().collect();
         assert_eq!(ticks[1] - ticks[0], BIRTH_TICKS + 1);
         assert_eq!(ticks[2] - 24 - ticks[1], BIRTH_TICKS + 2);
+    }
+
+    #[test]
+    fn a_rebalance_finishes_while_a_commit_waits_for_travel() {
+        let mut events = crate::timeline::synthetic();
+        events.truncate(2);
+        let history = Schedule::new(&events, 1.0, 1.0);
+        let write = history.commit_ticks().nth(1).unwrap();
+        let presentation =
+            history.with_travel(2, |index| if index == 1 { 120 } else { 0 });
+        let (start, end) = (write - 10, write + 40);
+        let mut clock = Clock::new(history, presentation);
+        assert!(clock.rows(end).0 < end);
+        clock.set_rebalances(std::iter::once((start, end)));
+        for tick in start..=end + 120 {
+            assert_eq!(clock.rows(tick).0, tick.min(end), "tick {tick}");
+        }
+        assert!(clock.rows(end).1 < write);
+        assert_eq!(clock.rows(end + 121).0, end + 1);
     }
 
     #[test]

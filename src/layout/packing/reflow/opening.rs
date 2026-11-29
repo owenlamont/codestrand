@@ -225,30 +225,6 @@ pub(in crate::layout::packing) fn glyph_scales(
     }
 }
 
-pub(super) fn exchange_glyph_scales(
-    packing: &Packing,
-    tick: usize,
-) -> impl Fn(usize, Tile) -> f32 + '_ {
-    let shapes: Vec<_> = packing.inputs[tick]
-        .iter()
-        .map(|input| {
-            let orientations = [false, true].map(|rotated| {
-                let shape = input.shape(rotated);
-                let center = packing.content_center(tick, &shape);
-                (shape, center)
-            });
-            (orientations, input.height)
-        })
-        .collect();
-    move |repo, tile| {
-        let (orientations, height) = &shapes[repo];
-        orientations
-            .iter()
-            .map(|(shape, center)| packing.fit_scale(tile, shape, *height, *center))
-            .fold(1e-6, f32::max)
-    }
-}
-
 pub(super) fn plan_shift(
     space: Space,
     current: &Layout,
@@ -330,33 +306,4 @@ pub(super) fn settled_density_error(
         .fold((0.0, 0.0_f32), |(mean, worst), (error, files)| {
             (mean + error * files / live, worst.max(error))
         })
-}
-
-pub(super) fn glyph_spreads(
-    layout: &Layout,
-    weights: &[f32],
-    fit: impl Fn(usize, Tile) -> f32,
-) -> [f32; 2] {
-    let field = super::retirement::rectangle_bounds(&layout.tiles);
-    let (area, total) = super::totals(&layout.tiles, weights);
-    let mut least = [f32::INFINITY; 2];
-    let mut most = [0.0_f32; 2];
-    for (repository, (&tile, &files)) in layout.tiles.iter().zip(weights).enumerate() {
-        let Some(tile) = tile.filter(|_| files > 0.0) else {
-            continue;
-        };
-        let width = fit(repository, tile);
-        least[0] = least[0].min(width);
-        most[0] = most[0].max(width);
-        if field.is_some_and(|field| {
-            let floor = geometric_floor::minimum_area(tile, field);
-            geometric_floor::bound(area * files / total, tile.area(), floor)
-        }) {
-            continue;
-        }
-        let cover = files * width * width / tile.area();
-        least[1] = least[1].min(cover);
-        most[1] = most[1].max(cover);
-    }
-    std::array::from_fn(|i| (most[i] / least[i]).max(1.0))
 }

@@ -36,6 +36,7 @@ pub(crate) fn minimum_area(tile: Tile, field: Tile) -> f32 {
     pixels / framing::VIEWPORT.element_product()
 }
 
+#[cfg(test)]
 pub(crate) fn bound(ideal: f32, actual: f32, floor: f32) -> bool {
     ideal < floor && (actual / floor - 1.0).abs() <= 5e-4
 }

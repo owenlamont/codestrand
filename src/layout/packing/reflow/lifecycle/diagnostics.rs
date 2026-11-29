@@ -44,50 +44,6 @@ pub(super) fn exchanges_enabled() -> bool {
     !EXCHANGES_DISABLED.get()
 }
 
-pub(super) fn without_recording<T>(run: impl FnOnce() -> T) -> T {
-    let capture = CAPTURE.take();
-    let repair_probe = REPAIR_PROBE.take();
-    let result = run();
-    CAPTURE.set(capture);
-    REPAIR_PROBE.set(repair_probe);
-    result
-}
-
-pub(crate) type HistoryMotion = (usize, usize, &'static str, Vec<usize>);
-
-pub(crate) fn history_motion(program: &Program) -> Vec<HistoryMotion> {
-    let mut timings = Vec::new();
-    for Phase { start, end, action } in &program.phases {
-        let (kind, repos) = match action {
-            Action::Birth(birth) => ("birth", vec![birth.guest]),
-            Action::Births(batch) => {
-                timings.extend(
-                    batch
-                        .timings()
-                        .into_iter()
-                        .map(|(start, end, repo)| (start, end, "birth", vec![repo])),
-                );
-                continue;
-            }
-            Action::Archive(archive) => ("archive", archive.departing().to_vec()),
-            Action::Shift { before, after, .. } => {
-                let repos = before
-                    .tiles
-                    .iter()
-                    .zip(&after.tiles)
-                    .enumerate()
-                    .filter_map(|(repo, (before, after))| {
-                        (before != after).then_some(repo)
-                    })
-                    .collect();
-                ("seam", repos)
-            }
-            Action::Swap(_) => continue,
-        };
-        timings.push((*start, *end, kind, repos));
-    }
-    timings
-}
 #[derive(Serialize)]
 struct RepairOpportunity {
     tick: usize,
@@ -256,23 +212,6 @@ pub(crate) fn capturing() -> bool {
     CAPTURE.with_borrow(Option::is_some)
 }
 
-pub(super) fn recording() -> bool {
-    capturing() || REPAIR_PROBE.with_borrow(Option::is_some)
-}
-
-pub(super) fn restart_attempt(
-    choice: CompileChoice,
-    events: &[LifecycleEvent],
-    labels: &[String],
-) {
-    REPAIR_PROBE.with_borrow_mut(|probe| {
-        if let Some(probe) = probe {
-            probe.clear();
-        }
-    });
-    attempt(choice, events, labels);
-}
-
 pub(super) fn attempt(
     choice: CompileChoice,
     events: &[LifecycleEvent],
@@ -437,8 +376,7 @@ impl Snapshot {
             .cursor
             .tick
             .saturating_sub(1)
-            .min(seed.cursor.settled_at.unwrap_or(usize::MAX))
-            .min(seed.cursor.exchange_weights_at.unwrap_or(usize::MAX));
+            .min(seed.cursor.settled_at.unwrap_or(usize::MAX));
         let events = &events[seed.pending..];
         // Keep the original horizon and enough look-ahead for exchange slots and
         // the last birth's forecasts, including a chain of overlapping births.
@@ -655,9 +593,18 @@ fn replay_window(path: &Path, verify: bool) -> anyhow::Result<()> {
     for (row, saved) in live_files
         .iter_mut()
         .skip(saved.first_row)
-        .zip(saved.live_files)
+        .zip(saved.live_files.iter().cloned())
     {
         *row = saved;
+    }
+    if let Some(start) = std::env::var_os("CODESTRAND_REBALANCE_AT") {
+        return replay_rebalance(
+            path,
+            &saved,
+            packing,
+            &live_files,
+            start.to_string_lossy().parse()?,
+        );
     }
     REPAIR_PROBE.set(Some(Vec::new()));
     let program = Program::compile_from(
@@ -704,6 +651,167 @@ fn replay_window(path: &Path, verify: bool) -> anyhow::Result<()> {
         saved.end,
         saved.labels.len(),
         phases.len()
+    );
+    Ok(())
+}
+
+fn read_layout_at(
+    path: &Path,
+    saved: &Snapshot,
+    start: usize,
+) -> anyhow::Result<Layout> {
+    let mut reader = BufReader::new(File::open(path.join("geometry.bin"))?);
+    let mut from = Layout::from(&saved.layout);
+    for _ in saved.cursor.tick..=start {
+        for tile in from.tiles.iter_mut().chain(&mut from.gutters) {
+            let mut present = [0];
+            reader.read_exact(&mut present)?;
+            *tile = if present[0] == 0 {
+                None
+            } else {
+                let mut bytes = [0; 16];
+                reader.read_exact(&mut bytes)?;
+                let values: Vec<_> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect();
+                Some(Tile {
+                    low: Vec2::new(values[0], values[1]),
+                    high: Vec2::new(values[2], values[3]),
+                })
+            };
+        }
+    }
+    Ok(from)
+}
+
+fn minimum_content_scale(
+    packing: &Packing,
+    start: usize,
+    end: usize,
+) -> anyhow::Result<f32> {
+    let mut smallest_scale = f32::INFINITY;
+    for tick in start..=end {
+        let fitted = packing.fit_rows(tick, tick, &[]);
+        for (i, placement) in fitted.iter().enumerate() {
+            if placement.tile.is_some() {
+                ensure!(
+                    placement.scale.is_finite() && placement.scale > 0.0,
+                    "invisible contents at {tick}/{i}"
+                );
+                smallest_scale = smallest_scale.min(placement.scale);
+            }
+        }
+    }
+    Ok(smallest_scale)
+}
+
+fn replay_rebalance(
+    path: &Path,
+    saved: &Snapshot,
+    mut packing: Packing,
+    live: &[Vec<f32>],
+    start: usize,
+) -> anyhow::Result<()> {
+    use super::super::{glide::Glide, partition};
+    let from = read_layout_at(path, saved, start)?;
+    let mut remaining = super::super::glide::CANDIDATES;
+    let glide = partition::candidates(
+        &from,
+        &live[start],
+        &packing.labels,
+        packing.gutter_scale,
+    )
+    .into_iter()
+    .filter_map(|to| Glide::plan(&from, to, &mut remaining))
+    .find(|route| {
+        let end = start + route.duration();
+        end < live.len()
+            && partition::admits(
+                &from,
+                &route.sample(route.duration()),
+                &live[start..=end],
+            )
+            && saved
+                .events
+                .iter()
+                .all(|event| event.end <= start || event.start >= end)
+    })
+    .context("no history-compatible rebalance")?;
+    let end = start + glide.duration();
+    let target = glide.sample(glide.duration());
+    let events: Vec<_> = saved
+        .events
+        .iter()
+        .copied()
+        .filter(|event| event.start >= end)
+        .collect();
+    let mut suffix = Program::compile_from(
+        &packing,
+        target,
+        &events,
+        ReflowTimes {
+            live_files: live,
+            writes: &saved.writes,
+        },
+        saved.choice,
+        Cursor {
+            available: end,
+            tick: end,
+            no_exchanges: true,
+            ..Cursor::default()
+        },
+        saved.end + 1,
+    )
+    .context("rebalance suffix has no certified schedule")?;
+    suffix.opening = from;
+    suffix.phases.insert(
+        0,
+        Phase {
+            start,
+            end,
+            action: Action::Glide(Box::new(glide)),
+        },
+    );
+    ensure!(
+        suffix.counts()
+            == (
+                events.iter().filter(|e| e.birth).count(),
+                events.iter().filter(|e| !e.birth).count()
+            ),
+        "lost lifecycle event"
+    );
+    write_geometry(
+        &path.join("rebalance-geometry.bin"),
+        &suffix,
+        start,
+        saved.end,
+    )?;
+    write_json(
+        &path.join("rebalance-phases.json"),
+        &phase_trace(&packing, &suffix, live),
+    )?;
+    packing.lifecycle = Some(std::sync::Arc::new(suffix));
+    ensure!(
+        saved.first_row == 0,
+        "content-fit probe requires prefix inputs"
+    );
+    packing.inputs = packing.inputs[..saved.live_files.len()].to_vec().into();
+    packing.content_scales = packing.plan_content_scales();
+    let smallest_scale = minimum_content_scale(&packing, start, end)?;
+    let writes = saved
+        .writes
+        .iter()
+        .flatten()
+        .filter(|&&tick| (start..=end).contains(&tick))
+        .count();
+    ensure!(writes > 0, "idle-only witness");
+    eprintln!(
+        "warm rebalance start={start} end={end} ticks={} writes={writes} minimum_scale={smallest_scale} suffix_end={}",
+        end - start,
+        saved.end
     );
     Ok(())
 }
@@ -817,7 +925,7 @@ fn trace_phase(
         ),
         Action::Archive(archive) => ("archive", archive.departing().to_vec(), None),
         Action::Shift { .. } => ("seam", Vec::new(), None),
-        Action::Swap(swap) => ("exchange", swap.repositories().to_vec(), None),
+        Action::Glide(_) => ("rebalance", Vec::new(), None),
     };
     let after_files = &live[(*end).min(live.len() - 1)];
     let before_files = &live[before_tick];
@@ -892,19 +1000,9 @@ fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
 }
 
 #[test]
-fn restart_preserves_an_off_grid_exchange_and_its_cooldown() -> anyhow::Result<()> {
+fn restart_preserves_a_rebalance_and_its_cooldown() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let spec = directory.path().join("spec.json");
-    write_json(
-        &spec,
-        &serde_json::json!({
-            "output": directory.path(),
-            "windows": [
-                {"name": "in-exchange", "start": 3, "end": 100},
-                {"name": "after-exchange", "start": 241, "end": 399},
-            ],
-        }),
-    )?;
     let pixels = crate::model::framing::VIEWPORT * 0.5;
     let field = Tile {
         low: Vec2::new(-180.0, -280.0) / pixels,
@@ -940,6 +1038,27 @@ fn restart_preserves_an_off_grid_exchange_and_its_cooldown() -> anyhow::Result<(
         live_files: &live_files,
         writes: &writes,
     };
+    let reference = Program::compile(
+        &packing,
+        opening.clone(),
+        &[],
+        times,
+        super::CompilePolicy::Serial,
+        usize::MAX,
+        true,
+    )
+    .context("fixture has no plan")?;
+    let (start, end, ..) = reference
+        .swap_gaps()
+        .next()
+        .context("fixture has no rebalance")?;
+    write_json(
+        &spec,
+        &serde_json::json!({"output":directory.path(),"windows":[
+            {"name":"in-rebalance","start":start+1,"end":end-1},
+            {"name":"after-rebalance","start":end+1,"end":599}
+        ]}),
+    )?;
     capture(&spec, || {
         let program = Program::compile(
             &packing,
@@ -955,7 +1074,7 @@ fn restart_preserves_an_off_grid_exchange_and_its_cooldown() -> anyhow::Result<(
             .swap_gaps()
             .next()
             .context("fixture has no exchange")?;
-        assert_eq!((start, end), (2, 122));
+        assert!(end > start && end - start <= 480);
         finish(&packing, &program, times)
     })?;
     replay(directory.path(), true)

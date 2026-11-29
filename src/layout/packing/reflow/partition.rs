@@ -1,0 +1,433 @@
+use super::{Layout, glide::Rect, retirement::gutter_bounds};
+
+fn area(rect: Rect) -> f64 {
+    (rect.high - rect.low).element_product()
+}
+
+pub(super) fn admits(from: &Layout, to: &Layout, live: &[Vec<f32>]) -> bool {
+    let active: Vec<_> = from
+        .tiles
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| t.map(|_| i))
+        .collect();
+    let before = from
+        .tiles
+        .iter()
+        .flatten()
+        .map(|t| f64::from(t.area()))
+        .sum::<f64>();
+    let after = to
+        .tiles
+        .iter()
+        .flatten()
+        .map(|t| f64::from(t.area()))
+        .sum::<f64>();
+    let weights: Vec<_> = active
+        .iter()
+        .map(|&i| f64::from(live.last().expect("history window")[i]))
+        .collect();
+    let pixels = f64::from(crate::model::framing::VIEWPORT.element_product());
+    let targets = shares(&weights, after * pixels);
+    active.iter().zip(targets).all(|(&i, target)| {
+        let (Some(a), Some(b)) = (from.tiles[i], to.tiles[i]) else {
+            return false;
+        };
+        let target = target / pixels / after;
+        let grew = live.windows(2).any(|rows| rows[1][i] > rows[0][i]);
+        let floor = if grew {
+            (f64::from(a.area()) / before).min(1.2 * target)
+        } else {
+            0.0
+        };
+        let share = f64::from(b.area()) / after;
+        share + 1e-6 >= (0.8 * target).max(floor) && share <= 1.2 * target + 1e-6
+    })
+}
+
+pub(super) fn needed(layout: &Layout, weights: &[f32], growth: f32) -> bool {
+    let active: Vec<_> = layout
+        .tiles
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| t.map(|t| (i, Rect::from_tile(t))))
+        .collect();
+    let total = active.iter().map(|(_, r)| area(*r)).sum::<f64>();
+    let counts: Vec<_> = active.iter().map(|(i, _)| f64::from(weights[*i])).collect();
+    let targets = shares(&counts, total);
+    let mut excess = 0.0;
+    let mut visible = false;
+    for ((_, rect), target) in active.iter().zip(targets) {
+        excess += (area(*rect) - 1.2 * target).max(0.0);
+        visible |= (rect.high - rect.low).min_element() / f64::from(growth.max(1.0))
+            >= 4.0
+            && area(*rect) > 3.0 * target;
+    }
+    visible || excess > 0.05 * total
+}
+
+fn glass(mut cell: Rect, field: Rect, gap: f64) -> Rect {
+    for axis in 0..2 {
+        if cell.low[axis] > field.low[axis] + 0.002 {
+            cell.low[axis] += gap * 0.5;
+        }
+        if cell.high[axis] < field.high[axis] - 0.002 {
+            cell.high[axis] -= gap * 0.5;
+        }
+    }
+    cell
+}
+
+fn shares(weights: &[f64], total: f64) -> Vec<f64> {
+    let mut result = vec![0.0; weights.len()];
+    let mut free: Vec<_> = (0..weights.len()).collect();
+    let mut available = total;
+    while !free.is_empty() {
+        let unit = available / free.iter().map(|&i| weights[i]).sum::<f64>();
+        let mut pinned = false;
+        free.retain(|&i| {
+            result[i] = (unit * weights[i]).max(256.0);
+            if result[i] <= 256.0 {
+                available -= 256.0;
+                pinned = true;
+                false
+            } else {
+                true
+            }
+        });
+        if !pinned {
+            break;
+        }
+    }
+    result
+}
+
+fn seed(ids: &[usize], weights: &[f64], field: Rect, axis: usize, cells: &mut [Rect]) {
+    if ids.len() == 1 {
+        cells[ids[0]] = field;
+        return;
+    }
+    let total = ids.iter().map(|&i| weights[i]).sum::<f64>();
+    let mut prefix = 0.0;
+    let mut cut = (1, weights[ids[0]], f64::INFINITY);
+    for (index, &id) in ids.iter().enumerate().take(ids.len() - 1) {
+        prefix += weights[id];
+        let error = (prefix - total * 0.5).abs();
+        if error < cut.2 {
+            cut = (index + 1, prefix, error);
+        }
+    }
+    let edge = field.low[axis] + (field.high[axis] - field.low[axis]) * cut.1 / total;
+    let mut a = field;
+    let mut b = field;
+    a.high[axis] = edge;
+    b.low[axis] = edge;
+    let longer_axis = |r: Rect| usize::from(r.high.y - r.low.y > r.high.x - r.low.x);
+    seed(&ids[..cut.0], weights, a, longer_axis(a), cells);
+    seed(&ids[cut.0..], weights, b, longer_axis(b), cells);
+}
+
+fn valid(cells: &[Rect], field: Rect, weights: &[f64], gap: f64) -> bool {
+    let tiles: Vec<_> = cells.iter().map(|&r| glass(r, field, gap)).collect();
+    let targets = shares(weights, tiles.iter().map(|&r| area(r)).sum());
+    tiles.iter().zip(targets).all(|(&r, target)| {
+        let side = r.high - r.low;
+        side.min_element() >= 16.0
+            && side.max_element() <= 3.5 * side.min_element()
+            && (0.8..=1.2).contains(&(area(r) / target))
+    })
+}
+
+fn windmill(field: Rect, areas: [f64; 5]) -> Option<[Rect; 5]> {
+    let size = field.high - field.low;
+    let (width, height) = (size.x, size.y);
+    let [top, right, bottom, left, _] = areas;
+    let total = width * height;
+    let qa = height * (bottom + left - total);
+    let qb = (total - left) * (total - right) + width * top * height
+        - bottom * (total + top);
+    let qc = width * top * (bottom - total + right);
+    let discriminant = qb * qb - 4.0 * qa * qc;
+    if discriminant < 0.0 || qa.abs() < 1e-12 {
+        return None;
+    }
+    for right_cut in [
+        (-qb + discriminant.sqrt()) / (2.0 * qa),
+        (-qb - discriminant.sqrt()) / (2.0 * qa),
+    ] {
+        if !(0.0..width).contains(&right_cut) || right_cut == 0.0 {
+            continue;
+        }
+        let (top_cut, bottom_cut) = (top / right_cut, right / (width - right_cut));
+        let left_cut = left / (height - top_cut);
+        if !(0.0 < top_cut
+            && top_cut < bottom_cut
+            && bottom_cut < height
+            && 0.0 < left_cut
+            && left_cut < right_cut)
+        {
+            continue;
+        }
+        let rect = |x, y, right, bottom| Rect {
+            low: field.low + bevy::math::DVec2::new(x, y),
+            high: field.low + bevy::math::DVec2::new(right, bottom),
+        };
+        return Some([
+            rect(0.0, 0.0, right_cut, top_cut),
+            rect(right_cut, 0.0, width, bottom_cut),
+            rect(left_cut, bottom_cut, width, height),
+            rect(0.0, top_cut, left_cut, height),
+            rect(left_cut, top_cut, right_cut, bottom_cut),
+        ]);
+    }
+    None
+}
+
+fn recut(
+    cells: &mut [Rect],
+    field: Rect,
+    weights: &[f64],
+    gap: f64,
+    remaining: &mut usize,
+) -> bool {
+    let count = cells.len();
+    let pairs = (0..count).flat_map(|a| (a + 1..count).map(move |b| (a, b)));
+    let triples = pairs.flat_map(|(a, b)| (b + 1..count).map(move |c| (a, b, c)));
+    let fours = triples.flat_map(|(a, b, c)| (c + 1..count).map(move |d| [a, b, c, d]));
+    for ids in fours
+        .flat_map(|[a, b, c, d]| (d + 1..count).map(move |e| [a, b, c, d, e]))
+        .take(4_096)
+    {
+        let union = ids.iter().fold(cells[ids[0]], |mut rect, &index| {
+            rect.low = rect.low.min(cells[index].low);
+            rect.high = rect.high.max(cells[index].high);
+            rect
+        });
+        if (area(union) - ids.iter().map(|&index| area(cells[index])).sum::<f64>())
+            .abs()
+            > 0.01
+        {
+            continue;
+        }
+        let mut order = [0, 1, 2, 3, 4];
+        loop {
+            let Some(next) = remaining.checked_sub(1) else {
+                return false;
+            };
+            *remaining = next;
+            if let Some(parts) =
+                windmill(union, order.map(|index| area(cells[ids[index]])))
+            {
+                let mut trial = cells.to_vec();
+                for (index, part) in order.into_iter().zip(parts) {
+                    trial[ids[index]] = part;
+                }
+                if valid(&trial, field, weights, gap) {
+                    cells.copy_from_slice(&trial);
+                    return true;
+                }
+            }
+            let Some(pivot) =
+                (0..4).rev().find(|&index| order[index] < order[index + 1])
+            else {
+                break;
+            };
+            let next = (pivot + 1..5)
+                .rev()
+                .find(|&index| order[index] > order[pivot])
+                .expect("permutation successor");
+            order.swap(pivot, next);
+            order[pivot + 1..].reverse();
+        }
+    }
+    false
+}
+
+fn assign(
+    from: &Layout,
+    active: &[usize],
+    cells: &mut [Rect],
+    counts: &[f64],
+    field: Rect,
+    gap: f64,
+    remaining: &mut usize,
+) {
+    let score = |cells: &[Rect]| {
+        let mut maximum = 0.0_f64;
+        let mut sum = 0.0;
+        for (&id, &rect) in active.iter().zip(cells) {
+            let old = Rect::from_tile(from.tiles[id].expect("active tile"));
+            let to = glass(rect, field, gap);
+            maximum = maximum.max(
+                (old.low - to.low)
+                    .abs()
+                    .max((old.high - to.high).abs())
+                    .max_element(),
+            );
+            sum += ((old.low + old.high - to.low - to.high) * 0.5).length();
+        }
+        (maximum, sum)
+    };
+    for _ in 0..64 {
+        let mut best = cells.to_vec();
+        let mut cost = score(cells);
+        for first in 0..cells.len() {
+            for second in first + 1..cells.len() {
+                let Some(next) = remaining.checked_sub(1) else {
+                    return;
+                };
+                *remaining = next;
+                let mut trial = cells.to_vec();
+                trial.swap(first, second);
+                let next = score(&trial);
+                if next < cost && valid(&trial, field, counts, gap) {
+                    best = trial;
+                    cost = next;
+                }
+            }
+        }
+        if score(cells) <= cost {
+            break;
+        }
+        cells.copy_from_slice(&best);
+    }
+}
+
+pub(super) fn candidates(
+    from: &Layout,
+    weights: &[f32],
+    labels: &[String],
+    gap: f32,
+) -> Vec<Layout> {
+    let Some(field) = gutter_bounds(from).map(Rect::from_tile) else {
+        return Vec::new();
+    };
+    let mut active: Vec<_> = from
+        .tiles
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| t.map(|_| i))
+        .collect();
+    if active.is_empty() || active.len() > super::super::MAX_REBALANCE_TILES {
+        return Vec::new();
+    }
+    active.sort_by(|&a, &b| labels[a].cmp(&labels[b]));
+    let counts: Vec<_> = active
+        .iter()
+        .map(|&i| f64::from(weights[i].max(1.0)))
+        .collect();
+    let mut results = Vec::new();
+    for reverse in [false, true] {
+        for axis in 0..2 {
+            let mut remaining = 1_024;
+            let mut order: Vec<_> = (0..active.len()).collect();
+            order.sort_by(|&a, &b| {
+                let comparison = counts[a].total_cmp(&counts[b]);
+                (if reverse {
+                    comparison.reverse()
+                } else {
+                    comparison
+                })
+                .then(a.cmp(&b))
+            });
+            let mut cells = vec![field; active.len()];
+            let mut areas = shares(&counts, area(field));
+            for _ in 0..64 {
+                seed(&order, &areas, field, axis, &mut cells);
+                let total = cells
+                    .iter()
+                    .map(|&r| area(glass(r, field, f64::from(gap))))
+                    .sum();
+                areas = shares(&counts, total)
+                    .iter()
+                    .zip(&cells)
+                    .map(|(&target, &r)| {
+                        target + area(r) - area(glass(r, field, f64::from(gap)))
+                    })
+                    .collect();
+            }
+            if !valid(&cells, field, &counts, f64::from(gap))
+                || (cells.len() >= 5
+                    && !recut(
+                        &mut cells,
+                        field,
+                        &counts,
+                        f64::from(gap),
+                        &mut remaining,
+                    ))
+            {
+                continue;
+            }
+            assign(
+                from,
+                &active,
+                &mut cells,
+                &counts,
+                field,
+                f64::from(gap),
+                &mut remaining,
+            );
+            let mut layout = from.clone();
+            for (&id, &cell) in active.iter().zip(&cells) {
+                layout.gutters[id] = Some(cell.tile());
+                layout.tiles[id] = Some(glass(cell, field, f64::from(gap)).tile());
+            }
+            results.push(layout);
+        }
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::math::DVec2;
+
+    fn divided(fraction: f64) -> Layout {
+        let a = Rect {
+            low: DVec2::ZERO,
+            high: DVec2::new(200.0 * fraction, 100.0),
+        };
+        let b = Rect {
+            low: DVec2::new(200.0 * fraction, 0.0),
+            high: DVec2::new(200.0, 100.0),
+        };
+        let tiles = vec![Some(a.tile()), Some(b.tile())];
+        Layout {
+            gutters: tiles.clone(),
+            tiles,
+        }
+    }
+
+    #[test]
+    fn own_file_growth_gets_a_floor_capped_by_fair_entitlement() {
+        let from = divided(0.5);
+        let unchanged = vec![vec![7.0, 3.0]; 2];
+        assert!(admits(&from, &divided(0.7), &unchanged));
+        let growing = vec![vec![7.0, 3.0], vec![7.0, 4.0], vec![7.0, 3.0]];
+        assert!(!admits(&from, &divided(0.7), &growing));
+        assert!(admits(&from, &divided(0.64), &growing));
+        assert!(!admits(&from, &divided(0.6), &growing));
+    }
+
+    #[test]
+    fn windmill_changes_topology_without_a_spanning_cut() {
+        let field = Rect {
+            low: DVec2::ZERO,
+            high: DVec2::splat(200.0),
+        };
+        let parts = windmill(field, [9600.0, 9600.0, 9600.0, 9600.0, 1600.0]).unwrap();
+        assert!(
+            (parts.iter().map(|&r| area(r)).sum::<f64>() - area(field)).abs() < 0.001
+        );
+        for (i, a) in parts.iter().enumerate() {
+            assert!((a.high - a.low).max_element() < 200.0);
+            assert!(
+                parts[..i]
+                    .iter()
+                    .all(|b| (a.high.min(b.high) - a.low.max(b.low)).min_element()
+                        <= 0.0)
+            );
+        }
+    }
+}

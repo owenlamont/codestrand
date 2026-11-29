@@ -1,5 +1,5 @@
 use super::super::{TILE_SPAN_EPSILON_PX, minimum_tile_span};
-use super::{Layout, Space, Tile, compatible, connected, retirement, swap};
+use super::{Layout, Space, Tile, compatible, connected, glide, retirement};
 use crate::model::{count, framing, geometric_floor};
 use bevy::math::{FloatExt, Vec2};
 
@@ -134,10 +134,10 @@ impl Birth {
             let mut end = layout.clone();
             end.tiles[guest] = Some(field);
             end.gutters[guest] = Some(field);
-            let max_travel = swap::MAX_EDGE_STEP_PX
+            let max_travel = glide::MAX_EDGE_STEP_PX
                 * super::timing::REFLOW_LINEAR_FRACTION
                 * count(ticks);
-            if swap::edge_travel(&start, &end) > max_travel {
+            if glide::edge_travel(&start, &end) > max_travel {
                 // With no donor, the new tile can appear at its settled footprint.
                 start.tiles[guest] = Some(field);
                 start.gutters[guest] = Some(field);
@@ -175,7 +175,7 @@ impl Birth {
         }
         let field = space.field(framing::MARGIN);
         let gap = Vec2::splat(space.gap) / framing::VIEWPORT;
-        let speed = swap::MAX_EDGE_STEP_PX * (1.0 - super::timing::birth_ramp(ticks));
+        let speed = glide::MAX_EDGE_STEP_PX * (1.0 - super::timing::birth_ramp(ticks));
         let max_travel = speed * count(ticks);
         let mut best = None;
         let mut cost = (f32::INFINITY, true, f32::INFINITY);
@@ -233,7 +233,7 @@ impl Birth {
                 let mut end = layout.clone();
                 [end.tiles[host], end.tiles[guest]] = tiles.map(Some);
                 [end.gutters[host], end.gutters[guest]] = gutter_cells.map(Some);
-                if swap::edge_travel(&start, &end) > max_travel
+                if glide::edge_travel(&start, &end) > max_travel
                     || !retirement::contained(&end)
                     || !compatible(&start.tiles, &end.tiles)
                     || !compatible(&start.gutters, &end.gutters)
@@ -605,7 +605,7 @@ impl BirthBatch {
         let mut previous = sample(start);
         for tick in start + 1..=end {
             let next = sample(tick);
-            if swap::edge_travel(&previous, &next) > swap::MAX_EDGE_STEP_PX
+            if glide::edge_travel(&previous, &next) > glide::MAX_EDGE_STEP_PX
                 || !retirement::fills_field(&next, field)
                 || !retirement::contained(&next)
                 || !compatible(&previous.tiles, &next.tiles)
@@ -639,20 +639,6 @@ impl BirthBatch {
 
     pub(super) fn settled(&self) -> Layout {
         self.settled.clone()
-    }
-
-    #[cfg(test)]
-    pub(super) fn timings(&self) -> Vec<(usize, usize, usize)> {
-        if let Some(joint) = &self.joint {
-            return (0..self.settled.tiles.len())
-                .filter(|&repo| self.has_guest(repo))
-                .map(|repo| (joint.start, joint.end, repo))
-                .collect();
-        }
-        self.cuts
-            .iter()
-            .map(|&(start, end, cut)| (start, end, cut.guest))
-            .collect()
     }
 
     pub(super) fn has_guest(&self, repository: usize) -> bool {

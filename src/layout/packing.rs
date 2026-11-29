@@ -14,6 +14,7 @@ pub(crate) use timing::MAX_EXCHANGE_HISTORY_DELAY_TICKS;
 
 pub(crate) const BOUND: f32 = 3.5;
 pub(crate) const MIN_TILE_SIDE_PX: f32 = 16.0;
+pub(crate) const MAX_REBALANCE_TILES: usize = 128;
 pub(crate) const DENSITY_TOLERANCE: f32 = 0.25;
 const FIELD_GROWTH_STEP: f32 = 1.125;
 const TILE_SPAN_EPSILON_PX: f32 = 0.001;
@@ -202,6 +203,7 @@ pub(crate) struct Inputs {
     rows: Vec<Vec<Input>>,
     items: Vec<Vec<f32>>,
     live_files: Vec<Vec<f32>>,
+    #[cfg(test)]
     writes: Vec<Vec<usize>>,
 }
 
@@ -212,10 +214,12 @@ impl Inputs {
             rows: Vec::with_capacity(ticks),
             items: Vec::with_capacity(ticks),
             live_files: Vec::with_capacity(ticks),
+            #[cfg(test)]
             writes: Vec::new(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_writes(
         &mut self,
         repositories: usize,
@@ -284,6 +288,9 @@ fn rotations(
     program: &reflow::lifecycle::Program,
     regions: &[Vec<Input>],
 ) -> Vec<bool> {
+    if regions[0].len() != 1 {
+        return vec![false; regions[0].len()];
+    }
     let mut scores = vec![[0.0; 2]; regions[0].len()];
     for tick in (0..regions.len()).step_by((regions.len() / 16).max(1)) {
         let placement = program.sample(tick, &[]).tiles;
@@ -388,6 +395,7 @@ impl Packing {
             rows: regions,
             items,
             live_files,
+            #[cfg(test)]
             writes,
         } = inputs;
         let Some(first) = regions.first().filter(|r| !r.is_empty()) else {
@@ -505,6 +513,7 @@ impl Packing {
                 &windows,
                 reflow::lifecycle::ReflowTimes {
                     live_files: &live_files,
+                    #[cfg(test)]
                     writes: &writes,
                 },
             )
@@ -525,12 +534,14 @@ impl Packing {
         packing.lifecycle = Some(Arc::new(program));
         if let Some(program) = &packing.lifecycle {
             for (start, end, pair, peak, gap_ticks) in program.swap_gaps() {
-                let [first, second] =
-                    pair.map(|repo| crate::terminal_escape(&packing.labels[repo]));
+                let repositories: Vec<_> = pair
+                    .into_iter()
+                    .map(|repo| crate::terminal_escape(&packing.labels[repo]))
+                    .collect();
                 let ticks = u64::try_from(gap_ticks).expect("bounded swap gap");
                 let seconds = crate::model::tick_time(ticks).lossy_secs_f32();
                 eprintln!(
-                    "tile swap repositories={first:?},{second:?} start_tick={start} end_tick={end} peak_gap={peak:.4} gap_seconds={seconds:.3}"
+                    "tile rebalance repositories={repositories:?} start_tick={start} end_tick={end} peak_gap={peak:.4} gap_seconds={seconds:.3}"
                 );
             }
             let end = program.last_tick().max(packing.samples.len() - 1);
@@ -596,15 +607,6 @@ impl Packing {
             .map_or(0, |program| program.strip_birth_count())
     }
 
-    #[cfg(test)]
-    pub(crate) fn preserves_history(&self, reference: &Self) -> bool {
-        match (&self.lifecycle, &reference.lifecycle) {
-            (Some(actual), Some(expected)) => actual.preserves_history(expected),
-            (None, None) => true,
-            _ => false,
-        }
-    }
-
     pub(crate) fn motion_intervals(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.exits
             .iter()
@@ -622,6 +624,12 @@ impl Packing {
         self.lifecycle
             .as_ref()
             .is_some_and(|program| program.exchanges(tick, repository))
+    }
+
+    pub(crate) fn rebalances(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.lifecycle
+            .iter()
+            .flat_map(|program| program.rebalances())
     }
 
     pub(crate) fn reflowing(&self, tick: u64) -> bool {
@@ -973,6 +981,11 @@ impl Packing {
         let permitted = |from, to, scale: f32| {
             let (a, b) = (areas[from], areas[to]);
             (a > 0.0 && b > 0.0).then(|| {
+                if self.exchanging((from / width) as u64, from % width)
+                    || self.exchanging((to / width) as u64, to % width)
+                {
+                    return f32::INFINITY;
+                }
                 // A settled tile can recover between changes to its content.
                 if b + 1e-6 >= a {
                     (scale * 0.005).clamp(0.002, 0.02)

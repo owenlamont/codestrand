@@ -2,6 +2,7 @@
 
 use crate::model::{TICK_RATE, count};
 
+#[cfg(test)]
 pub(crate) const MAX_EXCHANGE_HISTORY_DELAY_TICKS: usize = TICK_RATE as usize;
 
 const RAMP_FRACTION: f32 = 0.125;

@@ -1138,7 +1138,8 @@ impl Simulation {
         let preferences = std::mem::take(&mut self.travel).preferences();
         {
             let _phase = trace.phase(Phase::WindowClock);
-            let clock = schedule::Clock::new(history.clone(), schedule.clone());
+            let mut clock = schedule::Clock::new(history.clone(), schedule.clone());
+            clock.set_rebalances(self.packing.rebalances());
             self.births = self.births_for(&schedule);
             self.departures =
                 departures.iter().map(|&time| clock.present(time)).collect();
@@ -1332,6 +1333,9 @@ impl Simulation {
         };
         simulation.births = simulation.births_for(&simulation.schedule);
         let snapshots = simulation.plan_repositories(prior_active, options)?;
+        simulation
+            .clock
+            .set_rebalances(simulation.packing.rebalances());
         simulation.schedule.birth_protections = simulation.birth_protections();
         if let Some(end) = simulation.packing.opening_end() {
             simulation
@@ -1417,6 +1421,7 @@ impl Simulation {
         let mut samples = crate::layout::packing::Inputs::new(
             usize::try_from(ticks).expect("bounded packing ticks") + 1,
         );
+        #[cfg(test)]
         samples.set_writes(
             active.len(),
             self.events
