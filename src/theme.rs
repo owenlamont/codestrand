@@ -197,6 +197,23 @@ impl Theme {
         )
     }
 
+    pub(super) fn repository_tint(&self, index: usize) -> Color {
+        if self.name == ThemeName::Neon {
+            const TINTS: [u32; 6] = [
+                0x0000_8f8b,
+                0x0017_43ac,
+                0x007d_0067,
+                0x00b3_46ff,
+                0x00c6_095a,
+                0x00ff_384c,
+            ];
+            return candidates::color(TINTS[index % TINTS.len()]).with_alpha(0.30);
+        }
+        self.glass[index % self.glass.len()]
+            .base_color
+            .with_alpha(0.055)
+    }
+
     pub(super) fn neon() -> Self {
         let developers = [
             Color::srgb(0.25, 0.92, 0.95),
