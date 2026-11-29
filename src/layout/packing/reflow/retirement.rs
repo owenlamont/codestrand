@@ -82,7 +82,7 @@ impl Retirement {
             if !settled_changes(&from, &to, departing) {
                 blocked_shapes.push((to, donors, perpendicular));
             } else if let Some(travel) =
-                certified_closure(&from, &to, departing, gutters, max_travel)
+                certified_closure(&from, &to, &[departing], gutters, max_travel)
             {
                 closures.push((to, donors, travel));
             }
@@ -93,7 +93,7 @@ impl Retirement {
                 |(to, donors, axis)| {
                     let repair = AspectBalance {
                         from: &from,
-                        departing,
+                        departing: &[departing],
                         axis,
                         field,
                         gutters,
@@ -184,7 +184,7 @@ impl Retirement {
             .filter_map(|to| {
                 let peak = survivor_peak(&to, &[departing])?;
                 let travel =
-                    certified_closure(from, &to, departing, gutters, max_travel)?;
+                    certified_closure(from, &to, &[departing], gutters, max_travel)?;
                 Some((to, peak, travel))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)))?;
@@ -231,6 +231,11 @@ impl Retirement {
         } else {
             1
         };
+        let mut budget = ASPECT_SEARCH_BUDGET;
+        let field = space.field(framing::MARGIN);
+        let gutters = gutter_bounds(from)?;
+        let max_travel =
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         (0..rotations)
             .flat_map(|start| [false, true].map(move |reverse| (start, reverse)))
             .filter_map(|(start, reverse)| {
@@ -242,7 +247,19 @@ impl Retirement {
                     };
                     departing[(start + offset) % departing.len()]
                 });
-                let motion = Self::assemble(from, departing, order, ticks, close)?;
+                let mut motion = Self::assemble(from, departing, order, ticks, close)?;
+                let repair = AspectBalance {
+                    from,
+                    departing,
+                    axis: 0,
+                    field,
+                    gutters,
+                    max_travel,
+                };
+                if let Some((balanced, _)) = repair.plan(motion.to.clone(), &mut budget)
+                {
+                    motion.to = balanced;
+                }
                 let peak = survivor_peak(&motion.to, departing)?;
                 Some((motion, peak))
             })
@@ -275,16 +292,12 @@ impl Retirement {
             remaining.tiles[repo] = tile;
             remaining.gutters[repo] = cell;
         }
-        (swap::edge_travel(from, &remaining) <= max_travel
-            && fills_sweep(from, &remaining, gutters)
-            && contained(&remaining)
-            && compatible(&from.tiles, &remaining.tiles)
-            && compatible(&from.gutters, &remaining.gutters)
-            && archive_gutters_connected(from, &remaining, departing))
-        .then_some(Self {
-            from: from.clone(),
-            to: remaining,
-            departing: departing.into(),
+        certified_closure(from, &remaining, departing, gutters, max_travel).map(|_| {
+            Self {
+                from: from.clone(),
+                to: remaining,
+                departing: departing.into(),
+            }
         })
     }
 
@@ -350,7 +363,7 @@ impl Retirement {
         target.tiles[survivor] = Some(glass_field);
         let max_travel =
             swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
-        certified_closure(&self.from, &target, departing, gutter_field, max_travel)?;
+        certified_closure(&self.from, &target, &[departing], gutter_field, max_travel)?;
         Some(target)
     }
 
@@ -482,7 +495,7 @@ fn balance_pair(closed: &Layout, departing: usize, field: Tile) -> Option<Layout
 fn certified_closure(
     from: &Layout,
     to: &Layout,
-    departing: usize,
+    departing: &[usize],
     gutters: Tile,
     max_travel: f32,
 ) -> Option<f32> {
@@ -495,7 +508,7 @@ fn certified_closure(
     {
         return None;
     }
-    archive_gutters_connected(from, to, &[departing]).then_some(travel)
+    archive_gutters_connected(from, to, departing).then_some(travel)
 }
 
 fn fills_sweep(from: &Layout, to: &Layout, end: Tile) -> bool {
@@ -523,7 +536,7 @@ fn archive_gutters_connected(from: &Layout, to: &Layout, departing: &[usize]) ->
 
 struct AspectBalance<'a> {
     from: &'a Layout,
-    departing: usize,
+    departing: &'a [usize],
     axis: usize,
     field: Tile,
     gutters: Tile,
@@ -532,20 +545,21 @@ struct AspectBalance<'a> {
 
 impl AspectBalance<'_> {
     fn plan(&self, mut to: Layout, budget: &mut usize) -> Option<(Layout, f32)> {
-        let ghost = (
-            to.tiles[self.departing].take()?,
-            to.gutters[self.departing].take()?,
-        );
+        let ghosts = self
+            .departing
+            .iter()
+            .map(|&repo| Some((to.tiles[repo].take()?, to.gutters[repo].take()?)))
+            .collect::<Option<Vec<_>>>()?;
         if !fills_field(&to, self.gutters) || !contained(&to) {
             return None;
         }
-        self.search(&to, ghost, MAX_ASPECT_CORRECTIONS, budget)
+        self.search(&to, &ghosts, MAX_ASPECT_CORRECTIONS, budget)
     }
 
     fn search(
         &self,
         to: &Layout,
-        ghost: (Tile, Tile),
+        ghosts: &[(Tile, Tile)],
         remaining: usize,
         budget: &mut usize,
     ) -> Option<(Layout, f32)> {
@@ -561,8 +575,10 @@ impl AspectBalance<'_> {
             .peekable();
         if violations.peek().is_none() {
             let mut to = to.clone();
-            to.tiles[self.departing] = Some(ghost.0);
-            to.gutters[self.departing] = Some(ghost.1);
+            for (&repo, &(tile, cell)) in self.departing.iter().zip(ghosts) {
+                to.tiles[repo] = Some(tile);
+                to.gutters[repo] = Some(cell);
+            }
             let travel = certified_closure(
                 self.from,
                 &to,
@@ -577,44 +593,54 @@ impl AspectBalance<'_> {
         }
         *budget = budget.checked_sub(1)?;
         violations.find_map(|(repository, tile)| {
-            let distance = self.correction(tile)?;
-            [false, true].into_iter().find_map(|high| {
-                let (moved, ghost) =
-                    self.move_seam(to, ghost, repository, high, distance)?;
-                self.search(&moved, ghost, remaining - 1, budget)
+            [self.axis, 1 - self.axis].into_iter().find_map(|axis| {
+                let distance = Self::correction(tile, axis)?;
+                [false, true].into_iter().find_map(|high| {
+                    let (moved, ghosts) =
+                        self.move_seam(to, ghosts, repository, axis, high, distance)?;
+                    self.search(&moved, &ghosts, remaining - 1, budget)
+                })
             })
         })
     }
 
-    fn correction(&self, tile: Tile) -> Option<f32> {
+    fn correction(tile: Tile, axis: usize) -> Option<f32> {
         const REPAIR_MARGIN_PX: f32 = 0.01;
         let extent = tile.pixels();
-        let cross = extent[1 - self.axis];
+        let cross = extent[1 - axis];
         let min = minimum_tile_span(cross) + REPAIR_MARGIN_PX;
         let max = cross * super::super::BOUND - REPAIR_MARGIN_PX;
         if min > max || cross < MIN_TILE_SIDE_PX {
             return None;
         }
-        let span = extent[self.axis];
-        Some((span.clamp(min, max) - span) / (framing::VIEWPORT[self.axis] * 0.5))
+        let span = extent[axis];
+        Some((span.clamp(min, max) - span) / (framing::VIEWPORT[axis] * 0.5))
     }
 
     fn move_seam(
         &self,
         to: &Layout,
-        ghost: (Tile, Tile),
+        ghosts: &[(Tile, Tile)],
         repository: usize,
+        axis: usize,
         high: bool,
         distance: f32,
-    ) -> Option<(Layout, (Tile, Tile))> {
-        let group = Group::find(to, repository, self.axis, !high)?;
-        let offset = if high { distance } else { -distance };
-        let cut = group.cut + offset;
+    ) -> Option<(Layout, Vec<(Tile, Tile)>)> {
+        let group = Group::find(to, repository, axis, !high)?;
+        let cut = group.cut + if high { distance } else { -distance };
         let moved = group.finish(to, None, cut, self.field);
         (moved.tiles[repository]?.is_settled_shape()
             && fills_field(&moved, self.gutters)
             && contained(&moved))
-        .then(|| (moved, group.move_ghost(ghost, cut)))
+        .then(|| {
+            (
+                moved,
+                ghosts
+                    .iter()
+                    .map(|&ghost| group.move_ghost(ghost, cut))
+                    .collect(),
+            )
+        })
     }
 }
 
@@ -1070,7 +1096,7 @@ mod tests {
             Retirement::close(&from, 0, field, cells[0], 1, [&None, &high], 0.0)
                 .unwrap();
         let bounds = gutter_bounds(&from).unwrap();
-        assert!(certified_closure(&from, &closed, 0, bounds, 400.0).is_some());
+        assert!(certified_closure(&from, &closed, &[0], bounds, 400.0).is_some());
         assert_eq!(
             closed.tiles[1].unwrap().low.y.to_bits(),
             glass_bottom.to_bits()
@@ -1079,6 +1105,42 @@ mod tests {
             closed.tiles[1].unwrap().low.y.to_bits(),
             closed.tiles[2].unwrap().low.y.to_bits()
         );
+    }
+
+    #[test]
+    fn closure_can_reuse_its_axis_to_keep_the_survivor_under_cap() {
+        let pixels = framing::VIEWPORT * 0.5;
+        let cell = |low, high| Tile {
+            low: Vec2::new(low, -50.0) / pixels,
+            high: Vec2::new(high, 50.0) / pixels,
+        };
+        let from = Layout {
+            tiles: [cell(-240.0, 40.0), cell(40.0, 140.0), cell(140.0, 240.0)]
+                .map(Some)
+                .into(),
+            gutters: [cell(-240.0, 40.0), cell(40.0, 140.0), cell(140.0, 240.0)]
+                .map(Some)
+                .into(),
+        };
+        let field = gutter_bounds(&from).unwrap();
+        let mut endpoint = from.clone();
+        let end = [cell(-240.0, 140.0), cell(140.0, 140.0), cell(140.0, 240.0)]
+            .map(Some)
+            .to_vec();
+        endpoint.tiles.clone_from(&end);
+        endpoint.gutters = end;
+        let repair = AspectBalance {
+            from: &from,
+            departing: &[1],
+            axis: 1,
+            field,
+            gutters: field,
+            max_travel: 120.0,
+        };
+        let mut budget = ASPECT_SEARCH_BUDGET;
+        let (closed, _) = repair.plan(endpoint, &mut budget).unwrap();
+        assert!(settled_changes(&from, &closed, 1));
+        assert_eq!(closed.gutters[1].unwrap().pixels().x, 0.0);
     }
 
     #[test]
@@ -1095,14 +1157,15 @@ mod tests {
         };
         let repair = AspectBalance {
             from: &from,
-            departing: 0,
+            departing: &[0],
             axis: 0,
             field: tile,
             gutters: tile,
             max_travel: 40.0,
         };
         let corrected = Tile {
-            high: tile.high + Vec2::X * repair.correction(tile).unwrap(),
+            high: tile.high
+                + Vec2::X * AspectBalance::correction(tile, repair.axis).unwrap(),
             ..tile
         };
         assert!(
@@ -1153,7 +1216,7 @@ mod tests {
         .unwrap();
         let repair = AspectBalance {
             from: &from,
-            departing,
+            departing: &[departing],
             axis: 1,
             field,
             gutters,
@@ -1260,7 +1323,7 @@ mod tests {
         assert!(!unbalanced.tiles[1].unwrap().is_settled_shape());
         let repair = AspectBalance {
             from: &from,
-            departing,
+            departing: &[departing],
             axis: 1,
             field,
             gutters,
