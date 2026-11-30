@@ -232,17 +232,24 @@ fn cut(
             old[member] = Some(column);
         }
     }
-    let geometry: Vec<Vec<_>> = (0..size)
-        .map(|start| {
-            (start + 1..=size)
-                .map(|end| candidate(&order[start..end], shares, field))
-                .collect()
-        })
-        .collect();
+    let mut geometry = Vec::with_capacity(size);
+    for start in 0..size {
+        let mut row = Vec::with_capacity(size - start);
+        for end in start + 1..=size {
+            if !crate::tile_planner::budget::available() {
+                return None;
+            }
+            row.push(candidate(&order[start..end], shares, field));
+        }
+        geometry.push(row);
+    }
     let mut scores = vec![vec![f64::NEG_INFINITY; previous.len() + 1]; size + 1];
     let mut back = vec![vec![None; previous.len() + 1]; size + 1];
     scores[0][0] = 0.0;
     for start in 0..size {
+        if !crate::tile_planner::budget::available() {
+            return None;
+        }
         let mut prefix = Vec::with_capacity(previous.len() + 1);
         let mut best = (f64::NEG_INFINITY, 0);
         for (used, &score) in scores[start].iter().enumerate() {
@@ -1358,6 +1365,18 @@ fn transfer_target(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_expired_budget_skips_column_candidates() {
+        assert!(
+            crate::tile_planner::budget::expired(|| super::cut(
+                &[0, 1],
+                &[0.5, 0.5],
+                glam::DVec2::splat(100.0),
+                &[]
+            ))
+            .is_none()
+        );
+    }
     use super::*;
 
     #[test]

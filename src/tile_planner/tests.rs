@@ -4,6 +4,54 @@ use super::layout::packing::reflow::lifecycle::checks;
 use super::{Planned, RepositoryExit, Timeline, plan};
 
 #[test]
+fn the_first_birth_does_not_open_a_never_born_repository() {
+    let counts = vec![vec![0.0, 1.0]; 121];
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(usize::MAX, usize::MAX), (30, 120)],
+            archives: &[None; 2],
+        },
+        4.0,
+    )
+    .unwrap();
+    assert!(
+        planned
+            .plan
+            .sample(30, &[])
+            .tiles
+            .iter()
+            .all(Option::is_none)
+    );
+    let arrived = planned.plan.sample(31, &[]);
+    assert!(arrived.tiles[0].is_none());
+    assert!(arrived.tiles[1].is_some());
+}
+
+#[test]
+fn point_lifecycle_intervals_still_arrive_and_depart() {
+    let counts = vec![vec![1.0; 2]; 301];
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (30, 30)],
+            archives: &[
+                None,
+                Some(RepositoryExit {
+                    start: 240,
+                    end: 240,
+                }),
+            ],
+        },
+        4.0,
+    )
+    .unwrap();
+    assert!(planned.plan.sample(30, &[]).tiles[1].is_none());
+    assert!(planned.plan.sample(210, &[]).tiles[1].is_some());
+    assert!(planned.plan.sample(planned.plan.last_tick(), &[]).tiles[1].is_none());
+}
+
+#[test]
 fn a_second_repository_is_visible_before_its_first_service() {
     let mut counts = vec![vec![0.0, 0.0]; 1276];
     for row in &mut counts[30..] {

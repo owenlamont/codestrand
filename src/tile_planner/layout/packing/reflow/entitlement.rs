@@ -308,6 +308,9 @@ pub(super) fn solution(size: DVec2, gap: f64, weights: &[f64]) -> Option<Solutio
         return result;
     }
     let result = search_solution(size, gap, weights);
+    if !crate::tile_planner::budget::available() {
+        return result;
+    }
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.len() == SEARCH_NODES {
@@ -438,6 +441,17 @@ fn search_solution(size: DVec2, gap: f64, weights: &[f64]) -> Option<Solution> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_expired_search_does_not_replace_a_later_entitlement() {
+        CACHE.with(|cache| cache.borrow_mut().clear());
+        let size = DVec2::new(1232.0, 620.0);
+        crate::tile_planner::budget::expired(|| {
+            shares(size, 4.0, &[200.0, 20.0, 1.0, 1.0])
+        });
+        let result = shares(size, 4.0, &[200.0, 20.0, 1.0, 1.0]).unwrap();
+        assert!(result[0] > 0.8);
+    }
 
     #[test]
     fn infeasible_proportions_have_a_legal_slicing_entitlement() {

@@ -14,6 +14,15 @@ pub(super) fn available() -> bool {
 }
 
 pub(super) fn run<T>(work: impl FnOnce() -> T) -> T {
+    with_deadline(Instant::now() + Duration::from_millis(250), work)
+}
+
+#[cfg(test)]
+pub(super) fn expired<T>(work: impl FnOnce() -> T) -> T {
+    with_deadline(Instant::now(), work)
+}
+
+fn with_deadline<T>(deadline: Instant, work: impl FnOnce() -> T) -> T {
     struct Restore(Option<Instant>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -21,7 +30,6 @@ pub(super) fn run<T>(work: impl FnOnce() -> T) -> T {
         }
     }
     let previous = DEADLINE.get();
-    let deadline = Instant::now() + Duration::from_millis(250);
     DEADLINE.set(Some(previous.map_or(deadline, |outer| outer.min(deadline))));
     let _restore = Restore(previous);
     work()

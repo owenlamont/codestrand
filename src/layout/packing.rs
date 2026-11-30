@@ -327,6 +327,14 @@ impl Packing {
             eprintln!(
                 "tile planner fallback: {reason:?}; continuous fixed-column partitions"
             );
+            planned.plan.report_quality(
+                tile_planner::Timeline {
+                    live_files: &live_files,
+                    births: &windows,
+                    archives: &archives,
+                },
+                gutter_scale,
+            );
         }
         let samples: Vec<_> = items
             .into_iter()
@@ -502,6 +510,12 @@ impl Packing {
     pub(crate) fn opening_end(&self) -> Option<u64> {
         self.opening_ray_end
             .map(|end| u64::try_from(end).expect("bounded opening ticks"))
+    }
+
+    pub(crate) fn motion_end(&self) -> u64 {
+        self.lifecycle.as_ref().map_or(0, |program| {
+            u64::try_from(program.last_tick()).expect("bounded layout ticks")
+        })
     }
 
     pub(crate) fn expanding_neighbours(&self, repository: usize) -> Vec<bool> {

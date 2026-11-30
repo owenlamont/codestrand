@@ -1484,8 +1484,9 @@ impl Simulation {
     }
 
     fn exit_tail_tick(&self) -> u64 {
-        self.clock
-            .present_tail_tick(lifecycle::exit_end(&self.repository_exits))
+        self.clock.present_tail_tick(
+            lifecycle::exit_end(&self.repository_exits).max(self.packing.motion_end()),
+        )
     }
 
     /// The tick playback ends on, from the same padded schedule eager and streamed

@@ -125,8 +125,10 @@ its displayed birth begins. Contributor speed, local rays and directory motion r
 are unchanged.
 
 Births and position swaps between neighbouring tiles are exempt from ranks 4–5 until
-a settle time after they finish, with a 10 s backstop. A swap must reduce settled
-density error against not swapping. A tile is exempt from rank 2 while entering or
+a settle time after they finish, with a 10 s backstop. ~~A swap must reduce settled
+density error against not swapping.~~ Hysteresis-qualified rank swaps and transfers are
+mandatory responses to history and also run in the control/reference pass.
+A tile is exempt from rank 2 while entering or
 leaving. During swaps, heads remain rectangular and meet the minimum side; the aspect
 cap applies at the end. Resizes are not exempt. When
 an archive cannot close under full cover and the aspect cap, it closes on schedule

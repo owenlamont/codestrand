@@ -74,6 +74,30 @@ fn playback(events: Vec<Event>, archived: [bool; 2]) -> Simulation {
     )
 }
 
+#[test]
+fn playback_waits_for_a_large_fallback_archive_to_close() {
+    let events = vec![
+        write(0, 0, (0..100).map(|i| format!("files/{i}.rs"))),
+        write(1, 0, ["root.rs".into()]),
+    ];
+    let sim = crate::tile_planner::diagnostics::with_fallback(|| {
+        playback(events, [true, false])
+    });
+    let nominal_end = sim.activity_duration().ticks(true).max(
+        sim.clock
+            .present_tail_tick(lifecycle::exit_end(&sim.repository_exits)),
+    );
+    assert!(
+        sim.packing_sample(nominal_end, None).unwrap().0[0]
+            .tile
+            .is_some(),
+        "fixture must leave an archive in motion at the old playback end"
+    );
+    let (regions, _, _) = sim.packing_sample(sim.end_tick(), None).unwrap();
+    assert!(regions[0].tile.is_none());
+    assert!(regions[1].tile.is_some());
+}
+
 fn rank_swap_scenario(write_delay: i64) -> (Vec<Event>, Vec<String>, Options) {
     let mut events = vec![
         write(0, 0, (0..100).map(|i| format!("files/{i}.rs"))),

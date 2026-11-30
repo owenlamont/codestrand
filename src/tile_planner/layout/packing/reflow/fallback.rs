@@ -47,6 +47,7 @@ pub(crate) fn plan(timeline: Timeline<'_>, gap: f32) -> (Program, f32) {
     let opening = grid.target(timeline, 0, true);
     let mut motions = Vec::new();
     let mut current = opening.clone();
+    let mut previous_target: Option<Layout> = None;
     for tick in events {
         if let Some((start, end, motion)) = motions.last() {
             current = Motion::raw(
@@ -59,24 +60,24 @@ pub(crate) fn plan(timeline: Timeline<'_>, gap: f32) -> (Program, f32) {
             );
         }
         let target = grid.target(timeline, tick, false);
-        if motions
-            .last()
-            .is_some_and(|(_, _, motion)| motion.to.gutters == target.gutters)
+        if previous_target
+            .as_ref()
+            .is_some_and(|previous| previous.gutters == target.gutters)
         {
             continue;
         }
+        previous_target = Some(target.clone());
         if target.gutters == current.gutters {
             continue;
         }
-        let mut motion = Motion::new(current.clone(), target, field, gap);
+        let motion = Motion::new(current.clone(), target, field, gap);
         let duration = if current
             .tiles
             .iter()
             .flatten()
             .all(|tile| tile.area() <= 0.0)
         {
-            motion.from = motion.to.clone();
-            0
+            1
         } else {
             let lifecycle_end = timeline
                 .births
@@ -349,17 +350,24 @@ impl Motion {
         self.glass(self.raw(progress))
     }
 
-    pub(super) fn target(&self, repository: usize) -> Option<Tile> {
-        self.entering(repository)
-            .then_some(self.to.gutters[repository])
-            .flatten()
+    pub(super) fn birth_reference(
+        &self,
+        repository: usize,
+        duration: usize,
+    ) -> Option<Vec2> {
+        self.entering(repository).then(|| {
+            self.raw(timing::progress(1, duration)).gutters[repository]
+                .expect("fallback cell")
+                .pixels()
+                / timing::birth_ease(1, 90)
+        })
     }
 
     pub(super) fn sample_births(
         &self,
         progress: f32,
         births: &[(usize, u64)],
-        goal: impl Fn(usize) -> Option<Tile>,
+        goal: impl Fn(usize) -> Option<(Vec2, f32)>,
     ) -> Layout {
         let mut layout = self.raw(progress);
         let mut widths = Vec::new();
@@ -370,10 +378,12 @@ impl Motion {
             let mut heights = Vec::new();
             let mut fixed_heights = Vec::new();
             let mut width = 0.0_f64;
+            let mut current_width = 0.0_f64;
             let mut ordinary = false;
             let mut presence = 0.0_f64;
             for id in column.members() {
                 let cell = layout.gutters[id].expect("fallback cell");
+                current_width = current_width.max(f64::from(cell.pixels().x));
                 let elapsed = births.iter().find(|&&(repo, _)| repo == id);
                 let fraction = elapsed.map_or(1.0, |&(_, elapsed)| {
                     f64::from(timing::birth_ease(
@@ -382,16 +392,17 @@ impl Motion {
                     ))
                 });
                 let visible = cell.high.cmpgt(cell.low).all();
-                let reference = if visible {
-                    Some(cell)
+                let reference = if elapsed.is_some() {
+                    goal(id)
+                        .map(|(initial, nominal)| birth_size(cell, initial, nominal))
+                } else if visible {
+                    Some(cell.pixels())
                 } else {
-                    elapsed
-                        .filter(|&&(_, elapsed)| elapsed > 0)
-                        .and_then(|_| goal(id))
+                    None
                 };
-                let pixels = reference.map_or(Vec2::ZERO, Tile::pixels).as_dvec2();
+                let pixels = reference.unwrap_or(Vec2::ZERO).as_dvec2();
                 width = width.max(pixels.x);
-                let retained = visible && fraction >= 1.0;
+                let retained = visible && elapsed.is_none();
                 ordinary |= retained;
                 presence =
                     presence.max(if reference.is_some() { fraction } else { 0.0 });
@@ -399,7 +410,7 @@ impl Motion {
                 heights.push(pixels.y);
                 fixed_heights.push((!retained).then_some(pixels.y * fraction));
             }
-            widths.push(width);
+            widths.push(if ordinary { current_width } else { width });
             fixed_widths.push((!ordinary).then_some(width * presence));
             rows.push((members, heights, fixed_heights));
         }
@@ -465,6 +476,14 @@ impl Motion {
     }
 }
 
+fn birth_size(cell: Tile, initial: Vec2, nominal: f32) -> Vec2 {
+    if nominal > 0.0 {
+        cell.pixels() / nominal
+    } else {
+        initial
+    }
+}
+
 fn redistribute(
     base: &[f64],
     fixed: &[Option<f64>],
@@ -512,6 +531,62 @@ fn redistribute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_advanced_birth_crosses_its_nominal_start_without_a_jump() {
+        let counts = vec![vec![1.0; 2]; 301];
+        let (program, growth) = plan(
+            Timeline {
+                live_files: &counts,
+                births: &[(0, 0), (120, 210)],
+                archives: &[None; 2],
+            },
+            4.0,
+        );
+        let field = Space::new(4.0, growth).field(framing::MARGIN);
+        let mut previous = program.sample(69, &[]);
+        for tick in 70_usize..=300 {
+            let shown = (tick - 70).min(90);
+            let nominal = tick.saturating_sub(120).min(90);
+            let overrides: Vec<_> = (shown != nominal)
+                .then_some((1, u64::try_from(shown).unwrap()))
+                .into_iter()
+                .collect();
+            let layout = program.sample(tick, &overrides);
+            assert!(super::super::retirement::fills_field(&layout, field));
+            assert!(
+                swap::edge_travel(&previous, &layout) <= swap::MAX_EDGE_STEP_PX + 0.001,
+                "tick {tick}"
+            );
+            previous = layout;
+        }
+    }
+
+    #[test]
+    fn unchanged_archive_targets_do_not_restart_motion() {
+        let last_tick = |ticks| {
+            let mut counts = vec![vec![5000.0, 1.0]; ticks];
+            counts[420..].fill(vec![0.0, 1.0]);
+            let (program, _) = plan(
+                Timeline {
+                    live_files: &counts,
+                    births: &[(0, 0); 2],
+                    archives: &[
+                        Some(crate::tile_planner::RepositoryExit {
+                            start: 420,
+                            end: 660,
+                        }),
+                        None,
+                    ],
+                },
+                4.0,
+            );
+            let end = program.last_tick();
+            assert!(program.sample(end, &[]).tiles[0].is_none());
+            end
+        };
+        assert_eq!(last_tick(661), last_tick(901));
+    }
 
     #[test]
     fn a_small_repository_beside_a_large_one_keeps_a_readable_shape() {

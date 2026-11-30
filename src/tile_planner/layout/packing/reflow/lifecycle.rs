@@ -15,6 +15,9 @@ use crate::tile_planner::{
 #[path = "lifecycle/checks.rs"]
 pub(crate) mod checks;
 
+#[path = "lifecycle/quality.rs"]
+mod quality;
+
 const SORT_TOLERANCE: f32 = 0.15;
 const SORT_DWELL_TICKS: usize = 180;
 const BIRTH_RANK_FORECAST_TICKS: usize = 120;
@@ -164,6 +167,20 @@ struct Cursor {
 }
 
 impl Program {
+    pub fn report_quality(
+        &self,
+        timeline: crate::tile_planner::Timeline<'_>,
+        gutter: f32,
+    ) {
+        let report = crate::tile_planner::budget::run(|| {
+            quality::measure(self, gutter, timeline.live_files, Some(timeline))
+        });
+        eprintln!(
+            "tile fallback quality: {report:?}; total_ticks={} complete={}",
+            timeline.live_files.len(),
+            report.samples == timeline.live_files.len()
+        );
+    }
     #[cfg(test)]
     pub(crate) fn has_fallback_motion(&self) -> bool {
         self.phases
@@ -207,7 +224,6 @@ impl Program {
             })
     }
 
-    #[cfg(test)]
     pub(crate) fn atomic_change(&self, tick: usize) -> bool {
         self.phases
             .iter()
@@ -733,7 +749,7 @@ impl Program {
                 timing::progress(tick - phase.start, phase.end - phase.start)
             };
             return motion
-                .sample_births(progress, births, |id| self.fallback_target(id));
+                .sample_births(progress, births, |id| self.fallback_target(id, tick));
         }
         if !births.is_empty()
             && let Some(batch) = self.phases[..index].iter().find_map(|phase| {
@@ -793,12 +809,26 @@ impl Program {
         };
         phase.action.sample(progress)
     }
-    fn fallback_target(&self, repository: usize) -> Option<Tile> {
+    fn fallback_target(
+        &self,
+        repository: usize,
+        tick: usize,
+    ) -> Option<(glam::Vec2, f32)> {
         self.phases.iter().find_map(|phase| {
             let Action::Fallback(motion) = &phase.action else {
                 return None;
             };
-            motion.target(repository)
+            motion
+                .birth_reference(repository, phase.end - phase.start)
+                .map(|reference| {
+                    (
+                        reference,
+                        timing::birth_ease(
+                            tick.saturating_sub(phase.start).min(90),
+                            90,
+                        ),
+                    )
+                })
         })
     }
 

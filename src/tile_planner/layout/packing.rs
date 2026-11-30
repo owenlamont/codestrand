@@ -195,6 +195,19 @@ fn certified(
     use crate::tile_planner::{FallbackReason, Planned};
     use reflow::lifecycle::{Program, ReflowTimes};
     let repositories = timeline.births.len();
+    if !timeline.births.iter().any(|&(_, end)| end == 0)
+        || timeline
+            .births
+            .iter()
+            .any(|&(start, end)| start == end && start != 0 && start != usize::MAX)
+        || timeline
+            .archives
+            .iter()
+            .flatten()
+            .any(|exit| exit.start == exit.end)
+    {
+        return Err(FallbackReason::NoCertificate);
+    }
     let peak = timeline
         .live_files
         .iter()
