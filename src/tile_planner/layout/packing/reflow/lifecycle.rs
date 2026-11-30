@@ -164,6 +164,13 @@ struct Cursor {
 }
 
 impl Program {
+    #[cfg(test)]
+    pub(crate) fn has_fallback_motion(&self) -> bool {
+        self.phases
+            .iter()
+            .any(|phase| matches!(phase.action, Action::Fallback(_)))
+    }
+
     pub(crate) fn minimum_side_exempt(&self, tick: usize, repository: usize) -> bool {
         self.phases
             .iter()

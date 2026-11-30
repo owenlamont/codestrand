@@ -26,6 +26,9 @@ const REPEAT: f32 = 16.0;
 const GROUND_SIZE: u32 = 256;
 const SUN_AZIMUTH: Vec3 = Vec3::NEG_Z;
 
+#[cfg(test)]
+mod cover;
+
 #[derive(Resource)]
 struct Environment {
     plane: Entity,
