@@ -4612,7 +4612,8 @@ mod tests {
             saw_empty |= first.is_none() && second.is_none();
             if let Some(tile) = second {
                 assert!(saw_empty && first.is_none());
-                saw_opening |= tile.area() < opening.area();
+                assert_eq!(tile, opening);
+                saw_opening = true;
             }
         }
         assert!(saw_opening);

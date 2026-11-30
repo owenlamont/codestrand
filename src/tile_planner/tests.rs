@@ -4,6 +4,46 @@ use super::layout::packing::reflow::lifecycle::checks;
 use super::{Planned, RepositoryExit, Timeline, plan};
 
 #[test]
+fn a_repository_reopening_an_empty_field_covers_it_immediately() {
+    let mut counts = vec![vec![1.0, 0.0]; 950];
+    for row in &mut counts[120..] {
+        row[0] = 0.0;
+    }
+    for row in &mut counts[791..] {
+        row[1] = 1.0;
+    }
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (700, 790)],
+            archives: &[
+                Some(RepositoryExit {
+                    start: 120,
+                    end: 360,
+                }),
+                None,
+            ],
+        },
+        4.0,
+    )
+    .unwrap();
+    let field =
+        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN);
+    assert!(
+        planned
+            .plan
+            .sample(700, &[])
+            .tiles
+            .iter()
+            .all(Option::is_none)
+    );
+    for tick in 701..=790 {
+        let frame = planned.plan.sample(tick, &[]);
+        assert_eq!(frame.gutters[1], Some(field));
+    }
+}
+
+#[test]
 fn staggered_births_honour_individual_presentation_clocks() {
     let births = [(0, 0), (120, 210), (121, 211), (122, 212)];
     let mut counts = vec![vec![1.0, 0.0, 0.0, 0.0]; 301];

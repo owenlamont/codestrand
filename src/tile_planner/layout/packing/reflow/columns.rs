@@ -778,6 +778,9 @@ pub(super) fn birth(
     let mut best = None;
     let mut score = (usize::MAX, f32::INFINITY);
     for (columns, axis, edge, error) in proposals {
+        if !crate::tile_planner::budget::available() {
+            break;
+        }
         if error > score.0 {
             continue;
         }
@@ -846,6 +849,9 @@ pub(super) fn birth(
                 continue;
             }
             let certified = (1..=ticks).all(|tick| {
+                if !crate::tile_planner::budget::available() {
+                    return false;
+                }
                 let frame =
                     start.blend_edges(&end, super::timing::birth_ease(tick, ticks));
                 retirement::fills_field(&frame, field)
@@ -1365,6 +1371,15 @@ fn transfer_target(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_birth_certificate_stops_when_its_budget_expires() {
+        let from = initial(Space::new(4.0, 1.0), &[1.0, 0.0], &[0]).unwrap();
+        let birth = crate::tile_planner::budget::run(|| {
+            super::birth(&from, 1, &[1.0, 1.0], &[1.0, 1.0], 4.0, 10_000_000)
+        });
+        assert!(birth.is_none());
+    }
+
     #[test]
     fn an_expired_budget_skips_column_candidates() {
         assert!(
