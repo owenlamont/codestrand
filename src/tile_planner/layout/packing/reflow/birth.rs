@@ -528,7 +528,7 @@ impl BirthBatch {
             ) else {
                 continue;
             };
-            return Some(Self {
+            let batch = Self {
                 opening: opening.clone(),
                 settled,
                 cuts: Vec::new(),
@@ -540,7 +540,15 @@ impl BirthBatch {
                     ramp: super::timing::birth_ramp(end - start)
                         .min(super::timing::RAMP_FRACTION),
                 }),
-            });
+            };
+            if births.iter().any(|&(start, end, repo)| {
+                batch.sample(start, &[]).tiles[repo].is_some()
+                    || batch.sample(start.midpoint(end), &[(repo, 0)]).tiles[repo]
+                        .is_some()
+            }) {
+                continue;
+            }
+            return Some(batch);
         }
         None
     }
@@ -795,7 +803,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn simultaneous_births_settle_at_their_fair_shares() {
+    fn a_joint_birth_candidate_rejects_independent_presentation_clocks() {
         let space = Space::new(4.0, 1.0);
         let field = space.field(framing::MARGIN);
         let opening = Layout {
@@ -815,26 +823,7 @@ mod tests {
             0,
             90,
             |_| Some(&weights),
-        )
-        .expect("certified joint opening");
-        let settled = batch.settled();
-        assert_eq!(
-            settled
-                .columns
-                .iter()
-                .flat_map(super::super::columns::Column::members)
-                .collect::<Vec<_>>(),
-            vec![0, 1, 2, 3]
         );
-        let total = settled
-            .tiles
-            .iter()
-            .flatten()
-            .map(|tile| tile.area())
-            .sum::<f32>();
-        for (tile, files) in settled.tiles.iter().zip(weights) {
-            let share = tile.unwrap().area() / total;
-            assert!((share / (files / 10.0) - 1.0).abs() <= 0.2);
-        }
+        assert!(batch.is_none());
     }
 }

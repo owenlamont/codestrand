@@ -228,13 +228,17 @@ fn bounded_shares(
             high = middle;
         }
     }
-    Some(
-        weights
-            .iter()
-            .zip(bounds)
-            .map(|(&weight, &(low, upper))| (weight * high).clamp(low, upper))
-            .collect(),
-    )
+    let sizes: Vec<_> = weights
+        .iter()
+        .zip(bounds)
+        .map(|(&weight, &(low, upper))| (weight * high).clamp(low, upper))
+        .collect();
+    let scale = total / sizes.iter().sum::<f64>();
+    sizes
+        .iter()
+        .zip(bounds)
+        .all(|(&size, &(low, high))| (low..=high).contains(&(size * scale)))
+        .then_some(sizes)
 }
 
 fn allocate(weights: &[f64], total: f64, floor: f64) -> Vec<f64> {
@@ -402,7 +406,7 @@ impl Motion {
                 };
                 let pixels = reference.unwrap_or(Vec2::ZERO).as_dvec2();
                 width = width.max(pixels.x);
-                let retained = visible && elapsed.is_none();
+                let retained = visible && elapsed.is_none() && !self.departing(id);
                 ordinary |= retained;
                 presence =
                     presence.max(if reference.is_some() { fraction } else { 0.0 });
@@ -461,7 +465,6 @@ impl Motion {
             && self.to.tiles[repository].is_some_and(|tile| tile.area() > 0.0)
     }
 
-    #[cfg(test)]
     pub(super) fn departing(&self, repository: usize) -> bool {
         self.from.tiles[repository].is_some_and(|tile| tile.area() > 0.0)
             && self.to.tiles[repository].is_some_and(|tile| tile.area() == 0.0)
@@ -531,6 +534,57 @@ fn redistribute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unrelated_birth_override_does_not_floor_a_departing_tile() {
+        let mut counts = vec![vec![1.0, 1.0, 0.0]; 700];
+        for row in &mut counts[260..] {
+            row[1] = 0.0;
+        }
+        for row in &mut counts[579..] {
+            row[2] = 1.0;
+        }
+        let (program, _) = plan(
+            Timeline {
+                live_files: &counts,
+                births: &[(0, 0), (0, 0), (488, 578)],
+                archives: &[
+                    None,
+                    Some(crate::tile_planner::RepositoryExit {
+                        start: 260,
+                        end: 500,
+                    }),
+                    None,
+                ],
+            },
+            4.0,
+        );
+        let ordinary = program.sample(547, &[]);
+        let overridden = program.sample(547, &[(2, 58)]);
+        assert_eq!(overridden.tiles[1], ordinary.tiles[1]);
+        assert_eq!(
+            overridden.tiles[0].unwrap().high.x,
+            ordinary.tiles[0].unwrap().high.x
+        );
+        assert!(ordinary.tiles[1].unwrap().pixels().x < 16.0);
+    }
+
+    #[test]
+    fn extreme_counts_cannot_normalize_a_tile_below_its_floor() {
+        let mut weights = vec![1.0; 306];
+        weights[..18].fill(f32::MAX);
+        let (program, _) = plan(
+            Timeline {
+                live_files: &[weights],
+                births: &[(0, 0); 306],
+                archives: &[None; 306],
+            },
+            16.0,
+        );
+        for tile in program.sample(0, &[]).tiles {
+            assert!(tile.unwrap().pixels().min_element() >= 16.0);
+        }
+    }
 
     #[test]
     fn an_advanced_birth_crosses_its_nominal_start_without_a_jump() {

@@ -4,6 +4,41 @@ use super::layout::packing::reflow::lifecycle::checks;
 use super::{Planned, RepositoryExit, Timeline, plan};
 
 #[test]
+fn staggered_births_honour_individual_presentation_clocks() {
+    let births = [(0, 0), (120, 210), (121, 211), (122, 212)];
+    let mut counts = vec![vec![1.0, 0.0, 0.0, 0.0]; 301];
+    for (repository, &(_, end)) in births.iter().enumerate().skip(1) {
+        for row in &mut counts[end + 1..] {
+            row[repository] = 1.0;
+        }
+    }
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &births,
+            archives: &[None; 4],
+        },
+        4.0,
+    )
+    .unwrap();
+    for (repository, &(start, _)) in births.iter().enumerate().skip(1) {
+        assert!(planned.plan.sample(start, &[]).tiles[repository].is_none());
+        assert!(
+            planned.plan.sample(start + 1, &[(repository, 0)]).tiles[repository]
+                .is_none()
+        );
+    }
+    assert!(
+        planned
+            .plan
+            .sample(300, &[])
+            .tiles
+            .iter()
+            .all(Option::is_some)
+    );
+}
+
+#[test]
 fn the_first_birth_does_not_open_a_never_born_repository() {
     let counts = vec![vec![0.0, 1.0]; 121];
     let planned = plan(
