@@ -1,21 +1,84 @@
 use super::{Space, Tile, timing};
 
+#[path = "reflow/birth.rs"]
 mod birth;
-mod glide;
-pub(super) mod lifecycle;
+#[path = "reflow/columns.rs"]
+mod columns;
+#[path = "reflow/entitlement.rs"]
+mod entitlement;
+#[path = "reflow/fallback.rs"]
+pub(crate) mod fallback;
+#[path = "reflow/lifecycle.rs"]
+pub(crate) mod lifecycle;
+#[path = "reflow/opening.rs"]
 pub(super) mod opening;
+#[path = "reflow/partition.rs"]
 mod partition;
+#[path = "reflow/retirement.rs"]
 mod retirement;
+#[path = "reflow/swap.rs"]
+mod swap;
+#[path = "reflow/transfer.rs"]
+mod transfer;
 
 const MOVING_GUTTER_PX: f32 = 4.0;
 
-#[derive(Clone, Debug)]
-pub(super) struct Layout {
+#[derive(Clone, Debug, Default)]
+pub struct Layout {
     pub tiles: Vec<Option<Tile>>,
     pub gutters: Vec<Option<Tile>>,
+    pub(crate) columns: Vec<columns::Column>,
 }
 
 impl Layout {
+    fn within_search_limit(&self) -> bool {
+        self.tiles
+            .iter()
+            .flatten()
+            .take(super::MAX_REBALANCE_TILES + 1)
+            .count()
+            <= super::MAX_REBALANCE_TILES
+    }
+
+    fn retain_live_columns(&mut self) {
+        for column in &mut self.columns {
+            let rows = std::mem::take(&mut column.rows);
+            let reversed = std::mem::take(&mut column.reversed);
+            for (mut row, direction) in rows.into_iter().zip(reversed) {
+                row.retain(|&id| self.tiles[id].is_some());
+                if !row.is_empty() {
+                    column.rows.push(row);
+                    column.reversed.push(direction);
+                }
+            }
+        }
+        self.columns.retain(|column| !column.rows.is_empty());
+    }
+
+    fn swapped(&self, a: usize, b: usize) -> Self {
+        let mut to = self.clone();
+        to.tiles.swap(a, b);
+        to.gutters.swap(a, b);
+        for column in &mut to.columns {
+            for member in column.rows.iter_mut().flatten() {
+                if *member == a {
+                    *member = b;
+                } else if *member == b {
+                    *member = a;
+                }
+            }
+        }
+        to
+    }
+
+    fn heap_bytes(repositories: u128) -> u128 {
+        repositories
+            * (2 * std::mem::size_of::<Option<Tile>>()
+                + 2 * std::mem::size_of::<columns::Column>()
+                + 2 * std::mem::size_of::<Vec<usize>>()
+                + 2 * std::mem::size_of::<usize>()) as u128
+    }
+
     fn blend_edges(&self, to: &Self, progress: f32) -> Self {
         let mut layout = self.clone();
         let blend = |rects: &mut [Option<Tile>], target: &[Option<Tile>]| {
@@ -32,7 +95,7 @@ impl Layout {
     }
 }
 
-fn connected(from: &Layout, to: &Layout, allow_corners: bool) -> bool {
+pub(crate) fn connected(from: &Layout, to: &Layout, allow_corners: bool) -> bool {
     let cells: Vec<_> = from
         .gutters
         .iter()

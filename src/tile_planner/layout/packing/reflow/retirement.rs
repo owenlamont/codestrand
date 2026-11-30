@@ -1,8 +1,9 @@
 use super::super::{MIN_TILE_SIDE_PX, TILE_SPAN_EPSILON_PX, minimum_tile_span};
-use super::{Layout, Space, Tile, compatible, connected, glide, timing};
-use crate::model::{count, framing};
-use bevy::math::Vec2;
+use super::{Layout, Space, Tile, compatible, connected, swap, timing};
+use crate::tile_planner::model::{count, framing};
+use glam::Vec2;
 
+#[path = "retirement/projection.rs"]
 mod projection;
 
 const EPSILON: f32 = 1e-6;
@@ -10,7 +11,7 @@ const MAX_ASPECT_CORRECTIONS: usize = 6;
 const ASPECT_SEARCH_BUDGET: usize = 256;
 
 #[derive(Clone, Debug)]
-pub(in crate::layout::packing) struct Retirement {
+pub(crate) struct Retirement {
     from: Layout,
     to: Layout,
     departing: Box<[usize]>,
@@ -45,15 +46,15 @@ impl Retirement {
             to.gutters[repo] = to.gutters[repo].and(point);
         }
         let max_travel =
-            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
-        (glide::edge_travel(from, &to) <= max_travel).then(|| Self {
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+        (swap::edge_travel(from, &to) <= max_travel).then(|| Self {
             from: from.clone(),
             to,
             departing: departing.into(),
         })
     }
 
-    pub(in crate::layout::packing) fn plan(
+    pub(crate) fn plan(
         from: Layout,
         departing: usize,
         space: Space,
@@ -77,7 +78,7 @@ impl Retirement {
             })
             .collect();
         let max_travel =
-            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         for (to, donors, perpendicular) in
             Self::close_candidates(&from, departing, field)?
         {
@@ -190,7 +191,7 @@ impl Retirement {
             return None;
         }
         let max_travel =
-            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         let (to, ..) = Self::close_candidates(from, departing, field)?
             .into_iter()
             .flat_map(|(to, _, _)| {
@@ -251,7 +252,7 @@ impl Retirement {
         let field = space.field(framing::MARGIN);
         let gutters = gutter_bounds(from)?;
         let max_travel =
-            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         (0..rotations)
             .flat_map(|start| [false, true].map(move |reverse| (start, reverse)))
             .filter_map(|(start, reverse)| {
@@ -293,7 +294,7 @@ impl Retirement {
         let field = gutter_bounds(from)?;
         let glass = rectangle_bounds(&from.tiles)?;
         let max_travel =
-            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         (0..2)
             .filter_map(|axis| {
                 let cross = 1 - axis;
@@ -363,7 +364,7 @@ impl Retirement {
     ) -> Option<Self> {
         let gutters = gutter_bounds(from)?;
         let max_travel =
-            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         let mut remaining = from.clone();
         let mut ghosts = Vec::with_capacity(departing.len());
         for repository in order {
@@ -449,7 +450,7 @@ impl Retirement {
         target.gutters[survivor] = Some(gutter_field);
         target.tiles[survivor] = Some(glass_field);
         let max_travel =
-            glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+            swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
         certified_closure(&self.from, &target, &[departing], gutter_field, max_travel)?;
         Some(target)
     }
@@ -498,7 +499,7 @@ impl Retirement {
         }
     }
 
-    pub(in crate::layout::packing) fn sample(&self, presence: f32) -> Layout {
+    pub(crate) fn sample(&self, presence: f32) -> Layout {
         if presence >= 1.0 {
             return self.from.clone();
         }
@@ -512,6 +513,7 @@ impl Retirement {
                 layout.tiles[repo] = None;
                 layout.gutters[repo] = None;
             }
+            layout.retain_live_columns();
         }
         layout
     }
@@ -586,7 +588,7 @@ fn certified_closure(
     gutters: Tile,
     max_travel: f32,
 ) -> Option<f32> {
-    let travel = glide::edge_travel(from, to);
+    let travel = swap::edge_travel(from, to);
     if travel > max_travel
         || !fills_sweep(from, to, gutters)
         || !contained(to)
@@ -789,7 +791,7 @@ fn slide<Score: PartialOrd>(
     let field = space.field(framing::MARGIN);
     let gutters = gutter_bounds(from)?;
     let max_travel =
-        glide::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
+        swap::MAX_EDGE_STEP_PX * timing::REFLOW_LINEAR_FRACTION * count(ticks);
     let gap = Vec2::splat(space.gap) * 2.0 / framing::VIEWPORT;
     let density = weights.and_then(|weights| {
         let (area, total) = super::totals(&from.tiles, weights);
@@ -832,7 +834,7 @@ fn slide<Score: PartialOrd>(
                     .iter()
                     .zip(&from.tiles)
                     .all(|(&after, &before)| legal_slide_shape(before, after, partial))
-                    || glide::edge_travel(from, &to) > max_travel + EPSILON
+                    || swap::edge_travel(from, &to) > max_travel + EPSILON
                 {
                     continue;
                 }
@@ -1180,6 +1182,7 @@ mod tests {
             left += width;
         }
         let from = Layout {
+            columns: Vec::new(),
             tiles: cells.clone(),
             gutters: cells,
         };
@@ -1221,6 +1224,7 @@ mod tests {
         ];
         let glass_bottom = -0.57;
         let from = Layout {
+            columns: Vec::new(),
             tiles: vec![
                 Some(Tile {
                     low: Vec2::new(-0.67, glass_bottom),
@@ -1267,6 +1271,7 @@ mod tests {
                 })
             });
         let mut layout = Layout {
+            columns: Vec::new(),
             tiles: cells.into(),
             gutters: cells.into(),
         };
@@ -1290,8 +1295,8 @@ mod tests {
                 assert!(fills_field(&sample, gutters));
                 assert!(contained(&sample));
                 assert!(
-                    glide::edge_travel(&previous, &sample)
-                        <= glide::MAX_EDGE_STEP_PX + 0.001
+                    swap::edge_travel(&previous, &sample)
+                        <= swap::MAX_EDGE_STEP_PX + 0.001
                 );
                 previous = sample;
             }
@@ -1308,6 +1313,7 @@ mod tests {
             high: Vec2::new(high, 50.0) / pixels,
         };
         let from = Layout {
+            columns: Vec::new(),
             tiles: [cell(-240.0, 40.0), cell(40.0, 140.0), cell(140.0, 240.0)]
                 .map(Some)
                 .into(),
@@ -1345,6 +1351,7 @@ mod tests {
             high: low + Vec2::new(366.0, 96.0) / pixels,
         };
         let from = Layout {
+            columns: Vec::new(),
             tiles: vec![Some(tile)],
             gutters: vec![Some(tile)],
         };
@@ -1383,6 +1390,7 @@ mod tests {
             high: Vec2::from_array(high) / pixels,
         });
         let from = Layout {
+            columns: Vec::new(),
             tiles: cells
                 .map(|cell| {
                     Some(Tile {
@@ -1443,6 +1451,7 @@ mod tests {
             })
             .collect();
         let from = Layout {
+            columns: Vec::new(),
             tiles: cells
                 .iter()
                 .map(|cell| {
@@ -1463,7 +1472,7 @@ mod tests {
         for tick in 0..=240 {
             let layout = closure.sample(1.0 - timing::progress(tick, 240));
             assert!(compatible(&layout.tiles, &layout.tiles));
-            crate::model::assert_gutter_routes(
+            crate::tile_planner::model::assert_connected_gutters(
                 layout.gutters.iter().flatten().copied(),
             );
             assert_eq!(layout.gutters[1].is_some(), tick < 240);
@@ -1489,6 +1498,7 @@ mod tests {
             high: Vec2::from_array(high) / pixels,
         });
         let from = Layout {
+            columns: Vec::new(),
             tiles: cells
                 .map(|cell| {
                     Some(Tile {
@@ -1548,6 +1558,7 @@ mod tests {
         let [archived, left, right] = cells;
         let gap = Vec2::splat(space.gap) / framing::VIEWPORT;
         let layout = Layout {
+            columns: Vec::new(),
             tiles: cells
                 .map(|cell| {
                     Some(Tile {
@@ -1577,8 +1588,8 @@ mod tests {
             assert!(fills_field(&current, field));
             assert!(contained(&current));
             assert!(compatible(&previous.tiles, &current.tiles));
-            assert!(glide::edge_travel(&previous, &current) <= glide::MAX_EDGE_STEP_PX);
-            crate::model::assert_gutter_routes(
+            assert!(swap::edge_travel(&previous, &current) <= swap::MAX_EDGE_STEP_PX);
+            crate::tile_planner::model::assert_connected_gutters(
                 current.gutters.iter().flatten().copied(),
             );
             previous = current;
@@ -1622,6 +1633,7 @@ mod tests {
             .collect();
         let gap = Vec2::splat(space.gap) / framing::VIEWPORT;
         let layout = Layout {
+            columns: Vec::new(),
             tiles: cells
                 .iter()
                 .map(|cell| {
@@ -1643,7 +1655,7 @@ mod tests {
             assert!(fills_field(&current, field));
             assert!(contained(&current));
             assert!(compatible(&previous.tiles, &current.tiles));
-            crate::model::assert_gutter_routes(
+            crate::tile_planner::model::assert_connected_gutters(
                 current.gutters.iter().flatten().copied(),
             );
             assert_eq!(current.tiles[0].is_some(), tick < 240);
@@ -1677,6 +1689,7 @@ mod tests {
             high: point(x1, y1),
         });
         let opening = Layout {
+            columns: Vec::new(),
             tiles: cells
                 .map(|cell| {
                     Some(Tile {
@@ -1698,7 +1711,9 @@ mod tests {
             let layout = opening.blend_edges(&target, timing::progress(tick, 100));
             assert!(fills_field(&layout, field));
             assert!(contained(&layout));
-            crate::model::assert_gutter_routes(layout.gutters.into_iter().flatten());
+            crate::tile_planner::model::assert_connected_gutters(
+                layout.gutters.into_iter().flatten(),
+            );
         }
     }
 
@@ -1721,6 +1736,7 @@ mod tests {
         let glass = space.field(framing::MARGIN);
         let padding = Vec2::splat(space.gap) / framing::VIEWPORT;
         let opening = Layout {
+            columns: Vec::new(),
             tiles: cells
                 .map(|cell| {
                     Some(Tile {
@@ -1797,7 +1813,7 @@ mod tests {
                 assert_eq!(current.tiles[repo], tile);
             }
             assert!(compatible(&previous.tiles, &current.tiles));
-            crate::model::assert_gutter_routes(
+            crate::tile_planner::model::assert_connected_gutters(
                 current.gutters.iter().flatten().copied(),
             );
             previous = current;

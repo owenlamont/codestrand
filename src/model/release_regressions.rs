@@ -74,6 +74,70 @@ fn playback(events: Vec<Event>, archived: [bool; 2]) -> Simulation {
     )
 }
 
+fn rank_swap_scenario(write_delay: i64) -> (Vec<Event>, Vec<String>, Options) {
+    let mut events = vec![
+        write(0, 0, (0..100).map(|i| format!("files/{i}.rs"))),
+        write(1, 0, (0..100).map(|i| format!("files/{i}.rs"))),
+        write(1, 4, (100..116).map(|i| format!("files/{i}.rs"))),
+    ];
+    events.extend((5..24).map(|day| {
+        let mut event = write(usize::from(day % 2 != 0), day, ["files/0.rs".into()]);
+        event.changes[0].kind = Kind::Modified;
+        event
+    }));
+    events.last_mut().unwrap().seconds += write_delay;
+    let labels = vec!["Leader".into(), "Trailing".into()];
+    let options = Options {
+        seconds_per_day: 1.0,
+        max_idle_seconds: 5.0,
+        ..Options::default()
+    };
+    (events, labels, options)
+}
+
+#[test]
+fn a_rank_swap_preserves_live_arrivals_and_history() {
+    let (events, labels, options) = rank_swap_scenario(0);
+    let sim = Simulation::with_repositories(
+        events.clone(),
+        &options,
+        &Theme::neon(),
+        &Mappings::default(),
+        &labels,
+    );
+    assert!(
+        sim.packing.rebalances().next().is_some(),
+        "fixture must swap; cells at tick 600: {:?}",
+        sim.packing_sample(600, None).map(|(regions, _, _)| {
+            regions
+                .into_iter()
+                .map(|region| region.gutter)
+                .collect::<Vec<_>>()
+        })
+    );
+    let control = crate::layout::packing::without_exchanges(|| {
+        Simulation::with_repositories(
+            events.clone(),
+            &options,
+            &Theme::neon(),
+            &Mappings::default(),
+            &labels,
+        )
+    });
+    let actual: Vec<_> = sim.schedule.commit_ticks().collect();
+    let expected: Vec<_> = control.schedule.commit_ticks().collect();
+    assert_eq!(actual.len(), expected.len());
+    assert!(
+        actual
+            .into_iter()
+            .zip(expected)
+            .all(|(a, b)| a.abs_diff(b) <= 60)
+    );
+    let report =
+        replay::replay(events, &labels, &options, 3_600, replay::Fault::None).unwrap();
+    assert!(report.directory_intervals > 0, "{report:?}");
+}
+
 #[test]
 fn a_large_tile_catches_up_during_continuous_writes() {
     let mut events = busy_history();

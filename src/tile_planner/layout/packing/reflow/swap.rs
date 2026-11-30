@@ -1,0 +1,790 @@
+use glam::{DVec2, Vec2};
+
+use super::{Layout, Tile, retirement};
+use crate::tile_planner::model::framing;
+
+pub(super) const MAX_EDGE_STEP_PX: f32 = 8.0;
+pub(super) const MIN_SWAP_TICKS: usize = 6;
+const MAX_SWAP_TICKS: usize = 600;
+
+pub(super) fn moving_glass(
+    cell: Tile,
+    field: Tile,
+    glass: Tile,
+    padding: Vec2,
+) -> Tile {
+    let low = glass.low - field.low - padding;
+    let high = glass.high - field.high + padding;
+    let blend = |distance: Vec2, correction: Vec2| {
+        (Vec2::ONE
+            - distance
+                / (padding * 2.0 + correction.abs()).max(Vec2::splat(f32::EPSILON)))
+        .clamp(Vec2::ZERO, Vec2::ONE)
+    };
+    Tile {
+        low: cell.low + padding + low * blend(cell.low - field.low, low),
+        high: cell.high - padding + high * blend(field.high - cell.high, high),
+    }
+}
+
+pub(super) fn edge_travel(from: &Layout, to: &Layout) -> f32 {
+    let pixels = framing::VIEWPORT * 0.5;
+    from.tiles
+        .iter()
+        .zip(&to.tiles)
+        .chain(from.gutters.iter().zip(&to.gutters))
+        .filter_map(|(&a, &b)| a.zip(b))
+        .map(|(a, b)| {
+            ((a.low - b.low).abs() * pixels).max((a.high - b.high).abs() * pixels)
+        })
+        .fold(Vec2::ZERO, Vec2::max)
+        .max_element()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Rect {
+    pub(super) low: DVec2,
+    pub(super) high: DVec2,
+}
+
+impl Rect {
+    pub(super) fn from_tile(tile: Tile) -> Self {
+        let scale = framing::VIEWPORT.as_dvec2() * 0.5;
+        Self {
+            low: tile.low.as_dvec2() * scale,
+            high: tile.high.as_dvec2() * scale,
+        }
+    }
+
+    pub(super) fn tile(self) -> Tile {
+        let scale = framing::VIEWPORT.as_dvec2() * 0.5;
+        Tile {
+            low: (self.low / scale).as_vec2(),
+            high: (self.high / scale).as_vec2(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Swap {
+    from: Layout,
+    target: Layout,
+    paths: Vec<Path>,
+    transfer: Option<super::transfer::Transfer>,
+}
+
+#[derive(Debug)]
+struct Path {
+    pair: [usize; 2],
+    union: Tile,
+    field: Tile,
+    glass: Tile,
+    padding: Vec2,
+    axis: usize,
+    cut: f32,
+    end_cut: f32,
+    cross_cut: f32,
+    rotation: bool,
+    flip_cross: bool,
+    spans: [usize; 4],
+}
+
+impl Swap {
+    pub(super) fn regroup(from: &Layout, target: Layout) -> Option<Self> {
+        if from.tiles != target.tiles
+            || from.gutters != target.gutters
+            || from.columns == target.columns
+        {
+            return None;
+        }
+        Some(Self {
+            from: from.clone(),
+            target,
+            paths: Vec::new(),
+            transfer: None,
+        })
+    }
+
+    pub(super) fn transfer(
+        from: &Layout,
+        target: &Layout,
+        guest: usize,
+        gap: f32,
+    ) -> Option<Self> {
+        Some(Self {
+            from: from.clone(),
+            target: target.clone(),
+            paths: Vec::new(),
+            transfer: Some(super::transfer::Transfer::plan(from, target, guest, gap)?),
+        })
+    }
+    pub(super) fn exchange(
+        from: &Layout,
+        pairs: &[[usize; 2]],
+        gap: f32,
+    ) -> Option<Self> {
+        let field = retirement::gutter_bounds(from)?;
+        let glass = retirement::rectangle_bounds(&from.tiles)?;
+        let padding = Vec2::splat(gap) / framing::VIEWPORT;
+        let mut target = from.clone();
+        for &[a, b] in pairs {
+            let first = from.gutters[a]?;
+            let second = from.gutters[b]?;
+            let axis = (0..2).find(|&axis| {
+                let cross = 1 - axis;
+                (first.low[cross] - second.low[cross]).abs() < 1e-6
+                    && (first.high[cross] - second.high[cross]).abs() < 1e-6
+                    && ((first.high[axis] - second.low[axis]).abs() < 1e-6
+                        || (second.high[axis] - first.low[axis]).abs() < 1e-6)
+            })?;
+            let (left, right) = if first.low[axis] < second.low[axis] {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let mut end_left = from.gutters[right]?;
+            let mut end_right = from.gutters[left]?;
+            let boundary =
+                end_left.high[axis] - (end_right.high[axis] - end_right.low[axis]);
+            end_right.high[axis] = end_left.high[axis];
+            end_left.low[axis] = end_right.low[axis];
+            end_left.high[axis] = boundary;
+            end_right.low[axis] = boundary;
+            target = target.swapped(a, b);
+            for (id, cell) in [(left, end_right), (right, end_left)] {
+                target.gutters[id] = Some(cell);
+                target.tiles[id] =
+                    Some(super::lifecycle::glass_in_cell(cell, field, glass, padding));
+            }
+        }
+        Self::parallel(from, &target, pairs, gap)
+    }
+
+    pub(super) fn retained_bytes(repositories: u128) -> u128 {
+        std::mem::size_of::<Self>() as u128
+            + 2 * Layout::heap_bytes(repositories)
+            + repositories / 2 * std::mem::size_of::<Path>() as u128
+            + super::transfer::Transfer::retained_bytes(repositories)
+    }
+
+    pub(super) fn plan(from: &Layout, target: &Layout, gap: f32) -> Option<Self> {
+        if !crate::tile_planner::budget::available() {
+            return None;
+        }
+        let changed: Vec<_> = from
+            .gutters
+            .iter()
+            .zip(&target.gutters)
+            .enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some(i))
+            .collect();
+        let [a, b] = *changed.as_slice() else {
+            return None;
+        };
+        Self::parallel(from, target, &[[a, b]], gap)
+    }
+
+    pub(super) fn parallel(
+        from: &Layout,
+        target: &Layout,
+        pairs: &[[usize; 2]],
+        gap: f32,
+    ) -> Option<Self> {
+        let mut paths: Vec<Path> = Vec::new();
+        for &pair in pairs {
+            let path = Path::plan(from, target, pair, gap)?;
+            if paths.iter().any(|other| {
+                pair.iter().any(|i| other.pair.contains(i))
+                    || (path.union.high.min(other.union.high)
+                        - path.union.low.max(other.union.low))
+                    .min_element()
+                        > 1e-6
+            }) {
+                return None;
+            }
+            paths.push(path);
+        }
+        if paths.is_empty()
+            || from.tiles.iter().enumerate().any(|(i, tile)| {
+                !pairs.iter().flatten().any(|&member| member == i)
+                    && (*tile != target.tiles[i]
+                        || from.gutters[i] != target.gutters[i])
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            from: from.clone(),
+            target: target.clone(),
+            paths,
+            transfer: None,
+        })
+    }
+
+    pub(super) fn duration(&self) -> usize {
+        self.paths
+            .iter()
+            .map(Path::duration)
+            .chain(
+                self.transfer
+                    .iter()
+                    .map(super::transfer::Transfer::duration),
+            )
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn repositories(&self) -> Vec<usize> {
+        self.paths
+            .iter()
+            .flat_map(|path| path.pair)
+            .chain(self.transfer.iter().map(|transfer| transfer.guest))
+            .collect()
+    }
+
+    pub(super) fn contains(&self, repository: usize) -> bool {
+        self.paths
+            .iter()
+            .any(|path| path.pair.contains(&repository))
+            || self
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.guest == repository)
+    }
+
+    pub(super) fn sample(&self, tick: usize) -> Layout {
+        if tick >= self.duration() {
+            return self.target.clone();
+        }
+        let mut frame = self.from.clone();
+        if tick == 0 {
+            return frame;
+        }
+        for path in &self.paths {
+            let cells = path.frame(tick);
+            for (index, &repository) in path.pair.iter().enumerate() {
+                frame.gutters[repository] = Some(cells[index * 2]);
+                frame.tiles[repository] = Some(path.inset(cells[index * 2]));
+            }
+        }
+        if let Some(transfer) = &self.transfer {
+            transfer.apply(&mut frame, tick);
+        }
+        frame
+    }
+
+    pub(super) fn trails(&self, tick: usize) -> Vec<(usize, Tile)> {
+        self.paths
+            .iter()
+            .flat_map(|path| path.trails(tick))
+            .chain(
+                self.transfer
+                    .iter()
+                    .flat_map(|transfer| transfer.trails(tick)),
+            )
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn gutter_cells(&self, tick: usize) -> Vec<(Tile, Vec2)> {
+        self.paths
+            .iter()
+            .flat_map(|path| path.frame(tick).map(|cell| (cell, path.padding)))
+            .chain(
+                self.transfer
+                    .iter()
+                    .flat_map(|transfer| transfer.gutter_cells(tick)),
+            )
+            .collect()
+    }
+}
+
+impl Path {
+    fn plan(
+        from: &Layout,
+        target: &Layout,
+        [mut a, mut b]: [usize; 2],
+        gap: f32,
+    ) -> Option<Self> {
+        if from.tiles.len() != target.tiles.len()
+            || from.gutters.len() != target.gutters.len()
+        {
+            return None;
+        }
+        let mut first = from.gutters[a]?;
+        let mut second = from.gutters[b]?;
+        let axis = (0..2).find(|&axis| {
+            let cross = 1 - axis;
+            (first.low[cross] - second.low[cross]).abs() < 1e-6
+                && (first.high[cross] - second.high[cross]).abs() < 1e-6
+                && ((first.high[axis] - second.low[axis]).abs() < 1e-6
+                    || (second.high[axis] - first.low[axis]).abs() < 1e-6)
+        })?;
+        if first.low[axis] > second.low[axis] {
+            std::mem::swap(&mut first, &mut second);
+            std::mem::swap(&mut a, &mut b);
+        }
+        if !from.tiles[a]?.is_settled_shape() || !from.tiles[b]?.is_settled_shape() {
+            return None;
+        }
+        let union = Tile {
+            low: first.low.min(second.low),
+            high: first.high.max(second.high),
+        };
+        let end_a = target.gutters[a]?;
+        let end_b = target.gutters[b]?;
+        let cross_axis = 1 - axis;
+        let close = |a: Vec2, b: Vec2| (a - b).abs().max_element() < 1e-6;
+        let lower_rotation = close(end_a.low, union.low)
+            && close(end_b.high, union.high)
+            && (end_a.high[axis] - union.high[axis]).abs() < 1e-6
+            && (end_b.low[axis] - union.low[axis]).abs() < 1e-6
+            && (end_a.high[cross_axis] - end_b.low[cross_axis]).abs() < 1e-6;
+        let upper_rotation = close(end_b.low, union.low)
+            && close(end_a.high, union.high)
+            && (end_a.low[axis] - union.low[axis]).abs() < 1e-6
+            && (end_b.high[axis] - union.high[axis]).abs() < 1e-6
+            && (end_b.high[cross_axis] - end_a.low[cross_axis]).abs() < 1e-6;
+        let rotation = lower_rotation || upper_rotation;
+        let exchange = close(end_b.low, union.low)
+            && close(end_a.high, union.high)
+            && (end_a.low[cross_axis] - union.low[cross_axis]).abs() < 1e-6
+            && (end_b.high[cross_axis] - union.high[cross_axis]).abs() < 1e-6
+            && (end_b.high[axis] - end_a.low[axis]).abs() < 1e-6;
+        if (!rotation && !exchange)
+            || !target.tiles[a]?.is_settled_shape()
+            || !target.tiles[b]?.is_settled_shape()
+        {
+            return None;
+        }
+        let mut swap = Self {
+            pair: [a, b],
+            union,
+            field: retirement::gutter_bounds(from)?,
+            glass: retirement::rectangle_bounds(&from.tiles)?,
+            padding: Vec2::splat(gap) / framing::VIEWPORT,
+            axis,
+            cut: first.high[axis] - first.low[axis],
+            end_cut: end_a.low[axis] - union.low[axis],
+            cross_cut: if upper_rotation {
+                union.high[cross_axis] - end_a.low[cross_axis]
+            } else if rotation {
+                end_a.high[cross_axis] - union.low[cross_axis]
+            } else {
+                (union.high[cross_axis] - union.low[cross_axis]) * 0.5
+            },
+            rotation,
+            flip_cross: upper_rotation,
+            spans: [0; 4],
+        };
+        for phase in 0..if rotation { 2 } else { 4 } {
+            swap.spans[phase] = swap.phase_ticks(phase)?;
+        }
+        (swap.duration() <= MAX_SWAP_TICKS).then_some(swap)
+    }
+
+    fn phase_ticks(&self, phase: usize) -> Option<usize> {
+        let begin = self.quads(phase, 0.0);
+        let end = self.quads(phase, 1.0);
+        if [begin, end].into_iter().any(|rectangles| {
+            [0, 2].into_iter().any(|index| {
+                self.inset(rectangles[index]).pixels().min_element()
+                    < super::super::MIN_TILE_SIDE_PX
+            })
+        }) {
+            return None;
+        }
+        let travel = begin
+            .iter()
+            .zip(end)
+            .map(|(a, b)| {
+                ((a.low - b.low).abs().max((a.high - b.high).abs())
+                    * framing::VIEWPORT
+                    * 0.5)
+                    .max_element()
+            })
+            .fold(0.0_f32, f32::max);
+        let duration = (travel
+            / (super::super::timing::REFLOW_LINEAR_FRACTION * MAX_EDGE_STEP_PX))
+            .ceil();
+        if duration > 600.0 {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "finite nonnegative travel is bounded by 600 ticks"
+        )]
+        let duration = duration as usize;
+        let minimum = duration.max(MIN_SWAP_TICKS / 2);
+        let ticks = (minimum..=minimum.saturating_mul(3).min(MAX_SWAP_TICKS)).find(
+            |&span| {
+                let mut previous = self.quads(phase, 0.0).map(|cell| self.inset(cell));
+                (1..=span).all(|tick| {
+                    let current = self
+                        .quads(phase, super::super::timing::progress(tick, span))
+                        .map(|cell| self.inset(cell));
+                    let valid = previous.iter().zip(&current).all(|(a, b)| {
+                        ((a.low - b.low).abs().max((a.high - b.high).abs())
+                            * framing::VIEWPORT
+                            * 0.5)
+                            .max_element()
+                            <= MAX_EDGE_STEP_PX + 1e-3
+                    });
+                    previous = current;
+                    valid
+                })
+            },
+        )?;
+        Some(ticks)
+    }
+
+    pub(super) fn duration(&self) -> usize {
+        self.spans.iter().sum()
+    }
+
+    fn quads(&self, phase: usize, t: f32) -> [Tile; 4] {
+        let along = self.union.high[self.axis] - self.union.low[self.axis];
+        let cross = self.union.high[1 - self.axis] - self.union.low[1 - self.axis];
+        let cut = self.cut;
+        let middle = self.cross_cut;
+        let end = self.end_cut;
+        let rectangles = match phase {
+            0 => [
+                [0.0, 0.0, cut, cross + (middle - cross) * t],
+                [0.0, cross + (middle - cross) * t, cut, cross],
+                [cut, middle * t, along, cross],
+                [cut, 0.0, along, middle * t],
+            ],
+            1 => {
+                let p = cut + (along - cut) * t;
+                let q = cut * (1.0 - t);
+                [
+                    [0.0, 0.0, p, middle],
+                    [0.0, middle, q, cross],
+                    [q, middle, along, cross],
+                    [p, 0.0, along, middle],
+                ]
+            }
+            2 => {
+                let p = end * t;
+                let q = along - (along - end) * t;
+                [
+                    [p, 0.0, along, middle],
+                    [q, middle, along, cross],
+                    [0.0, middle, q, cross],
+                    [0.0, 0.0, p, middle],
+                ]
+            }
+            _ => [
+                [end, 0.0, along, middle + (cross - middle) * t],
+                [end, middle + (cross - middle) * t, along, cross],
+                [0.0, middle * (1.0 - t), end, cross],
+                [0.0, 0.0, end, middle * (1.0 - t)],
+            ],
+        };
+        rectangles.map(|r| {
+            let r = if self.flip_cross {
+                [r[0], cross - r[3], r[2], cross - r[1]]
+            } else {
+                r
+            };
+            let local = if self.axis == 0 {
+                r
+            } else {
+                [r[1], r[0], r[3], r[2]]
+            };
+            Tile {
+                low: self.union.low + Vec2::new(local[0], local[1]),
+                high: self.union.low + Vec2::new(local[2], local[3]),
+            }
+        })
+    }
+
+    fn frame(&self, mut tick: usize) -> [Tile; 4] {
+        for (phase, &span) in self.spans.iter().enumerate() {
+            if tick < span {
+                return self.quads(phase, super::super::timing::progress(tick, span));
+            }
+            tick -= span;
+        }
+        self.quads(if self.rotation { 1 } else { 3 }, 1.0)
+    }
+
+    fn inset(&self, cell: Tile) -> Tile {
+        moving_glass(cell, self.field, self.glass, self.padding)
+    }
+
+    pub(super) fn trails(&self, tick: usize) -> Vec<(usize, Tile)> {
+        if tick == 0 || tick >= self.duration() {
+            return Vec::new();
+        }
+        let cells = self.frame(tick);
+        self.pair
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &repository)| {
+                let head = self.inset(cells[index * 2]);
+                let raw = cells[index * 2 + 1];
+                let mut tail = self.inset(raw);
+                let cross = 1 - self.axis;
+                if (index == 0) == self.flip_cross {
+                    tail.high[cross] = head.low[cross];
+                } else {
+                    tail.low[cross] = head.high[cross];
+                }
+                (tail.high.cmpgt(tail.low).all()).then_some((repository, tail))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::lifecycle::glass_in_cell;
+    use super::*;
+
+    fn from_cells(cells: &[[f64; 4]]) -> Layout {
+        Layout {
+            columns: Vec::new(),
+            gutters: cells
+                .iter()
+                .map(|r| {
+                    Some(
+                        Rect {
+                            low: DVec2::new(r[0], r[1]),
+                            high: DVec2::new(r[2], r[3]),
+                        }
+                        .tile(),
+                    )
+                })
+                .collect(),
+            tiles: cells
+                .iter()
+                .map(|r| {
+                    Some(
+                        Rect {
+                            low: DVec2::new(r[0] + 2.0, r[1] + 2.0),
+                            high: DVec2::new(r[2] - 2.0, r[3] - 2.0),
+                        }
+                        .tile(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn assert_disjoint(cells: &[Tile]) {
+        for (index, cell) in cells.iter().enumerate() {
+            for other in &cells[..index] {
+                assert!(
+                    (cell.high.min(other.high) - cell.low.max(other.low)).min_element()
+                        <= 1e-6
+                );
+            }
+        }
+    }
+
+    fn certify(swap: &Swap) {
+        let mut previous = swap.sample(0);
+        for tick in 0..=swap.duration() {
+            let frame = swap.sample(tick);
+            assert!(edge_travel(&previous, &frame) <= MAX_EDGE_STEP_PX + 1e-3);
+            for path in &swap.paths {
+                let cells = path.frame(tick);
+                assert!(
+                    (cells.iter().map(|cell| cell.area()).sum::<f32>()
+                        - path.union.area())
+                    .abs()
+                        < 1e-6
+                );
+                assert_disjoint(&cells);
+            }
+            assert!(
+                frame
+                    .tiles
+                    .iter()
+                    .flatten()
+                    .all(|tile| tile.pixels().min_element() >= 16.0)
+            );
+            previous = frame;
+        }
+        assert_eq!(previous.tiles, swap.target.tiles);
+    }
+
+    #[test]
+    fn changing_the_final_cut_preserves_unequal_tile_areas() {
+        let from = from_cells(&[[0.0, 0.0, 200.0, 360.0], [200.0, 0.0, 480.0, 360.0]]);
+        let target =
+            from_cells(&[[280.0, 0.0, 480.0, 360.0], [0.0, 0.0, 280.0, 360.0]]);
+        let swap = Swap::plan(&from, &target, 4.0).unwrap();
+        certify(&swap);
+        for (a, b) in from.tiles.iter().zip(&target.tiles) {
+            assert!((a.unwrap().area() - b.unwrap().area()).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn perpendicular_rows_stop_after_the_first_half_of_an_exchange() {
+        let from = from_cells(&[[0.0, 0.0, 240.0, 360.0], [240.0, 0.0, 480.0, 360.0]]);
+        let target =
+            from_cells(&[[0.0, 0.0, 480.0, 180.0], [0.0, 180.0, 480.0, 360.0]]);
+        let swap = Swap::plan(&from, &target, 4.0).unwrap();
+        assert!(swap.paths[0].rotation);
+        certify(&swap);
+    }
+
+    #[test]
+    fn a_row_rotation_keeps_the_downward_snake_order() {
+        let from = from_cells(&[[0.0, 0.0, 240.0, 360.0], [240.0, 0.0, 480.0, 360.0]]);
+        let target =
+            from_cells(&[[0.0, 180.0, 480.0, 360.0], [0.0, 0.0, 480.0, 180.0]]);
+        let swap = Swap::plan(&from, &target, 4.0).unwrap();
+        certify(&swap);
+    }
+
+    #[test]
+    fn disjoint_pairs_finish_in_one_round() {
+        let from = from_cells(&[
+            [0.0, 0.0, 240.0, 360.0],
+            [240.0, 0.0, 480.0, 360.0],
+            [0.0, 360.0, 240.0, 720.0],
+            [240.0, 360.0, 480.0, 720.0],
+        ]);
+        let target = from.swapped(0, 1).swapped(2, 3);
+        let swap = Swap::parallel(&from, &target, &[[0, 1], [2, 3]], 4.0).unwrap();
+        assert_eq!(swap.duration(), swap.paths[0].duration());
+        assert_eq!(swap.repositories().len(), 4);
+        certify(&swap);
+        assert!(Swap::parallel(&from, &target, &[[0, 1], [1, 2]], 4.0).is_none());
+    }
+
+    fn layout() -> Layout {
+        let cells = [0.0, 240.0, 480.0].map(|x| Rect {
+            low: DVec2::new(x, 0.0),
+            high: DVec2::new(x + 240.0, 240.0),
+        });
+        Layout {
+            columns: Vec::new(),
+            tiles: cells
+                .iter()
+                .map(|r| {
+                    Some(
+                        Rect {
+                            low: r.low + DVec2::splat(2.0),
+                            high: r.high - DVec2::splat(2.0),
+                        }
+                        .tile(),
+                    )
+                })
+                .collect(),
+            gutters: cells.iter().map(|r| Some(r.tile())).collect(),
+        }
+    }
+
+    #[test]
+    fn pair_covers_its_union_and_leaves_the_outsider_fixed() {
+        let from = layout();
+        let mut target = from.clone();
+        target.tiles.swap(0, 1);
+        target.gutters.swap(0, 1);
+        let swap = Swap::plan(&from, &target, 4.0).unwrap();
+        let mut previous = swap.sample(0);
+        for tick in 1..=swap.duration() {
+            let frame = swap.sample(tick);
+            assert_eq!(frame.tiles[2], from.tiles[2]);
+            assert!(edge_travel(&previous, &frame) <= MAX_EDGE_STEP_PX + 1e-3);
+            assert!(
+                frame
+                    .tiles
+                    .iter()
+                    .flatten()
+                    .all(|t| t.pixels().min_element() >= 16.0)
+            );
+            let cells = swap.paths[0].frame(tick);
+            let covered: f32 = cells.iter().map(|r| r.area()).sum();
+            assert!((covered - swap.paths[0].union.area()).abs() < 1e-6);
+            for (i, a) in cells.iter().enumerate() {
+                for b in &cells[..i] {
+                    assert!(
+                        (a.high.min(b.high) - a.low.max(b.low)).min_element() <= 1e-6
+                    );
+                }
+            }
+            previous = frame;
+        }
+        assert_eq!(previous.tiles, target.tiles);
+        assert!(!swap.contains(2));
+        assert_eq!(swap.trails(swap.duration() / 3).len(), 2);
+    }
+
+    #[test]
+    fn unequal_vertical_pair_keeps_rendered_quads_disjoint() {
+        let cells = [(0.0, 200.0), (200.0, 440.0)].map(|(low, high)| Rect {
+            low: DVec2::new(0.0, low),
+            high: DVec2::new(320.0, high),
+        });
+        let field = Rect {
+            low: DVec2::ZERO,
+            high: DVec2::new(320.0, 440.0),
+        }
+        .tile();
+        let from = Layout {
+            columns: Vec::new(),
+            tiles: cells
+                .iter()
+                .map(|cell| {
+                    Some(glass_in_cell(
+                        cell.tile(),
+                        field,
+                        field,
+                        Vec2::splat(4.0) / framing::VIEWPORT,
+                    ))
+                })
+                .collect(),
+            gutters: cells.iter().map(|cell| Some(cell.tile())).collect(),
+        };
+        let mut target = from.clone();
+        target.tiles.swap(0, 1);
+        target.gutters.swap(0, 1);
+        let swap = Swap::plan(&from, &target, 4.0).unwrap();
+        let mut previous = from.clone();
+        for tick in 1..=swap.duration() {
+            let frame = swap.sample(tick);
+            assert!(edge_travel(&previous, &frame) <= MAX_EDGE_STEP_PX + 1e-3);
+            let quads: Vec<_> = frame
+                .tiles
+                .iter()
+                .flatten()
+                .copied()
+                .chain(swap.trails(tick).into_iter().map(|(_, tail)| tail))
+                .collect();
+            for (i, quad) in quads.iter().enumerate() {
+                assert!(quad.low.cmpge(field.low).all());
+                assert!(quad.high.cmple(field.high).all());
+                for other in &quads[..i] {
+                    assert!(
+                        (quad.high.min(other.high) - quad.low.max(other.low))
+                            .min_element()
+                            <= 1e-6
+                    );
+                }
+            }
+            previous = frame;
+        }
+        assert_eq!(previous.tiles, target.tiles);
+    }
+
+    #[test]
+    fn rejects_a_nonadjacent_pair_and_a_whole_field_permutation() {
+        let from = layout();
+        let mut target = from.clone();
+        target.tiles.swap(0, 2);
+        target.gutters.swap(0, 2);
+        assert!(Swap::plan(&from, &target, 4.0).is_none());
+        target = from.clone();
+        target.tiles.rotate_left(1);
+        target.gutters.rotate_left(1);
+        assert!(Swap::plan(&from, &target, 4.0).is_none());
+    }
+}

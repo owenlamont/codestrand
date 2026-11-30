@@ -1,6 +1,6 @@
 //! Timing curves for repository cell movement.
 
-use crate::model::{TICK_RATE, count};
+use crate::tile_planner::model::{TICK_RATE, count};
 
 #[cfg(test)]
 pub(crate) const MAX_EXCHANGE_HISTORY_DELAY_TICKS: usize = TICK_RATE as usize;
@@ -11,16 +11,19 @@ pub(super) const REFLOW_LINEAR_FRACTION: f32 = 1.0 - RAMP_FRACTION;
 pub(super) fn reflow_ticks() -> usize {
     span(2 * TICK_RATE)
 }
-pub(super) fn progress(elapsed: usize, duration: usize) -> f32 {
+pub(crate) fn progress(elapsed: usize, duration: usize) -> f32 {
     ease(elapsed, duration, RAMP_FRACTION)
 }
 
-pub(super) fn birth_ease(elapsed: usize, duration: usize) -> f32 {
+pub(crate) fn birth_ease(elapsed: usize, duration: usize) -> f32 {
     ease(elapsed, duration, birth_ramp(duration))
 }
 
 pub(super) fn birth_ramp(duration: usize) -> f32 {
-    if duration < usize::try_from(crate::model::BIRTH_TICKS).expect("bounded birth") {
+    if duration
+        < usize::try_from(crate::tile_planner::model::BIRTH_TICKS)
+            .expect("bounded birth")
+    {
         0.0625
     } else {
         0.25

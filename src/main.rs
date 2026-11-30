@@ -34,6 +34,7 @@ mod resolution;
 mod scene;
 mod small_file;
 mod theme;
+mod tile_planner;
 mod timeline;
 
 use std::{sync::mpsc, time::Instant};
@@ -565,9 +566,7 @@ impl Source {
     ) -> anyhow::Result<(Vec<timeline::Event>, std::ops::Range<usize>, model::Unread)>
     {
         #[cfg(test)]
-        if let Some(path) = std::env::var_os("CODESTRAND_PACKING_HISTORY")
-            && layout::packing::capturing()
-        {
+        if let Some(path) = std::env::var_os("CODESTRAND_PACKING_HISTORY") {
             return self.load_pinned_events(repositories, Path::new(&path));
         }
         let root = cache::root();
@@ -1099,6 +1098,80 @@ fn gutter_pixels(value: &str) -> Result<f32, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "renders developer-supplied pinned history with the native exporter"]
+    fn warm_render() -> anyhow::Result<()> {
+        use super::*;
+
+        anyhow::ensure!(std::env::var_os("CODESTRAND_PACKING_HISTORY").is_some());
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("CODESTRAND_PACKING_ARGUMENTS")?)?;
+        let cli = Cli::try_parse_from(args)?;
+        let Some(Command::Export {
+            theme,
+            directory,
+            source,
+            frames,
+            fps,
+            encoding,
+            resolution,
+            camera_path,
+        }) = cli.command
+        else {
+            anyhow::bail!("warm render requires export arguments");
+        };
+        anyhow::ensure!(camera_path.is_none());
+        export::check(&directory)?;
+        encoding.check(fps, resolution)?;
+        let available = model::available_memory(&source.trace)?;
+        let (mut simulation, title) = Source::report_loading(
+            std::time::Duration::from_secs(2),
+            |update| {
+                if let Some(update) = update {
+                    eprintln!("{update}");
+                }
+            },
+            |progress| source.load_with_memory(progress, available),
+        )?;
+        simulation.set_theme(theme.build());
+        let encoder = encoding.start(fps, resolution)?;
+        export::prepare(&directory)?;
+        let (app, target) = scene::headless(simulation, title, fps, resolution);
+        export::render(&directory, (app, target), frames, fps, encoder, None)
+    }
+
+    #[test]
+    #[ignore = "replays developer-supplied pinned history through native ray planning"]
+    fn warm_playback() -> anyhow::Result<()> {
+        use super::*;
+
+        anyhow::ensure!(std::env::var_os("CODESTRAND_PACKING_HISTORY").is_some());
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("CODESTRAND_PACKING_ARGUMENTS")?)?;
+        let cli = Cli::try_parse_from(args)?;
+        let Some(Command::LayoutQuality { source, .. }) = cli.command else {
+            anyhow::bail!("warm playback requires layout-quality source arguments");
+        };
+        let started = Instant::now();
+        let available = model::available_memory(&source.trace)?;
+        let (mut simulation, _) = Source::report_loading(
+            std::time::Duration::from_secs(2),
+            |update| {
+                if let Some(update) = update {
+                    eprintln!("{update}");
+                }
+            },
+            |progress| source.load_with_memory(progress, available),
+        )?;
+        eprintln!("warm native initial planning {:?}", started.elapsed());
+        let rays = simulation.audit_visible_rays(18_000)?;
+        eprintln!(
+            "warm native 18000 ticks rays={rays} elapsed={:?}",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
     #[test]
     #[ignore = "captures or replays developer-supplied layout-quality inputs"]
     fn packing_windows() -> anyhow::Result<()> {

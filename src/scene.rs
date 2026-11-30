@@ -1085,18 +1085,24 @@ fn repository_regions(world: &mut World) {
         return;
     }
     let regions = simulation.layout().repositories.clone();
+    let trails = simulation.repository_trails();
     for (index, region) in regions.iter().enumerate() {
         let material =
             repository_glass_material(world.resource::<Playback>().0.theme(), index);
         let material = world
             .resource_mut::<Assets<StandardMaterial>>()
             .add(material);
+        let mut positions = glass_positions(region.tile);
+        for &(_, tail) in trails.iter().filter(|(repository, _)| *repository == index) {
+            positions.extend(glass_positions(Some(tail)));
+        }
+        let normals = vec![[0.0, 1.0, 0.0]; positions.len()];
         let mesh = Mesh::new(
             bevy::render::render_resource::PrimitiveTopology::TriangleList,
             RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
         )
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, glass_positions(region.tile))
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 6]);
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
         let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
         spawn_in_field(
             world,
@@ -1607,6 +1613,7 @@ fn sync_lod(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
 }
 
 fn sync_repository_regions(world: &mut World, simulation: &Simulation) {
+    let trails = simulation.repository_trails();
     let mut query = world.query::<(&RepositoryGlass, &Mesh3d, &mut Visibility)>();
     let updates: Vec<_> = query
         .iter_mut(world)
@@ -1617,12 +1624,22 @@ fn sync_repository_regions(world: &mut World, simulation: &Simulation) {
             } else {
                 Visibility::Hidden
             };
-            (mesh.0.clone(), glass_positions(tile))
+            let mut positions = glass_positions(tile);
+            for &(_, tail) in
+                trails.iter().filter(|(repository, _)| repository == index)
+            {
+                positions.extend(glass_positions(Some(tail)));
+            }
+            (mesh.0.clone(), positions)
         })
         .collect();
     let mut meshes = world.resource_mut::<Assets<Mesh>>();
     for (handle, positions) in updates {
         if let Some(mut mesh) = meshes.get_mut(&handle) {
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_NORMAL,
+                vec![[0.0, 1.0, 0.0]; positions.len()],
+            );
             mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
         }
     }

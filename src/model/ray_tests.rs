@@ -328,83 +328,100 @@ fn commit_pulse_waits_for_the_displayed_contributor_to_reach_the_gutter() {
 #[test]
 fn visible_rays_stay_local_over_whole_playback() {
     let mut simulation = rapid_repositories(48);
-    let mut observed = 0;
-    let mut crossing = None;
-    let mut detached = None;
-    for frame in 0..=simulation.frames(60).unwrap() {
-        simulation.advance_to(frame, 60);
-        let arrivals = simulation.file_arrival_beams().map(|(_, beam)| beam);
-        let directories = crate::scene::directory_rays_for_test(&simulation);
-        for beam in simulation
-            .beams()
-            .into_iter()
-            .chain(arrivals)
-            .chain(directories)
-        {
-            observed += 1;
-            let repository = target_repository(&simulation, beam);
-            let avatar = &simulation.avatars()[beam.author];
-            let from = super::slots::field_point(beam.from);
-            let to = super::slots::field_point(beam.to);
-            let crossed = simulation
-                .layout()
-                .repositories
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != repository)
-                .find_map(|(other, region)| {
-                    let interior =
-                        super::travel::field_rect(region.tile?).inflate(-0.01);
-                    (interior.size().cmpgt(Vec2::ZERO).all()
-                        && super::slots::segment(from, to, interior))
-                    .then_some(other)
-                });
-            if let Some(other) = crossed {
-                crossing.get_or_insert((frame, beam.author, repository, other));
-            }
-            let gutter = simulation.layout().repositories[repository].gutter.unwrap();
-            if avatar.repository != repository
-                || avatar.presence <= 0.0
-                || !super::travel::field_rect(gutter)
-                    .inflate(simulation.state.avatar_radius())
-                    .contains(super::slots::field_point(avatar.position))
+    let last_frame = simulation.frames(60).unwrap();
+    simulation.audit_visible_rays(last_frame).unwrap();
+}
+
+impl Simulation {
+    pub(crate) fn audit_visible_rays(
+        &mut self,
+        last_frame: u32,
+    ) -> anyhow::Result<usize> {
+        let simulation = self;
+        let mut observed = 0;
+        let mut crossing = None;
+        let mut detached = None;
+        for frame in 0..=last_frame {
+            simulation.prepare_frame(frame, 60, true)?;
+            simulation.advance_to(frame, 60);
+            let arrivals = simulation.file_arrival_beams().map(|(_, beam)| beam);
+            let directories = crate::scene::directory_rays_for_test(simulation);
+            for beam in simulation
+                .beams()
+                .into_iter()
+                .chain(arrivals)
+                .chain(directories)
             {
-                detached.get_or_insert((frame, beam.author, repository));
-            }
-            let radius = simulation.state.geometry.avatar_radius
-                * simulation.scale()
-                * simulation.avatar_disc_scale()
-                * avatar.projection_scale
-                * avatar.lifecycle_scale
-                * avatar.presence;
-            let sources = simulation
-                .state
-                .pulses
-                .iter()
-                .filter(|pulse| pulse.author == beam.author)
-                .filter_map(|pulse| pulse.source)
-                .chain(
-                    avatar
-                        .ring_arrivals
-                        .iter()
-                        .map(|flight| super::RaySource::Ring(flight.lead)),
+                observed += 1;
+                let repository = target_repository(simulation, beam);
+                let avatar = &simulation.avatars()[beam.author];
+                let from = super::slots::field_point(beam.from);
+                let to = super::slots::field_point(beam.to);
+                let crossed = simulation
+                    .layout()
+                    .repositories
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != repository)
+                    .find_map(|(other, region)| {
+                        let interior =
+                            super::travel::field_rect(region.tile?).inflate(-0.01);
+                        (interior.size().cmpgt(Vec2::ZERO).all()
+                            && super::slots::segment(from, to, interior))
+                        .then_some(other)
+                    });
+                if let Some(other) = crossed {
+                    crossing.get_or_insert((frame, beam.author, repository, other));
+                }
+                let gutter =
+                    simulation.layout().repositories[repository].gutter.unwrap();
+                if avatar.repository != repository
+                    || avatar.presence <= 0.0
+                    || !super::travel::field_rect(gutter)
+                        .inflate(simulation.state.avatar_radius())
+                        .contains(super::slots::field_point(avatar.position))
+                {
+                    detached.get_or_insert((frame, beam.author, repository));
+                }
+                let radius = simulation.state.geometry.avatar_radius
+                    * simulation.scale()
+                    * simulation.avatar_disc_scale()
+                    * avatar.projection_scale
+                    * avatar.lifecycle_scale
+                    * avatar.presence;
+                let sources = simulation
+                    .state
+                    .pulses
+                    .iter()
+                    .filter(|pulse| pulse.author == beam.author)
+                    .filter_map(|pulse| pulse.source)
+                    .chain(
+                        avatar
+                            .ring_arrivals
+                            .iter()
+                            .map(|flight| super::RaySource::Ring(flight.lead)),
+                    );
+                assert!(
+                    beam.from == avatar.position
+                        || (beam.from.distance(avatar.position) - radius).abs() < 0.001
+                        || sources
+                            .filter_map(|source| simulation
+                                .state
+                                .ray_source_ring(source))
+                            .any(|(centre, rim)| (beam.from.distance(centre) - rim)
+                                .abs()
+                                < 0.001)
                 );
-            assert!(
-                beam.from == avatar.position
-                    || (beam.from.distance(avatar.position) - radius).abs() < 0.001
-                    || sources
-                        .filter_map(|source| simulation.state.ray_source_ring(source))
-                        .any(|(centre, rim)| (beam.from.distance(centre) - rim).abs()
-                            < 0.001)
-            );
+            }
         }
+        assert!(observed > 0);
+        assert_eq!(
+            crossing, None,
+            "(frame, author, target repository, crossed tile)"
+        );
+        assert_eq!(detached, None, "(frame, author, target repository)");
+        Ok(observed)
     }
-    assert!(observed > 0);
-    assert_eq!(
-        crossing, None,
-        "(frame, author, target repository, crossed tile)"
-    );
-    assert_eq!(detached, None, "(frame, author, target repository)");
 }
 
 #[test]

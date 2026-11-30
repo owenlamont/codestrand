@@ -1,5 +1,5 @@
 use super::{Layout, Tile};
-use crate::{
+use crate::tile_planner::{
     layout::packing::{BOUND, MIN_TILE_SIDE_PX},
     model::framing,
 };

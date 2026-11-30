@@ -408,6 +408,12 @@ pub(super) fn place_tile_floor(world: &mut World, simulation: &Simulation) {
     );
     let positions: Vec<_> = (0..simulation.layout().repositories.len())
         .filter_map(|index| simulation.visible_repository_tile(index))
+        .chain(
+            simulation
+                .repository_trails()
+                .into_iter()
+                .map(|(_, tail)| tail),
+        )
         .flat_map(|tile| glass_positions(Some(tile)))
         .map(|[x, _, z]| {
             // Project the finish onto the floor along sightlines through the glass edges.

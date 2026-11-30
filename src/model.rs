@@ -1421,14 +1421,6 @@ impl Simulation {
         let mut samples = crate::layout::packing::Inputs::new(
             usize::try_from(ticks).expect("bounded packing ticks") + 1,
         );
-        #[cfg(test)]
-        samples.set_writes(
-            active.len(),
-            self.events
-                .iter()
-                .map(|event| event.repository)
-                .zip(self.schedule.commit_ticks()),
-        );
         let labels = self.layout().region_labels();
         let mut pending = vec![self.layout().region_sample(&active)];
         let files = self.file_motion(FileMotion::Glide);
@@ -1450,11 +1442,16 @@ impl Simulation {
         }
         self.push_regions(&mut samples, &mut pending, &labels, threads);
         self.trace.add_ticks(&mut self.tick_times);
-        self.packing = crate::layout::packing::Packing::from_inputs(
-            samples,
-            self.repository_exits.clone(),
-            self.state.gutter,
-        )?;
+        self.progress.report(Stage::Tiles, 0, 1);
+        self.packing = {
+            let _phase = self.trace.phase(Phase::PlanTiles);
+            crate::layout::packing::Packing::from_inputs(
+                samples,
+                self.repository_exits.clone(),
+                self.state.gutter,
+            )?
+        };
+        self.progress.report(Stage::Tiles, 1, 1);
         self.state = SharedState(self.initial.clone());
         self.state.field_growth = self.packing.overview_growth();
         self.state.avatar_max_speed =
@@ -1776,6 +1773,12 @@ impl Simulation {
         repository: usize,
     ) -> Option<crate::layout::packing::Tile> {
         self.layout().repositories[repository].tile
+    }
+
+    pub(super) fn repository_trails(
+        &self,
+    ) -> Vec<(usize, crate::layout::packing::Tile)> {
+        self.packing.trails(self.clock.rows(self.state.tick).0)
     }
 
     #[cfg_attr(
@@ -4771,6 +4774,13 @@ mod tests {
     }
 
     #[test]
+    fn fallback_preserves_a_padded_birth() {
+        crate::tile_planner::diagnostics::with_fallback(
+            padded_birth_opens_a_walkable_gutter_before_its_first_write,
+        );
+    }
+
+    #[test]
     fn padded_birth_opens_a_walkable_gutter_before_its_first_write() {
         let (events, labels) = short_repository_history(3);
         let options = Options {
@@ -4817,7 +4827,12 @@ mod tests {
             let region = |tick| {
                 simulation.packing_sample(tick, None).unwrap().0[repository].clone()
             };
-            assert!(region(begin).tile.is_none());
+            assert!(
+                region(begin).tile.is_none(),
+                "repo={repository} begin={begin} ready={ready} rows={:?} births={:?}",
+                simulation.clock.rows(begin),
+                Simulation::packing_rows(&simulation.clock, &simulation.births, begin)
+            );
             assert!(region(begin + 1).tile.is_some());
             assert!(
                 region(ready - 2).tile.unwrap().area()

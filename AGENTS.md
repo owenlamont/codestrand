@@ -97,29 +97,47 @@ thresholds.
 | 1 | Full cover apart from gutters, disjoint tiles and connected gutters | Hard |
 | 2 | Rectangles within the 3.5:1 aspect cap and minimum side | Hard |
 | 3 | Crossing-free directory edges that keep their separation geometry | Hard |
-| 4 | Settled area per live file within ±20% of the mean, floor-clamped | Hard |
+| 4 | Settled area within ±20% of geometry-constrained entitlement | Hard |
 | 5 | Glyph coverage within about 2.5× across tiles above their floor | Hard |
 | 6 | Largest glyphs the tile allows, with bounded look-ahead growth | Target |
 | 7 | Glyph width at most 2× the file-weighted median | Soft |
 | — | Pre-cap spread, mean and median px, cap cost, floor-bound share | Reported |
 
-Archives leave no uncovered ground. Density uses topology-free live-file shares,
-floor-clamped only by minimum side and aspect. Coverage is live files × glyph width² ÷
-tile area. Layouts never reserve space for a lifetime peak.
+In the default overview, background may appear only in tile gutters or during an
+archive closure. An empty field may remain empty until a repository or commit arrives.
+Births, swaps and rebalances leave no uncovered non-gutter area; whole-playback checks
+allow only floating-point rounding tolerance. Swap cover includes both heads and tails.
+Density entitlement is the legal slicing partition closest to proportional live-file
+shares by worst relative deviation, independent of current groups. Search at most 4,096
+nodes per distinct field/count vector and cache the result. Use the best legal partition
+found; log unproven optima and deviations above 20%.
+~~Stop and report only when no legal partition is found.~~
+The bounded fallback below supersedes refusal.
+Coverage is live files × glyph width² ÷ tile area. Layouts never reserve space for a
+lifetime peak.
+
+Every valid count timeline must produce a playable schedule. When bounded certified
+search cannot finish, use continuous fallback motion. Full cover, disjoint finite
+geometry and survivor minimum side remain hard; the entering/leaving exemption remains.
+Other tile-quality losses, including aspect, entitlement and history timing, are counted
+and reported separately. Preserve presentation birth overrides: no tile appears before
+its displayed birth begins. Contributor speed, local rays and directory motion rules
+are unchanged.
 
 Births and position swaps between neighbouring tiles are exempt from ranks 4–5 until
 a settle time after they finish, with a 10 s backstop. A swap must reduce settled
-density error against not swapping. A tile is exempt from rank 2 only while entering
-or leaving, and an empty field has no cover requirement. Resizes are not exempt. When
+density error against not swapping. A tile is exempt from rank 2 while entering or
+leaving. During swaps, heads remain rectangular and meet the minimum side; the aspect
+cap applies at the end. Resizes are not exempt. When
 an archive cannot close under full cover and the aspect cap, it closes on schedule
 and survivors may exceed the cap temporarily, minimised and logged, until the next
 certifiable change.
-During a swap, uncovered ground may appear briefly inside the swapping pair's combined
-rectangle; full cover holds everywhere else. Directories may move
-smoothly within the motion speed limits, but they never jump.
-During a whole-field rebalance of at most 8 s, tiles may shrink and regrow while
-history advances, provided every event lands within 1 s of its time without rebalances,
-settled shares meet topology-free fair entitlement within ±20% and minimum-side floors,
+During a swap, content stays in the head. Its tail may comprise multiple rectangles
+filled only with the tile background colour, preserving cover throughout the motion.
+Directories may move smoothly within the motion speed limits, but they never jump.
+During a whole-field rebalance of at most 8 s, tiles may resize while history advances,
+provided they preserve cover, every event lands within 1 s of its time without rebalances,
+settled shares meet geometry-constrained entitlement within ±20% and minimum-side floors,
 and each tile whose own live-file count increased ends at or above the lesser of its
 starting share and the common fair upper bound across the window's possible content
 states, reducing only growth floors proportionally above the common fair lower bounds

@@ -1,8 +1,9 @@
 use super::super::{TILE_SPAN_EPSILON_PX, minimum_tile_span};
-use super::{Layout, Space, Tile, compatible, connected, glide, retirement};
-use crate::model::{count, framing, geometric_floor};
-use bevy::math::{FloatExt, Vec2};
+use super::{Layout, Space, Tile, compatible, connected, retirement, swap};
+use crate::tile_planner::model::{count, framing, geometric_floor};
+use glam::{FloatExt, Vec2};
 
+#[path = "birth/strip.rs"]
 mod strip;
 
 #[derive(Debug)]
@@ -103,6 +104,9 @@ impl Birth {
         ticks: usize,
     ) -> Option<Self> {
         let single = Self::plan(layout, space, guest, weights, forecast, ticks);
+        if !layout.columns.is_empty() {
+            return single;
+        }
         strip::plan(layout, space, guest, forecast, ticks, single.as_ref()).or(single)
     }
 
@@ -114,6 +118,19 @@ impl Birth {
         forecast: &[f32],
         ticks: usize,
     ) -> Option<Self> {
+        if !layout.columns.is_empty()
+            && let Some((start, end)) = super::columns::birth(
+                layout, guest, weights, forecast, space.gap, ticks,
+            )
+        {
+            return Some(Self {
+                start,
+                end,
+                guest,
+                cut: None,
+                has_donors: true,
+            });
+        }
         if layout.tiles.iter().all(Option::is_none) {
             let field = space.field(framing::MARGIN);
             let centre = field.low.midpoint(field.high);
@@ -127,10 +144,15 @@ impl Birth {
             let mut end = layout.clone();
             end.tiles[guest] = Some(field);
             end.gutters[guest] = Some(field);
-            let max_travel = glide::MAX_EDGE_STEP_PX
+            end.columns = vec![super::columns::Column {
+                rows: vec![vec![guest]],
+                upward: false,
+                reversed: vec![false],
+            }];
+            let max_travel = swap::MAX_EDGE_STEP_PX
                 * super::timing::REFLOW_LINEAR_FRACTION
                 * count(ticks);
-            if glide::edge_travel(&start, &end) > max_travel {
+            if swap::edge_travel(&start, &end) > max_travel {
                 // With no donor, the new tile can appear at its settled footprint.
                 start.tiles[guest] = Some(field);
                 start.gutters[guest] = Some(field);
@@ -150,8 +172,33 @@ impl Birth {
             weights,
             floor_limit(layout, guest, forecast),
             ticks,
-            |_| true,
+            |cut| Self::admits_rank(layout, guest, forecast, cut),
         )
+    }
+
+    fn admits_rank(layout: &Layout, guest: usize, forecast: &[f32], cut: Cut) -> bool {
+        if layout.columns.is_empty() {
+            return true;
+        }
+        let Some(columns) = super::columns::insert_guest(
+            &layout.columns,
+            cut.host,
+            guest,
+            cut.axis,
+            cut.high,
+        ) else {
+            return false;
+        };
+        let order: Vec<_> = columns
+            .iter()
+            .flat_map(super::columns::Column::members)
+            .collect();
+        let desired =
+            super::columns::ForecastRank::new(order.iter().copied(), guest, forecast);
+        order
+            .iter()
+            .position(|&id| id == guest)
+            .is_some_and(|rank| desired.distance(rank) <= 1)
     }
 
     fn with_edges(
@@ -168,7 +215,7 @@ impl Birth {
         }
         let field = space.field(framing::MARGIN);
         let gap = Vec2::splat(space.gap) / framing::VIEWPORT;
-        let speed = glide::MAX_EDGE_STEP_PX * (1.0 - super::timing::birth_ramp(ticks));
+        let speed = swap::MAX_EDGE_STEP_PX * (1.0 - super::timing::birth_ramp(ticks));
         let max_travel = speed * count(ticks);
         let mut best = None;
         let mut cost = (f32::INFINITY, true, f32::INFINITY);
@@ -226,7 +273,17 @@ impl Birth {
                 let mut end = layout.clone();
                 [end.tiles[host], end.tiles[guest]] = tiles.map(Some);
                 [end.gutters[host], end.gutters[guest]] = gutter_cells.map(Some);
-                if glide::edge_travel(&start, &end) > max_travel
+                let Some(columns) = super::columns::insert_guest(
+                    &layout.columns,
+                    host,
+                    guest,
+                    axis,
+                    high,
+                ) else {
+                    continue;
+                };
+                end.columns = columns;
+                if swap::edge_travel(&start, &end) > max_travel
                     || !retirement::contained(&end)
                     || !compatible(&start.tiles, &end.tiles)
                     || !compatible(&start.gutters, &end.gutters)
@@ -288,19 +345,17 @@ impl BirthBatch {
             else {
                 break;
             };
+            let forecast = weights(end.saturating_add(super::timing::reflow_ticks()))?;
             let Some(birth) = Birth::with_edges(
                 &current,
                 space,
                 guest,
                 weights(end)?,
-                floor_limit(
-                    &current,
-                    guest,
-                    weights(end.saturating_add(super::timing::reflow_ticks()))?,
-                ),
+                floor_limit(&current, guest, forecast),
                 duration,
                 |cut| {
-                    opening.tiles[cut.host].is_some()
+                    Birth::admits_rank(&current, guest, forecast, cut)
+                        && opening.tiles[cut.host].is_some()
                         && cuts.iter().all(|&(_, _, earlier)| {
                             cut.host != earlier.host
                                 || (cut.axis == earlier.axis
@@ -318,9 +373,10 @@ impl BirthBatch {
         let births = &births[..processed];
         let start = births.first()?.0;
         let end = births.iter().map(|&(_, end, _)| end).max()?;
-        let settled = Self::certify(&opening, births, start, end, |tick| {
+        let mut settled = Self::certify(&opening, births, start, end, |tick| {
             Self::apply_cuts(&opening, &cuts, space.gap, tick, &[])
         })?;
+        settled.columns = current.columns;
         Some((
             Self {
                 opening,
@@ -388,7 +444,7 @@ impl BirthBatch {
             if tick == end {
                 settled.clone()
             } else {
-                ghosts.blend_edges(&settled, progress)
+                Self::blend_joint(&ghosts, &settled, progress, space.gap)
             }
         })?;
         Some((
@@ -446,12 +502,30 @@ impl BirthBatch {
                 seed.gutters[repo] = point;
             }
         }
-        let labels: Vec<_> = (0..sizes.len()).map(|id| id.to_string()).collect();
-        for target in super::partition::candidates(&seed, &[sizes], &labels, space.gap)
-        {
-            let Some((settled, collapsed)) =
-                Self::certify_joint(opening, &target, births, host, (start, end))
-            else {
+        let targets = if opening.columns.is_empty() {
+            let labels: Vec<_> = (0..sizes.len()).map(|id| id.to_string()).collect();
+            super::partition::candidates(&seed, &[sizes], &labels, space.gap)
+        } else {
+            let mut order: Vec<_> = seed
+                .tiles
+                .iter()
+                .enumerate()
+                .filter_map(|(id, tile)| tile.map(|_| id))
+                .collect();
+            order.sort_by(|&a, &b| sizes[b].total_cmp(&sizes[a]).then(a.cmp(&b)));
+            super::columns::destination(&seed, &sizes, &order, space.gap)
+                .into_iter()
+                .collect()
+        };
+        for target in targets {
+            let Some((settled, collapsed)) = Self::certify_joint(
+                opening,
+                &target,
+                births,
+                host,
+                (start, end),
+                space.gap,
+            ) else {
                 continue;
             };
             return Some(Self {
@@ -476,6 +550,7 @@ impl BirthBatch {
         births: &[(usize, usize, usize)],
         host: usize,
         (start, end): (usize, usize),
+        gap: f32,
     ) -> Option<(Layout, Layout)> {
         let field = opening.gutters[host]?;
         let host_cell = settled.gutters[host]?;
@@ -504,7 +579,8 @@ impl BirthBatch {
             if tick == end {
                 settled.clone()
             } else {
-                ghosts.blend_edges(
+                Self::blend_joint(
+                    &ghosts,
                     settled,
                     super::timing::ease(
                         tick - start,
@@ -512,6 +588,7 @@ impl BirthBatch {
                         super::timing::birth_ramp(end - start)
                             .min(super::timing::RAMP_FRACTION),
                     ),
+                    gap,
                 )
             }
         })?;
@@ -529,7 +606,7 @@ impl BirthBatch {
         let mut previous = sample(start);
         for tick in start + 1..=end {
             let next = sample(tick);
-            if glide::edge_travel(&previous, &next) > glide::MAX_EDGE_STEP_PX
+            if swap::edge_travel(&previous, &next) > swap::MAX_EDGE_STEP_PX
                 || !retirement::fills_field(&next, field)
                 || !retirement::contained(&next)
                 || !compatible(&previous.tiles, &next.tiles)
@@ -559,7 +636,12 @@ impl BirthBatch {
                 joint.end - joint.start,
                 joint.ramp,
             );
-            return joint.collapsed.blend_edges(&self.settled, progress);
+            return Self::blend_joint(
+                &joint.collapsed,
+                &self.settled,
+                progress,
+                self.gap,
+            );
         }
         Self::apply_cuts(&self.opening, &self.cuts, self.gap, tick, overrides)
     }
@@ -568,9 +650,34 @@ impl BirthBatch {
         self.settled.clone()
     }
 
+    fn blend_joint(from: &Layout, to: &Layout, progress: f32, gap: f32) -> Layout {
+        let mut layout = from.blend_edges(to, progress);
+        let padding = Vec2::splat(gap) / framing::VIEWPORT;
+        for (tile, cell) in layout.tiles.iter_mut().zip(&layout.gutters) {
+            if let (Some(tile), Some(cell)) = (tile, cell) {
+                tile.low = tile.low.min(cell.low + padding);
+                tile.high = tile.high.max(cell.high - padding);
+            }
+        }
+        layout
+    }
+
     pub(super) fn has_guest(&self, repository: usize) -> bool {
         self.opening.tiles[repository].is_none()
             && self.settled.tiles[repository].is_some()
+    }
+
+    pub(super) fn entering(&self, repository: usize, tick: usize) -> bool {
+        self.joint.as_ref().map_or_else(
+            || {
+                self.cuts.iter().any(|&(start, end, cut)| {
+                    cut.guest == repository && start <= tick && tick < end
+                })
+            },
+            |joint| {
+                self.has_guest(repository) && joint.start <= tick && tick < joint.end
+            },
+        )
     }
 
     fn apply_cuts(
@@ -592,7 +699,9 @@ impl BirthBatch {
                             end - start,
                         )
                     },
-                    |&(_, elapsed)| crate::layout::packing::birth_presence(elapsed),
+                    |&(_, elapsed)| {
+                        crate::tile_planner::layout::packing::birth_presence(elapsed)
+                    },
                 );
             if progress > 0.0 {
                 cut.apply(&mut layout, gap, progress);
@@ -690,6 +799,11 @@ mod tests {
         let space = Space::new(4.0, 1.0);
         let field = space.field(framing::MARGIN);
         let opening = Layout {
+            columns: vec![super::super::columns::Column {
+                rows: vec![vec![0]],
+                upward: false,
+                reversed: vec![false],
+            }],
             tiles: vec![Some(field), None, None, None],
             gutters: vec![Some(field), None, None, None],
         };
@@ -704,6 +818,14 @@ mod tests {
         )
         .expect("certified joint opening");
         let settled = batch.settled();
+        assert_eq!(
+            settled
+                .columns
+                .iter()
+                .flat_map(super::super::columns::Column::members)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
         let total = settled
             .tiles
             .iter()

@@ -1,16 +1,14 @@
 use super::super::{MIN_TILE_SIDE_PX, TILE_SPAN_EPSILON_PX, minimum_tile_span};
 use super::{Layout, Tile, connected, retirement::best_slide};
-use crate::{
-    layout::packing::{Packing, Space},
+use crate::tile_planner::{
+    layout::packing::Space,
     model::{count, framing, geometric_floor},
 };
-pub(in crate::layout::packing) fn bands(
-    mut space: Space,
+pub(crate) fn bands(
+    space: Space,
     weights: &[f32],
     births: &[usize],
 ) -> anyhow::Result<(Layout, Space)> {
-    use super::super::FIELD_GROWTH_STEP;
-
     let mut active: Vec<_> = births
         .iter()
         .enumerate()
@@ -19,24 +17,21 @@ pub(in crate::layout::packing) fn bands(
     if active.is_empty() {
         active.push(0);
     }
-    loop {
-        if let Some(layout) = band_layout(space, weights, &active) {
-            return Ok((layout, space));
-        }
-        space.growth *= FIELD_GROWTH_STEP;
-        anyhow::ensure!(
-            space
-                .field(framing::MARGIN)
-                .pixels()
-                .length_squared()
-                .is_finite(),
-            "repository field dimensions exceed finite layout arithmetic"
-        );
-    }
+    band_layout(space, weights, &active)
+        .map(|layout| (layout, space))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no certified opening partition for {} repositories",
+                active.len()
+            )
+        })
 }
 
 fn band_layout(space: Space, weights: &[f32], active: &[usize]) -> Option<Layout> {
     use super::super::log_density_error;
+    if let Some(layout) = super::columns::initial(space, weights, active) {
+        return Some(layout);
+    }
     let total = active
         .iter()
         .map(|&repo| weights[repo].max(1.0))
@@ -86,7 +81,18 @@ fn band_layout(space: Space, weights: &[f32], active: &[usize]) -> Option<Layout
             }
         }
     }
-    best
+    let mut best = best?;
+    let live = [weights.to_vec()];
+    if super::partition::admits_window(&best, &best, &live, space.gap) {
+        Some(best)
+    } else {
+        best.columns.clear();
+        super::partition::candidates(&best, &live, &[], space.gap)
+            .into_iter()
+            .find(|layout| {
+                super::partition::admits_window(layout, layout, &live, space.gap)
+            })
+    }
 }
 
 pub(super) fn build_bands(
@@ -109,6 +115,7 @@ pub(super) fn build_bands(
         return None;
     }
     let mut layout = Layout {
+        columns: Vec::new(),
         tiles: vec![None; weights.len()],
         gutters: vec![None; weights.len()],
     };
@@ -119,6 +126,21 @@ pub(super) fn build_bands(
         let min = minimum_tile_span(thickness) + TILE_SPAN_EPSILON_PX;
         let max = thickness * BOUND - TILE_SPAN_EPSILON_PX;
         let repos = &active[offset..offset + members];
+        if axis == 1 {
+            layout.columns.push(super::columns::Column {
+                rows: repos.iter().map(|&id| vec![id]).collect(),
+                upward: true,
+                reversed: vec![false; members],
+            });
+        } else if bands == 1 {
+            layout
+                .columns
+                .extend(repos.iter().map(|&id| super::columns::Column {
+                    rows: vec![vec![id]],
+                    upward: true,
+                    reversed: vec![false],
+                }));
+        }
         let spans = if weighted {
             weighted_spans(repos, weights, length, min, max)?
         } else {
@@ -206,25 +228,9 @@ fn weighted_spans(
     )
 }
 
-pub(in crate::layout::packing) fn glyph_scales(
-    packing: &Packing,
-    tick: usize,
-) -> impl Fn(usize, Tile) -> f32 + '_ {
-    let shapes: Vec<_> = packing.inputs[tick]
-        .iter()
-        .zip(&packing.rotated)
-        .map(|(input, &rotated)| {
-            let shape = input.shape(rotated);
-            let center = packing.content_center(tick, &shape);
-            (shape, center, input.height)
-        })
-        .collect();
-    move |repo, tile| {
-        let (shape, center, height) = &shapes[repo];
-        packing.fit_scale(tile, shape, *height, *center).max(1e-6)
-    }
+pub(crate) fn count_scales(weights: &[f32]) -> impl Fn(usize, Tile) -> f32 {
+    move |repo, tile| (tile.area() / weights[repo].max(1.0)).sqrt()
 }
-
 pub(super) fn plan_shift(
     space: Space,
     current: &Layout,

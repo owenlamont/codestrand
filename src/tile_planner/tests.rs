@@ -1,0 +1,486 @@
+use proptest::prelude::*;
+
+use super::layout::packing::reflow::lifecycle::checks;
+use super::{Planned, RepositoryExit, Timeline, plan};
+
+#[test]
+fn a_second_repository_is_visible_before_its_first_service() {
+    let mut counts = vec![vec![0.0, 0.0]; 1276];
+    for row in &mut counts[30..] {
+        row[0] = 8.0;
+    }
+    for row in &mut counts[179..] {
+        row[1] = 1.0;
+    }
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (88, 178)],
+            archives: &[None, None],
+        },
+        0.0,
+    )
+    .unwrap();
+    assert!(
+        planned.plan.sample(179, &[]).tiles[1].is_some(),
+        "{:?}",
+        planned.plan
+    );
+}
+
+fn audit_case(
+    planned: &Planned,
+    timeline: Timeline<'_>,
+    planning: std::time::Duration,
+) -> anyhow::Result<()> {
+    let field =
+        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN);
+    checks::hard(&planned.plan, field, 4.0, timeline.live_files.len())?;
+    let quality = checks::quality(&planned.plan, 4.0, timeline.live_files);
+    let timing = checks::history_timing(&planned.plan, timeline).is_err();
+    eprintln!(
+        "CASE fallback={:?} aspect={} entitlement={} speed={} survivor_jumps={} timing={timing} plan_us={}",
+        planned.fallback,
+        quality.aspect,
+        quality.entitlement,
+        quality.speed,
+        quality.survivor_jumps,
+        planning.as_micros()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CODESTRAND_COUNT_REPLAY pointing to a captured count timeline"]
+fn replay_count_timeline() {
+    let directory =
+        std::env::var_os("CODESTRAND_COUNT_REPLAY").expect("count timeline directory");
+    super::diagnostics::replay(std::path::Path::new(&directory), false).unwrap();
+}
+
+fn configuration(changing: bool) -> proptest::test_runner::Config {
+    let soak = std::env::var_os("CODESTRAND_TILE_SOAK").is_some();
+    let application = env!("CARGO_PKG_NAME") == "codestrand";
+    let persistence = match (soak, application, changing) {
+        (true, _, false) => "proptest-regressions/soak-static",
+        (true, _, true) => "proptest-regressions/soak-changing",
+        (false, true, false) => "proptest-regressions/app-static",
+        (false, true, true) => "proptest-regressions/app-changing",
+        (false, false, false) => "proptest-regressions/core-static",
+        (false, false, true) => "proptest-regressions/core-changing",
+    };
+    proptest::test_runner::Config {
+        cases: if soak { 512 } else { 8 },
+        timeout: if soak { 60_000 } else { 10_000 },
+        max_shrink_iters: if soak { 256 } else { 16 },
+        failure_persistence: Some(Box::new(
+            proptest::test_runner::FileFailurePersistence::SourceParallel(persistence),
+        )),
+        ..Default::default()
+    }
+}
+
+fn repositories() -> usize {
+    let limit = std::env::var("CODESTRAND_TILE_REPOSITORIES")
+        .map_or(4, |value| value.parse().expect("integer repository rung"));
+    assert!(
+        matches!(limit, 4 | 8 | 16 | 32 | 64 | 128 | 256),
+        "unsupported repository rung"
+    );
+    limit
+}
+
+fn assert_produced(timeline: Timeline<'_>) {
+    match plan(timeline, 4.0) {
+        Ok(planned) => {
+            checks::audited(
+                &planned.plan,
+                super::Space::new(4.0, planned.growth)
+                    .field(super::model::framing::MARGIN),
+                4.0,
+                timeline.live_files,
+            )
+            .unwrap();
+            eprintln!(
+                "TIMING degraded={}",
+                checks::history_timing(&planned.plan, timeline).is_err()
+            );
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn overlapping_archives_cannot_remove_the_later_repository_early() {
+    let mut counts = vec![vec![66.0, 35.0, 36.0, 21.0]; 1261];
+    counts[120..480].fill(vec![66.0, 35.0, 36.0, 101.0]);
+    counts[480..600].fill(vec![66.0, 0.0, 36.0, 101.0]);
+    counts[600..].fill(vec![66.0, 0.0, 0.0, 101.0]);
+    assert_produced(Timeline {
+        live_files: &counts,
+        births: &[(0, 0); 4],
+        archives: &[
+            None,
+            Some(RepositoryExit {
+                start: 240,
+                end: 480,
+            }),
+            Some(RepositoryExit {
+                start: 360,
+                end: 600,
+            }),
+            None,
+        ],
+    });
+}
+
+#[test]
+fn an_empty_new_tile_cannot_create_a_transfer_without_a_destination() {
+    let mut counts = vec![vec![0.0, 99.0]; 1261];
+    counts[120..240].fill(vec![18.0, 99.0]);
+    counts[240..360].fill(vec![58.0, 99.0]);
+    assert_produced(Timeline {
+        live_files: &counts,
+        births: &[(120, 210), (0, 0)],
+        archives: &[None; 2],
+    });
+}
+
+#[test]
+fn a_pending_archive_does_not_skip_the_settle_deadline() {
+    let mut counts = vec![vec![18.0, 35.0, 7.0]; 901];
+    counts[120..600].fill(vec![18.0, 35.0, 336.0]);
+    counts[600..].fill(vec![18.0, 0.0, 336.0]);
+    assert_produced(Timeline {
+        live_files: &counts,
+        births: &[(0, 0); 3],
+        archives: &[
+            None,
+            Some(RepositoryExit {
+                start: 360,
+                end: 600,
+            }),
+            None,
+        ],
+    });
+}
+
+#[test]
+fn simultaneous_archives_leave_an_empty_field() {
+    let mut counts = vec![vec![1.0; 4]; 901];
+    counts[540..].fill(vec![0.0; 4]);
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 4],
+            archives: &[Some(RepositoryExit {
+                start: 300,
+                end: 540,
+            }); 4],
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::audited(
+        &planned.plan,
+        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
+        4.0,
+        &counts,
+    )
+    .unwrap();
+    assert!(
+        planned
+            .plan
+            .sample(540, &[])
+            .tiles
+            .iter()
+            .all(Option::is_none)
+    );
+}
+
+#[test]
+fn simultaneous_births_keep_the_field_empty_until_they_arrive() {
+    let mut counts = vec![vec![0.0; 4]; 901];
+    counts[120..].fill(vec![1.0; 4]);
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(120, 210); 4],
+            archives: &[None; 4],
+        },
+        4.0,
+    )
+    .unwrap();
+    assert!(
+        planned
+            .plan
+            .sample(0, &[])
+            .tiles
+            .iter()
+            .all(Option::is_none)
+    );
+    checks::audited(
+        &planned.plan,
+        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
+        4.0,
+        &counts,
+    )
+    .unwrap();
+    assert!(
+        planned
+            .plan
+            .sample(270, &[])
+            .tiles
+            .iter()
+            .all(Option::is_some)
+    );
+}
+
+#[test]
+fn a_populated_birth_reaches_settled_entitlement() {
+    let mut counts = vec![vec![1.0, 0.0, 6.0]; 1021];
+    counts[120..].fill(vec![1.0, 13.0, 6.0]);
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (120, 210), (0, 0)],
+            archives: &[None; 3],
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::audited(
+        &planned.plan,
+        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
+        4.0,
+        &counts,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_short_birth_can_settle_after_arriving() {
+    let mut counts = vec![vec![1.0, 38.0]; 601];
+    counts[30..].fill(vec![2.0, 39.0]);
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (0, 39)],
+            archives: &[None; 2],
+        },
+        4.0,
+    )
+    .unwrap();
+    assert!(planned.plan.sample(39, &[]).tiles[1].is_some());
+    checks::audited(
+        &planned.plan,
+        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
+        4.0,
+        &counts,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_static_field_uses_geometry_constrained_entitlement() {
+    let counts = vec![vec![68.0, 1.0, 52.0, 93.0, 36.0, 191.0]];
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 6],
+            archives: &[None; 6],
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::audited(
+        &planned.plan,
+        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
+        4.0,
+        &counts,
+    )
+    .unwrap();
+}
+
+#[test]
+fn partition_floors_survive_coordinate_rounding() {
+    let counts = vec![vec![392.0, 241.0, 201.0, 160.0, 9.0, 348.0]];
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 6],
+            archives: &[None; 6],
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::audited(
+        &planned.plan,
+        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
+        4.0,
+        &counts,
+    )
+    .unwrap();
+}
+
+#[test]
+fn density_adjustments_cannot_drift_past_the_settle_backstop() {
+    let mut counts = vec![vec![11.0, 64.0, 1.0, 36.0]; 1381];
+    for (tick, repository, count) in [(240, 3, 282.0), (360, 1, 295.0), (480, 3, 381.0)]
+    {
+        for row in &mut counts[tick..] {
+            row[repository] = count;
+        }
+    }
+    match plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 4],
+            archives: &[None; 4],
+        },
+        4.0,
+    ) {
+        Ok(planned) => checks::audited(
+            &planned.plan,
+            super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
+            4.0,
+            &counts,
+        )
+        .unwrap(),
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn an_archive_following_a_deletion_cannot_delay_the_backstop() {
+    let mut counts = vec![vec![37.0, 6.0, 75.0, 24.0, 97.0]; 1501];
+    for (tick, repository, count) in [
+        (120, 3, 1.0),
+        (240, 2, 155.0),
+        (360, 1, 41.0),
+        (480, 4, 0.0),
+    ] {
+        for row in &mut counts[tick..] {
+            row[repository] = count;
+        }
+    }
+    let archives = [
+        None,
+        None,
+        None,
+        None,
+        Some(RepositoryExit {
+            start: 600,
+            end: 840,
+        }),
+    ];
+    match plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 5],
+            archives: &archives,
+        },
+        4.0,
+    ) {
+        Ok(planned) => checks::audited(
+            &planned.plan,
+            super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
+            4.0,
+            &counts,
+        )
+        .unwrap(),
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn populating_a_skeleton_keeps_swap_tails_disjoint() {
+    let mut counts = vec![vec![5.0, 0.0]; 901];
+    counts[240..].fill(vec![5.0, 25.0]);
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (120, 210)],
+            archives: &[None; 2],
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::audited(
+        &planned.plan,
+        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
+        4.0,
+        &counts,
+    )
+    .unwrap();
+}
+
+proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 1, failure_persistence: None, ..configuration(false) })]
+
+    #[test]
+    fn hundreds_of_equal_repositories_have_a_certified_cover(repositories in Just(193_usize)) {
+        let counts = vec![vec![1.0; repositories]];
+        let births = vec![(0, 0); repositories];
+        let archives = vec![None; repositories];
+        let planned = plan(Timeline { live_files: &counts, births: &births, archives: &archives }, 4.0)?;
+        checks::audited(&planned.plan, super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN), 4.0, &counts).map_err(|error| TestCaseError::fail(error.to_string()))?;
+    }
+}
+
+proptest! {
+    #![proptest_config(configuration(false))]
+
+    #[test]
+    fn static_counts_have_a_certified_cover(counts in prop::collection::vec(1_u16..=400, 1..=repositories())) {
+        let live = vec![counts.iter().map(|&count| f32::from(count)).collect()];
+        let births = vec![(0, 0); counts.len()];
+        let archives = vec![None; counts.len()];
+        let started = std::time::Instant::now();
+        let planned = match plan(Timeline { live_files: &live, births: &births, archives: &archives }, 4.0) {
+            Ok(planned) => planned,
+            Err(error) => return Err(TestCaseError::fail(error.to_string())),
+        };
+        audit_case(&planned, Timeline { live_files: &live, births: &births, archives: &archives }, started.elapsed()).map_err(|error| TestCaseError::fail(error.to_string()))?;
+    }
+
+}
+
+proptest! {
+    #![proptest_config(configuration(true))]
+
+    #[test]
+    fn changing_counts_preserve_certified_geometry(
+        initial in prop::collection::vec(0_u16..=100, 1..=repositories()),
+        changes in prop::collection::vec((any::<u8>(), 0_u8..=4, 0_u16..=400), 0..=6),
+    ) {
+        let end = 900 + changes.len() * 120;
+        let mut counts = vec![initial.iter().map(|&value| f32::from(value)).collect::<Vec<_>>(); end + 1];
+        let mut births: Vec<_> = initial.iter().map(|&value| if value == 0 { (usize::MAX, usize::MAX) } else { (0, 0) }).collect();
+        let mut archives = vec![None; initial.len()];
+        for (step, &(repository, kind, value)) in changes.iter().enumerate() {
+            let id = usize::from(repository) % initial.len();
+            let tick = 120 + step * 120;
+            if archives[id].is_some() { continue; }
+            if births[id].0 == usize::MAX {
+                births[id] = (tick, tick + 90);
+            }
+            match kind {
+                0 => {
+                    archives[id] = Some(RepositoryExit { start: tick as u64, end: (tick + 240) as u64 });
+                    for row in &mut counts[tick + 240..] { row[id] = 0.0; }
+                }
+                1 => for row in &mut counts[tick..] { row[id] = 0.0; },
+                2 => for row in &mut counts[tick..] { row[id] = 1.0; },
+                _ => for row in &mut counts[tick..] { row[id] = f32::from(value); },
+            }
+        }
+        let started = std::time::Instant::now();
+        match plan(Timeline { live_files: &counts, births: &births, archives: &archives }, 4.0) {
+            Ok(planned) => {
+                audit_case(&planned, Timeline { live_files: &counts, births: &births, archives: &archives }, started.elapsed()).map_err(|error| TestCaseError::fail(error.to_string()))?;
+            },
+            Err(error) => return Err(TestCaseError::fail(error.to_string())),
+        }
+    }
+}

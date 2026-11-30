@@ -1,13 +1,13 @@
 use super::{
-    Birth, BirthBatch, Layout, Space, Tile, collapsed, compatible, glide, retirement,
+    Birth, BirthBatch, Layout, Space, Tile, collapsed, compatible, retirement, swap,
 };
-use crate::{
+use crate::tile_planner::{
     layout::packing::{
         BOUND, MIN_TILE_SIDE_PX, TILE_SPAN_EPSILON_PX, minimum_tile_span, timing,
     },
     model::{BIRTH_TICKS, count, framing},
 };
-use bevy::math::Vec2;
+use glam::Vec2;
 
 const MAX_DONORS: usize = 8;
 const WORST_ERROR_FACTOR: f32 = 1.15;
@@ -147,7 +147,7 @@ impl Motion<'_> {
         let minimum = minimum_tile_span(cross_px) + inset + gap + TILE_SPAN_EPSILON_PX;
         let presentation = count(usize::try_from(BIRTH_TICKS).ok()?) * 0.75;
         let schedule = count(self.ticks) * (1.0 - timing::birth_ramp(self.ticks));
-        let travel = glide::MAX_EDGE_STEP_PX * schedule.min(presentation);
+        let travel = swap::MAX_EDGE_STEP_PX * schedule.min(presentation);
         let mut maximum =
             (cross_px * BOUND + inset + gap - TILE_SPAN_EPSILON_PX).min(travel);
         for &repo in donors {
@@ -196,7 +196,7 @@ impl Motion<'_> {
         let mut start = self.from.clone();
         start.tiles[self.guest] = Some(collapsed(guest_tile, axis, edge));
         start.gutters[self.guest] = Some(collapsed(guest_cell, axis, edge));
-        (guest_tile.is_settled_shape() && glide::edge_travel(&start, &end) <= travel)
+        (guest_tile.is_settled_shape() && swap::edge_travel(&start, &end) <= travel)
             .then_some(Birth {
                 start,
                 end,
@@ -223,7 +223,7 @@ impl Motion<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::packing::{
+    use crate::tile_planner::layout::packing::{
         birth_presence,
         reflow::{lifecycle::glass_in_cell, retirement::Retirement},
     };
@@ -242,6 +242,7 @@ mod tests {
         donors[1].low.x = 0.0;
         let donor_tiles = donors.map(|cell| glass_in_cell(cell, field, field, padding));
         let opening = Layout {
+            columns: Vec::new(),
             tiles: vec![Some(donor_tiles[0]), Some(donor_tiles[1]), None],
             gutters: vec![Some(donors[0]), Some(donors[1]), None],
         };
@@ -262,7 +263,7 @@ mod tests {
             let current = birth.sample(birth_presence(tick));
             assert!(retirement::fills_field(&current, field));
             assert!(retirement::contained(&current));
-            assert!(glide::edge_travel(&previous, &current) <= glide::MAX_EDGE_STEP_PX);
+            assert!(swap::edge_travel(&previous, &current) <= swap::MAX_EDGE_STEP_PX);
             assert!(
                 current.tiles[..2]
                     .iter()

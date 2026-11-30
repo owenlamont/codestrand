@@ -12,12 +12,7 @@ const STAGGERED_REFLOW_TICKS: u64 = 5 * TICK_RATE as u64;
 pub(super) const MAX_BIRTH_ARCHIVE_WAIT: u64 =
     STAGGERED_REFLOW_TICKS + super::BIRTH_TICKS;
 
-/// The first and last sample of a tile's exit on the unpadded history clock.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RepositoryExit {
-    pub(crate) start: u64,
-    pub(crate) end: u64,
-}
+pub(crate) use crate::tile_planner::RepositoryExit;
 
 pub(super) fn repository_exits(endings: &[Time]) -> Arc<[Option<RepositoryExit>]> {
     let starts: Vec<_> = endings

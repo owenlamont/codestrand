@@ -651,7 +651,8 @@ fn exchanges_preserve_generated_history_timing() {
         .run(&scenarios, |(history, write_delay)| {
             let regular = check_exchange_timing(history.scenario(None))?;
             let idle = check_exchange_timing(exchange_timing_scenario(write_delay))?;
-            exchanges.set(exchanges.get() + regular.0 + idle.0);
+            let pair = check_exchange_timing(super::rank_swap_scenario(write_delay))?;
+            exchanges.set(exchanges.get() + regular.0 + idle.0 + pair.0);
             strips.set(strips.get() + regular.1 + idle.1);
             Ok(())
         })

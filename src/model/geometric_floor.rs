@@ -1,3 +1,4 @@
+#![cfg(test)]
 use bevy::math::Vec2;
 
 use crate::layout::packing::{MIN_TILE_SIDE_PX, Tile, minimum_tile_span};
@@ -16,10 +17,6 @@ pub(super) fn bounds(tiles: impl Iterator<Item = Tile>) -> Tile {
             high: field.high.max(tile.high),
         },
     )
-}
-
-pub(crate) fn minimum_area_anywhere() -> f32 {
-    MIN_TILE_SIDE_PX.powi(2) / framing::VIEWPORT.element_product()
 }
 
 pub(crate) fn minimum_area(tile: Tile, field: Tile) -> f32 {

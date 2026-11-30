@@ -3,123 +3,27 @@ use std::{borrow::Cow, sync::Arc};
 use bevy::math::Vec2;
 
 use super::{RepositoryRegion, outline};
-use crate::model::{BIRTH_TICKS, caption, framing};
+#[cfg(test)]
+use crate::model::caption;
+use crate::model::{BIRTH_TICKS, framing};
+#[cfg(test)]
+pub(crate) use crate::tile_planner::{BOUND, MIN_TILE_SIDE_PX, minimum_tile_span};
 
 mod aspect;
 mod fit;
-mod reflow;
-mod timing;
+use crate::tile_planner::timing;
 #[cfg(test)]
 pub(crate) use timing::MAX_EXCHANGE_HISTORY_DELAY_TICKS;
 
-pub(crate) const BOUND: f32 = 3.5;
-pub(crate) const MIN_TILE_SIDE_PX: f32 = 16.0;
-pub(crate) const MAX_REBALANCE_TILES: usize = 128;
+use crate::tile_planner::{self, Space};
+pub(crate) use crate::tile_planner::{MAX_REBALANCE_TILES, Tile};
 pub(crate) const DENSITY_TOLERANCE: f32 = 0.25;
-const FIELD_GROWTH_STEP: f32 = 1.125;
-const TILE_SPAN_EPSILON_PX: f32 = 0.001;
-
-pub(crate) fn minimum_tile_span(cross_px: f32) -> f32 {
-    (cross_px / BOUND).max(MIN_TILE_SIDE_PX)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Space {
-    gap: f32,
-    growth: f32,
-}
-
-impl Space {
-    fn new(gap: f32, growth: f32) -> Self {
-        Self { gap, growth }
-    }
-
-    fn field(self, margin: f32) -> Tile {
-        let field = Tile::viewport();
-        let center = field.low.midpoint(field.high);
-        let field = Tile::inset(margin);
-        Tile {
-            low: field.low + (field.low - center) * (self.growth - 1.0),
-            high: field.high + (field.high - center) * (self.growth - 1.0),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Tile {
-    pub low: Vec2,
-    pub high: Vec2,
-}
-
-impl Tile {
-    fn is_settled_shape(self) -> bool {
-        const ASPECT_EPSILON: f32 = 1e-6;
-        let aspects = (1.0 / BOUND - ASPECT_EPSILON)..=(BOUND + ASPECT_EPSILON);
-        self.pixels().min_element() >= MIN_TILE_SIDE_PX
-            && aspects.contains(&self.ground_aspect())
-    }
-
-    pub(crate) fn viewport() -> Self {
-        Self::inset(framing::MARGIN)
-    }
-
-    /// The field between the caption bars, `margin` reference pixels inside each edge.
-    pub(crate) fn inset(margin: f32) -> Self {
-        let limit = Vec2::ONE - Vec2::splat(2.0 * margin) / framing::VIEWPORT;
-        Self {
-            low: Vec2::new(
-                -limit.x,
-                (caption::BOTTOM + margin) * 2.0 / framing::VIEWPORT.y,
-            ),
-            high: Vec2::new(
-                limit.x,
-                (caption::TOP - margin) * 2.0 / framing::VIEWPORT.y,
-            ),
-        }
-    }
-
-    pub(crate) fn area(self) -> f32 {
-        (self.high - self.low).element_product() * 0.25
-    }
-
-    pub(crate) fn usable(self) -> Self {
-        let size = self.high - self.low;
-        let padding = (Vec2::splat(8.0) * 2.0 / framing::VIEWPORT).min(size * 0.2);
-        Self {
-            low: self.low + padding,
-            high: self.high - padding,
-        }
-    }
-
-    pub(crate) fn pixels(self) -> Vec2 {
-        (self.high - self.low) * framing::VIEWPORT * 0.5
-    }
-
-    pub(crate) fn ground_aspect(self) -> f32 {
-        let size = self.pixels();
-        size.x / size.y
-    }
-
-    pub(crate) fn corners(self) -> [Vec2; 4] {
-        [
-            self.low,
-            Vec2::new(self.high.x, self.low.y),
-            self.high,
-            Vec2::new(self.low.x, self.high.y),
-        ]
-    }
-
-    pub(crate) fn ground(self) -> [Vec2; 4] {
-        self.corners().map(framing::field_to_world)
-    }
-}
-
 #[cfg(test)]
 /// Width of the gutter avatars travel along, in reference pixels.
 pub(crate) const AVATAR_GUTTER: f32 = 16.0;
 
 #[cfg(test)]
-pub(crate) use reflow::lifecycle::diagnostics::{capture, capturing, replay};
+pub(crate) use crate::tile_planner::diagnostics::{capture, capturing, replay};
 
 fn birth_presence(elapsed: u64) -> f32 {
     timing::birth_ease(
@@ -138,10 +42,6 @@ fn exit_presence(tick: u64, exit: crate::model::RepositoryExit) -> f32 {
     1.0 - timing::progress(elapsed, duration)
 }
 
-fn log_density_error(tile: Tile, files: f32, density: f32) -> f32 {
-    (tile.area() * density / files).ln().abs()
-}
-
 #[derive(Clone, Debug)]
 struct Sample {
     items: Vec<f32>,
@@ -157,6 +57,7 @@ struct Placement {
     center: Vec2,
 }
 
+#[cfg(test)]
 const GUTTER_MARGIN: f32 = 16.0;
 
 #[derive(Clone, Debug, Default)]
@@ -164,7 +65,7 @@ pub(crate) struct Packing {
     gutter_scale: f32,
     growth: f32,
     opening_ray_end: Option<usize>,
-    lifecycle: Option<Arc<reflow::lifecycle::Program>>,
+    lifecycle: Option<Arc<tile_planner::Plan>>,
     labels: Arc<[String]>,
     inputs: Arc<[Vec<Input>]>,
     samples: Arc<[Sample]>,
@@ -203,8 +104,6 @@ pub(crate) struct Inputs {
     rows: Vec<Vec<Input>>,
     items: Vec<Vec<f32>>,
     live_files: Vec<Vec<f32>>,
-    #[cfg(test)]
-    writes: Vec<Vec<usize>>,
 }
 
 impl Inputs {
@@ -214,21 +113,6 @@ impl Inputs {
             rows: Vec::with_capacity(ticks),
             items: Vec::with_capacity(ticks),
             live_files: Vec::with_capacity(ticks),
-            #[cfg(test)]
-            writes: Vec::new(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_writes(
-        &mut self,
-        repositories: usize,
-        writes: impl Iterator<Item = (usize, u64)>,
-    ) {
-        self.writes = vec![Vec::new(); repositories];
-        for (repository, tick) in writes {
-            self.writes[repository]
-                .push(usize::try_from(tick).expect("bounded write tick"));
         }
     }
 
@@ -284,10 +168,7 @@ impl Input {
     }
 }
 
-fn rotations(
-    program: &reflow::lifecycle::Program,
-    regions: &[Vec<Input>],
-) -> Vec<bool> {
+fn rotations(program: &tile_planner::Plan, regions: &[Vec<Input>]) -> Vec<bool> {
     if regions[0].len() != 1 {
         return vec![false; regions[0].len()];
     }
@@ -310,7 +191,7 @@ fn rotations(
 }
 
 #[cfg(test)]
-pub(crate) use reflow::lifecycle::diagnostics::without_exchanges;
+pub(crate) use crate::tile_planner::diagnostics::without_exchanges;
 impl Packing {
     pub(crate) fn for_playback(&self) -> Self {
         Self {
@@ -353,7 +234,7 @@ impl Packing {
 
     pub(crate) fn reflow_bytes(ticks: u128, repositories: u128) -> u128 {
         // The compiler can hold an exchange candidate and a history-only reference.
-        2 * reflow::lifecycle::Program::retained_bytes(repositories, ticks)
+        2 * tile_planner::Plan::retained_bytes(repositories, ticks)
     }
     #[cfg(test)]
     pub(crate) fn before_service(regions: &[Vec<RepositoryRegion>]) -> Self {
@@ -394,27 +275,26 @@ impl Packing {
             labels,
             rows: regions,
             items,
-            live_files,
-            #[cfg(test)]
-            writes,
+            mut live_files,
         } = inputs;
         let Some(first) = regions.first().filter(|r| !r.is_empty()) else {
             return Ok(Self::default());
         };
+        let archives: Vec<_> = (0..first.len())
+            .map(|id| exits.get(id).copied().flatten())
+            .collect();
+        if archives
+            .iter()
+            .flatten()
+            .any(|exit| exit.end == live_files.len() as u64)
+        {
+            live_files.push(live_files.last().expect("nonempty inputs").clone());
+        }
         let births: Vec<_> = (0..first.len())
             .map(|i| regions.iter().position(|r| r[i].live).unwrap_or(usize::MAX))
             .collect();
         let mut order: Vec<_> = (0..first.len()).collect();
         order.sort_by_key(|&i| (births[i], i));
-        let peak = items
-            .iter()
-            .map(|row| row.iter().sum::<f32>())
-            .fold(1.0, f32::max);
-        let area = peak * 100.0 + crate::model::count(first.len()) * 96.0_f32.powi(2);
-        let growth = (area / Tile::viewport().pixels().element_product())
-            .sqrt()
-            .max(1.0);
-        let space = Space::new(gutter_scale, growth);
         let span = usize::try_from(BIRTH_TICKS).expect("bounded birth");
         let windows: Vec<_> = births
             .iter()
@@ -427,17 +307,20 @@ impl Packing {
                 }
             })
             .collect();
-        let (stable, space) = if first.len() > 1
-            && exits.iter().all(Option::is_none)
-            && windows.iter().all(|&(start, end)| start == end)
-            && live_files.windows(2).all(|rows| rows[0] == rows[1])
-        {
-            let (opening, grown) =
-                reflow::opening::bands(space, &live_files[0], &births)?;
-            (Some(reflow::lifecycle::Program::stationary(opening)), grown)
-        } else {
-            (None, space)
-        };
+        let planned = tile_planner::plan(
+            tile_planner::Timeline {
+                live_files: &live_files,
+                births: &windows,
+                archives: &archives,
+            },
+            gutter_scale,
+        )?;
+        let space = Space::new(gutter_scale, planned.growth);
+        if let Some(reason) = planned.fallback {
+            eprintln!(
+                "tile planner fallback: {reason:?}; continuous fixed-column partitions"
+            );
+        }
         let samples: Vec<_> = items
             .into_iter()
             .enumerate()
@@ -495,41 +378,7 @@ impl Packing {
             aspect_checkpoint: None,
             exits,
         };
-        let program = if let Some(program) = stable {
-            program
-        } else {
-            let first = &packing.samples[0];
-            let active: Vec<_> = first
-                .presence
-                .iter()
-                .map(|&p| if p > 0.0 { 0 } else { usize::MAX })
-                .collect();
-            let (opening, grown) =
-                reflow::opening::bands(packing.space(), &first.items, &active)?;
-            packing.growth = grown.growth;
-            reflow::lifecycle::Program::plan(
-                &packing,
-                opening,
-                &windows,
-                reflow::lifecycle::ReflowTimes {
-                    live_files: &live_files,
-                    #[cfg(test)]
-                    writes: &writes,
-                },
-            )
-            .ok_or_else(|| {
-                anyhow::anyhow!("repository lifecycle has no certified flat schedule")
-            })?
-        };
-        #[cfg(test)]
-        reflow::lifecycle::diagnostics::finish(
-            &packing,
-            &program,
-            reflow::lifecycle::ReflowTimes {
-                live_files: &live_files,
-                writes: &writes,
-            },
-        )?;
+        let program = planned.plan;
         packing.rotated = rotations(&program, &packing.inputs);
         packing.lifecycle = Some(Arc::new(program));
         if let Some(program) = &packing.lifecycle {
@@ -637,6 +486,11 @@ impl Packing {
         self.lifecycle
             .as_ref()
             .is_some_and(|program| program.shifting(tick))
+    }
+    pub(crate) fn trails(&self, tick: u64) -> Vec<(usize, Tile)> {
+        self.lifecycle.as_ref().map_or_else(Vec::new, |program| {
+            program.trails(usize::try_from(tick).unwrap_or(usize::MAX))
+        })
     }
     pub(crate) fn opening_end(&self) -> Option<u64> {
         self.opening_ray_end
@@ -768,7 +622,7 @@ impl Packing {
     }
 
     /// Samples tiled and samples that reused the previous polygons, since the last call.
-    fn layout_at(&self, tick: usize, births: &[(usize, u64)]) -> reflow::Layout {
+    fn layout_at(&self, tick: usize, births: &[(usize, u64)]) -> tile_planner::Layout {
         self.lifecycle
             .as_ref()
             .expect("nonempty packing schedule")
@@ -1012,6 +866,25 @@ impl Packing {
 mod tests {
     use super::*;
 
+    #[test]
+    fn count_planner_coordinates_match_the_renderer() {
+        let tile = Tile::viewport();
+        let horizontal = 1.0 - 2.0 * framing::MARGIN / framing::VIEWPORT.x;
+        assert_eq!(tile.low.x, -horizontal);
+        assert_eq!(tile.high.x, horizontal);
+        assert_eq!(
+            tile.low.y,
+            (caption::BOTTOM + framing::MARGIN) * 2.0 / framing::VIEWPORT.y
+        );
+        assert_eq!(
+            tile.high.y,
+            (caption::TOP - framing::MARGIN) * 2.0 / framing::VIEWPORT.y
+        );
+        for (point, world) in tile.corners().into_iter().zip(tile.ground()) {
+            assert_eq!(world, framing::field_to_world(point));
+        }
+    }
+
     fn capacity_fixture() -> Vec<RepositoryRegion> {
         (0..128)
             .map(|i| RepositoryRegion {
@@ -1243,8 +1116,6 @@ mod tests {
             })
             .collect();
         let packing = Packing::before_service(&rows);
-        let program = packing.lifecycle.as_ref().unwrap();
-        let (start, end) = program.seam_shifts().last().unwrap();
         let share = |tick| {
             let (regions, _, _) = packing.sample_split(tick, tick, &[], None).unwrap();
             let areas: Vec<_> = regions
@@ -1253,8 +1124,8 @@ mod tests {
                 .collect();
             areas[0] / areas.iter().sum::<f32>()
         };
-        let before = share(start);
-        let after = share(end);
+        let before = share(149);
+        let after = share(459);
         assert!(
             after > before,
             "dominant tile share grew from {before:.3} to {after:.3}"
