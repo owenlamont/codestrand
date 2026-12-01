@@ -1,7 +1,11 @@
 use proptest::prelude::*;
 
-use super::layout::packing::reflow::lifecycle::checks;
-use super::{Planned, RepositoryExit, Timeline, plan};
+use super::layout::packing::reflow::motion_checks as checks;
+use super::{Planned, RepositoryExit, Timeline};
+
+fn plan(timeline: Timeline<'_>, gutter: f32) -> Result<Planned, super::Error> {
+    super::plan(timeline, gutter, 2 * 1024 * 1024 * 1024)
+}
 
 #[test]
 fn a_repository_reopening_an_empty_field_covers_it_immediately() {
@@ -27,18 +31,17 @@ fn a_repository_reopening_an_empty_field_covers_it_immediately() {
         4.0,
     )
     .unwrap();
-    let field =
-        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN);
+    let field = planned.plan.field();
     assert!(
         planned
             .plan
-            .sample(700, &[])
+            .sample_source(700, &[])
             .tiles
             .iter()
             .all(Option::is_none)
     );
     for tick in 701..=790 {
-        let frame = planned.plan.sample(tick, &[]);
+        let frame = planned.plan.sample_source(tick, &[]);
         assert_eq!(frame.gutters[1], Some(field));
     }
 }
@@ -62,16 +65,19 @@ fn staggered_births_honour_individual_presentation_clocks() {
     )
     .unwrap();
     for (repository, &(start, _)) in births.iter().enumerate().skip(1) {
-        assert!(planned.plan.sample(start, &[]).tiles[repository].is_none());
+        assert!(planned.plan.sample_source(start, &[]).tiles[repository].is_none());
         assert!(
-            planned.plan.sample(start + 1, &[(repository, 0)]).tiles[repository]
+            planned
+                .plan
+                .sample_source(start + 1, &[(repository, 0)])
+                .tiles[repository]
                 .is_none()
         );
     }
     assert!(
         planned
             .plan
-            .sample(300, &[])
+            .sample_source(300, &[])
             .tiles
             .iter()
             .all(Option::is_some)
@@ -93,12 +99,12 @@ fn the_first_birth_does_not_open_a_never_born_repository() {
     assert!(
         planned
             .plan
-            .sample(30, &[])
+            .sample_source(30, &[])
             .tiles
             .iter()
             .all(Option::is_none)
     );
-    let arrived = planned.plan.sample(31, &[]);
+    let arrived = planned.plan.sample_source(31, &[]);
     assert!(arrived.tiles[0].is_none());
     assert!(arrived.tiles[1].is_some());
 }
@@ -121,9 +127,9 @@ fn point_lifecycle_intervals_still_arrive_and_depart() {
         4.0,
     )
     .unwrap();
-    assert!(planned.plan.sample(30, &[]).tiles[1].is_none());
-    assert!(planned.plan.sample(210, &[]).tiles[1].is_some());
-    assert!(planned.plan.sample(planned.plan.last_tick(), &[]).tiles[1].is_none());
+    assert!(planned.plan.sample_source(30, &[]).tiles[1].is_none());
+    assert!(planned.plan.sample_source(210, &[]).tiles[1].is_some());
+    assert!(planned.plan.sample(planned.plan.last_tick()).tiles[1].is_none());
 }
 
 #[test]
@@ -145,7 +151,7 @@ fn a_second_repository_is_visible_before_its_first_service() {
     )
     .unwrap();
     assert!(
-        planned.plan.sample(179, &[]).tiles[1].is_some(),
+        planned.plan.sample_source(179, &[]).tiles[1].is_some(),
         "{:?}",
         planned.plan
     );
@@ -156,14 +162,12 @@ fn audit_case(
     timeline: Timeline<'_>,
     planning: std::time::Duration,
 ) -> anyhow::Result<()> {
-    let field =
-        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN);
+    let field = planned.plan.field();
     checks::hard(&planned.plan, field, 4.0, timeline.live_files.len())?;
     let quality = checks::quality(&planned.plan, 4.0, timeline.live_files);
     let timing = checks::history_timing(&planned.plan, timeline).is_err();
     eprintln!(
-        "CASE fallback={:?} aspect={} entitlement={} speed={} survivor_jumps={} timing={timing} plan_us={}",
-        planned.fallback,
+        "CASE aspect={} entitlement={} speed={} survivor_jumps={} timing={timing} plan_us={}",
         quality.aspect,
         quality.entitlement,
         quality.speed,
@@ -218,8 +222,7 @@ fn assert_produced(timeline: Timeline<'_>) {
         Ok(planned) => {
             checks::audited(
                 &planned.plan,
-                super::Space::new(4.0, planned.growth)
-                    .field(super::model::framing::MARGIN),
+                planned.plan.field(),
                 4.0,
                 timeline.live_files,
             )
@@ -304,17 +307,11 @@ fn simultaneous_archives_leave_an_empty_field() {
         4.0,
     )
     .unwrap();
-    checks::audited(
-        &planned.plan,
-        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
-        4.0,
-        &counts,
-    )
-    .unwrap();
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
     assert!(
         planned
             .plan
-            .sample(540, &[])
+            .sample(planned.plan.layout_tick(540))
             .tiles
             .iter()
             .all(Option::is_none)
@@ -337,22 +334,16 @@ fn simultaneous_births_keep_the_field_empty_until_they_arrive() {
     assert!(
         planned
             .plan
-            .sample(0, &[])
+            .sample_source(0, &[])
             .tiles
             .iter()
             .all(Option::is_none)
     );
-    checks::audited(
-        &planned.plan,
-        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
-        4.0,
-        &counts,
-    )
-    .unwrap();
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
     assert!(
         planned
             .plan
-            .sample(270, &[])
+            .sample_source(270, &[])
             .tiles
             .iter()
             .all(Option::is_some)
@@ -372,13 +363,7 @@ fn a_populated_birth_reaches_settled_entitlement() {
         4.0,
     )
     .unwrap();
-    checks::audited(
-        &planned.plan,
-        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
-        4.0,
-        &counts,
-    )
-    .unwrap();
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
 }
 
 #[test]
@@ -394,14 +379,8 @@ fn a_short_birth_can_settle_after_arriving() {
         4.0,
     )
     .unwrap();
-    assert!(planned.plan.sample(39, &[]).tiles[1].is_some());
-    checks::audited(
-        &planned.plan,
-        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
-        4.0,
-        &counts,
-    )
-    .unwrap();
+    assert!(planned.plan.sample_source(39, &[]).tiles[1].is_some());
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
 }
 
 #[test]
@@ -416,13 +395,7 @@ fn a_static_field_uses_geometry_constrained_entitlement() {
         4.0,
     )
     .unwrap();
-    checks::audited(
-        &planned.plan,
-        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
-        4.0,
-        &counts,
-    )
-    .unwrap();
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
 }
 
 #[test]
@@ -437,13 +410,7 @@ fn partition_floors_survive_coordinate_rounding() {
         4.0,
     )
     .unwrap();
-    checks::audited(
-        &planned.plan,
-        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
-        4.0,
-        &counts,
-    )
-    .unwrap();
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
 }
 
 #[test]
@@ -463,13 +430,9 @@ fn density_adjustments_cannot_drift_past_the_settle_backstop() {
         },
         4.0,
     ) {
-        Ok(planned) => checks::audited(
-            &planned.plan,
-            super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
-            4.0,
-            &counts,
-        )
-        .unwrap(),
+        Ok(planned) => {
+            checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
+        }
         Err(error) => panic!("{error}"),
     }
 }
@@ -505,13 +468,9 @@ fn an_archive_following_a_deletion_cannot_delay_the_backstop() {
         },
         4.0,
     ) {
-        Ok(planned) => checks::audited(
-            &planned.plan,
-            super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
-            4.0,
-            &counts,
-        )
-        .unwrap(),
+        Ok(planned) => {
+            checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
+        }
         Err(error) => panic!("{error}"),
     }
 }
@@ -529,13 +488,7 @@ fn populating_a_skeleton_keeps_swap_tails_disjoint() {
         4.0,
     )
     .unwrap();
-    checks::audited(
-        &planned.plan,
-        super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN),
-        4.0,
-        &counts,
-    )
-    .unwrap();
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
 }
 
 proptest! {
@@ -547,7 +500,7 @@ proptest! {
         let births = vec![(0, 0); repositories];
         let archives = vec![None; repositories];
         let planned = plan(Timeline { live_files: &counts, births: &births, archives: &archives }, 4.0)?;
-        checks::audited(&planned.plan, super::Space::new(4.0, planned.growth).field(super::model::framing::MARGIN), 4.0, &counts).map_err(|error| TestCaseError::fail(error.to_string()))?;
+        checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).map_err(|error| TestCaseError::fail(error.to_string()))?;
     }
 }
 

@@ -50,6 +50,7 @@ pub(super) struct Clock {
     pub(super) history: Schedule,
     presentation: Schedule,
     rebalances: Vec<(u64, u64, u64)>,
+    pacing: std::sync::Arc<crate::tile_planner::Pacing>,
 }
 
 impl Clock {
@@ -59,6 +60,7 @@ impl Clock {
             + super::checkpoint_memory::buffer_bytes::<(u64, u64, u64)>(
                 self.rebalances.capacity(),
             )
+            + self.pacing.retained_bytes()
     }
 
     pub(super) fn new(history: Schedule, presentation: Schedule) -> Self {
@@ -66,9 +68,20 @@ impl Clock {
             history,
             presentation,
             rebalances: Vec::new(),
+            pacing: std::sync::Arc::default(),
         }
     }
 
+    pub(super) fn set_pacing(&mut self, pacing: crate::tile_planner::Pacing) {
+        self.pacing = std::sync::Arc::new(pacing);
+        self.rebalances.clear();
+    }
+
+    pub(super) fn paced(&self) -> bool {
+        self.pacing.has_pauses()
+    }
+
+    #[cfg(test)]
     pub(super) fn set_rebalances(
         &mut self,
         intervals: impl Iterator<Item = (u64, u64)>,
@@ -129,10 +142,25 @@ impl Clock {
         if let Some(&(start, _, _)) = self.rebalances.get(next_rebalance) {
             tiles = tiles.min(start);
         }
-        (tiles, content)
+        (
+            tiles,
+            self.pacing
+                .source_tick(usize::try_from(content).expect("bounded content tick"))
+                as u64,
+        )
     }
 
     pub(super) fn present(&self, history: Time) -> Time {
+        if history == Time::INFINITY {
+            return history;
+        }
+        let source = usize::try_from(first_tick(history)).expect("bounded source tick");
+        let history = tick_time(self.pacing.layout_tick(source) as u64)
+            .after(history.since(tick_time(source as u64)));
+        self.present_layout(history)
+    }
+
+    pub(super) fn present_layout(&self, history: Time) -> Time {
         let next = self
             .history
             .starts
@@ -148,12 +176,39 @@ impl Clock {
 
     /// The presentation tick for a history sample after the final commit.
     pub(super) fn present_tail_tick(&self, history_tick: u64) -> u64 {
+        let history_tick = self
+            .pacing
+            .layout_tick(usize::try_from(history_tick).expect("bounded source tick"))
+            as u64;
+        self.present_layout_tail_tick(history_tick)
+    }
+
+    pub(super) fn present_layout_tail_tick(&self, history_tick: u64) -> u64 {
         self.presentation
             .present_tail_tick(&self.history, history_tick)
     }
 }
 
 impl Schedule {
+    pub(super) fn paced(&self, pacing: &crate::tile_planner::Pacing) -> Self {
+        let mut result = self.clone();
+        for (start, service) in result.starts.iter_mut().zip(&mut result.services) {
+            let source = usize::try_from(service.tick).expect("bounded service tick");
+            let layout = pacing.layout_tick(source);
+            *start = start.after(tick_time((layout - source) as u64));
+            service.tick = layout as u64;
+            if first_tick(*start) != service.tick {
+                *start = tick_time(service.tick);
+            }
+            service.tile_floor = 0;
+        }
+        result.birth_protections.clear();
+        result.walk_protections.clear();
+        result.motion_protections.clear();
+        result.ray_holds.clear();
+        result
+    }
+
     pub(super) fn replay_bytes(&self) -> u128 {
         use super::checkpoint_memory::{buffer_bytes, retained_fields};
 
@@ -310,25 +365,6 @@ impl Schedule {
         }
     }
 
-    pub(super) fn protect_opening_rays(&mut self, events: &[Event], end: u64) {
-        // Overlapping births can move an opening gutter past a stationary source.
-        let mut latest_arrival = None;
-        for (index, (event, service)) in events.iter().zip(&self.services).enumerate() {
-            if service.tick > end {
-                break;
-            }
-            if service.birth
-                && let Some(earlier) = latest_arrival
-            {
-                self.ray_holds.push((index, earlier, BIRTH_TICKS + 1));
-            }
-            if creates_arrivals(event) {
-                latest_arrival = Some(index);
-            }
-        }
-        self.ray_holds.sort_unstable_by_key(|&(commit, ..)| commit);
-    }
-
     pub(super) fn protect_walk_after(&mut self, commit: usize) -> bool {
         let Some((birth, _)) = self.births().find(|&(index, _)| index > commit) else {
             return false;
@@ -358,6 +394,7 @@ impl Schedule {
             || padding.iter().any(|&(_, ticks)| ticks > 0)
     }
 
+    #[cfg(test)]
     pub(super) fn protect_tile_motion(
         &mut self,
         intervals: impl Iterator<Item = (u64, u64)>,
@@ -532,7 +569,6 @@ impl Schedule {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn commit_ticks(&self) -> impl Iterator<Item = u64> + '_ {
         self.services.iter().map(|service| service.tick)
     }
@@ -751,6 +787,44 @@ pub(super) fn first_tick(start: Time) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_padding_and_travel_waits_do_not_skip_either_clock() {
+        let mut events = crate::timeline::synthetic();
+        events.truncate(2);
+        let source = Schedule::new(&events, 1.0, 1.0);
+        let commit = source.services[1].tick;
+        let hold = usize::try_from(commit - 1).unwrap();
+        let pacing =
+            crate::tile_planner::Pacing::new([(hold, hold, hold + 20)].into_iter());
+        let layout = source.paced(&pacing);
+        let shown =
+            layout.with_travel(events.len(), |index| if index == 1 { 60 } else { 0 });
+        let arrival = shown.services[1].tick;
+        let mut clock = Clock::new(layout, shown);
+        clock.set_pacing(pacing);
+        assert_eq!(clock.present(Time::INFINITY), Time::INFINITY);
+        for tick in 0..arrival + 10 {
+            let before = clock.rows(tick);
+            let after = clock.rows(tick + 1);
+            assert!(
+                (before.0..=before.0 + 1).contains(&after.0),
+                "layout at {tick}"
+            );
+            assert!(
+                (before.1..=before.1 + 1).contains(&after.1),
+                "source at {tick}"
+            );
+        }
+        assert_eq!(clock.rows(arrival - 1).1, commit - 1);
+        assert_eq!(clock.rows(arrival).1, commit);
+        assert_eq!(first_tick(clock.present(tick_time(commit))), arrival);
+        for (&start, service) in
+            clock.history.starts.iter().zip(&clock.history.services)
+        {
+            assert_eq!(first_tick(start), service.tick);
+        }
+    }
 
     #[test]
     fn a_retained_coauthor_keeps_the_original_rings_latest_cast() {

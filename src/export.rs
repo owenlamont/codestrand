@@ -67,6 +67,10 @@ pub(super) fn render(
     camera_path: Option<&crate::camera_path::CameraPath>,
 ) -> anyhow::Result<()> {
     let mut manifest = BufWriter::new(File::create(directory.join("frames.csv"))?);
+    #[cfg(test)]
+    let mut drawn = std::env::var_os("CODESTRAND_DRAWN_CAPTURE")
+        .map(|path| File::create(path).map(BufWriter::new))
+        .transpose()?;
     writeln!(manifest, "{MANIFEST_HEADER}")?;
     initialize(&mut app, &target)?;
     let mut png = encoder.is_none().then(png::Writer::new).transpose()?;
@@ -120,6 +124,14 @@ pub(super) fn render(
             update(&mut app)?;
             captures.write_ready(&mut write)?;
             record_frame(&mut app, &mut manifest, index)?;
+            #[cfg(test)]
+            if let Some(writer) = &mut drawn {
+                serde_json::to_writer(
+                    &mut *writer,
+                    &scene::drawn_geometry(app.world_mut()),
+                )?;
+                writeln!(writer)?;
+            }
             while captures.pending.len() >= MAX_PENDING_CAPTURES {
                 update(&mut app)?;
                 captures.write_ready(&mut write)?;

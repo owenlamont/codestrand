@@ -1164,6 +1164,10 @@ mod tests {
             |progress| source.load_with_memory(progress, available),
         )?;
         eprintln!("warm native initial planning {:?}", started.elapsed());
+        for frame in 0..18_000 {
+            simulation.advance_to(frame, 30);
+            simulation.report_order(frame);
+        }
         let rays = simulation.audit_visible_rays(18_000)?;
         eprintln!(
             "warm native 18000 ticks rays={rays} elapsed={:?}",

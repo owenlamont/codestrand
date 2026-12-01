@@ -14,8 +14,6 @@ use super::{Error, RepositoryExit, Timeline};
 thread_local! {
     static CAPTURING: Cell<bool> = const { Cell::new(false) };
     static CAPTURED: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
-    static EXCHANGES_DISABLED: Cell<bool> = const { Cell::new(false) };
-    static FALLBACK_FORCED: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,37 +89,6 @@ fn save(snapshot: &Snapshot, output: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn without_exchanges<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            EXCHANGES_DISABLED.set(self.0);
-        }
-    }
-    let _restore = Restore(EXCHANGES_DISABLED.replace(true));
-    run()
-}
-
-pub(crate) fn exchanges_enabled() -> bool {
-    !EXCHANGES_DISABLED.get()
-}
-
-pub(crate) fn with_fallback<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            FALLBACK_FORCED.set(self.0);
-        }
-    }
-    let _restore = Restore(FALLBACK_FORCED.replace(true));
-    run()
-}
-
-pub(crate) fn fallback_forced() -> bool {
-    FALLBACK_FORCED.get()
-        || std::env::var_os("CODESTRAND_FORCE_TILE_FALLBACK").is_some()
-}
-
 pub(crate) fn replay(directory: &Path, _verify: bool) -> anyhow::Result<()> {
     let started = Instant::now();
     let path = directory.join("counts.json");
@@ -139,29 +106,29 @@ pub(crate) fn replay(directory: &Path, _verify: bool) -> anyhow::Result<()> {
             archives: &saved.archives,
         },
         saved.gutter,
+        2 * 1024 * 1024 * 1024,
     )?;
     let elapsed = planning.elapsed();
     if let Some(path) = std::env::var_os("CODESTRAND_GEOMETRY_TRACE") {
         let mut writer = BufWriter::new(File::create(path)?);
         writeln!(writer, "growth={:?}", planned.growth)?;
-        for tick in 0..saved.live_files.len() {
+        for tick in 0..=planned.plan.last_tick() {
             writeln!(
                 writer,
                 "{tick}: {:?} {:?}",
-                planned.plan.sample(tick, &[]),
+                planned.plan.sample(tick),
                 planned.plan.trails(tick)
             )?;
         }
         writer.flush()?;
     }
-    super::layout::packing::reflow::lifecycle::checks::audited(
+    super::layout::packing::reflow::motion_checks::audited(
         &planned.plan,
-        super::Space::new(saved.gutter, planned.growth)
-            .field(super::model::framing::MARGIN),
+        planned.plan.field(),
         saved.gutter,
         &saved.live_files,
     )?;
-    let timing = super::layout::packing::reflow::lifecycle::checks::history_timing(
+    let timing = super::layout::packing::reflow::motion_checks::history_timing(
         &planned.plan,
         Timeline {
             live_files: &saved.live_files,
@@ -170,7 +137,7 @@ pub(crate) fn replay(directory: &Path, _verify: bool) -> anyhow::Result<()> {
         },
     )
     .is_err();
-    eprintln!("fallback={:?} timing_degraded={timing}", planned.fallback);
+    eprintln!("timing_degraded={timing}");
     eprintln!(
         "count replay load={loaded:?} planning={elapsed:?} total={:?}",
         started.elapsed()

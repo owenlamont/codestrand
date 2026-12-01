@@ -1,13 +1,14 @@
 use crate::tile_planner::model::{caption, framing};
 use glam::Vec2;
+#[cfg(test)]
 pub(crate) const BOUND: f32 = 3.5;
 pub(crate) const MIN_TILE_SIDE_PX: f32 = 16.0;
-pub(crate) const MAX_REBALANCE_TILES: usize = 128;
-const TILE_SPAN_EPSILON_PX: f32 = 0.001;
 
+#[cfg(test)]
 pub fn minimum_tile_span(cross_px: f32) -> f32 {
     (cross_px / BOUND).max(MIN_TILE_SIDE_PX)
 }
+pub(crate) const MAX_REBALANCE_TILES: usize = 128;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Space {
@@ -38,6 +39,7 @@ pub struct Tile {
 }
 
 impl Tile {
+    #[cfg(test)]
     fn is_settled_shape(self) -> bool {
         const ASPECT_EPSILON: f32 = 1e-6;
         let aspects = (1.0 / BOUND - ASPECT_EPSILON)..=(BOUND + ASPECT_EPSILON);
@@ -101,36 +103,17 @@ impl Tile {
 }
 
 const GUTTER_MARGIN: f32 = 16.0;
-fn log_density_error(tile: Tile, files: f32, density: f32) -> f32 {
-    (tile.area() * density / files).ln().abs()
-}
 #[path = "packing/reflow.rs"]
 pub(crate) mod reflow;
 #[path = "packing/timing.rs"]
 pub(crate) mod timing;
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Packing {
-    gutter_scale: f32,
-    growth: f32,
-    labels: Vec<String>,
-    exits: Vec<Option<crate::tile_planner::model::RepositoryExit>>,
-}
-impl Packing {
-    fn space(&self) -> Space {
-        Space::new(self.gutter_scale, self.growth)
-    }
-}
-fn birth_presence(elapsed: u64) -> f32 {
-    timing::birth_ease(usize::try_from(elapsed).expect("bounded birth"), 90)
-}
 
 pub(crate) fn plan(
     timeline: crate::tile_planner::Timeline<'_>,
     gutter: f32,
+    memory_limit: u128,
 ) -> Result<crate::tile_planner::Planned, crate::tile_planner::Error> {
     use crate::tile_planner::{Error, Planned};
-    use reflow::lifecycle::Program;
-
     let repositories = timeline.births.len();
     if !gutter.is_finite() || !(0.0..=20.0).contains(&gutter) {
         return Err(Error::InvalidTimeline(
@@ -159,55 +142,6 @@ pub(crate) fn plan(
             "lifecycle intervals must lie within the count history",
         ));
     }
-    if repositories == 0 {
-        return Ok(Planned {
-            plan: Program::stationary(reflow::Layout::default()),
-            growth: 1.0,
-            fallback: None,
-        });
-    }
-    let attempt = crate::tile_planner::budget::run(|| {
-        #[cfg(test)]
-        if crate::tile_planner::diagnostics::fallback_forced() {
-            return Err(crate::tile_planner::FallbackReason::NoCertificate);
-        }
-        let result = certified(timeline, gutter);
-        if crate::tile_planner::budget::available() {
-            result
-        } else {
-            Err(crate::tile_planner::FallbackReason::SearchBudget)
-        }
-    });
-    Ok(attempt.unwrap_or_else(|reason| {
-        let (plan, growth) = reflow::fallback::plan(timeline, gutter);
-        Planned {
-            plan,
-            growth,
-            fallback: Some(reason),
-        }
-    }))
-}
-
-fn certified(
-    timeline: crate::tile_planner::Timeline<'_>,
-    gutter: f32,
-) -> Result<crate::tile_planner::Planned, crate::tile_planner::FallbackReason> {
-    use crate::tile_planner::{FallbackReason, Planned};
-    use reflow::lifecycle::{Program, ReflowTimes};
-    let repositories = timeline.births.len();
-    if !timeline.births.iter().any(|&(_, end)| end == 0)
-        || timeline
-            .births
-            .iter()
-            .any(|&(start, end)| start == end && start != 0 && start != usize::MAX)
-        || timeline
-            .archives
-            .iter()
-            .flatten()
-            .any(|exit| exit.start == exit.end)
-    {
-        return Err(FallbackReason::NoCertificate);
-    }
     let peak = timeline
         .live_files
         .iter()
@@ -218,46 +152,12 @@ fn certified(
     let growth = (area / Tile::viewport().pixels().element_product())
         .sqrt()
         .max(1.0);
-    let active: Vec<_> = timeline
-        .births
-        .iter()
-        .map(|&(_, end)| if end == 0 { 0 } else { usize::MAX })
-        .collect();
-    let (opening, space) = reflow::opening::bands(
-        Space::new(gutter, growth),
-        &timeline.live_files[0],
-        &active,
-    )
-    .map_err(|_| FallbackReason::NoCertificate)?;
-    let packing = Packing {
-        gutter_scale: gutter,
-        growth: space.growth,
-        labels: (0..repositories).map(|id| id.to_string()).collect(),
-        exits: timeline.archives.to_vec(),
-    };
-    let plan = Program::plan(
-        &packing,
-        opening,
-        timeline.births,
-        ReflowTimes {
-            live_files: timeline.live_files,
-        },
-    )
-    .ok_or(FallbackReason::NoCertificate)?;
-    let plan = plan.with_opening_start(
-        timeline
-            .births
-            .iter()
-            .map(|&(start, _)| start)
-            .min()
-            .unwrap_or(0),
-    );
-    if !plan.minimum_sides(timeline.live_files.len()) {
-        return Err(FallbackReason::MinimumSide);
-    }
     Ok(Planned {
-        plan,
-        growth: space.growth,
-        fallback: None,
+        plan: crate::tile_planner::MotionPlan::compile_with_memory_limit(
+            timeline,
+            Space::new(gutter, growth),
+            memory_limit,
+        )?,
+        growth,
     })
 }

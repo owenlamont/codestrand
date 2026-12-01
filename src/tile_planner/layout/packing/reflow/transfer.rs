@@ -3,7 +3,7 @@ use glam::Vec2;
 use super::{
     Layout, Tile,
     columns::{self, Column},
-    retirement,
+    geometry,
     swap::{MAX_EDGE_STEP_PX, Rect},
     timing,
 };
@@ -12,11 +12,13 @@ use crate::tile_planner::model::{count, framing};
 #[derive(Debug)]
 pub(super) struct Transfer {
     pub guest: usize,
+    local_guest: usize,
     columns: Vec<Column>,
     affected: Vec<usize>,
     start_areas: Vec<f64>,
     end_areas: Vec<f64>,
     field: Tile,
+    geometry_field: Tile,
     glass: Tile,
     gap: f32,
     parks: [Tile; 2],
@@ -43,16 +45,40 @@ fn intersection(a: Tile, b: Tile) -> Tile {
 
 fn blend(a: Tile, b: Tile, t: f32) -> Tile {
     Tile {
-        low: a.low.lerp(b.low, t),
-        high: a.high.lerp(b.high, t),
+        low: a
+            .low
+            .as_dvec2()
+            .lerp_monotonic(b.low.as_dvec2(), f64::from(t))
+            .as_vec2(),
+        high: a
+            .high
+            .as_dvec2()
+            .lerp_monotonic(b.high.as_dvec2(), f64::from(t))
+            .as_vec2(),
     }
 }
 
 impl Transfer {
-    pub(super) fn retained_bytes(repositories: u128) -> u128 {
-        std::mem::size_of::<Self>() as u128
-            + Layout::heap_bytes(repositories)
-            + 2 * (repositories + 1) * std::mem::size_of::<f64>() as u128
+    pub(super) fn participants(&self) -> &[usize] {
+        &self.affected
+    }
+
+    pub(super) fn retain_members(&mut self, members: &[usize]) {
+        self.guest = members
+            .binary_search(&self.guest)
+            .expect("transfer guest retained");
+        for id in &mut self.affected {
+            *id = members
+                .binary_search(id)
+                .expect("transfer participant retained");
+        }
+    }
+    pub(super) fn heap_bytes(&self) -> u128 {
+        super::buffer_bytes(&self.columns)
+            + self.columns.iter().map(Column::heap_bytes).sum::<u128>()
+            + super::buffer_bytes(&self.affected)
+            + super::buffer_bytes(&self.start_areas)
+            + super::buffer_bytes(&self.end_areas)
     }
     pub(super) fn plan(
         from: &Layout,
@@ -68,10 +94,11 @@ impl Transfer {
         })
     }
 
-    fn forward(from: &Layout, target: &Layout, guest: usize, gap: f32) -> Option<Self> {
-        if !crate::tile_planner::budget::available() {
-            return None;
-        }
+    fn transfer_columns(
+        from: &Layout,
+        target: &Layout,
+        guest: usize,
+    ) -> Option<(usize, usize, Vec<Column>)> {
         let source = from
             .columns
             .iter()
@@ -97,6 +124,19 @@ impl Transfer {
         {
             return None;
         }
+        for (column, original) in target_columns.iter_mut().zip(&from.columns) {
+            if column.upward != original.upward {
+                column.rows.reverse();
+                column.reversed.reverse();
+                column.upward = original.upward;
+            }
+        }
+        Some((source, destination, target_columns))
+    }
+
+    fn forward(from: &Layout, target: &Layout, guest: usize, gap: f32) -> Option<Self> {
+        let (source, destination, target_columns) =
+            Self::transfer_columns(from, target, guest)?;
         let mut columns = from.columns.clone();
         let mut expected_source = columns[source].clone();
         expected_source.remove(guest);
@@ -115,15 +155,18 @@ impl Transfer {
                 *member = virtual_guest;
             }
         }
-        let mut start_areas: Vec<_> = from
-            .gutters
-            .iter()
-            .map(|tile| tile.map_or(0.0, area))
+        let affected: Vec<_> = from.columns[source]
+            .members()
+            .chain(from.columns[destination].members())
             .collect();
-        let mut end_areas: Vec<_> = target
-            .gutters
+        let local_guest = affected.iter().position(|&id| id == guest)?;
+        let mut start_areas: Vec<_> = affected
             .iter()
-            .map(|tile| tile.map_or(0.0, area))
+            .map(|&id| from.gutters[id].map_or(0.0, area))
+            .collect();
+        let mut end_areas: Vec<_> = affected
+            .iter()
+            .map(|&id| target.gutters[id].map_or(0.0, area))
             .collect();
         start_areas.push(0.0);
         end_areas.push(0.0);
@@ -137,18 +180,35 @@ impl Transfer {
                 return None;
             }
         }
-        let field = retirement::gutter_bounds(from)?;
-        let glass = retirement::rectangle_bounds(&from.tiles)?;
+        let field = geometry::gutter_bounds(from)?;
+        let glass = geometry::rectangle_bounds(&from.tiles)?;
+        let geometry_field = geometry::rectangle_bounds(
+            &affected
+                .iter()
+                .map(|&id| from.gutters[id])
+                .collect::<Vec<_>>(),
+        )?;
+        let mut columns =
+            columns[source.min(destination)..=source.max(destination)].to_vec();
+        for member in columns
+            .iter_mut()
+            .flat_map(|column| column.rows.iter_mut().flatten())
+        {
+            *member = if *member == virtual_guest {
+                affected.len()
+            } else {
+                affected.iter().position(|id| *id == *member)?
+            };
+        }
         let mut transfer = Self {
             guest,
-            affected: from.columns[source]
-                .members()
-                .chain(from.columns[destination].members())
-                .collect(),
+            local_guest,
+            affected,
             columns,
             start_areas,
             end_areas,
             field,
+            geometry_field,
             glass,
             gap,
             parks: [from.gutters[guest]?, target.gutters[guest]?],
@@ -161,7 +221,7 @@ impl Transfer {
     }
 
     fn choose_parks(&mut self) -> Option<()> {
-        let guest = self.guest;
+        let guest = self.local_guest;
         let virtual_guest = self.start_areas.len() - 1;
         let gap = self.gap;
         let glass = self.glass;
@@ -196,10 +256,7 @@ impl Transfer {
         if let Some((source, destination)) = support(guest, 0.0, 0.5, source)
             .zip(support(virtual_guest, 0.5, 1.0, destination))
         {
-            let interior = Tile {
-                low: glass.low + padding,
-                high: glass.high - padding,
-            };
+            let interior = self.field;
             let source = intersection(source, interior);
             let destination = intersection(destination, interior);
             let shared = intersection(source, destination);
@@ -210,8 +267,8 @@ impl Transfer {
                 self.parks = [source, destination].map(|support| {
                     let x = (support.low.x + support.high.x - width) * 0.5;
                     Tile {
-                        low: Vec2::new(x, shared.low.y),
-                        high: Vec2::new(x + width, shared.high.y),
+                        low: Vec2::new(x.max(support.low.x), shared.low.y),
+                        high: Vec2::new((x + width).min(support.high.x), shared.high.y),
                     }
                 });
             }
@@ -220,12 +277,9 @@ impl Transfer {
     }
 
     fn certify(&mut self) -> Option<()> {
-        let guest = self.guest;
+        let guest = self.local_guest;
         let virtual_guest = self.start_areas.len() - 1;
         for phase in 0..5 {
-            if !crate::tile_planner::budget::available() {
-                return None;
-            }
             let mut previous = self.phase(phase, 0.0);
             let mut derivative = 0.0_f32;
             for sample in 1..=256 {
@@ -238,20 +292,17 @@ impl Transfer {
             let ticks = (derivative
                 / (timing::REFLOW_LINEAR_FRACTION * MAX_EDGE_STEP_PX))
                 .ceil();
-            if !ticks.is_finite() || ticks > 600.0 {
+            if !ticks.is_finite() || f64::from(ticks) > f64::from(u32::MAX) {
                 return None;
             }
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
-                reason = "finite duration bounded by 600 ticks"
+                reason = "finite nonnegative duration checked against u32 range"
             )]
             {
                 self.spans[phase] = (ticks as usize).max(1);
             }
-        }
-        if self.duration() > 600 {
-            return None;
         }
         let mut previous = self.frame(0);
         for tick in 0..=self.duration() {
@@ -279,8 +330,23 @@ impl Transfer {
                     .enumerate()
                     .filter(|&(id, _)| id != guest && id != virtual_guest)
                     .filter_map(|(_, &cell)| cell)
-                    .any(|cell| !self.inset(cell).is_settled_shape())
+                    .any(|cell| self.inset(cell).pixels().min_element() < 16.0 - 1e-3)
             {
+                #[cfg(test)]
+                eprintln!(
+                    "transfer certificate tick={tick} cover={} head={} edge={} survivor={}",
+                    (covered - area(*head)).abs(),
+                    self.inset(*head).pixels().min_element(),
+                    edge_step(&previous, &current, |cell| self.inset(cell)),
+                    geometry
+                        .cells
+                        .iter()
+                        .enumerate()
+                        .filter(|&(id, _)| id != guest && id != virtual_guest)
+                        .filter_map(|(_, &cell)| cell)
+                        .map(|cell| self.inset(cell).pixels().min_element())
+                        .fold(f32::INFINITY, f32::min)
+                );
                 return None;
             }
             previous = current;
@@ -299,12 +365,13 @@ impl Transfer {
             .zip(&self.end_areas)
             .map(|(&a, &b)| a + (b - a) * f64::from(fraction))
             .collect();
-        let guest_area = areas[self.guest];
+        let guest_area = areas[self.local_guest];
         let virtual_guest = areas.len() - 1;
-        areas[self.guest] = guest_area * (1.0 - f64::from(fraction));
+        areas[self.local_guest] = guest_area * (1.0 - f64::from(fraction));
         areas[virtual_guest] = guest_area * f64::from(fraction);
-        let cells = columns::cells(Rect::from_tile(self.field), &self.columns, &areas);
-        let parts = [cells[self.guest], cells[virtual_guest]]
+        let cells =
+            columns::cells(Rect::from_tile(self.geometry_field), &self.columns, &areas);
+        let parts = [cells[self.local_guest], cells[virtual_guest]]
             .into_iter()
             .flatten()
             .filter(|cell| cell.high.cmpgt(cell.low).all())
@@ -354,8 +421,7 @@ impl Transfer {
 
     pub(super) fn apply(&self, layout: &mut Layout, tick: usize) {
         let (geometry, head) = self.frame(tick);
-        for &id in &self.affected {
-            let cell = geometry.cells[id];
+        for (&id, &cell) in self.affected.iter().zip(&geometry.cells) {
             let cell = if id == self.guest { Some(head) } else { cell };
             layout.gutters[id] = cell;
             layout.tiles[id] = cell.map(|cell| self.inset(cell));
@@ -376,22 +442,24 @@ impl Transfer {
             && ((a.high.x - b.low.x).abs() <= f32::EPSILON
                 || (b.high.x - a.low.x).abs() <= f32::EPSILON)
         {
-            let seam = if a.low.x < b.low.x {
-                a.high.x
+            let small = usize::from(
+                visible[1].high.y - visible[1].low.y
+                    < visible[0].high.y - visible[0].low.y,
+            );
+            let other = visible[1 - small];
+            let shift = 0.0_f32
+                .max(other.low.y - visible[small].low.y)
+                .min(other.high.y - visible[small].high.y);
+            visible[small].low.y += shift;
+            visible[small].high.y += shift;
+            let (left, right) = if a.low.x < b.low.x {
+                (visible[0], visible[1])
             } else {
-                b.high.x
+                (visible[1], visible[0])
             };
-            let overlap = intersection(*a, *b);
-            let pad = Vec2::splat(self.gap) / framing::VIEWPORT;
             let bridge = Tile {
-                low: Vec2::new(
-                    seam - pad.x,
-                    (overlap.low.y + pad.y).max(self.glass.low.y),
-                ),
-                high: Vec2::new(
-                    seam + pad.x,
-                    (overlap.high.y - pad.y).min(self.glass.high.y),
-                ),
+                low: Vec2::new(left.high.x, left.low.y.max(right.low.y)),
+                high: Vec2::new(right.low.x, left.high.y.min(right.high.y)),
             };
             if bridge.high.cmpgt(bridge.low).all() {
                 let mut uncovered = vec![bridge];
@@ -458,6 +526,15 @@ fn edge_step(
     b: &(Geometry, Tile),
     inset: impl Fn(Tile) -> Tile,
 ) -> f32 {
+    let notch = match (a.0.parts.as_slice(), b.0.parts.as_slice()) {
+        ([a_left, a_right], [b_left, b_right]) => {
+            let low = (a_left.low.y - a_right.low.y) - (b_left.low.y - b_right.low.y);
+            let high =
+                (a_left.high.y - a_right.high.y) - (b_left.high.y - b_right.high.y);
+            low.abs().max(high.abs()) * framing::VIEWPORT.y * 0.5
+        }
+        _ => 0.0,
+    };
     a.0.cells
         .iter()
         .zip(&b.0.cells)
@@ -470,7 +547,7 @@ fn edge_step(
                 * 0.5)
                 .max_element()
         })
-        .fold(0.0, f32::max)
+        .fold(notch, f32::max)
 }
 
 #[cfg(test)]
@@ -490,7 +567,7 @@ mod tests {
             .iter()
             .map(|cell| {
                 cell.map(|cell| {
-                    super::super::lifecycle::glass_in_cell(
+                    super::super::geometry::glass_in_cell(
                         cell,
                         field.tile(),
                         glass,
@@ -579,6 +656,48 @@ mod tests {
     }
 
     #[test]
+    fn balanced_transfer_opens_its_notch_within_the_motion_budget() {
+        let field = Rect {
+            low: DVec2::ZERO,
+            high: DVec2::new(2134.0, 1088.0),
+        };
+        let glass = Rect {
+            low: DVec2::splat(2.0),
+            high: field.high - DVec2::splat(2.0),
+        }
+        .tile();
+        let column = |members: Vec<usize>, upward| Column {
+            reversed: vec![false; members.len()],
+            rows: members.into_iter().map(|id| vec![id]).collect(),
+            upward,
+        };
+        let width = 1067.0;
+        let from = layout(
+            field,
+            glass,
+            vec![column(vec![1], false), column(vec![0, 2], true)],
+            &[width * 80.0, width * 1088.0, width * 1008.0],
+            4.0,
+        );
+        let target = layout(
+            field,
+            glass,
+            vec![column(vec![1, 0], false), column(vec![2], true)],
+            &[width * 80.0, width * 1008.0, width * 1088.0],
+            4.0,
+        );
+        let transfer = Transfer::plan(&from, &target, 0, 4.0).unwrap();
+        let middle = transfer.spans[..3].iter().sum::<usize>();
+        let parts = transfer.frame(middle + 2).0.parts;
+        let notch =
+            (parts[0].high.y - parts[1].high.y).abs() * framing::VIEWPORT.y * 0.5;
+        assert!(
+            notch <= 2.0 * MAX_EDGE_STEP_PX + 0.001,
+            "new notch {notch}px"
+        );
+    }
+
+    #[test]
     fn a_boundary_child_transfers_between_nested_rows() {
         let columns = vec![
             Column {
@@ -624,11 +743,11 @@ mod tests {
                     <= MAX_EDGE_STEP_PX + 1e-3
             );
             let geometry = transfer.frame(tick).0;
-            let cells: Vec<_> = geometry
-                .cells
+            let cells: Vec<_> = frame
+                .gutters
                 .iter()
                 .enumerate()
-                .filter(|&(id, _)| id != 3 && id != areas.len())
+                .filter(|&(id, _)| id != 3)
                 .filter_map(|(_, &cell)| cell)
                 .chain(geometry.parts)
                 .collect();

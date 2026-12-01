@@ -1,16 +1,10 @@
 //! Timing curves for repository cell movement.
 
-use crate::tile_planner::model::{TICK_RATE, count};
-
-#[cfg(test)]
-pub(crate) const MAX_EXCHANGE_HISTORY_DELAY_TICKS: usize = TICK_RATE as usize;
+use crate::tile_planner::model::count;
 
 pub(super) const RAMP_FRACTION: f32 = 0.125;
 pub(super) const REFLOW_LINEAR_FRACTION: f32 = 1.0 - RAMP_FRACTION;
 
-pub(super) fn reflow_ticks() -> usize {
-    span(2 * TICK_RATE)
-}
 pub(crate) fn progress(elapsed: usize, duration: usize) -> f32 {
     ease(elapsed, duration, RAMP_FRACTION)
 }
@@ -41,10 +35,6 @@ pub(super) fn ease(elapsed: usize, duration: usize, ramp_fraction: f32) -> f32 {
     } else {
         1.0 - integrate(1.0 - phase)
     }
-}
-
-fn span(ticks: u32) -> usize {
-    usize::try_from(ticks).expect("tick spans fit usize")
 }
 
 #[cfg(test)]

@@ -1,0 +1,372 @@
+use glam::{DVec2, Vec2};
+
+use super::{
+    Layout, Space, Tile,
+    columns::Column,
+    swap::{self, Rect, Swap},
+};
+use crate::tile_planner::model::framing;
+
+#[derive(Debug)]
+pub(super) enum Motion {
+    Resize {
+        before: Layout,
+        after: Layout,
+        ticks: usize,
+    },
+    Exchange(Box<Swap>),
+}
+
+impl Motion {
+    pub(super) fn heap_bytes(&self) -> u128 {
+        match self {
+            Self::Resize { before, after, .. } => {
+                before.heap_bytes() + after.heap_bytes()
+            }
+            Self::Exchange(swap) => {
+                std::mem::size_of::<Swap>() as u128 + swap.heap_bytes()
+            }
+        }
+    }
+    pub(super) fn source(&self) -> &Layout {
+        match self {
+            Self::Resize { before, .. } => before,
+            Self::Exchange(swap) => swap.source(),
+        }
+    }
+
+    pub(super) fn participants(&self) -> Vec<usize> {
+        match self {
+            Self::Resize { .. } => Vec::new(),
+            Self::Exchange(swap) => swap.participants(),
+        }
+    }
+
+    pub(super) fn retain_members(&mut self, members: &[usize]) {
+        match self {
+            Self::Resize { before, after, .. } => {
+                before.retain_members(members);
+                after.retain_members(members);
+            }
+            Self::Exchange(swap) => swap.retain_members(members),
+        }
+    }
+    pub(super) fn target(&self) -> &Layout {
+        match self {
+            Self::Resize { after, .. } => after,
+            Self::Exchange(swap) => swap.target(),
+        }
+    }
+    pub(super) fn duration(&self) -> usize {
+        match self {
+            Self::Resize { ticks, .. } => *ticks,
+            Self::Exchange(swap) => swap.duration(),
+        }
+    }
+
+    pub(super) fn sample(&self, tick: usize) -> Layout {
+        match self {
+            Self::Resize {
+                before,
+                after,
+                ticks,
+            } => {
+                let mut result = if tick >= *ticks {
+                    after.clone()
+                } else {
+                    before.blend_edges(
+                        after,
+                        crate::tile_planner::model::count(tick)
+                            / crate::tile_planner::model::count(*ticks),
+                    )
+                };
+                for (cell, head) in
+                    result.gutters.iter_mut().zip(&mut result.tiles).filter(
+                        |(cell, _)| {
+                            cell.is_some_and(|tile| !tile.high.cmpgt(tile.low).all())
+                        },
+                    )
+                {
+                    *cell = None;
+                    *head = None;
+                }
+                result
+            }
+            Self::Exchange(swap) => swap.sample(tick),
+        }
+    }
+
+    pub(super) fn trails(&self, tick: usize) -> Vec<(usize, Tile)> {
+        match self {
+            Self::Resize { .. } => Vec::new(),
+            Self::Exchange(swap) => swap.trails(tick),
+        }
+    }
+}
+
+pub(super) struct Builder {
+    pub current: Layout,
+    pub moves: Vec<Motion>,
+    pub space: Space,
+    pub field: Rect,
+}
+
+impl Builder {
+    pub fn new(current: Layout, space: Space) -> Self {
+        let field = Rect::from_tile(space.field(super::super::GUTTER_MARGIN));
+        Self {
+            current,
+            moves: Vec::new(),
+            space,
+            field,
+        }
+    }
+
+    pub fn minimum(&self) -> f64 {
+        16.0 + f64::from(self.space.gap) + 0.001
+    }
+    pub fn height(&self) -> f64 {
+        self.field.high.y - self.field.low.y
+    }
+    pub fn width(&self) -> f64 {
+        self.field.high.x - self.field.low.x
+    }
+
+    pub fn members(&self) -> Vec<Vec<usize>> {
+        self.current
+            .columns
+            .iter()
+            .map(|column| column.members().collect())
+            .collect()
+    }
+
+    pub fn cell(&self, id: usize) -> Rect {
+        Rect::from_tile(
+            self.current.gutters[id].expect("active repository has territory"),
+        )
+    }
+
+    pub fn put(&self, layout: &mut Layout, id: usize, cell: Rect) {
+        let cell = cell.tile();
+        let padding = (Vec2::splat(self.space.gap) / framing::VIEWPORT)
+            .min((cell.high - cell.low).max(Vec2::ZERO) * 0.5);
+        layout.gutters[id] = Some(cell);
+        layout.tiles[id] = Some(Tile {
+            low: cell.low + padding,
+            high: cell.high - padding,
+        });
+    }
+
+    pub fn resize(&mut self, after: Layout) {
+        let travel = swap::edge_travel(&self.current, &after);
+        if travel < 1e-5 {
+            self.current = after;
+            return;
+        }
+        let duration = (travel / swap::MAX_EDGE_STEP_PX).ceil().max(1.0);
+        assert!(duration.is_finite() && f64::from(duration) <= f64::from(u32::MAX));
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "finite nonnegative duration checked against u32 range"
+        )]
+        let ticks = duration as usize;
+        self.moves.push(Motion::Resize {
+            before: self.current.clone(),
+            after: after.clone(),
+            ticks,
+        });
+        self.current = after;
+    }
+
+    pub fn exchange(&mut self, motion: Swap) {
+        self.current = motion.sample(motion.duration());
+        self.moves.push(Motion::Exchange(Box::new(motion)));
+    }
+
+    pub fn columns(layout: &mut Layout, members: &[Vec<usize>]) {
+        layout.columns = members
+            .iter()
+            .enumerate()
+            .map(|(index, members)| Column {
+                rows: members.iter().map(|&id| vec![id]).collect(),
+                reversed: vec![false; members.len()],
+                upward: index % 2 == 1,
+            })
+            .collect();
+    }
+
+    pub fn column(
+        &self,
+        layout: &mut Layout,
+        members: &[usize],
+        index: usize,
+        left: f64,
+        right: f64,
+        guest: Option<(usize, f64)>,
+    ) {
+        let (reserved, special) = guest.map_or((0.0, 0), |(_, height)| (height, 1));
+        let ordinary = (self.height() - reserved)
+            / f64::from(
+                u32::try_from(members.len() - special).expect("bounded column"),
+            );
+        let mut cursor = 0.0;
+        for &id in members {
+            let height = guest
+                .filter(|(guest, _)| *guest == id)
+                .map_or(ordinary, |(_, height)| height);
+            let low = if index % 2 == 1 {
+                self.field.low.y + cursor
+            } else {
+                self.field.high.y - cursor - height
+            };
+            self.put(
+                layout,
+                id,
+                Rect {
+                    low: DVec2::new(left, low),
+                    high: DVec2::new(right, low + height),
+                },
+            );
+            cursor += height;
+        }
+    }
+
+    pub fn widen(&mut self, selected: &[usize], floor: f64) {
+        let members = self.members();
+        let widths: Vec<_> = members
+            .iter()
+            .map(|column| {
+                let cell = self.cell(column[0]);
+                cell.high.x - cell.low.x
+            })
+            .collect();
+        let floors: Vec<_> = (0..members.len())
+            .map(|index| {
+                if selected.contains(&index) {
+                    floor
+                } else {
+                    self.minimum()
+                }
+            })
+            .collect();
+        let required: f64 = floors.iter().sum();
+        assert!(
+            required <= self.width(),
+            "column lanes fit the repository field"
+        );
+        let surplus: f64 = widths
+            .iter()
+            .zip(&floors)
+            .map(|(width, floor)| (width - floor).max(0.0))
+            .sum();
+        let mut after = self.current.clone();
+        let mut left = self.field.low.x;
+        for ((column, width), minimum) in members.iter().zip(widths).zip(floors) {
+            let width = minimum
+                + (width - minimum).max(0.0) * (self.width() - required) / surplus;
+            for &id in column {
+                let mut cell = self.cell(id);
+                cell.low.x = left;
+                cell.high.x = left + width;
+                self.put(&mut after, id, cell);
+            }
+            left += width;
+        }
+        self.resize(after);
+    }
+
+    pub fn roll(&mut self, first: usize, second: usize) {
+        let original = self.current.clone();
+        let members = self.members();
+        let a = members
+            .iter()
+            .position(|column| column.contains(&first))
+            .expect("first member");
+        let b = members
+            .iter()
+            .position(|column| column.contains(&second))
+            .expect("second member");
+        if a == b {
+            let cell = self.cell(first);
+            if cell.high.x - cell.low.x < 2.0 * self.minimum() {
+                self.widen(&[a], 2.0 * self.minimum());
+            }
+        } else if members[a].len() != 1 || members[b].len() != 1 {
+            assert_eq!(a.abs_diff(b), 1);
+            if members[a].len() == 1 || members[b].len() == 1 {
+                let (source, destination) =
+                    if members[a].len() > 1 { (a, b) } else { (b, a) };
+                self.transfer_member(source, destination);
+                self.roll(first, second);
+                self.transfer_member(destination, source);
+                self.resize(original.swapped(first, second));
+                return;
+            }
+            let height_a = self.cell(first).high.y - self.cell(first).low.y;
+            let height_b = self.cell(second).high.y - self.cell(second).low.y;
+            let capacity = self.height()
+                - self.minimum()
+                    * f64::from(
+                        u32::try_from(members[a].len().max(members[b].len()) - 1)
+                            .expect("bounded column"),
+                    );
+            let band = f64::midpoint(height_a, height_b)
+                .max(2.0 * self.minimum())
+                .min(capacity);
+            assert!(
+                band >= 2.0 * self.minimum(),
+                "two lanes fit the aligned seam"
+            );
+            let mut aligned = self.current.clone();
+            for (column, guest) in [(a, first), (b, second)] {
+                let cell = self.cell(guest);
+                self.column(
+                    &mut aligned,
+                    &members[column],
+                    column,
+                    cell.low.x,
+                    cell.high.x,
+                    Some((guest, band)),
+                );
+            }
+            self.resize(aligned);
+        }
+        let aligned = self.current.clone();
+        let motion = Swap::exchange(&self.current, &[[first, second]], self.space.gap)
+            .expect("aligned rolling swap has two minimum-width lanes");
+        self.exchange(motion);
+        self.resize(aligned.swapped(first, second));
+        self.resize(original.swapped(first, second));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_column_roll_preserves_survivor_minimum() {
+        let space = Space::new(4.0, 1.0);
+        let opening = super::super::endpoint::select(
+            space,
+            &[2.0, 1.0],
+            &[true; 2],
+            &Layout::default(),
+        );
+        let mut builder = Builder::new(opening, space);
+        builder.roll(0, 1);
+        for motion in builder.moves {
+            for tick in 0..=motion.duration() {
+                assert!(
+                    motion
+                        .sample(tick)
+                        .tiles
+                        .into_iter()
+                        .flatten()
+                        .all(|tile| tile.pixels().min_element() >= 16.0 - 0.001)
+                );
+            }
+        }
+    }
+}

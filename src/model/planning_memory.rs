@@ -57,7 +57,8 @@ pub(super) fn check(
     repositories: &[String],
     schedule: &Schedule,
     duration: super::Time,
-) -> anyhow::Result<()> {
+    motion_bytes: u128,
+) -> anyhow::Result<u128> {
     let frames = u128::from(frames_for(duration, 60)?) + 1;
     let selected = &events[options.selected_range(events.len())];
     let poses = pose_count(selected, schedule, frames)?;
@@ -82,10 +83,7 @@ pub(super) fn check(
     let packing_bytes = regions
         * crate::layout::packing::Packing::input_bytes() as u128
         + history_frames * crate::layout::packing::Packing::row_bytes() as u128
-        + crate::layout::packing::Packing::reflow_bytes(
-            history_frames,
-            repositories.len() as u128,
-        );
+        + motion_bytes;
     let conversion =
         history_frames * crate::layout::packing::Packing::conversion_bytes() as u128;
     let row_bytes = repositories.len() as u128
@@ -154,7 +152,8 @@ pub(super) fn check(
             + pose_bytes.max(snapshot_bytes)
             + frames * (8 * size_of::<Vec<()>>()) as u128,
     );
-    check_bytes(bytes, options.available_memory)
+    check_bytes(bytes, options.available_memory)?;
+    Ok(u128::from(options.available_memory) - bytes)
 }
 
 fn checkpoint_bytes(events: &[Event], repositories: &[String]) -> u128 {
@@ -320,7 +319,7 @@ fn check_streaming(
     (history, history_duration): (&Schedule, super::Time),
     schedule: &Schedule,
     (retained, global): (u128, u128),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u128> {
     let seconds = options.travel_window_seconds.expect("window option");
     anyhow::ensure!(
         seconds.is_finite() && seconds >= super::tick_seconds(),
@@ -359,7 +358,14 @@ fn check_streaming(
             "streaming_memory global_peak={global} global_retained={retained} window={window} checkpoint={checkpoint} global_states={global_states} window_states={states} total={bytes}"
         );
     }
-    check_bytes(bytes, options.available_memory).map_err(|error| error.context(format!("streaming memory: global peak {global} plus state copies {global_states}, global retained {retained}, three windows {windows}, ten window state copies {states}")))
+    check_bytes(bytes, options.available_memory).map_err(|error| error.context(format!("streaming memory: global peak {global} plus state copies {global_states}, global retained {retained}, three windows {windows}, ten window state copies {states}")))?;
+    let remaining = u128::from(options.available_memory) - bytes;
+    let replay = if options.replay.is_some() {
+        remaining.min(u128::from(options.available_memory) / 8)
+    } else {
+        0
+    };
+    Ok(remaining - replay)
 }
 
 #[cfg(test)]
@@ -411,6 +417,7 @@ mod tests {
                 &["r".into()],
                 &schedule,
                 schedule.duration(),
+                0,
             )
         };
         assert!(fits(u64::MAX).is_ok());
@@ -424,10 +431,10 @@ mod tests {
         let options = Options::default();
         let labels = ["r".repeat(4096)];
         let short = Schedule::with_padding(&events, 1.0, 1.0, |_| 0);
-        check(&events, &options, &labels, &short, short.duration()).unwrap();
+        check(&events, &options, &labels, &short, short.duration(), 0).unwrap();
         let padded = Schedule::with_padding(&events, 1.0, 1.0, |_| 60_000_000);
-        let error =
-            check(&events, &options, &labels, &padded, padded.duration()).unwrap_err();
+        let error = check(&events, &options, &labels, &padded, padded.duration(), 0)
+            .unwrap_err();
         assert!(error.to_string().contains("estimated planning memory"));
         assert!(error.to_string().contains(
             "exceeds the planning memory limit 2147483648 bytes (2048 MiB) taken from RAM at startup"

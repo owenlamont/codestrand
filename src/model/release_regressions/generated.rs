@@ -596,49 +596,24 @@ fn exchange_timing_scenario(write_delay: i64) -> (Vec<Event>, Vec<String>, Optio
     (events, labels, options)
 }
 
-fn check_exchange_timing(
+fn check_motion_events(
     (events, labels, mut options): (Vec<Event>, Vec<String>, Options),
 ) -> Result<(usize, usize), TestCaseError> {
     options.eager_windows = true;
-    let plan = || {
-        Simulation::try_with_repositories(
-            events.clone(),
-            &options,
-            &Theme::neon(),
-            &Mappings::default(),
-            &labels,
-        )
-        .map_err(|error| TestCaseError::fail(format!("initial planning: {error:#}")))
-    };
-    let control = crate::layout::packing::without_exchanges(plan)?;
-    let exchanged = plan()?;
+    let expected_writes = events.len();
+    let exchanged = Simulation::try_with_repositories(
+        events,
+        &options,
+        &Theme::neon(),
+        &Mappings::default(),
+        &labels,
+    )
+    .map_err(|error| TestCaseError::fail(format!("initial planning: {error:#}")))?;
     prop_assert_eq!(
-        exchanged.packing.flat_lifecycle_counts(),
-        control.packing.flat_lifecycle_counts(),
-        "lifecycle events"
+        exchanged.schedule.commit_ticks().count(),
+        expected_writes,
+        "write count"
     );
-    let actual: Vec<_> = exchanged.schedule.commit_ticks().collect();
-    let expected: Vec<_> = control.schedule.commit_ticks().collect();
-    prop_assert_eq!(actual.len(), expected.len(), "write count");
-    let fallback = exchanged.packing.has_fallback_motion()
-        || control.packing.has_fallback_motion();
-    for (actual, expected) in actual.into_iter().zip(expected) {
-        if fallback {
-            if actual.abs_diff(expected)
-                > crate::layout::packing::MAX_EXCHANGE_HISTORY_DELAY_TICKS as u64
-            {
-                eprintln!("fallback history timing: write {actual} versus {expected}");
-            }
-            continue;
-        }
-        prop_assert!(
-            actual.abs_diff(expected)
-                <= crate::layout::packing::MAX_EXCHANGE_HISTORY_DELAY_TICKS as u64,
-            "write presentation tick {} versus {}",
-            actual,
-            expected
-        );
-    }
     Ok((
         exchanged.packing.exchange_count(),
         exchanged.packing.strip_birth_count(),
@@ -646,7 +621,7 @@ fn check_exchange_timing(
 }
 
 #[test]
-fn fallback_history_timing_is_reported_separately() {
+fn balanced_history_preserves_every_write() {
     let history = History {
         repositories: 4,
         files_per_repo: 8,
@@ -655,18 +630,16 @@ fn fallback_history_timing_is_reported_separately() {
         shared_contributor: true,
         writes: vec![2, 0, 3, 4, 4, 4, 2, 4, 2],
     };
-    crate::tile_planner::diagnostics::with_fallback(|| {
-        check_exchange_timing(history.scenario(None)).unwrap();
-    });
+    check_motion_events(history.scenario(None)).unwrap();
 }
 
 #[test]
-fn a_rebalance_keeps_shared_services_within_one_second() {
-    check_exchange_timing(exchange_timing_scenario(0)).unwrap();
+fn a_rebalance_preserves_shared_services() {
+    check_motion_events(exchange_timing_scenario(0)).unwrap();
 }
 
 #[test]
-fn exchanges_preserve_generated_history_timing() {
+fn exchanges_preserve_generated_writes() {
     let config = property_config(8);
     let seed = config.rng_seed;
     let exchanges = std::cell::Cell::new(0);
@@ -674,24 +647,24 @@ fn exchanges_preserve_generated_history_timing() {
     let scenarios = (histories(2..=5, 1..=8, 0..=2, 6..=12), 0..=2_880_i64);
     TestRunner::new(config)
         .run(&scenarios, |(history, write_delay)| {
-            let regular = check_exchange_timing(history.scenario(None))?;
-            let idle = check_exchange_timing(exchange_timing_scenario(write_delay))?;
-            let pair = check_exchange_timing(super::rank_swap_scenario(write_delay))?;
+            let regular = check_motion_events(history.scenario(None))?;
+            let idle = check_motion_events(exchange_timing_scenario(write_delay))?;
+            let pair = check_motion_events(super::rank_swap_scenario(write_delay))?;
             exchanges.set(exchanges.get() + regular.0 + idle.0 + pair.0);
             strips.set(strips.get() + regular.1 + idle.1);
             Ok(())
         })
-        .unwrap_or_else(|error| panic!("history timing seed {seed:?}: {error}"));
+        .unwrap_or_else(|error| panic!("motion event seed {seed:?}: {error}"));
     assert!(
         exchanges.get() > 0,
-        "history timing seed {seed:?}: no exchanges"
+        "motion event seed {seed:?}: no exchanges"
     );
     assert!(
         strips.get() > 0,
-        "history timing seed {seed:?}: no strip births"
+        "motion event seed {seed:?}: no strip births"
     );
     println!(
-        "Generated timing histories accepted {} exchanges and {} strip births",
+        "Generated histories accepted {} exchanges and {} strip births",
         exchanges.get(),
         strips.get()
     );
@@ -971,6 +944,6 @@ fn a_fair_four_repository_opening_preserves_two_archives() {
         shared_contributor: false,
         writes: vec![0; 11],
     };
-    check_exchange_timing(history.scenario(None)).unwrap();
+    check_motion_events(history.scenario(None)).unwrap();
     history.replay(CI_TICK_LIMIT).unwrap();
 }

@@ -378,7 +378,7 @@ fn search_solution(size: DVec2, gap: f64, weights: &[f64]) -> Option<Solution> {
     }
     if weights.len() > 2
         && let Some(rectangles) =
-            super::columns::proportional_rectangles(size, gap, &fair)
+            super::reference_columns::proportional_rectangles(size, gap, &fair)
     {
         search.nodes += 64;
         search.consider(&rectangles);

@@ -75,14 +75,12 @@ fn playback(events: Vec<Event>, archived: [bool; 2]) -> Simulation {
 }
 
 #[test]
-fn playback_waits_for_a_large_fallback_archive_to_close() {
+fn playback_waits_for_a_large_archive_to_close() {
     let events = vec![
         write(0, 0, (0..100).map(|i| format!("files/{i}.rs"))),
         write(1, 0, ["root.rs".into()]),
     ];
-    let sim = crate::tile_planner::diagnostics::with_fallback(|| {
-        playback(events, [true, false])
-    });
+    let sim = playback(events, [true, false]);
     let nominal_end = sim.activity_duration().ticks(true).max(
         sim.clock
             .present_tail_tick(lifecycle::exit_end(&sim.repository_exits)),
@@ -139,24 +137,7 @@ fn a_rank_swap_preserves_live_arrivals_and_history() {
                 .collect::<Vec<_>>()
         })
     );
-    let control = crate::layout::packing::without_exchanges(|| {
-        Simulation::with_repositories(
-            events.clone(),
-            &options,
-            &Theme::neon(),
-            &Mappings::default(),
-            &labels,
-        )
-    });
-    let actual: Vec<_> = sim.schedule.commit_ticks().collect();
-    let expected: Vec<_> = control.schedule.commit_ticks().collect();
-    assert_eq!(actual.len(), expected.len());
-    assert!(
-        actual
-            .into_iter()
-            .zip(expected)
-            .all(|(a, b)| a.abs_diff(b) <= 60)
-    );
+    assert_eq!(sim.schedule.commit_ticks().count(), events.len());
     let report =
         replay::replay(events, &labels, &options, 3_600, replay::Fault::None).unwrap();
     assert!(report.directory_intervals > 0, "{report:?}");

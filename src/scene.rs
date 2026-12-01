@@ -28,7 +28,11 @@ const HEIGHT: u32 = 720;
 const LABELS: usize = 72;
 const AVATAR_LAYER: usize = 1;
 
+#[cfg(test)]
+mod acceptance;
 mod caption;
+#[cfg(test)]
+pub(crate) use acceptance::drawn_geometry;
 #[cfg(test)]
 mod collapse_tests;
 mod environment;

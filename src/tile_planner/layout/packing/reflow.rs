@@ -1,27 +1,46 @@
 use super::{Space, Tile, timing};
 
-#[path = "reflow/birth.rs"]
-mod birth;
 #[path = "reflow/columns.rs"]
 mod columns;
+#[path = "reflow/construct.rs"]
+mod construct;
+#[cfg(test)]
+#[path = "reflow/coverage.rs"]
+mod coverage;
+#[path = "reflow/endpoint.rs"]
+mod endpoint;
+#[cfg(test)]
 #[path = "reflow/entitlement.rs"]
 mod entitlement;
-#[path = "reflow/fallback.rs"]
-pub(crate) mod fallback;
-#[path = "reflow/lifecycle.rs"]
-pub(crate) mod lifecycle;
-#[path = "reflow/opening.rs"]
-pub(super) mod opening;
+#[path = "reflow/events.rs"]
+mod events;
+#[path = "reflow/geometry.rs"]
+mod geometry;
+#[cfg(test)]
+#[path = "reflow/motion_checks.rs"]
+pub(crate) mod motion_checks;
+#[cfg(test)]
+#[path = "reflow/motion_quality.rs"]
+mod motion_quality;
+#[cfg(test)]
+#[path = "reflow/optimality.rs"]
+mod optimality;
+#[path = "reflow/paced.rs"]
+pub(crate) mod paced;
+#[cfg(test)]
 #[path = "reflow/partition.rs"]
 mod partition;
-#[path = "reflow/retirement.rs"]
-mod retirement;
+#[cfg(test)]
+#[path = "reflow/reference_columns.rs"]
+mod reference_columns;
+#[path = "reflow/routing.rs"]
+mod routing;
+#[path = "reflow/sequence.rs"]
+mod sequence;
 #[path = "reflow/swap.rs"]
 mod swap;
 #[path = "reflow/transfer.rs"]
 mod transfer;
-
-const MOVING_GUTTER_PX: f32 = 4.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
@@ -31,30 +50,11 @@ pub struct Layout {
 }
 
 impl Layout {
-    fn within_search_limit(&self) -> bool {
-        self.tiles
-            .iter()
-            .flatten()
-            .take(super::MAX_REBALANCE_TILES + 1)
-            .count()
-            <= super::MAX_REBALANCE_TILES
+    fn retain_members(&mut self, members: &[usize]) {
+        self.tiles = members.iter().map(|&id| self.tiles[id]).collect();
+        self.gutters = members.iter().map(|&id| self.gutters[id]).collect();
+        self.columns = Vec::new();
     }
-
-    fn retain_live_columns(&mut self) {
-        for column in &mut self.columns {
-            let rows = std::mem::take(&mut column.rows);
-            let reversed = std::mem::take(&mut column.reversed);
-            for (mut row, direction) in rows.into_iter().zip(reversed) {
-                row.retain(|&id| self.tiles[id].is_some());
-                if !row.is_empty() {
-                    column.rows.push(row);
-                    column.reversed.push(direction);
-                }
-            }
-        }
-        self.columns.retain(|column| !column.rows.is_empty());
-    }
-
     fn swapped(&self, a: usize, b: usize) -> Self {
         let mut to = self.clone();
         to.tiles.swap(a, b);
@@ -71,12 +71,15 @@ impl Layout {
         to
     }
 
-    fn heap_bytes(repositories: u128) -> u128 {
-        repositories
-            * (2 * std::mem::size_of::<Option<Tile>>()
-                + 2 * std::mem::size_of::<columns::Column>()
-                + 2 * std::mem::size_of::<Vec<usize>>()
-                + 2 * std::mem::size_of::<usize>()) as u128
+    fn heap_bytes(&self) -> u128 {
+        buffer_bytes(&self.tiles)
+            + buffer_bytes(&self.gutters)
+            + buffer_bytes(&self.columns)
+            + self
+                .columns
+                .iter()
+                .map(columns::Column::heap_bytes)
+                .sum::<u128>()
     }
 
     fn blend_edges(&self, to: &Self, progress: f32) -> Self {
@@ -95,51 +98,11 @@ impl Layout {
     }
 }
 
-pub(crate) fn connected(from: &Layout, to: &Layout, allow_corners: bool) -> bool {
-    let cells: Vec<_> = from
-        .gutters
-        .iter()
-        .zip(&to.gutters)
-        .filter_map(|(&a, &b)| a.zip(b))
-        .collect();
-    if cells.is_empty() {
-        return false;
-    }
-    let mut reached = vec![false; cells.len()];
-    reached[0] = true;
-    let mut pending = vec![0];
-    let shares_edge = |a: Tile, b: Tile, axis: usize| {
-        let cross = 1 - axis;
-        let overlap = a.high[cross].min(b.high[cross]) - a.low[cross].max(b.low[cross]);
-        (a.high[axis] - b.low[axis]).abs() <= f32::EPSILON
-            && (overlap > 0.0 || (allow_corners && overlap >= 0.0))
-    };
-    while let Some(i) = pending.pop() {
-        let (a, end_a) = cells[i];
-        for (j, &(b, end_b)) in cells.iter().enumerate() {
-            if !reached[j]
-                && (0..2).any(|axis| {
-                    (shares_edge(a, b, axis) && shares_edge(end_a, end_b, axis))
-                        || (shares_edge(b, a, axis) && shares_edge(end_b, end_a, axis))
-                })
-            {
-                reached[j] = true;
-                pending.push(j);
-            }
-        }
-    }
-    reached.into_iter().all(|seen| seen)
+fn buffer_bytes<T>(buffer: &Vec<T>) -> u128 {
+    buffer.capacity() as u128 * std::mem::size_of::<T>() as u128
 }
 
-fn totals(tiles: &[Option<Tile>], weights: &[f32]) -> (f32, f32) {
-    tiles
-        .iter()
-        .zip(weights)
-        .fold((0.0, 0.0), |sum, (&tile, &weight)| {
-            tile.map_or(sum, |tile| (sum.0 + tile.area(), sum.1 + weight))
-        })
-}
-
+#[cfg(test)]
 fn compatible(from: &[Option<Tile>], to: &[Option<Tile>]) -> bool {
     let pairs: Vec<_> = from
         .iter()

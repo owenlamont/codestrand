@@ -1,11 +1,10 @@
 use glam::{DVec2, Vec2};
 
-use super::{Layout, Tile, retirement};
+use super::{Layout, Tile, geometry};
 use crate::tile_planner::model::framing;
 
 pub(super) const MAX_EDGE_STEP_PX: f32 = 8.0;
 pub(super) const MIN_SWAP_TICKS: usize = 6;
-const MAX_SWAP_TICKS: usize = 600;
 
 pub(super) fn moving_glass(
     cell: Tile,
@@ -21,9 +20,12 @@ pub(super) fn moving_glass(
                 / (padding * 2.0 + correction.abs()).max(Vec2::splat(f32::EPSILON)))
         .clamp(Vec2::ZERO, Vec2::ONE)
     };
+    let narrow_inset = (cell.high - cell.low).max(Vec2::ZERO) * 0.25;
     Tile {
-        low: cell.low + padding + low * blend(cell.low - field.low, low),
-        high: cell.high - padding + high * blend(field.high - cell.high, high),
+        low: (cell.low + padding + low * blend(cell.low - field.low, low))
+            .min(cell.low + narrow_inset),
+        high: (cell.high - padding + high * blend(field.high - cell.high, high))
+            .max(cell.high - narrow_inset),
     }
 }
 
@@ -90,21 +92,51 @@ struct Path {
 }
 
 impl Swap {
-    pub(super) fn regroup(from: &Layout, target: Layout) -> Option<Self> {
-        if from.tiles != target.tiles
-            || from.gutters != target.gutters
-            || from.columns == target.columns
-        {
-            return None;
-        }
-        Some(Self {
-            from: from.clone(),
-            target,
-            paths: Vec::new(),
-            transfer: None,
+    #[cfg(test)]
+    pub(super) fn primitive_counts(&self) -> (usize, usize) {
+        (self.paths.len(), usize::from(self.transfer.is_some()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspect(&self, members: &[usize]) -> serde_json::Value {
+        serde_json::json!({
+            "swaps": self.paths.iter().map(|path| path.pair.map(|id| members[id])).collect::<Vec<_>>(),
+            "transfer": self.transfer.as_ref().map(|transfer| members[transfer.guest]),
         })
     }
 
+    pub(super) fn participants(&self) -> Vec<usize> {
+        self.paths
+            .iter()
+            .flat_map(|path| path.pair)
+            .chain(
+                self.transfer
+                    .iter()
+                    .flat_map(|transfer| transfer.participants().iter().copied()),
+            )
+            .collect()
+    }
+
+    pub(super) fn retain_members(&mut self, members: &[usize]) {
+        self.from.retain_members(members);
+        self.target.retain_members(members);
+        for path in &mut self.paths {
+            for id in &mut path.pair {
+                *id = members
+                    .binary_search(id)
+                    .expect("swap participant retained");
+            }
+        }
+        if let Some(transfer) = &mut self.transfer {
+            transfer.retain_members(members);
+        }
+    }
+    pub(super) fn target(&self) -> &Layout {
+        &self.target
+    }
+    pub(super) fn source(&self) -> &Layout {
+        &self.from
+    }
     pub(super) fn transfer(
         from: &Layout,
         target: &Layout,
@@ -123,8 +155,8 @@ impl Swap {
         pairs: &[[usize; 2]],
         gap: f32,
     ) -> Option<Self> {
-        let field = retirement::gutter_bounds(from)?;
-        let glass = retirement::rectangle_bounds(&from.tiles)?;
+        let field = geometry::gutter_bounds(from)?;
+        let glass = geometry::rectangle_bounds(&from.tiles)?;
         let padding = Vec2::splat(gap) / framing::VIEWPORT;
         let mut target = from.clone();
         for &[a, b] in pairs {
@@ -154,23 +186,24 @@ impl Swap {
             for (id, cell) in [(left, end_right), (right, end_left)] {
                 target.gutters[id] = Some(cell);
                 target.tiles[id] =
-                    Some(super::lifecycle::glass_in_cell(cell, field, glass, padding));
+                    Some(super::geometry::glass_in_cell(cell, field, glass, padding));
             }
         }
         Self::parallel(from, &target, pairs, gap)
     }
 
-    pub(super) fn retained_bytes(repositories: u128) -> u128 {
-        std::mem::size_of::<Self>() as u128
-            + 2 * Layout::heap_bytes(repositories)
-            + repositories / 2 * std::mem::size_of::<Path>() as u128
-            + super::transfer::Transfer::retained_bytes(repositories)
+    pub(super) fn heap_bytes(&self) -> u128 {
+        self.from.heap_bytes()
+            + self.target.heap_bytes()
+            + super::buffer_bytes(&self.paths)
+            + self
+                .transfer
+                .as_ref()
+                .map_or(0, super::transfer::Transfer::heap_bytes)
     }
 
+    #[cfg(test)]
     pub(super) fn plan(from: &Layout, target: &Layout, gap: f32) -> Option<Self> {
-        if !crate::tile_planner::budget::available() {
-            return None;
-        }
         let changed: Vec<_> = from
             .gutters
             .iter()
@@ -234,6 +267,7 @@ impl Swap {
             .unwrap_or(0)
     }
 
+    #[cfg(test)]
     pub(super) fn repositories(&self) -> Vec<usize> {
         self.paths
             .iter()
@@ -242,6 +276,7 @@ impl Swap {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn contains(&self, repository: usize) -> bool {
         self.paths
             .iter()
@@ -324,7 +359,9 @@ impl Path {
             std::mem::swap(&mut first, &mut second);
             std::mem::swap(&mut a, &mut b);
         }
-        if !from.tiles[a]?.is_settled_shape() || !from.tiles[b]?.is_settled_shape() {
+        if from.tiles[a]?.pixels().min_element() < 16.0 - 0.001
+            || from.tiles[b]?.pixels().min_element() < 16.0 - 0.001
+        {
             return None;
         }
         let union = Tile {
@@ -352,16 +389,16 @@ impl Path {
             && (end_b.high[cross_axis] - union.high[cross_axis]).abs() < 1e-6
             && (end_b.high[axis] - end_a.low[axis]).abs() < 1e-6;
         if (!rotation && !exchange)
-            || !target.tiles[a]?.is_settled_shape()
-            || !target.tiles[b]?.is_settled_shape()
+            || target.tiles[a]?.pixels().min_element() < 16.0 - 0.001
+            || target.tiles[b]?.pixels().min_element() < 16.0 - 0.001
         {
             return None;
         }
         let mut swap = Self {
             pair: [a, b],
             union,
-            field: retirement::gutter_bounds(from)?,
-            glass: retirement::rectangle_bounds(&from.tiles)?,
+            field: geometry::gutter_bounds(from)?,
+            glass: geometry::rectangle_bounds(&from.tiles)?,
             padding: Vec2::splat(gap) / framing::VIEWPORT,
             axis,
             cut: first.high[axis] - first.low[axis],
@@ -380,7 +417,7 @@ impl Path {
         for phase in 0..if rotation { 2 } else { 4 } {
             swap.spans[phase] = swap.phase_ticks(phase)?;
         }
-        (swap.duration() <= MAX_SWAP_TICKS).then_some(swap)
+        Some(swap)
     }
 
     fn phase_ticks(&self, phase: usize) -> Option<usize> {
@@ -407,35 +444,33 @@ impl Path {
         let duration = (travel
             / (super::super::timing::REFLOW_LINEAR_FRACTION * MAX_EDGE_STEP_PX))
             .ceil();
-        if duration > 600.0 {
+        if !duration.is_finite() || f64::from(duration) > f64::from(u32::MAX) {
             return None;
         }
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "finite nonnegative travel is bounded by 600 ticks"
+            reason = "finite nonnegative duration checked against u32 range"
         )]
         let duration = duration as usize;
         let minimum = duration.max(MIN_SWAP_TICKS / 2);
-        let ticks = (minimum..=minimum.saturating_mul(3).min(MAX_SWAP_TICKS)).find(
-            |&span| {
-                let mut previous = self.quads(phase, 0.0).map(|cell| self.inset(cell));
-                (1..=span).all(|tick| {
-                    let current = self
-                        .quads(phase, super::super::timing::progress(tick, span))
-                        .map(|cell| self.inset(cell));
-                    let valid = previous.iter().zip(&current).all(|(a, b)| {
-                        ((a.low - b.low).abs().max((a.high - b.high).abs())
-                            * framing::VIEWPORT
-                            * 0.5)
-                            .max_element()
-                            <= MAX_EDGE_STEP_PX + 1e-3
-                    });
-                    previous = current;
-                    valid
-                })
-            },
-        )?;
+        let ticks = (minimum..=minimum.saturating_mul(3)).find(|&span| {
+            let mut previous = self.quads(phase, 0.0).map(|cell| self.inset(cell));
+            (1..=span).all(|tick| {
+                let current = self
+                    .quads(phase, super::super::timing::progress(tick, span))
+                    .map(|cell| self.inset(cell));
+                let valid = previous.iter().zip(&current).all(|(a, b)| {
+                    ((a.low - b.low).abs().max((a.high - b.high).abs())
+                        * framing::VIEWPORT
+                        * 0.5)
+                        .max_element()
+                        <= MAX_EDGE_STEP_PX + 1e-3
+                });
+                previous = current;
+                valid
+            })
+        })?;
         Some(ticks)
     }
 
@@ -471,16 +506,16 @@ impl Path {
                 let q = along - (along - end) * t;
                 [
                     [p, 0.0, along, middle],
-                    [q, middle, along, cross],
-                    [0.0, middle, q, cross],
                     [0.0, 0.0, p, middle],
+                    [0.0, middle, q, cross],
+                    [q, middle, along, cross],
                 ]
             }
             _ => [
                 [end, 0.0, along, middle + (cross - middle) * t],
-                [end, middle + (cross - middle) * t, along, cross],
-                [0.0, middle * (1.0 - t), end, cross],
                 [0.0, 0.0, end, middle * (1.0 - t)],
+                [0.0, middle * (1.0 - t), end, cross],
+                [end, middle + (cross - middle) * t, along, cross],
             ],
         };
         rectangles.map(|r| {
@@ -524,14 +559,32 @@ impl Path {
             .iter()
             .enumerate()
             .filter_map(|(index, &repository)| {
-                let head = self.inset(cells[index * 2]);
+                let raw_head = cells[index * 2];
+                let head = self.inset(raw_head);
                 let raw = cells[index * 2 + 1];
+                if !raw.high.cmpgt(raw.low).all() {
+                    return None;
+                }
                 let mut tail = self.inset(raw);
-                let cross = 1 - self.axis;
-                if (index == 0) == self.flip_cross {
-                    tail.high[cross] = head.low[cross];
-                } else {
-                    tail.low[cross] = head.high[cross];
+                for axis in 0..2 {
+                    let cross = 1 - axis;
+                    if raw.high[cross].min(raw_head.high[cross])
+                        <= raw.low[cross].max(raw_head.low[cross])
+                    {
+                        continue;
+                    }
+                    if (raw.high[axis] - raw_head.low[axis]).abs() < 1e-6 {
+                        tail.high[axis] = head.low[axis];
+                    } else if (raw.low[axis] - raw_head.high[axis]).abs() < 1e-6 {
+                        tail.low[axis] = head.high[axis];
+                    } else {
+                        continue;
+                    }
+                    let shift = 0.0_f32
+                        .max(head.low[cross] - tail.low[cross])
+                        .min(head.high[cross] - tail.high[cross]);
+                    tail.low[cross] += shift;
+                    tail.high[cross] += shift;
                 }
                 (tail.high.cmpgt(tail.low).all()).then_some((repository, tail))
             })
@@ -541,7 +594,7 @@ impl Path {
 
 #[cfg(test)]
 mod tests {
-    use super::super::lifecycle::glass_in_cell;
+    use super::super::geometry::glass_in_cell;
     use super::*;
 
     fn from_cells(cells: &[[f64; 4]]) -> Layout {
@@ -610,6 +663,86 @@ mod tests {
             previous = frame;
         }
         assert_eq!(previous.tiles, swap.target.tiles);
+    }
+
+    #[test]
+    fn thin_rolling_tails_cover_the_field_outside_configured_gutters() {
+        let from = from_cells(&[[0.0, 0.0, 240.0, 360.0], [240.0, 0.0, 480.0, 360.0]]);
+        let swap = Swap::plan(&from, &from.swapped(0, 1), 4.0).unwrap();
+        let field = Rect {
+            low: DVec2::ZERO,
+            high: DVec2::new(480.0, 360.0),
+        };
+        for tick in 0..=swap.duration() {
+            let frame = swap.sample(tick);
+            let rectangles: Vec<_> = frame
+                .tiles
+                .iter()
+                .flatten()
+                .copied()
+                .chain(swap.trails(tick).into_iter().map(|(_, tail)| tail))
+                .map(|tile| {
+                    let rect = Rect::from_tile(tile);
+                    Rect {
+                        low: rect.low - DVec2::splat(2.0),
+                        high: rect.high + DVec2::splat(2.0),
+                    }
+                    .tile()
+                })
+                .collect();
+            assert!(
+                super::super::coverage::uncovered(field.tile(), &rectangles) < 1e-6,
+                "uncovered glass at {tick}"
+            );
+        }
+    }
+
+    fn tail_is_attached(head: Tile, tail: Tile) -> bool {
+        (0..2).any(|axis| {
+            let cross = 1 - axis;
+            let length = head.high[cross].min(tail.high[cross])
+                - head.low[cross].max(tail.low[cross]);
+            length > 0.0
+                && tail.low[cross] >= head.low[cross] - 1e-6
+                && tail.high[cross] <= head.high[cross] + 1e-6
+                && ((head.high[axis] - tail.low[axis]).abs() < 1e-6
+                    || (tail.high[axis] - head.low[axis]).abs() < 1e-6)
+        })
+    }
+
+    #[test]
+    fn rolling_tail_changes_direction_at_its_own_head_corner() {
+        for cells in [
+            [[0.0, 0.0, 240.0, 360.0], [240.0, 0.0, 480.0, 360.0]],
+            [[0.0, 0.0, 360.0, 240.0], [0.0, 240.0, 360.0, 480.0]],
+        ] {
+            let from = from_cells(&cells);
+            let swap = Swap::plan(&from, &from.swapped(0, 1), 4.0).unwrap();
+            let path = &swap.paths[0];
+            let outgoing = path.quads(1, 1.0);
+            let incoming = path.quads(2, 0.0);
+            for index in [1, 3] {
+                assert!(
+                    outgoing[index].corners().iter().any(|a| {
+                        incoming[index]
+                            .corners()
+                            .iter()
+                            .any(|b| a.distance(*b) < 1e-6)
+                    }),
+                    "tail {index} jumps to the opposite end of its head"
+                );
+            }
+            for tick in 0..=swap.duration() {
+                let frame = swap.sample(tick);
+                for (id, tail) in swap.trails(tick) {
+                    let head = frame.tiles[id].unwrap();
+                    assert!(
+                        tail_is_attached(head, tail),
+                        "detached tail for {id} at {tick}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

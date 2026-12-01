@@ -877,7 +877,7 @@ impl Simulation {
     ) -> anyhow::Result<()> {
         Self::check_repository_endings(events, options, repositories)?;
         let schedule = Schedule::for_replay(events, options);
-        Self::check_schedule(events, options, repositories, &schedule, None)
+        Self::check_schedule(events, options, repositories, &schedule, None, 0)
     }
 
     fn check_repository_endings(
@@ -920,6 +920,7 @@ impl Simulation {
         repositories: &[String],
         schedule: &Schedule,
         exit_tail: Option<u64>,
+        motion_bytes: u128,
     ) -> anyhow::Result<()> {
         let pace = options.fragment_pace();
         let duration = if let Some(exit_tail) = exit_tail {
@@ -933,7 +934,14 @@ impl Simulation {
             );
             lifecycle::duration(schedule, &endings, pace)
         };
-        planning_memory::check(events, options, repositories, schedule, duration)?;
+        planning_memory::check(
+            events,
+            options,
+            repositories,
+            schedule,
+            duration,
+            motion_bytes,
+        )?;
         Ok(())
     }
 
@@ -1133,16 +1141,19 @@ impl Simulation {
                 repositories,
                 &schedule,
                 Some(exit_tail),
+                self.packing.motion_bytes(),
             )?;
         }
         let preferences = std::mem::take(&mut self.travel).preferences();
         {
             let _phase = trace.phase(Phase::WindowClock);
             let mut clock = schedule::Clock::new(history.clone(), schedule.clone());
-            clock.set_rebalances(self.packing.rebalances());
+            clock.set_pacing(self.packing.pacing());
             self.births = self.births_for(&schedule);
-            self.departures =
-                departures.iter().map(|&time| clock.present(time)).collect();
+            self.departures = departures
+                .iter()
+                .map(|&time| clock.present_layout(time))
+                .collect();
             self.clock = clock;
         }
         self.schedule = schedule;
@@ -1333,43 +1344,11 @@ impl Simulation {
         };
         simulation.births = simulation.births_for(&simulation.schedule);
         let snapshots = simulation.plan_repositories(prior_active, options)?;
-        simulation
-            .clock
-            .set_rebalances(simulation.packing.rebalances());
-        simulation.schedule.birth_protections = simulation.birth_protections();
-        if let Some(end) = simulation.packing.opening_end() {
-            simulation
-                .schedule
-                .protect_opening_rays(&simulation.events, end);
-        }
-        simulation.schedule.protect_tile_motion(
-            simulation.packing.motion_intervals(),
-            &simulation.events,
-            &simulation.repository_ends,
-        );
+        simulation.births = simulation.births_for(&simulation.schedule);
         if options.travel_window_seconds.is_none() {
             simulation.plan_avatar_envelopes(snapshots);
         }
         Ok(simulation)
-    }
-
-    fn birth_protections(&self) -> Vec<(usize, usize)> {
-        self.schedule
-            .births()
-            .filter_map(|(birth, write)| {
-                let begin = write - BIRTH_TICKS - 1;
-                let first = self.schedule.applied(begin);
-                if first >= birth {
-                    return None;
-                }
-                let repository = self.events[birth].repository;
-                let growing = self.packing.expanding_neighbours(repository);
-                (first..birth)
-                    .rev()
-                    .find(|&i| growing[self.events[i].repository])
-                    .map(|earlier| (birth, earlier))
-            })
-            .collect()
     }
 
     /// Turns a batch of sampled ticks into packing inputs, in tick order, on scoped threads.
@@ -1392,6 +1371,49 @@ impl Simulation {
             samples.push_with_files(regions, files);
         }
         pending.clear();
+    }
+
+    fn service_lifetime_ticks(&self) -> usize {
+        let lifetime = (DISBAND
+            + tick_seconds()
+            + PULSE_SECONDS
+            + self.state.fragment_pace.flight())
+            / tick_seconds();
+        let lifetime = lifetime.ceil();
+        assert!(
+            lifetime.is_finite()
+                && lifetime >= 0.0
+                && f64::from(lifetime) <= f64::from(u32::MAX)
+        );
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "finite nonnegative tick count is checked against u32 range"
+        )]
+        let lifetime = lifetime as usize;
+        lifetime
+    }
+
+    fn compile_packing(
+        &self,
+        samples: crate::layout::packing::Inputs,
+        motion_memory: u128,
+    ) -> anyhow::Result<crate::layout::packing::Packing> {
+        let _phase = self.trace.phase(Phase::PlanTiles);
+        let services: Vec<_> = self
+            .schedule
+            .commit_ticks()
+            .map(|tick| usize::try_from(tick).expect("bounded service tick"))
+            .collect();
+        let lifetime = self.service_lifetime_ticks();
+        crate::layout::packing::Packing::from_services(
+            samples,
+            self.repository_exits.clone(),
+            self.state.gutter,
+            &services,
+            lifetime,
+            motion_memory,
+        )
     }
 
     fn plan_repositories(
@@ -1422,6 +1444,14 @@ impl Simulation {
             usize::try_from(ticks).expect("bounded packing ticks") + 1,
         );
         let labels = self.layout().region_labels();
+        let motion_memory = planning_memory::check(
+            &self.events,
+            options,
+            &labels,
+            &self.schedule,
+            tick_time(self.end_tick()),
+            0,
+        )?;
         let mut pending = vec![self.layout().region_sample(&active)];
         let files = self.file_motion(FileMotion::Glide);
         for tick in 0..ticks {
@@ -1443,14 +1473,29 @@ impl Simulation {
         self.push_regions(&mut samples, &mut pending, &labels, threads);
         self.trace.add_ticks(&mut self.tick_times);
         self.progress.report(Stage::Tiles, 0, 1);
-        self.packing = {
-            let _phase = self.trace.phase(Phase::PlanTiles);
-            crate::layout::packing::Packing::from_inputs(
-                samples,
-                self.repository_exits.clone(),
-                self.state.gutter,
-            )?
-        };
+        self.packing = self.compile_packing(samples, motion_memory)?;
+        let pacing = self.packing.pacing();
+        self.schedule = self.schedule.paced(&pacing);
+        planning_memory::check(
+            &self.events,
+            options,
+            &labels,
+            &self.schedule,
+            tick_time(self.packing.motion_end()).max(lifecycle::activity_duration(
+                &self.schedule,
+                options.fragment_pace(),
+            )),
+            self.packing.motion_bytes(),
+        )?;
+        self.clock = schedule::Clock::new(self.schedule.clone(), self.schedule.clone());
+        self.clock.set_pacing(pacing);
+        self.departures = self
+            .departures
+            .iter()
+            .map(|&time| self.clock.present(time))
+            .collect();
+        self.finals =
+            lifecycle::finals(&self.events, &self.schedule.starts, &self.departures);
         self.progress.report(Stage::Tiles, 1, 1);
         self.state = SharedState(self.initial.clone());
         self.state.field_growth = self.packing.overview_growth();
@@ -1473,7 +1518,7 @@ impl Simulation {
             return tick_time(self.end_tick());
         }
         if let Some(window) = &self.window {
-            return self.clock.present(window.end);
+            return self.clock.present_layout(window.end);
         }
         self.activity_duration()
             .max(tick_time(self.exit_tail_tick()))
@@ -1484,9 +1529,12 @@ impl Simulation {
     }
 
     fn exit_tail_tick(&self) -> u64 {
-        self.clock.present_tail_tick(
-            lifecycle::exit_end(&self.repository_exits).max(self.packing.motion_end()),
-        )
+        self.clock
+            .present_tail_tick(lifecycle::exit_end(&self.repository_exits))
+            .max(
+                self.clock
+                    .present_layout_tail_tick(self.packing.motion_end()),
+            )
     }
 
     /// The tick playback ends on, from the same padded schedule eager and streamed
@@ -1512,8 +1560,13 @@ impl Simulation {
             .get(repository)
             .copied()
             .unwrap_or(Time::INFINITY);
-        let tiles = tick_time(self.clock.rows(self.state.tick).0);
-        let u = lifecycle::progress(tiles, end, lifecycle::REPOSITORY_EXIT);
+        let (layout, source) = self.clock.rows(self.state.tick);
+        let u = self
+            .packing
+            .archive_progress(layout, repository)
+            .unwrap_or_else(|| {
+                lifecycle::progress(tick_time(source), end, lifecycle::REPOSITORY_EXIT)
+            });
         (u.min(0.2) * 5.0, 1.0 - u, u * self.scale() * 1.5)
     }
 
@@ -1717,12 +1770,46 @@ impl Simulation {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn inspect_clock(&self) -> serde_json::Value {
+        let (layout, source) = self.clock.rows(self.state.tick);
+        serde_json::json!({
+            "presentation": self.state.tick, "layout": layout, "source": source,
+            "planner": self.packing.inspect_motion(layout),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_order(&self, frame: u32) {
+        let layout = self.layout();
+        let mut files = vec![0_u32; layout.repositories.len()];
+        for (_, file) in layout.files() {
+            if file.state != crate::layout::Presence::Leaving {
+                files[layout.dir(file.dir).repository] += 1;
+            }
+        }
+        let (tile_tick, content_tick) = self.clock.rows(self.state.tick);
+        let tiles: Vec<_> = layout.repositories.iter().enumerate().filter_map(|(id, region)| {
+            let tile = region.tile.filter(|cell| cell.area() > 0.0)?;
+            let size = tile.pixels();
+            Some(serde_json::json!({"id":id,"label":region.label,"bounds":[tile.low.x,tile.low.y,tile.high.x,tile.high.y],"pixels":[size.x,size.y],"files":files[id],"swap":self.packing.exchanging(tile_tick,id)}))
+        }).collect();
+        let detail = [1200, 3300, 4350, 5250]
+            .contains(&frame)
+            .then(|| self.packing.inspect_motion(tile_tick));
+        let record = serde_json::json!({"frame":frame,"presentation_tick":self.state.tick,"tile_tick":tile_tick,"content_tick":content_tick,"tiles":tiles,"detail":detail});
+        eprintln!("ORDER_JSON {record}");
+    }
+
     fn packing_rows(
         clock: &schedule::Clock,
         births: &[(usize, u64, u64)],
         tick: u64,
     ) -> (u64, u64, Vec<(usize, u64)>) {
         let (tiles, content) = clock.rows(tick);
+        if clock.paced() {
+            return (tiles, content, Vec::new());
+        }
         let span = BIRTH_TICKS + 1;
         let births: Vec<_> = births
             .iter()
@@ -1740,7 +1827,7 @@ impl Simulation {
     fn replan_display_aspects(&mut self) {
         let end = self.window.as_ref().map_or_else(
             || self.end_tick(),
-            |window| self.clock.present(window.end).ticks(true),
+            |window| self.clock.present_layout(window.end).ticks(true),
         );
         let clock = &self.clock;
         let births = &self.births;
@@ -4776,13 +4863,6 @@ mod tests {
     }
 
     #[test]
-    fn fallback_preserves_a_padded_birth() {
-        crate::tile_planner::diagnostics::with_fallback(
-            padded_birth_opens_a_walkable_gutter_before_its_first_write,
-        );
-    }
-
-    #[test]
     fn padded_birth_opens_a_walkable_gutter_before_its_first_write() {
         let (events, labels) = short_repository_history(3);
         let options = Options {
@@ -5710,6 +5790,7 @@ mod tests {
                 &vec![String::new(); 5],
                 &schedule,
                 None,
+                0,
             )
             .is_err()
         );
