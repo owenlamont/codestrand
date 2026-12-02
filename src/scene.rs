@@ -2532,6 +2532,72 @@ fn ground(point: Vec2) -> Vec3 {
 }
 
 #[cfg(test)]
+pub(super) fn assert_birth_visibility_for_test(
+    simulation: Simulation,
+    repository: usize,
+    arrival: u32,
+) {
+    let mut world = World::new();
+    world.insert_resource(Playback(simulation));
+    world.insert_resource(SceneTarget(Handle::<Image>::default().into()));
+    world.insert_resource(Title("birth".into()));
+    world.insert_resource(Frame { index: 0, fps: 60 });
+    world.init_resource::<Pools>();
+    world.init_resource::<Assets<Mesh>>();
+    world.init_resource::<Assets<Image>>();
+    world.init_resource::<Assets<StandardMaterial>>();
+    setup(&mut world);
+    let mut displayed = 0;
+    for index in 0..=arrival + 120 {
+        world.resource_mut::<Frame>().index = index;
+        animate(&mut world);
+        let pools = world.resource::<Pools>();
+        let layout = world.resource::<Playback>().0.layout();
+        let visible = |entity: Entity| {
+            world.get::<Visibility>(entity) != Some(&Visibility::Hidden)
+                && world
+                    .get::<Transform>(entity)
+                    .is_some_and(|transform| transform.scale.abs().min_element() > 0.0)
+        };
+        let files = layout
+            .files()
+            .filter(|(id, file)| {
+                layout.dir(file.dir).repository == repository
+                    && pools.files.get(id).is_some_and(|&entity| visible(entity))
+            })
+            .count();
+        let dirs = pools
+            .directories
+            .iter()
+            .zip(layout.dirs())
+            .filter(|(entity, (_, dir))| {
+                dir.repository == repository && visible(**entity)
+            })
+            .count();
+        if index < arrival {
+            assert_eq!(
+                (files, dirs),
+                (0, 0),
+                "early content: repo={repository} tick={index} service={arrival}"
+            );
+            let labels = titles::drawn_labels(&mut world);
+            for label in labels.as_array().unwrap() {
+                if label["id"].as_u64() == Some(repository as u64) {
+                    assert!(
+                        label["visible"] == false
+                            || label["alpha"].as_f64() == Some(0.0),
+                        "early label: repo={repository} tick={index} service={arrival}"
+                    );
+                }
+            }
+        } else {
+            displayed += files;
+        }
+    }
+    assert!(displayed > 0);
+}
+
+#[cfg(test)]
 fn pane_visibility_views(
     tile: crate::layout::packing::Tile,
 ) -> [(&'static str, Transform); 4] {
@@ -3513,7 +3579,7 @@ mod tests {
     }
 
     #[test]
-    fn one_world_camera_frames_small_and_large_repository_fields() {
+    fn one_world_camera_frames_small_and_large_zero_gutter_fields() {
         use bevy::camera::CameraProjection;
 
         let tiles = |count| {
@@ -3533,7 +3599,7 @@ mod tests {
                 &model::Options {
                     start: count,
                     commits: 1,
-                    gutter: 20.0,
+                    gutter: 0.0,
                     ..default()
                 },
                 &Theme::neon(),

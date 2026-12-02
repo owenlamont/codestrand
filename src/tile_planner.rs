@@ -23,9 +23,9 @@ pub use layout::packing::{Space, Tile};
 pub use model::RepositoryExit;
 pub use pacing::Pacing;
 
-#[cfg(test)]
-pub(crate) use layout::packing::{BOUND, MIN_TILE_SIDE_PX, minimum_tile_span};
 pub(crate) use layout::packing::{MAX_REBALANCE_TILES, timing};
+#[cfg(test)]
+pub(crate) use layout::packing::{MIN_TILE_SIDE_PX, minimum_tile_span};
 
 #[derive(Clone, Copy)]
 pub struct Timeline<'a> {

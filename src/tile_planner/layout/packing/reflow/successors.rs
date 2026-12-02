@@ -87,6 +87,7 @@ fn birth(
 
 fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<()> {
     let slots = Slots::from_layout(&builder.current);
+    aligned_columns(&builder.current, [source, destination])?;
     let action = Action::Transfer {
         source,
         destination,
@@ -157,6 +158,25 @@ fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<
     let motion = Swap::transfer(&before, &after, guest, builder.space.gap)?;
     builder.resize(before);
     builder.exchange(motion);
+    Some(())
+}
+
+fn aligned_columns(
+    layout: &Layout,
+    columns: impl IntoIterator<Item = usize>,
+) -> Option<()> {
+    for index in columns {
+        let mut cells = layout.columns[index]
+            .members()
+            .filter_map(|id| layout.gutters[id]);
+        let Some(first) = cells.next() else { continue };
+        if cells.any(|cell| {
+            (cell.low.x - first.low.x).abs() > 1e-6
+                || (cell.high.x - first.high.x).abs() > 1e-6
+        }) {
+            return None;
+        }
+    }
     Some(())
 }
 
@@ -299,6 +319,7 @@ pub(super) fn construct(
             source,
             destination,
         } => {
+            aligned_columns(current, 0..current.columns.len())?;
             builder.transfer_adjacent(source, destination)?;
         }
         Action::Birth { member, .. } => birth(&mut builder, member, &expected, goal)?,

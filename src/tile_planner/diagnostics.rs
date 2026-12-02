@@ -11,6 +11,36 @@ use serde::{Deserialize, Serialize};
 
 use super::{Error, RepositoryExit, Timeline};
 
+pub(crate) fn nearest_two_tile_share(size: glam::DVec2, gap: f64, desired: f64) -> f64 {
+    let error = |share: f64| {
+        (share / desired - 1.0)
+            .abs()
+            .max(((1.0 - share) / (1.0 - desired) - 1.0).abs())
+    };
+    [0, 1]
+        .into_iter()
+        .flat_map(|axis| {
+            (1_u32..100_000).filter_map(move |step| {
+                let mut first = size - glam::DVec2::splat(gap);
+                let mut second = first;
+                let cut = size[axis] * f64::from(step) / 100_000.0;
+                first[axis] = cut - gap;
+                second[axis] = size[axis] - cut - gap;
+                if [first, second].iter().any(|side| {
+                    side.min_element() < 16.0
+                        || !(0.5..=5.0).contains(&(side.x / side.y))
+                }) {
+                    return None;
+                }
+                let area = first.element_product();
+                let other = second.element_product();
+                (area >= other).then_some(area / (area + other))
+            })
+        })
+        .min_by(|a, b| error(*a).total_cmp(&error(*b)))
+        .expect("two-tile oracle has a legal split")
+}
+
 thread_local! {
     static CAPTURING: Cell<bool> = const { Cell::new(false) };
     static CAPTURED: RefCell<Option<Snapshot>> = const { RefCell::new(None) };

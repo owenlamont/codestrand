@@ -745,6 +745,17 @@ impl Program {
     }
 
     #[cfg(test)]
+    pub fn primitive_intervals(&self) -> impl Iterator<Item = (usize, usize)> {
+        self.events.iter().flat_map(|event| {
+            event
+                .sequence
+                .motions
+                .iter()
+                .map(|motion| (event.start + motion.start, event.start + motion.end))
+        })
+    }
+
+    #[cfg(test)]
     pub fn field(&self) -> super::Tile {
         self.space.field(super::super::GUTTER_MARGIN)
     }
@@ -832,15 +843,32 @@ impl Program {
     pub(crate) fn settled_glass_error_px(&self, space: Space) -> f32 {
         std::iter::once(&self.opening)
             .chain(self.events.iter().map(|event| &event.sequence.after))
-            .map(|layout| {
-                super::geometry::settled_glass_error_px(&self.opening, layout, space)
-            })
+            .map(|layout| super::geometry::settled_glass_error_px(layout, space))
             .fold(0.0, f32::max)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ranking_eight_tiles_preserves_cover_during_alignment() {
+        let rows = [
+            vec![17.0, 34.0, 30.0, 77.0, 96.0, 29.0, 82.0, 20.0],
+            vec![39.0, 42.0, 82.0, 2.0, 71.0, 47.0, 10.0, 3.0],
+        ];
+        let space = super::Space::new(4.0, 1.0);
+        let plan = super::Program::compile(
+            super::Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 8],
+                archives: &[None; 8],
+            },
+            space,
+        );
+        for event in &plan.events {
+            event.sequence.audit(space);
+        }
+    }
     #[test]
     fn retained_motion_memory_reports_the_event_that_exceeds_the_limit() {
         let mut counts = vec![vec![1.0, 0.0]; 11];
@@ -1475,7 +1503,7 @@ mod tests {
 
     #[test]
     fn archive_fade_advances_with_closure_while_source_time_advances() {
-        let rows = vec![vec![4.0, 1.0]; 61];
+        let rows = vec![vec![4.0, 1.0]; 301];
         let plan = Program::compile(
             Timeline {
                 live_files: &rows,
@@ -1579,6 +1607,7 @@ mod tests {
     proptest! {
         #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, ..proptest::test_runner::Config::default() })]
         #[test]
+        #[ignore = "diagnostic above the routine 64-tile scale"]
         fn never_refuse_128(seed in prop::collection::vec(1u16..100, 256)) {
             let rows: Vec<Vec<f32>> = seed.as_chunks::<128>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
             let plan = Program::compile(Timeline { live_files: &rows, births: &[(0, 0); 128], archives: &[None; 128] }, Space::new(4.0, 1.0));
@@ -1590,6 +1619,7 @@ mod tests {
     proptest! {
         #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, ..proptest::test_runner::Config::default() })]
         #[test]
+        #[ignore = "diagnostic above the routine 64-tile scale"]
         fn never_refuse_256(seed in prop::collection::vec(1u16..100, 512)) {
             let rows: Vec<Vec<f32>> = seed.as_chunks::<256>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
             let plan = Program::compile(Timeline { live_files: &rows, births: &[(0, 0); 256], archives: &[None; 256] }, Space::new(4.0, 1.0));

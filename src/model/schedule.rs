@@ -155,8 +155,8 @@ impl Clock {
             return history;
         }
         let source = usize::try_from(first_tick(history)).expect("bounded source tick");
-        let history = tick_time(self.pacing.layout_tick(source) as u64)
-            .after(history.since(tick_time(source as u64)));
+        let history =
+            history.after(tick_time((self.pacing.layout_tick(source) - source) as u64));
         self.present_layout(history)
     }
 

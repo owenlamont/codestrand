@@ -5,7 +5,6 @@ use super::{
     columns::{self, Column},
     geometry,
     swap::{MAX_EDGE_STEP_PX, Rect},
-    timing,
 };
 use crate::tile_planner::model::{count, framing};
 
@@ -23,6 +22,8 @@ pub(super) struct Transfer {
     gap: f32,
     parks: [Tile; 2],
     spans: [usize; 5],
+    distances: [f32; 5],
+    crossing: f32,
     reversed: bool,
 }
 
@@ -40,21 +41,6 @@ fn intersection(a: Tile, b: Tile) -> Tile {
     Tile {
         low: a.low.max(b.low),
         high: a.high.min(b.high),
-    }
-}
-
-fn blend(a: Tile, b: Tile, t: f32) -> Tile {
-    Tile {
-        low: a
-            .low
-            .as_dvec2()
-            .lerp_monotonic(b.low.as_dvec2(), f64::from(t))
-            .as_vec2(),
-        high: a
-            .high
-            .as_dvec2()
-            .lerp_monotonic(b.high.as_dvec2(), f64::from(t))
-            .as_vec2(),
     }
 }
 
@@ -213,11 +199,22 @@ impl Transfer {
             gap,
             parks: [from.gutters[guest]?, target.gutters[guest]?],
             spans: [1; 5],
+            distances: [0.0; 5],
+            crossing: 0.5,
             reversed: false,
         };
-        transfer.choose_parks()?;
-        transfer.certify()?;
-        Some(transfer)
+        for offset in 0_u16..63 {
+            let step = if offset.is_multiple_of(2) {
+                32 + offset / 2
+            } else {
+                32 - offset.div_ceil(2)
+            };
+            transfer.crossing = f32::from(step) / 64.0;
+            if transfer.choose_parks().is_some() && transfer.certify().is_some() {
+                return Some(transfer);
+            }
+        }
+        None
     }
 
     fn choose_parks(&mut self) -> Option<()> {
@@ -226,7 +223,7 @@ impl Transfer {
         let gap = self.gap;
         let glass = self.glass;
         let start = self.geometry(0.0);
-        let middle = self.geometry(0.5);
+        let middle = self.geometry(self.crossing);
         let end = self.geometry(1.0);
         let source = *start.parts.first()?;
         let destination = *end.parts.first()?;
@@ -253,8 +250,8 @@ impl Transfer {
                 Some(intersection(shared, self.geometry(fraction).cells[index]?))
             })
         };
-        if let Some((source, destination)) = support(guest, 0.0, 0.5, source)
-            .zip(support(virtual_guest, 0.5, 1.0, destination))
+        if let Some((source, destination)) = support(guest, 0.0, self.crossing, source)
+            .zip(support(virtual_guest, self.crossing, 1.0, destination))
         {
             let interior = self.field;
             let source = intersection(source, interior);
@@ -280,18 +277,19 @@ impl Transfer {
         let guest = self.local_guest;
         let virtual_guest = self.start_areas.len() - 1;
         for phase in 0..5 {
-            let mut previous = self.phase(phase, 0.0);
-            let mut derivative = 0.0_f32;
-            for sample in 1..=256 {
-                let current = self.phase(phase, count(sample) / 256.0);
-                derivative = derivative.max(
-                    edge_step(&previous, &current, |cell| self.inset(cell)) * 256.0,
-                );
-                previous = current;
-            }
-            let ticks = (derivative
-                / (timing::REFLOW_LINEAR_FRACTION * MAX_EDGE_STEP_PX))
-                .ceil();
+            let before = self.phase(phase, 0.0);
+            let after = self.phase(phase, 1.0);
+            let distance = if phase == 1 || phase == 3 {
+                geometry_travel(&before.0, &after.0).0
+            } else {
+                edge_step(&before, &after, |cell| cell).max(edge_step(
+                    &before,
+                    &after,
+                    |cell| self.inset(cell),
+                ))
+            };
+            self.distances[phase] = distance;
+            let ticks = (distance / MAX_EDGE_STEP_PX).ceil();
             if !ticks.is_finite() || f64::from(ticks) > f64::from(u32::MAX) {
                 return None;
             }
@@ -332,21 +330,6 @@ impl Transfer {
                     .filter_map(|(_, &cell)| cell)
                     .any(|cell| self.inset(cell).pixels().min_element() < 16.0 - 1e-3)
             {
-                #[cfg(test)]
-                eprintln!(
-                    "transfer certificate tick={tick} cover={} head={} edge={} survivor={}",
-                    (covered - area(*head)).abs(),
-                    self.inset(*head).pixels().min_element(),
-                    edge_step(&previous, &current, |cell| self.inset(cell)),
-                    geometry
-                        .cells
-                        .iter()
-                        .enumerate()
-                        .filter(|&(id, _)| id != guest && id != virtual_guest)
-                        .filter_map(|(_, &cell)| cell)
-                        .map(|cell| self.inset(cell).pixels().min_element())
-                        .fold(f32::INFINITY, f32::min)
-                );
                 return None;
             }
             previous = current;
@@ -369,8 +352,11 @@ impl Transfer {
         let virtual_guest = areas.len() - 1;
         areas[self.local_guest] = guest_area * (1.0 - f64::from(fraction));
         areas[virtual_guest] = guest_area * f64::from(fraction);
-        let cells =
-            columns::cells(Rect::from_tile(self.geometry_field), &self.columns, &areas);
+        let cells = columns::including_empty(
+            Rect::from_tile(self.geometry_field),
+            &self.columns,
+            &areas,
+        );
         let parts = [cells[self.local_guest], cells[virtual_guest]]
             .into_iter()
             .flatten()
@@ -380,18 +366,70 @@ impl Transfer {
     }
 
     fn phase(&self, phase: usize, t: f32) -> (Geometry, Tile) {
+        let advance = |a: Tile, b: Tile| {
+            let scale = framing::VIEWPORT * 0.5;
+            let distance = ((a.low - b.low).abs().max((a.high - b.high).abs()) * scale)
+                .max_element();
+            let limit = Vec2::splat(t * self.distances[phase].max(distance)) / scale;
+            Tile {
+                low: a.low + (b.low - a.low).clamp(-limit, limit),
+                high: a.high + (b.high - a.high).clamp(-limit, limit),
+            }
+        };
         match phase {
             0 => {
                 let g = self.geometry(0.0);
-                let head = blend(g.parts[0], self.parks[0], t);
+                let head = advance(g.parts[0], self.parks[0]);
                 (g, head)
             }
-            1 => (self.geometry(t * 0.5), self.parks[0]),
-            2 => (self.geometry(0.5), blend(self.parks[0], self.parks[1], t)),
-            3 => (self.geometry(0.5 + t * 0.5), self.parks[1]),
+            1 | 3 => {
+                let (start, end, park) = if phase == 1 {
+                    (0.0, self.crossing, 0)
+                } else {
+                    (self.crossing, 1.0, 1)
+                };
+                let before = self.geometry(start);
+                let after = self.geometry(end);
+                let (distance, rising) = geometry_travel(&before, &after);
+                let pixels = t * distance;
+                let scale = framing::VIEWPORT * 0.5;
+                let edge = |from: Vec2, to: Vec2| {
+                    let delta = (to - from) * scale;
+                    let limit = Vec2::new(
+                        pixels,
+                        if delta.y < 0.0 {
+                            (pixels - rising).max(0.0)
+                        } else {
+                            pixels
+                        },
+                    );
+                    from + delta.clamp(-limit, limit) / scale
+                };
+                let cells: Vec<_> = before
+                    .cells
+                    .iter()
+                    .zip(after.cells)
+                    .map(|(&a, b)| {
+                        a.zip(b).map(|(a, b)| Tile {
+                            low: edge(a.low, b.low),
+                            high: edge(a.high, b.high),
+                        })
+                    })
+                    .collect();
+                let parts = [cells[self.local_guest], cells[cells.len() - 1]]
+                    .into_iter()
+                    .flatten()
+                    .filter(|cell| cell.high.cmpgt(cell.low).all())
+                    .collect();
+                (Geometry { cells, parts }, self.parks[park])
+            }
+            2 => (
+                self.geometry(self.crossing),
+                advance(self.parks[0], self.parks[1]),
+            ),
             _ => {
                 let g = self.geometry(1.0);
-                let head = blend(self.parks[1], g.parts[0], t);
+                let head = advance(self.parks[1], g.parts[0]);
                 (g, head)
             }
         }
@@ -403,7 +441,12 @@ impl Transfer {
         }
         for (phase, &span) in self.spans.iter().enumerate() {
             if tick < span {
-                return self.phase(phase, timing::progress(tick, span));
+                let progress = if self.distances[phase] == 0.0 {
+                    1.0
+                } else {
+                    (count(tick) * MAX_EDGE_STEP_PX / self.distances[phase]).min(1.0)
+                };
+                return self.phase(phase, progress);
             }
             tick -= span;
         }
@@ -521,6 +564,26 @@ pub(super) fn subtract(part: Tile, head: Tile) -> Vec<Tile> {
     .collect()
 }
 
+fn geometry_travel(before: &Geometry, after: &Geometry) -> (f32, f32) {
+    let scale = framing::VIEWPORT * 0.5;
+    let mut horizontal = 0.0_f32;
+    let mut rising = 0.0_f32;
+    let mut falling = 0.0_f32;
+    for delta in before
+        .cells
+        .iter()
+        .zip(&after.cells)
+        .filter_map(|(&a, &b)| a.zip(b))
+        .flat_map(|(a, b)| [b.low - a.low, b.high - a.high])
+    {
+        let delta = delta * scale;
+        horizontal = horizontal.max(delta.x.abs());
+        rising = rising.max(delta.y);
+        falling = falling.max(-delta.y);
+    }
+    (horizontal.max(rising + falling), rising)
+}
+
 fn edge_step(
     a: &(Geometry, Tile),
     b: &(Geometry, Tile),
@@ -554,6 +617,52 @@ fn edge_step(
 mod tests {
     use super::*;
     use glam::DVec2;
+
+    #[test]
+    fn a_narrow_opening_crosses_after_the_receiving_lane_can_hold_its_head() {
+        use super::super::{Space, construct::Builder, sequence::Sequence, swap::Swap};
+        let space = Space::new(0.0, 1.0);
+        let mut before = Layout {
+            tiles: vec![None; 3],
+            gutters: vec![None; 3],
+            columns: Vec::new(),
+        };
+        let builder = Builder::new(before.clone(), space);
+        let right = builder.field.high.x;
+        builder.column(
+            &mut before,
+            &[0],
+            0,
+            builder.field.low.x,
+            right - 80.0,
+            None,
+        );
+        builder.column(
+            &mut before,
+            &[1, 2],
+            1,
+            right - 80.0,
+            right,
+            Some((2, 64.0)),
+        );
+        Builder::columns(&mut before, &[vec![0], vec![1, 2], vec![]]);
+        let mut target = before.clone();
+        builder.column(&mut target, &[1], 1, right - 80.0, right - 40.0, None);
+        builder.column(&mut target, &[2], 2, right - 40.0, right, None);
+        Builder::columns(&mut target, &[vec![0], vec![1], vec![2]]);
+        let mut transfer = Transfer::forward(&before, &target, 2, 0.0).unwrap();
+        assert!(transfer.crossing > 0.5);
+        transfer.crossing = 0.5;
+        transfer.choose_parks().unwrap();
+        assert!(transfer.certify().is_none());
+        let motion = Swap::transfer(&before, &target, 2, 0.0).unwrap();
+        Sequence::new(
+            before,
+            target,
+            vec![super::super::construct::Motion::Exchange(Box::new(motion))],
+        )
+        .audit(space);
+    }
 
     fn layout(
         field: Rect,
@@ -590,8 +699,8 @@ mod tests {
                 high: DVec2::new(400.0, 420.0),
             };
             let glass = Rect {
-                low: DVec2::splat(2.0),
-                high: DVec2::new(398.0, 418.0),
+                low: DVec2::splat(f64::from(gap) * 0.5),
+                high: field.high - DVec2::splat(f64::from(gap) * 0.5),
             }
             .tile();
             let layout =

@@ -46,6 +46,78 @@ struct Field {
 }
 
 impl Field {
+    fn pair(&self, weights: &[f64], previous_columns: usize) -> Option<Vec<Band>> {
+        if weights.len() != 2 {
+            return None;
+        }
+        let share = weights[0] / weights.iter().sum::<f64>();
+        let split = |available: f64, minimum: f64, maximum: f64| {
+            let low = minimum.max(available - maximum).max(available * 0.5);
+            let high = maximum.min(available - minimum);
+            (low <= high).then(|| (available * share).clamp(low, high))
+        };
+        let width = self.width - self.gap;
+        let height = self.height - self.gap;
+        let floor = f64::from(MIN_TILE_SIDE_PX) + 0.001;
+        let stacked = split(
+            self.height - 2.0 * self.gap,
+            floor.max(width / WIDE_CAP),
+            width * TALL_CAP,
+        )
+        .map(|first| {
+            let total = self.height - 2.0 * self.gap;
+            (
+                first / total,
+                vec![Band {
+                    start: 0,
+                    stop: 2,
+                    width: self.width,
+                    heights: vec![first + self.gap, total - first + self.gap],
+                    cost: 0.0,
+                }],
+            )
+        });
+        let adjacent = split(
+            self.width - 2.0 * self.gap,
+            floor.max(height / TALL_CAP),
+            height * WIDE_CAP,
+        )
+        .map(|first| {
+            let total = self.width - 2.0 * self.gap;
+            (
+                first / total,
+                [first, total - first]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, width)| Band {
+                        start: index,
+                        stop: index + 1,
+                        width: width + self.gap,
+                        heights: vec![self.height],
+                        cost: 0.0,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let error = |actual: f64| {
+            (actual / share - 1.0)
+                .abs()
+                .max(((1.0 - actual) / (1.0 - share) - 1.0).abs())
+        };
+        [stacked, adjacent]
+            .into_iter()
+            .flatten()
+            .min_by(|(a, first), (b, second)| {
+                error(*a).total_cmp(&error(*b)).then_with(|| {
+                    first
+                        .len()
+                        .abs_diff(previous_columns)
+                        .cmp(&second.len().abs_diff(previous_columns))
+                })
+            })
+            .map(|(_, bands)| bands)
+    }
+
     fn band(
         &self,
         weights: &[f64],
@@ -279,7 +351,7 @@ pub(super) fn select(
         .filter_map(|(id, &live)| live.then_some(id))
         .collect();
     order.sort_by(|&a, &b| counts[b].total_cmp(&counts[a]).then(a.cmp(&b)));
-    let mut result = Layout {
+    let result = Layout {
         tiles: vec![None; counts.len()],
         gutters: vec![None; counts.len()],
         columns: Vec::new(),
@@ -299,18 +371,24 @@ pub(super) fn select(
         .map(|&id| f64::from(counts[id].max(1.0)))
         .collect();
     let maximum = weights[0];
-    let (weights, bands, blend) = (0..=FLOOR_STEPS)
-        .find_map(|step| {
-            let blend = f64::from(step) / f64::from(FLOOR_STEPS);
-            let floor = maximum * blend;
-            let adjusted: Vec<_> =
-                weights.iter().map(|weight| weight.max(floor)).collect();
-            geometry
-                .choose(&adjusted, &[], blend)
-                .map(|bands| (adjusted, bands, blend))
+    let pair = geometry.pair(&weights, previous.columns.len());
+    let (weights, bands, blend) = pair
+        .map(|bands| (weights.clone(), bands, 0.0))
+        .or_else(|| {
+            (0..=FLOOR_STEPS).find_map(|step| {
+                let blend = f64::from(step) / f64::from(FLOOR_STEPS);
+                let floor = maximum * blend;
+                let adjusted: Vec<_> =
+                    weights.iter().map(|weight| weight.max(floor)).collect();
+                geometry
+                    .choose(&adjusted, &[], blend)
+                    .map(|bands| (adjusted, bands, blend))
+            })
         })
         .expect("field admits the equal-weight sorted partition");
-    let bands = if previous.tiles.iter().flatten().count() == order.len() {
+    let bands = if weights.len() != 2
+        && previous.tiles.iter().flatten().count() == order.len()
+    {
         let mut cut = 0;
         let cuts: Vec<_> = previous
             .columns
@@ -326,20 +404,32 @@ pub(super) fn select(
     } else {
         bands
     };
+    place(space, &order, bands, geometry.height, result)
+}
+
+fn place(
+    space: Space,
+    order: &[usize],
+    bands: Vec<Band>,
+    height: f64,
+    mut result: Layout,
+) -> Layout {
+    let field = space.field(super::super::GUTTER_MARGIN);
     let scale = framing::VIEWPORT.as_dvec2() * 0.5;
     let origin = field.low.as_dvec2() * scale;
     let mut left = origin.x;
+    let columns = bands.len();
     for (index, band) in bands.into_iter().enumerate() {
         let upward = index % 2 == 1;
         let members = &order[band.start..band.stop];
         let mut cursor = 0.0;
-        for (&id, height) in members.iter().zip(band.heights) {
+        for (row, (&id, row_height)) in members.iter().zip(band.heights).enumerate() {
             let (low, high) = if upward {
-                (cursor, cursor + height)
+                (cursor, cursor + row_height)
             } else {
-                (geometry.height - cursor - height, geometry.height - cursor)
+                (height - cursor - row_height, height - cursor)
             };
-            let cell = if order.len() == 1 {
+            let mut cell = if order.len() == 1 {
                 field
             } else {
                 Tile {
@@ -349,13 +439,25 @@ pub(super) fn select(
                         .as_vec2(),
                 }
             };
+            if index == 0 {
+                cell.low.x = field.low.x;
+            }
+            if index + 1 == columns {
+                cell.high.x = field.high.x;
+            }
+            if (upward && row == 0) || (!upward && row + 1 == members.len()) {
+                cell.low.y = field.low.y;
+            }
+            if (!upward && row == 0) || (upward && row + 1 == members.len()) {
+                cell.high.y = field.high.y;
+            }
             let padding = glam::Vec2::splat(space.gap) / framing::VIEWPORT;
             result.gutters[id] = Some(cell);
             result.tiles[id] = Some(Tile {
                 low: cell.low + padding,
                 high: cell.high - padding,
             });
-            cursor += height;
+            cursor += row_height;
         }
         result.columns.push(Column {
             rows: members.iter().map(|&id| vec![id]).collect(),
@@ -370,6 +472,56 @@ pub(super) fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_partitions_keep_the_exact_outer_field() {
+        for gap in [0.0, 4.0, 20.0] {
+            let space = Space::new(gap, 1.0);
+            for count in [2, 3, 5, 30] {
+                let weights: Vec<_> = (1..=count)
+                    .map(|weight| f32::from(u16::try_from(weight).unwrap()))
+                    .collect();
+                let layout =
+                    select(space, &weights, &vec![true; count], &Layout::default());
+                assert_eq!(
+                    super::super::geometry::gutter_bounds(&layout),
+                    Some(space.field(super::super::super::GUTTER_MARGIN))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_tiles_minimize_worst_relative_visible_share_error() {
+        for (width, height, exact_share) in
+            [(1248.0, 636.0, false), (1600.0, 600.0, true)]
+        {
+            let field = Field {
+                width,
+                height,
+                gap: 4.0,
+            };
+            let bands = field.pair(&[75.0, 25.0], 0).unwrap();
+            let areas: Vec<_> = bands
+                .iter()
+                .flat_map(|band| {
+                    band.heights
+                        .iter()
+                        .map(|height| (band.width - field.gap) * (height - field.gap))
+                })
+                .collect();
+            let share = areas[0] / areas.iter().sum::<f64>();
+            let expected = crate::tile_planner::diagnostics::nearest_two_tile_share(
+                glam::DVec2::new(width, height),
+                field.gap,
+                0.75,
+            );
+            assert!((share - expected).abs() < 0.001, "{share} vs {expected}");
+            if exact_share {
+                assert!((share - 0.75).abs() < 0.001);
+            }
+        }
+    }
 
     #[test]
     fn feasible_column_filter_matches_exhaustive_selection() {

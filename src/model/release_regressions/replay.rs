@@ -30,6 +30,7 @@ fn record_maximum(
 pub(super) enum Fault {
     None,
     ForeignRayAtSeam,
+    FrozenDirectoryTransport,
 }
 
 #[derive(Debug, Default)]
@@ -37,6 +38,7 @@ pub(super) struct Replay {
     pub ticks: u32,
     pub directory_intervals: usize,
     pub resizing_directory_intervals: usize,
+    pub carried_directory_intervals: usize,
     pub reparented_files: usize,
     pub windows: u32,
     pub arrivals_at_seam: u32,
@@ -80,6 +82,10 @@ pub(super) struct Replay {
 }
 
 impl Replay {
+    pub(super) fn check_directory_transport(&self) -> TestCaseResult {
+        prop_assert!(self.carried_directory_intervals > 0, "{self:?}");
+        Ok(())
+    }
     pub(super) fn check_glyph_exemptions(&self) -> TestCaseResult {
         let limit = Time::seconds(glyph_scale::GLYPH_RATIO_MAX_EXEMPT).ticks(true);
         prop_assert!(
@@ -340,9 +346,14 @@ impl Audit {
             self.report.peak_live_directories.max(directories);
         self.report.peak_live_items =
             self.report.peak_live_items.max(files + directories);
-        let (retained, resizing) = self.directory_edges.observe(sim, &self.tiles)?;
+        let (retained, resizing, carried) = self.directory_edges.observe(
+            sim,
+            &self.tiles,
+            matches!(fault, Fault::FrozenDirectoryTransport),
+        )?;
         self.report.directory_intervals += retained;
         self.report.resizing_directory_intervals += resizing;
+        self.report.carried_directory_intervals += carried;
         self.measure_glyphs(sim);
         self.check_tiles(sim)?;
         let visible_files = layout

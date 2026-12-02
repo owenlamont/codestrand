@@ -285,8 +285,14 @@ pub(super) fn sync(world: &mut World, simulation: &Simulation) {
         &mut Transform,
         &mut Visibility,
     )>();
+    let unborn: std::collections::BTreeSet<_> =
+        simulation.unserved_repository_births().collect();
     world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
         for (title, material, mut transform, mut visibility) in query.iter_mut(world) {
+            if unborn.contains(&title.repository) {
+                visibility.set_if_neq(Visibility::Hidden);
+                continue;
+            }
             let Some(tile) = simulation.visible_repository_tile(title.repository)
             else {
                 visibility.set_if_neq(Visibility::Hidden);

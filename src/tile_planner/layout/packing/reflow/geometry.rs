@@ -25,31 +25,21 @@ pub(super) fn glass_in_cell(cell: Tile, field: Tile, glass: Tile, gap: Vec2) -> 
 }
 
 #[cfg(test)]
-pub(crate) fn settled_glass_error_px(
-    before: &Layout,
-    after: &Layout,
-    space: super::Space,
-) -> f32 {
+pub(crate) fn settled_glass_error_px(after: &Layout, space: super::Space) -> f32 {
     use crate::tile_planner::model::framing;
     use glam::Vec2;
 
-    let Some(field) = gutter_bounds(after) else {
+    let Some(_) = gutter_bounds(after) else {
         return if after.tiles.iter().any(Option::is_some) {
             f32::INFINITY
         } else {
             0.0
         };
     };
+    let field = space.field(super::super::GUTTER_MARGIN);
     if !fills_field(after, field) {
         return f32::INFINITY;
     }
-    let visible = if Some(field) == gutter_bounds(before) {
-        rectangle_bounds(&before.tiles).unwrap()
-    } else if field == space.field(super::super::GUTTER_MARGIN) {
-        space.field(framing::MARGIN)
-    } else {
-        return f32::INFINITY;
-    };
     let padding = Vec2::splat(space.gap) / framing::VIEWPORT;
     let pixels = framing::VIEWPORT * 0.5;
     after
@@ -58,7 +48,10 @@ pub(crate) fn settled_glass_error_px(
         .zip(&after.gutters)
         .map(|(&glass, &cell)| match (glass, cell) {
             (Some(glass), Some(cell)) => {
-                let expected = glass_in_cell(cell, field, visible, padding);
+                let expected = Tile {
+                    low: cell.low + padding,
+                    high: cell.high - padding,
+                };
                 let error = (glass.low - expected.low)
                     .abs()
                     .max((glass.high - expected.high).abs());
@@ -85,4 +78,31 @@ pub(super) fn fills_field(layout: &Layout, field: Tile) -> bool {
                 && tile.low.cmple(tile.high).all()
         })
         && super::compatible(&layout.gutters, &layout.gutters)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settled_glass_uses_configured_gutters_and_detects_missing_geometry() {
+        for gap in [0.0, 4.0, 20.0] {
+            let space = super::super::Space::new(gap, 1.0);
+            let layout = super::super::endpoint::select(
+                space,
+                &[2.0, 1.0],
+                &[true; 2],
+                &Layout::default(),
+            );
+            assert!(settled_glass_error_px(&layout, space) <= 0.01);
+            let mut missing_glass = layout.clone();
+            missing_glass.tiles[0].as_mut().unwrap().high.x -=
+                2.0 / crate::tile_planner::model::framing::VIEWPORT.x;
+            assert!(settled_glass_error_px(&missing_glass, space) > 0.99);
+            let mut missing_territory = layout;
+            missing_territory.tiles[0] = None;
+            missing_territory.gutters[0] = None;
+            assert!(settled_glass_error_px(&missing_territory, space).is_infinite());
+        }
+    }
 }

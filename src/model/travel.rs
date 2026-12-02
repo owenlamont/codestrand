@@ -2,6 +2,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap},
     mem::size_of,
+    sync::Arc,
 };
 
 use bevy::math::{Rect, Vec2};
@@ -93,6 +94,7 @@ pub(super) struct Pose {
     point: Vec2,
     dock: slots::Dock,
     visible: bool,
+    seated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +112,29 @@ pub(super) struct Service {
     dock: slots::Dock,
 }
 
+type TileRow = Arc<[Option<crate::layout::packing::Tile>]>;
+
+fn capture_row(
+    rows: &mut Vec<TileRow>,
+    tiles: impl Iterator<Item = Option<crate::layout::packing::Tile>> + Clone,
+) {
+    let row = rows
+        .last()
+        .filter(|row| tiles.clone().eq(row.iter().copied()))
+        .map_or_else(|| tiles.collect(), Arc::clone);
+    rows.push(row);
+}
+
+fn row_bytes(rows: &Vec<TileRow>) -> usize {
+    rows.capacity() * size_of::<TileRow>()
+        + rows
+            .iter()
+            .enumerate()
+            .filter(|&(index, row)| index == 0 || !Arc::ptr_eq(row, &rows[index - 1]))
+            .map(|(_, row)| size_of_val(row.as_ref()) + 2 * size_of::<usize>())
+            .sum::<usize>()
+}
+
 #[derive(Debug, Default)]
 struct Capture {
     begin: u64,
@@ -118,9 +143,9 @@ struct Capture {
     field: Rect,
     services: Vec<Service>,
     poses: Vec<Vec<Pose>>,
-    tiles: Vec<Vec<Option<crate::layout::packing::Tile>>>,
+    tiles: Vec<TileRow>,
     radii: Vec<f32>,
-    gutters: Vec<Vec<Option<crate::layout::packing::Tile>>>,
+    gutters: Vec<TileRow>,
     obstacles: Option<WalkObstacles>,
 }
 
@@ -188,21 +213,13 @@ impl WalkObstacles {
 
 impl Capture {
     fn bytes(&self) -> usize {
-        self.gutters
-            .iter()
-            .chain(&self.tiles)
-            .map(|r| {
-                r.capacity()
-                    * std::mem::size_of::<Option<crate::layout::packing::Tile>>()
-            })
-            .sum::<usize>()
+        row_bytes(&self.gutters)
+            + row_bytes(&self.tiles)
             + self
                 .poses
                 .iter()
                 .map(|p| p.capacity() * std::mem::size_of::<Pose>())
                 .sum::<usize>()
-            + self.tiles.capacity()
-                * std::mem::size_of::<Vec<Option<crate::layout::packing::Tile>>>()
             + self.services.capacity() * std::mem::size_of::<Service>()
             + self.radii.capacity() * std::mem::size_of::<f32>()
             + self.poses.capacity() * std::mem::size_of::<Vec<Pose>>()
@@ -822,7 +839,39 @@ fn capture(simulation: &mut Simulation) -> Capture {
     capture
 }
 
+fn capture_poses(capture: &mut Capture, state: &super::State) {
+    capture.poses.resize_with(state.avatars.len(), Vec::new);
+    for (index, avatar) in state.avatars.iter().enumerate() {
+        let visible = avatar.slot_presence > 0.0;
+        let seated = avatar.slot.as_ref().is_some_and(|slot| {
+            slots::field_point(avatar.position).distance(slot.point) < NETWORK_EPSILON
+        });
+        if let Some(slot) = &avatar.slot
+            && capture.poses[index].last().is_none_or(|last| {
+                last.point != slot.centre()
+                    || last.dock != slot.dock
+                    || last.visible != visible
+                    || last.seated != seated
+            })
+        {
+            capture.poses[index].push(Pose {
+                tick: state.tick,
+                point: slot.centre(),
+                dock: slot.dock,
+                visible,
+                seated,
+            });
+        }
+    }
+}
+
 fn replay(simulation: &mut Simulation, frames: u32) -> Capture {
+    let trips = std::mem::take(&mut simulation.travel.trips);
+    simulation.travel.trips = trips
+        .iter()
+        .filter(|trip| trip.commit < simulation.travel.frozen)
+        .cloned()
+        .collect();
     simulation.restart();
     simulation
         .trace
@@ -861,30 +910,15 @@ fn replay(simulation: &mut Simulation, frames: u32) -> Capture {
         simulation.advance_to(frame, 60);
         let state = &simulation.state;
         capture.radii.push(state.avatar_radius());
-        capture
-            .gutters
-            .push(state.layout.repositories.iter().map(|r| r.gutter).collect());
-        capture
-            .tiles
-            .push(state.layout.repositories.iter().map(|r| r.tile).collect());
-        capture.poses.resize_with(state.avatars.len(), Vec::new);
-        for (index, avatar) in state.avatars.iter().enumerate() {
-            let visible = avatar.slot_presence > 0.0;
-            if let Some(slot) = &avatar.slot
-                && capture.poses[index].last().is_none_or(|last| {
-                    last.point != slot.centre()
-                        || last.dock != slot.dock
-                        || last.visible != visible
-                })
-            {
-                capture.poses[index].push(Pose {
-                    tick: state.tick,
-                    point: slot.centre(),
-                    dock: slot.dock,
-                    visible,
-                });
-            }
-        }
+        capture_row(
+            &mut capture.gutters,
+            state.layout.repositories.iter().map(|r| r.gutter),
+        );
+        capture_row(
+            &mut capture.tiles,
+            state.layout.repositories.iter().map(|r| r.tile),
+        );
+        capture_poses(&mut capture, state);
         for event in seen..state.next_event {
             for (position, contributor) in
                 simulation.events[event].participants().enumerate()
@@ -920,6 +954,7 @@ fn replay(simulation: &mut Simulation, frames: u32) -> Capture {
     simulation.restart();
     simulation.visuals = visuals;
     simulation.travel.docks = docks;
+    simulation.travel.trips = trips;
     simulation.travel.replanning = false;
     simulation.trace.add_ticks(&mut simulation.tick_times);
     capture
@@ -2008,14 +2043,12 @@ mod tests {
             let captured = capture(&mut simulation);
             let first = &captured.services[0];
             assert_eq!(first.author, 0);
-            let end = options
-                .fragment_pace()
-                .pulse_end(simulation.schedule.starts[0]);
+            let end = options.fragment_pace().pulse_end(tick_time(first.tick));
             assert_eq!(first.release, u64::from(frames_for(end - 0.3, 60).unwrap()));
             let (routes, _) = trips(&captured, 480.0, options.bot_travel, true);
             let route = routes.iter().find(|route| route.author == 0).unwrap();
             assert!(!route.fade);
-            assert_eq!(route.departure, first.release);
+            assert!(route.departure >= first.release);
             route.departure - first.tick
         });
         assert!(departures[1] > departures[0], "{departures:?}");

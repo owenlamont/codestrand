@@ -271,7 +271,6 @@ impl Route<'_> {
                 };
                 if let Some(candidate) = self.candidate(action) {
                     chosen = Some(candidate);
-                    break;
                 }
             }
             #[cfg(test)]

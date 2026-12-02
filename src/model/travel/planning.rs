@@ -31,7 +31,10 @@ impl Capture {
 
     fn departure_point(&self, trip: &Trip, tick: u64, speed: f32) -> Option<Vec2> {
         let Some(waiting) = self.waiting_position(trip, tick.saturating_sub(1)) else {
-            return self.pose(trip.author, tick).map(|pose| pose.point);
+            return self
+                .pose(trip.author, tick)
+                .filter(|pose| pose.seated)
+                .map(|pose| pose.point);
         };
         let cells = super::network(self.row(tick).iter().flatten().copied());
         if super::on_network(waiting, &cells) {
@@ -872,6 +875,7 @@ mod tests {
     fn a_walk_crosses_an_open_gap_between_tile_edges() {
         let mut capture = fixture();
         for row in &mut capture.gutters {
+            let row = std::sync::Arc::make_mut(row);
             row[0].as_mut().unwrap().high.x = -20.0 / HALF.x;
             row[1].as_mut().unwrap().low.x = 20.0 / HALF.x;
         }
@@ -885,7 +889,7 @@ mod tests {
     fn completed_travel_survives_the_source_repository_disappearing() {
         let mut capture = fixture();
         for row in &mut capture.gutters[300..] {
-            row[0] = None;
+            std::sync::Arc::make_mut(row)[0] = None;
         }
         let (trips, _) = trips(&capture, 480.0, crate::model::BotTravel::Walk, true);
         assert_eq!(trips.len(), 1);
@@ -1295,17 +1299,30 @@ mod tests {
                                 0.5,
                             ),
                             visible: true,
+                            seated: true,
                         })
                         .collect()
                 })
                 .collect(),
-            tiles: vec![vec![]; 461],
-            gutters: vec![vec![Some(a), Some(b)]; 461],
+            tiles: vec![vec![].into(); 461],
+            gutters: vec![vec![Some(a), Some(b)].into(); 461],
             radii: vec![7.5; 461],
             births: vec![],
             obstacles: None,
         }
     }
+    #[test]
+    fn departure_waits_until_the_avatar_reaches_its_moved_berth() {
+        let mut capture = fixture();
+        for pose in &mut capture.poses[0] {
+            pose.seated = pose.tick >= 250;
+        }
+        let (trips, _) = trips(&capture, 480.0, crate::model::BotTravel::Walk, true);
+        assert_eq!(trips.len(), 1);
+        assert!(!trips[0].fade);
+        assert!(trips[0].departure >= 250);
+    }
+
     #[test]
     fn departure_follows_own_fragments_and_overlaps_another_commit() {
         let capture = fixture();

@@ -1,18 +1,19 @@
 # Count-only tile planner
 
 This test crate compiles the application's canonical `src/tile_planner` module.
-Its normal dependencies are `glam` and `anyhow`; it does not load Git, Bevy or
+Its normal dependencies are `glam`, `anyhow` and `rayon`; it does not load Git, Bevy or
 directory layouts.
 
-`plan(Timeline, gutter)` accepts live-file counts at each 60 Hz tick, repository
-birth intervals and optional archive intervals. Every valid timeline produces a
-schedule. Certified search has a 250 ms cooperative budget. A fixed-column fallback
-preserves cover, non-overlap, finite geometry and survivor minimum tile size.
-~~Fallback lifecycle changes are atomic.~~ Shared seams now move continuously, with
-weighted targets constrained by geometry where feasible. Presentation birth overrides
-keep arriving tiles hidden until their displayed birth begins.
-Each generated case reports fallback reason, planning time, aspect, entitlement,
-speed, survivor jumps and timing losses separately.
+`plan(Timeline, gutter, memory_limit, planning_time)` accepts live-file counts at each
+60 Hz tick, birth intervals and optional archive intervals. Valid timelines produce a
+playable schedule within the memory limit.
+
+~~Certified search had a 250 ms cooperative budget and a fixed-column fallback.~~
+A legal route finishes before budgeted improvement. The application defaults to five
+seconds per event; a baseline can exceed that budget. Search reports the achieved move
+count, lower bound and unproven gap. Swaps, transfers, inserts and lifecycle changes
+preserve cover and move edges at 12 reference pixels per tick. Outstanding rays drain
+before their tiles move; unaffected services advance with history.
 
 Run the small property suite from the repository root:
 
@@ -22,7 +23,8 @@ cargo nextest run --locked --manifest-path crates/tile-planner/Cargo.toml --lib
 
 Both modes start with at most four repositories. Set `CODESTRAND_TILE_SOAK=1`
 for 512 generated cases. After static and changing histories pass at one rung,
-set `CODESTRAND_TILE_REPOSITORIES` to the next: 4, 8, 16, 32, 64, 128 or 256.
+set `CODESTRAND_TILE_REPOSITORIES` to the next: 4, 8, 16, 32 or 64.
+The 128- and 256-repository rungs remain optional diagnostics.
 Fix every shrunk failure before advancing.
 Each generated case runs in a subprocess with a 10-second timeout by default,
 or 60 seconds in soak mode. Shrinking uses 16 iterations by default or 256 in

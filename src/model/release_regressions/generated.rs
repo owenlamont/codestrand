@@ -761,7 +761,9 @@ fn archive_and_rank_change_under_sustained_writes() {
         shared_contributor: true,
         writes: (0..2).cycle().take(32).collect(),
     };
-    let report = history.replay(CI_TICK_LIMIT).unwrap();
+    let (events, labels, mut options) = history.scenario(None);
+    options.travel_window_seconds = Some(0.75);
+    let report = replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
     println!("{report:?}");
     assert!(report.windows > 0);
     assert!(report.cross_repo_services > 0);
@@ -817,13 +819,13 @@ fn a_generated_late_birth_and_overlapping_exits_use_flat_cells() {
             )?;
             prop_assert_eq!(
                 report.flat_lifecycles,
-                (2, 2),
+                (1, 2),
                 "replay fell back to slicing: {:?}",
                 report
             );
             prop_assert!(report.overlapping_exits && report.arrivals_at_seam > 0);
             prop_assert!(
-                report.max_tile_step_px <= 8.001 && report.final_gap <= 1e-5,
+                report.max_tile_step_px <= 12.001 && report.final_gap <= 1e-5,
                 "{:?}",
                 report
             );
@@ -834,7 +836,7 @@ fn a_generated_late_birth_and_overlapping_exits_use_flat_cells() {
 
 #[test]
 fn overlapping_archive_reflows_leave_later_services_a_live_tile() {
-    let events = [0, 3, 6, 7]
+    let mut events: Vec<_> = [0, 3, 6, 7]
         .into_iter()
         .enumerate()
         .map(|(repo, day)| {
@@ -849,13 +851,19 @@ fn overlapping_archive_reflows_leave_later_services_a_live_tile() {
             )
         })
         .collect();
+    events.push(namespaced_event(
+        3,
+        30,
+        Identity::new("Author 3", "a3@example.test"),
+        vec![change("root.rs", Kind::Modified)],
+    ));
     let labels = ["First", "Second", "Third", "Survivor"].map(str::to_owned);
     let report = replay(
         events,
         &labels,
         &Options {
             seconds_per_day: 1.0,
-            max_idle_seconds: 3.0,
+            max_idle_seconds: 30.0,
             travel_window_seconds: Some(3.5),
             repository_ends: vec![None; 4],
             repository_archived: vec![true, true, true, false],

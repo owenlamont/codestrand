@@ -3544,7 +3544,11 @@ mod tests {
     #[test]
     fn realistic_thirty_repository_slots_sample_every_commit_and_replay() {
         let mut sim = thirty();
-        assert!(sim.travel.stats.temporary_capture_bytes <= 32 * 1024 * 1024);
+        assert!(
+            sim.travel.stats.temporary_capture_bytes <= 32 * 1024 * 1024,
+            "capture bytes: {}",
+            sim.travel.stats.temporary_capture_bytes
+        );
         assert!(sim.travel.stats.retained_route_bytes <= 1024 * 1024);
         assert_eq!(sim.envelopes.len(), sim.events.len());
         validate(&mut sim);

@@ -679,6 +679,36 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_narrow_column_does_not_strand_an_empty_interior_column() {
+        let space = Space::new(4.0, 1.0);
+        let mut before = columns(&[1, 1, 6]);
+        let builder = Builder::new(before.clone(), space);
+        let right = builder.field.high.x;
+        builder.column(
+            &mut before,
+            &[0],
+            0,
+            builder.field.low.x,
+            right - 244.0,
+            None,
+        );
+        builder.column(&mut before, &[1], 1, right - 244.0, right - 108.0, None);
+        builder.column(
+            &mut before,
+            &[2, 3, 4, 5, 6, 7],
+            2,
+            right - 108.0,
+            right,
+            None,
+        );
+        let goal = columns(&[2, 6]);
+        let result = constructive::plan(&before, &goal, space, 128 * 1024 * 1024)
+            .expect("draining the final column leaves a legal cut route");
+        super::super::sequence::Sequence::from_compact(before, goal, result.motions)
+            .audit(space);
+    }
+
+    #[test]
     fn narrow_column_insert_gets_two_rolling_lanes() {
         let space = Space::new(4.0, 1.0);
         let mut before = columns(&[1, 3]);

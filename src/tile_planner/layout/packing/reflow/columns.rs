@@ -31,6 +31,7 @@ impl Column {
     }
 }
 
+#[cfg(test)]
 pub(super) fn cells(
     field: Rect,
     columns: &[Column],
@@ -42,17 +43,38 @@ pub(super) fn cells(
         .collect()
 }
 
+#[cfg(test)]
 pub(super) fn rectangles(
     field: Rect,
     columns: &[Column],
     areas: &[f64],
+) -> Vec<Option<Rect>> {
+    partition(field, columns, areas, false)
+}
+
+pub(super) fn including_empty(
+    field: Rect,
+    columns: &[Column],
+    areas: &[f64],
+) -> Vec<Option<Tile>> {
+    partition(field, columns, areas, true)
+        .into_iter()
+        .map(|cell| cell.map(Rect::tile))
+        .collect()
+}
+
+fn partition(
+    field: Rect,
+    columns: &[Column],
+    areas: &[f64],
+    empty: bool,
 ) -> Vec<Option<Rect>> {
     let mut result = vec![None; areas.len()];
     let height = field.high.y - field.low.y;
     let mut x = field.low.x;
     for (index, column) in columns.iter().enumerate() {
         let total = column.members().map(|i| areas[i]).sum::<f64>();
-        if total <= f64::EPSILON {
+        if total <= f64::EPSILON && !empty {
             continue;
         }
         let right = if index + 1 == columns.len() {
@@ -68,7 +90,7 @@ pub(super) fn rectangles(
         };
         for (row_index, row) in column.rows.iter().enumerate() {
             let row_area = row.iter().map(|&i| areas[i]).sum::<f64>();
-            if row_area <= f64::EPSILON {
+            if row_area <= f64::EPSILON && !empty {
                 continue;
             }
             let last = row_index + 1 == column.rows.len();
@@ -78,6 +100,8 @@ pub(super) fn rectangles(
                 } else {
                     field.low.y
                 }
+            } else if width <= f64::EPSILON {
+                y
             } else if column.upward {
                 y + row_area / width
             } else {
@@ -94,6 +118,8 @@ pub(super) fn rectangles(
                 };
                 let next = if position + 1 == row.len() {
                     right
+                } else if high - low <= f64::EPSILON {
+                    left
                 } else {
                     left + areas[member] / (high - low)
                 };

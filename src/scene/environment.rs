@@ -619,7 +619,7 @@ mod tests {
         for frame in 0..=simulation.frames(60).unwrap() {
             simulation.advance_to(frame, 60);
             let (_, alpha, _) = simulation.repository_effect(1);
-            if alpha > 0.0 {
+            if alpha >= 1.0 {
                 continue;
             }
             place_tile_floor(&mut world, &simulation);

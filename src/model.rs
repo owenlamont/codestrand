@@ -1529,8 +1529,13 @@ impl Simulation {
         if let Some(window) = &self.window {
             return self.clock.present_layout(window.end);
         }
-        self.activity_duration()
-            .max(tick_time(self.exit_tail_tick()))
+        let activity = self.activity_duration();
+        let tail = self.exit_tail_tick();
+        if tail <= activity.ticks(true) {
+            activity
+        } else {
+            tick_time(tail)
+        }
     }
 
     fn activity_duration(&self) -> Time {
@@ -1870,6 +1875,14 @@ impl Simulation {
         repository: usize,
     ) -> Option<crate::layout::packing::Tile> {
         self.layout().repositories[repository].tile
+    }
+
+    pub(super) fn unserved_repository_births(
+        &self,
+    ) -> impl Iterator<Item = usize> + '_ {
+        self.schedule.births().filter_map(|(index, _)| {
+            (index >= self.state.next_event).then_some(self.events[index].repository)
+        })
     }
 
     pub(super) fn repository_trails(
@@ -2764,18 +2777,26 @@ impl State {
             let Some(slot) = avatar.slot.as_mut() else {
                 continue;
             };
+            let from = slot.dock.on_network(before);
+            let to = slot.dock.on_network(after);
             if avatar.transmitting
                 || carried_seat.is_some()
                 || avatar.position.distance_squared(slot.world()) < 1e-8
             {
-                let from = slot.dock.on_network(before);
-                let to = slot.dock.on_network(after);
-                let delta = to - from;
-                avatar.position = carried_seat.unwrap_or_else(|| {
+                let position = carried_seat.unwrap_or_else(|| {
                     avatar.position + (slots::world(to) - slots::world(from))
                 });
-                slot.point += delta;
+                let maximum = self.avatar_max_speed
+                    * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
+                    * tick_seconds();
+                if avatar.transmitting
+                    || carried_seat.is_some()
+                    || avatar.position.distance(position) <= maximum
+                {
+                    avatar.position = position;
+                }
             }
+            slot.point += to - from;
         }
     }
 
@@ -2951,6 +2972,7 @@ impl State {
         }
         self.update_rings(dt);
         if visuals {
+            self.hold_transmitters(now, plan);
             self.update_ray_sources(now);
         }
     }
@@ -4513,10 +4535,16 @@ mod tests {
     }
 
     #[test]
-    fn parked_avatars_follow_their_berth_while_the_tile_resizes() {
+    fn parked_avatars_follow_berths_without_exceeding_their_speed() {
         let mut simulation = Simulation::two_synthetic_repositories();
         simulation.advance_to(75, 60);
-        for (translation, length_scale) in [(0.2, 1.0), (0.0, 0.5), (0.0, 1.5)] {
+        for (translation, length_scale) in [
+            (0.001, 1.0),
+            (0.0, 1.005),
+            (0.2, 1.0),
+            (0.0, 0.5),
+            (0.0, 1.5),
+        ] {
             let mut state = (*simulation.state).clone();
             let mut regions = state.layout.repositories.clone();
             let author = state.pulses.front().unwrap().author;
@@ -4537,6 +4565,11 @@ mod tests {
             walking.travelling = true;
             let mut parked = avatar.clone();
             parked.transmitting = false;
+            parked.pending_arrivals.clear();
+            parked.ring_arrivals.clear();
+            parked.arrivals_land = Time::ZERO;
+            parked.body_arrivals_land = Time::ZERO;
+            parked.casting_ring = None;
             let original_length = gutter.high.y - gutter.low.y;
             gutter.low += Vec2::splat(translation);
             gutter.high += Vec2::new(
@@ -4551,8 +4584,33 @@ mod tests {
 
             assert_ne!(expected, previous);
             assert!(state.avatars[author].position.distance(expected) < 1e-5);
-            assert!(state.avatars[parked_id].position.distance(expected) < 1e-5);
+            let maximum = state.avatar_max_speed
+                * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
+                * tick_seconds();
+            let parked = &state.avatars[parked_id];
+            assert!(parked.slot.as_ref().unwrap().world().distance(expected) < 1e-5);
+            if previous.distance(expected) <= maximum {
+                assert!(parked.position.distance(expected) < 1e-5);
+            } else {
+                assert_eq!(parked.position, previous);
+            }
             assert_eq!(state.avatars[parked_id + 1].position, previous);
+            state.layout.repositories.clone_from(&regions);
+            let repository = state.avatars[parked_id].repository;
+            let gutter = regions[repository].gutter.as_mut().unwrap();
+            gutter.low += Vec2::splat(0.2);
+            gutter.high += Vec2::splat(0.2);
+            let expected = slots::world(dock.on_network(*gutter) + offset);
+            state.carry_docked_avatars(&regions, &travel::Plan::default());
+            assert!(
+                state.avatars[parked_id]
+                    .slot
+                    .as_ref()
+                    .unwrap()
+                    .world()
+                    .distance(expected)
+                    < 1e-5
+            );
         }
     }
 
@@ -4629,8 +4687,10 @@ mod tests {
                     flights += 1;
                     assert!(
                         beam.is_some(),
-                        "{} lost its ray at frame {frame}",
-                        file.name()
+                        "{} lost its ray at frame {frame}; repository={} author={}",
+                        file.name(),
+                        dir.repository,
+                        file.arrival_author
                     );
                 }
             }
@@ -4912,26 +4972,42 @@ mod tests {
                 .count(),
             1
         );
-        for (index, &(repository, ready, _)) in simulation.births.iter().enumerate() {
-            let arrival = simulation.schedule.commit_ticks().nth(index + 1).unwrap();
-            let begin = ready - BIRTH_TICKS - 1;
+        for &(repository, ready, _) in &simulation.births {
+            let arrival = events
+                .iter()
+                .zip(simulation.schedule.commit_ticks())
+                .filter(|(event, _)| event.repository == repository)
+                .map(|(_, tick)| tick)
+                .min()
+                .unwrap();
             let region = |tick| {
                 simulation.packing_sample(tick, None).unwrap().0[repository].clone()
             };
+            let begin = (1..arrival)
+                .find(|&tick| region(tick).tile.is_some())
+                .expect("birth opens before its first service");
+            let (start, end) = simulation.packing.birth_interval(repository).unwrap();
+            assert!(simulation.clock.rows(begin).0 >= start);
+            assert!(simulation.clock.rows(arrival).0 >= end);
+            for tick in 0..begin {
+                assert!(region(tick).tile.is_none());
+            }
             assert!(
-                region(begin).tile.is_none(),
+                region(begin - 1).tile.is_none(),
                 "repo={repository} begin={begin} ready={ready} rows={:?} births={:?}",
                 simulation.clock.rows(begin),
                 Simulation::packing_rows(&simulation.clock, &simulation.births, begin)
             );
-            assert!(region(begin + 1).tile.is_some());
+            assert!(region(begin).tile.is_some());
             assert!(
-                region(ready - 2).tile.unwrap().area()
-                    < region(ready - 1).tile.unwrap().area()
+                region(begin).tile.unwrap().area()
+                    < region(arrival - 1).tile.unwrap().area()
             );
-            assert!(!region(ready).live);
-            assert!(!region(arrival - 1).live);
-            assert!(region(arrival).live);
+            crate::scene::assert_birth_visibility_for_test(
+                simulation.clone(),
+                repository,
+                u32::try_from(arrival).unwrap(),
+            );
             assert!(
                 region(arrival - 1).tile.unwrap().area() + 1e-6
                     >= region(arrival).tile.unwrap().area()
@@ -4940,7 +5016,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shrinking_neighbour_can_show_a_commit_during_birth() {
+    fn a_neighbour_write_stays_outside_the_birth_motion() {
         let (events, labels) = short_repository_history(2);
         let mut opening = vec![events[0].clone(), events[2].clone(), events[1].clone()];
         for (index, event) in opening.iter_mut().enumerate() {
@@ -4964,11 +5040,9 @@ mod tests {
         let before = regions(write - 1);
         let now = regions(write);
         let after = regions(write + 1);
-        let area = |row: &[crate::layout::RepositoryRegion], repo: usize| {
-            row[repo].tile.unwrap().area()
-        };
-        assert!(area(&before, 0) > area(&now, 0) && area(&now, 0) > area(&after, 0));
-        assert!(area(&before, 1) < area(&now, 1) && area(&now, 1) < area(&after, 1));
+        assert!(simulation.packing.strip_birth_count() > 0);
+        assert_eq!(before[0].gutter, now[0].gutter);
+        assert_eq!(now[0].gutter, after[0].gutter);
         assert!(!now[1].live);
     }
 
@@ -5849,18 +5923,12 @@ mod tests {
                     assert!(tile.high.cmpge(tile.low).all());
                     assert!(
                         tile.low
-                            .cmpge(
-                                crate::layout::packing::Tile::viewport().low
-                                    - Vec2::splat(1e-6)
-                            )
+                            .cmpge(simulation.packing.field().low - Vec2::splat(1e-6))
                             .all()
                     );
                     assert!(
                         tile.high
-                            .cmple(
-                                crate::layout::packing::Tile::viewport().high
-                                    + Vec2::splat(1e-6)
-                            )
+                            .cmple(simulation.packing.field().high + Vec2::splat(1e-6))
                             .all()
                     );
                 }

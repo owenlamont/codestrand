@@ -75,22 +75,23 @@ fn playback(events: Vec<Event>, archived: [bool; 2]) -> Simulation {
 }
 
 #[test]
-fn playback_waits_for_a_large_archive_to_close() {
+fn playback_contains_the_whole_large_archive_closure() {
     let events = vec![
         write(0, 0, (0..100).map(|i| format!("files/{i}.rs"))),
         write(1, 0, ["root.rs".into()]),
     ];
     let sim = playback(events, [true, false]);
-    let nominal_end = sim.activity_duration().ticks(true).max(
-        sim.clock
-            .present_tail_tick(lifecycle::exit_end(&sim.repository_exits)),
-    );
-    assert!(
-        sim.packing_sample(nominal_end, None).unwrap().0[0]
-            .tile
-            .is_some(),
-        "fixture must leave an archive in motion at the old playback end"
-    );
+    let closing = (0..sim.end_tick())
+        .filter(|&tick| {
+            sim.packing
+                .archive_progress(sim.clock.rows(tick).0, 0)
+                .is_some_and(|progress| progress > 0.0 && progress < 1.0)
+        })
+        .collect::<Vec<_>>();
+    assert!(!closing.is_empty(), "archive must visibly close");
+    for tick in closing {
+        assert!(sim.packing_sample(tick, None).unwrap().0[0].tile.is_some());
+    }
     let (regions, _, _) = sim.packing_sample(sim.end_tick(), None).unwrap();
     assert!(regions[0].tile.is_none());
     assert!(regions[1].tile.is_some());
@@ -149,8 +150,40 @@ fn a_large_tile_catches_up_during_continuous_writes() {
     events.insert(2, write(1, 17, (0..24).map(|i| format!("large/{i}.rs"))));
     let sim = playback(events, [false; 2]);
     let first_full_write = sim.schedule.commit_ticks().nth(2).unwrap();
-    let bound = u64::from(2 * TICK_RATE);
-    for tick in first_full_write + bound..=sim.end_tick() {
+    let write_tick = sim.clock.rows(first_full_write).0;
+    let (start, finish) = sim
+        .packing
+        .rebalances()
+        .find(|&(start, _)| start >= write_tick)
+        .expect("growth has a catch-up route");
+    let previous_finish = sim
+        .packing
+        .rebalances()
+        .filter(|&(begin, _)| begin < write_tick)
+        .map(|(_, end)| end)
+        .max()
+        .unwrap_or(write_tick)
+        .max(write_tick);
+    let hold_end = previous_finish + 180;
+    let rays_end = sim
+        .schedule
+        .commit_ticks()
+        .map(|tick| sim.clock.rows(tick).0)
+        .filter(|&tick| tick <= hold_end)
+        .max()
+        .unwrap_or(write_tick)
+        + u64::try_from(sim.service_lifetime_ticks()).unwrap();
+    assert!(
+        start <= hold_end.max(rays_end),
+        "route {start} exceeds hold {hold_end} and ray drain {rays_end}"
+    );
+    let settled = (first_full_write..=sim.end_tick())
+        .find(|&tick| sim.clock.rows(tick).0 >= finish)
+        .expect("route finishes");
+    let before = sim.packing_sample(first_full_write, None).unwrap().0;
+    let after = sim.packing_sample(settled, None).unwrap().0;
+    assert!(after[1].gutter.unwrap().area() > before[1].gutter.unwrap().area());
+    for tick in settled..=sim.end_tick() {
         let (regions, _, _) = sim.packing_sample(tick, None).unwrap();
         let small = regions[0].gutter.unwrap().area();
         let large = regions[1].gutter.unwrap().area();
@@ -170,24 +203,26 @@ fn archive_closes_its_gap_during_continuous_writes() {
         .collect();
     let sim = playback(events, [false, true]);
     let mut previous = 0.0;
+    let mut previous_progress = 0.0;
     let mut closing = 0;
     for tick in 0..=sim.end_tick() {
         let (regions, _, _) = sim.packing_sample(tick, None).unwrap();
         let area = regions[0].gutter.unwrap().area();
         let (tile_tick, _) = sim.clock.rows(tick);
-        let fade_end = sim.repository_ends[1] + lifecycle::REPOSITORY_EXIT;
-        if tile_tick >= fade_end.ticks(true) && regions[1].gutter.is_some() {
+        let progress = sim.packing.archive_progress(tile_tick, 1).unwrap_or(0.0);
+        if progress > 0.0 && progress < 1.0 {
             assert_eq!(
                 sim.schedule.applied(tick),
                 sim.schedule.applied(tick.saturating_sub(1)),
                 "write during archive close at tick {tick}",
             );
-            if tile_tick > fade_end.ticks(true) {
+            if previous_progress > 0.0 {
                 assert!(area > previous, "archive gap stalled at tick {tick}");
                 closing += 1;
             }
         }
         previous = area;
+        previous_progress = progress;
     }
     assert!(closing > 0 && closing <= 4 * TICK_RATE);
 }
@@ -484,14 +519,15 @@ fn crowded_tree_moves_and_reparents_a_file_while_tiles_resize() {
         write(0, 29, ["after.rs".into()]),
     ];
     let labels = ["Crowded".into(), "Neighbor".into()];
+    let options = Options {
+        seconds_per_day: 1.0,
+        max_idle_seconds: 15.0,
+        ..Options::default()
+    };
     let report = replay::replay(
-        events,
+        events.clone(),
         &labels,
-        &Options {
-            seconds_per_day: 1.0,
-            max_idle_seconds: 15.0,
-            ..Options::default()
-        },
+        &options,
         3_600,
         replay::Fault::None,
     )
@@ -499,5 +535,17 @@ fn crowded_tree_moves_and_reparents_a_file_while_tiles_resize() {
     assert!(report.peak_live_directories > 30, "{report:?}");
     assert_eq!(report.reparented_files, 1, "{report:?}");
     assert!(report.directory_intervals > 0, "{report:?}");
-    assert!(report.resizing_directory_intervals > 0, "{report:?}");
+    report.check_directory_transport().unwrap();
+    let frozen = replay::replay(
+        events,
+        &labels,
+        &options,
+        3_600,
+        replay::Fault::FrozenDirectoryTransport,
+    );
+    assert!(
+        frozen
+            .and_then(|report| report.check_directory_transport())
+            .is_err()
+    );
 }

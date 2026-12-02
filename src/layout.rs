@@ -18,6 +18,7 @@ pub(super) struct RepositoryRegion {
     pub label: String,
     pub low: Vec2,
     pub high: Vec2,
+    /// Admitted to the sampled packing timeline, independently of displayed content.
     pub live: bool,
     /// Live files and directories; after packing, the tile weight scaled by presence.
     pub items: f32,

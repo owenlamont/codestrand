@@ -31,6 +31,7 @@ pub(crate) struct MovingBeams {
     avatar_overlap_max_px: f32,
     worst_overlap_tick: u64,
     travelling_centre_interior: u64,
+    first_interior: Option<serde_json::Value>,
     travelling_off_network: u64,
     maximum_travel_speed_world_per_second: f32,
     maximum_travel_speed_tick: Option<u64>,
@@ -69,7 +70,8 @@ impl MovingBeams {
         assert_eq!(self.missing_tile_beams, 0, "beam before tile birth");
         assert_eq!(
             self.travelling_centre_interior, 0,
-            "route cut across tile interior"
+            "route cut across tile interior: {:?}",
+            self.first_interior
         );
         assert_eq!(
             self.travelling_off_network, 0,
@@ -399,9 +401,15 @@ impl MovingBeams {
                 .enumerate()
                 .filter_map(|(i, r)| r.tile.map(|t| (i, t)))
             {
-                self.travelling_centre_interior += u64::from(
-                    crate::model::travel::in_guard(tile, radius + 0.05, point),
-                );
+                if crate::model::travel::in_guard(tile, radius + 0.05, point) {
+                    self.travelling_centre_interior += 1;
+                    self.first_interior.get_or_insert_with(|| serde_json::json!({
+                        "tick": state.tick, "author": author, "commit": avatar.commit,
+                        "point": point.to_array(), "radius": radius, "tile": index,
+                        "bounds": [tile.low.to_array(), tile.high.to_array()],
+                        "sample": simulation.travel.sample(author, state.tick).map(|(p,a)| (p.to_array(),a)),
+                    }));
+                }
                 if index == avatar.repository {
                     continue;
                 }
