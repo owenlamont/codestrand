@@ -2581,16 +2581,6 @@ pub(super) fn assert_birth_visibility_for_test(
                 (0, 0),
                 "early content: repo={repository} tick={index} service={arrival}"
             );
-            let labels = titles::drawn_labels(&mut world);
-            for label in labels.as_array().unwrap() {
-                if label["id"].as_u64() == Some(repository as u64) {
-                    assert!(
-                        label["visible"] == false
-                            || label["alpha"].as_f64() == Some(0.0),
-                        "early label: repo={repository} tick={index} service={arrival}"
-                    );
-                }
-            }
         } else {
             displayed += files;
         }

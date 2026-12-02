@@ -322,14 +322,8 @@ pub(super) fn sync(world: &mut World, simulation: &Simulation) {
         &mut Transform,
         &mut Visibility,
     )>();
-    let unborn: std::collections::BTreeSet<_> =
-        simulation.unserved_repository_births().collect();
     world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
         for (title, material, mut transform, mut visibility) in query.iter_mut(world) {
-            if unborn.contains(&title.repository) {
-                visibility.set_if_neq(Visibility::Hidden);
-                continue;
-            }
             let Some(tile) = simulation.visible_repository_tile(title.repository)
             else {
                 visibility.set_if_neq(Visibility::Hidden);
@@ -816,6 +810,59 @@ mod tests {
             Visibility::Visible
         );
         assert_eq!(*world.get::<Transform>(entity).unwrap(), placement);
+    }
+
+    #[test]
+    fn a_fitting_birth_title_appears_before_its_first_commit() {
+        let mut simulation = Simulation::two_synthetic_repositories();
+        let first = simulation
+            .camera_events()
+            .iter()
+            .position(|event| event.repository == 1)
+            .unwrap();
+        let ink = Vec2::new(8.0, 1.0);
+        let mut world = World::new();
+        world.init_resource::<Assets<StandardMaterial>>();
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let entity = world
+            .spawn((
+                Title { repository: 1, ink },
+                MeshMaterial3d(material),
+                Transform::default(),
+                Visibility::Hidden,
+            ))
+            .id();
+        let pose =
+            Transform::from_xyz(0.0, 60.0, 0.0).looking_at(Vec3::ZERO, Vec3::NEG_Z);
+        let projection =
+            Projection::Perspective(bevy::camera::PerspectiveProjection::default());
+        world.spawn((SceneCamera, Camera::default(), pose, projection.clone()));
+        for frame in 0..simulation.frames(60).unwrap() {
+            simulation.advance_to(frame, 60);
+            if simulation.commit() > first {
+                break;
+            }
+            let Some(tile) = simulation.visible_repository_tile(1) else {
+                continue;
+            };
+            let view = View {
+                clip_from_world: projection.get_clip_from_view()
+                    * pose.to_matrix().inverse()
+                    * simulation.field_space().transform().to_matrix(),
+                viewport: crate::model::framing::VIEWPORT,
+            };
+            if legible(&view, tile, placement(tile, ink), ink) {
+                sync(&mut world, &simulation);
+                assert_eq!(
+                    *world.get::<Visibility>(entity).unwrap(),
+                    Visibility::Visible
+                );
+                return;
+            }
+        }
+        panic!("no fitting title before the second repository's first commit");
     }
 
     #[test]

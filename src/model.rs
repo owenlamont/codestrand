@@ -1884,14 +1884,6 @@ impl Simulation {
         self.layout().repositories[repository].tile
     }
 
-    pub(super) fn unserved_repository_births(
-        &self,
-    ) -> impl Iterator<Item = usize> + '_ {
-        self.schedule.births().filter_map(|(index, _)| {
-            (index >= self.state.next_event).then_some(self.events[index].repository)
-        })
-    }
-
     pub(super) fn repository_trails(
         &self,
     ) -> Vec<(usize, crate::layout::packing::Tile)> {

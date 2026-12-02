@@ -196,6 +196,25 @@ impl Builder {
     }
 
     pub fn resize(&mut self, after: Layout) {
+        if self.current.columns == after.columns
+            && !self.current.aligned_columns()
+            && after.aligned_columns()
+        {
+            let mut aligned = self.current.clone();
+            for (cell, goal) in aligned
+                .tiles
+                .iter_mut()
+                .zip(&after.tiles)
+                .chain(aligned.gutters.iter_mut().zip(&after.gutters))
+                .filter_map(|(cell, goal)| Some((cell.as_mut()?, goal.as_ref()?)))
+            {
+                cell.low.x = goal.low.x;
+                cell.high.x = goal.high.x;
+            }
+            if aligned != after {
+                self.resize(aligned);
+            }
+        }
         if let Some(Motion::Resize { before, .. }) = self.moves.last()
             && before.columns == after.columns
             && before.aligned_columns()
@@ -480,6 +499,41 @@ impl Builder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn staggered_columns_align_before_their_row_boundaries_move() {
+        let space = super::Space::new(4.0, 1.0);
+        let mut before = super::super::endpoint::select(
+            space,
+            &[1.0; 4],
+            &[true; 4],
+            &super::Layout::default(),
+        );
+        super::Builder::columns(&mut before, &[vec![0, 1], vec![2, 3]]);
+        let mut builder = super::Builder::new(before.clone(), space);
+        let cell = |left, bottom, right, top| super::Rect {
+            low: builder.field.low
+                + (builder.field.high - builder.field.low)
+                    * glam::DVec2::new(left, bottom),
+            high: builder.field.low
+                + (builder.field.high - builder.field.low)
+                    * glam::DVec2::new(right, top),
+        };
+        let mut after = before.clone();
+        for (id, start, end) in [
+            (0, cell(0.0, 0.0, 0.3, 0.5), cell(0.0, 0.0, 0.5, 0.4)),
+            (1, cell(0.0, 0.5, 0.6, 1.0), cell(0.0, 0.4, 0.5, 1.0)),
+            (2, cell(0.6, 0.5, 1.0, 1.0), cell(0.5, 0.6, 1.0, 1.0)),
+            (3, cell(0.3, 0.0, 1.0, 0.5), cell(0.5, 0.0, 1.0, 0.6)),
+        ] {
+            builder.put(&mut before, id, start);
+            builder.put(&mut after, id, end);
+        }
+        builder.current = before.clone();
+        builder.resize(after.clone());
+        super::super::sequence::Sequence::new(before, after, builder.moves)
+            .audit(space);
+    }
+
     use super::*;
 
     #[test]
