@@ -157,6 +157,10 @@ impl Builder {
     }
 
     pub fn resize(&mut self, after: Layout) {
+        self.resize_at_least(after, 0);
+    }
+
+    fn resize_at_least(&mut self, after: Layout, minimum_ticks: usize) {
         let travel = swap::edge_travel(&self.current, &after);
         if travel < 1e-5 {
             self.current = after;
@@ -172,7 +176,7 @@ impl Builder {
             clippy::cast_sign_loss,
             reason = "finite nonnegative duration checked against u32 range"
         )]
-        let ticks = duration as usize;
+        let ticks = (duration as usize).max(minimum_ticks);
         self.moves.push(Motion::Resize {
             before: self.current.clone(),
             after: after.clone(),
@@ -280,6 +284,7 @@ impl Builder {
 
     pub fn roll(&mut self, first: usize, second: usize) {
         let original = self.current.clone();
+        let mut alignment_ticks = 0;
         let members = self.members();
         let a = members
             .iter()
@@ -332,20 +337,69 @@ impl Builder {
                     Some((guest, band)),
                 );
             }
-            self.resize(aligned);
+            alignment_ticks =
+                Swap::exchange(&aligned, &[[first, second]], self.space.gap)
+                    .expect("aligned rolling swap has two minimum-width lanes")
+                    .lane_ticks();
+            self.resize_at_least(aligned, alignment_ticks);
         }
         let aligned = self.current.clone();
         let motion = Swap::exchange(&self.current, &[[first, second]], self.space.gap)
             .expect("aligned rolling swap has two minimum-width lanes");
         self.exchange(motion);
         self.resize(aligned.swapped(first, second));
-        self.resize(original.swapped(first, second));
+        self.resize_at_least(original.swapped(first, second), alignment_ticks);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_seam_alignment_matches_the_rolling_lane_ramp() {
+        let space = Space::new(4.0, 1.0);
+        let mut source = Layout {
+            tiles: vec![None; 4],
+            gutters: vec![None; 4],
+            ..Layout::default()
+        };
+        let mut builder = Builder::new(source.clone(), space);
+        builder.column(
+            &mut source,
+            &[0, 1],
+            0,
+            builder.field.low.x,
+            0.0,
+            Some((1, 200.0)),
+        );
+        builder.column(
+            &mut source,
+            &[2, 3],
+            1,
+            0.0,
+            builder.field.high.x,
+            Some((2, 350.0)),
+        );
+        Builder::columns(&mut source, &[vec![0, 1], vec![2, 3]]);
+        builder.current = source;
+        builder.roll(1, 2);
+        let Motion::Exchange(swap) = &builder.moves[1] else {
+            panic!("alignment is followed by the rolling swap");
+        };
+        let alignment = &builder.moves[0];
+        assert_eq!(alignment.duration(), swap.lane_ticks());
+        let alignment_peak = (1..=alignment.duration())
+            .map(|tick| {
+                swap::edge_travel(&alignment.sample(tick - 1), &alignment.sample(tick))
+            })
+            .fold(0.0_f32, f32::max);
+        let lane_peak = (1..=swap.lane_ticks())
+            .map(|tick| swap::edge_travel(&swap.sample(tick - 1), &swap.sample(tick)))
+            .fold(0.0_f32, f32::max);
+        assert!(alignment_peak <= lane_peak);
+        assert!(alignment_peak <= swap::MAX_EDGE_STEP_PX + 0.001);
+    }
 
     #[test]
     fn preparation_resize_uses_the_swap_speed_curve() {

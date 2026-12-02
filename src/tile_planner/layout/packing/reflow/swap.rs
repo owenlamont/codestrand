@@ -3,7 +3,7 @@ use glam::{DVec2, Vec2};
 use super::{Layout, Tile, geometry};
 use crate::tile_planner::model::framing;
 
-pub(super) const MAX_EDGE_STEP_PX: f32 = 8.0;
+pub(super) const MAX_EDGE_STEP_PX: f32 = 12.0;
 pub(super) const MIN_SWAP_TICKS: usize = 6;
 
 pub(super) fn moving_glass(
@@ -92,6 +92,14 @@ struct Path {
 }
 
 impl Swap {
+    pub(super) fn lane_ticks(&self) -> usize {
+        self.paths
+            .iter()
+            .map(|path| path.spans[1])
+            .max()
+            .unwrap_or(0)
+    }
+
     #[cfg(test)]
     pub(super) fn primitive_counts(&self) -> (usize, usize) {
         (self.paths.len(), usize::from(self.transfer.is_some()))
@@ -101,6 +109,7 @@ impl Swap {
     pub(super) fn inspect(&self, members: &[usize]) -> serde_json::Value {
         serde_json::json!({
             "swaps": self.paths.iter().map(|path| path.pair.map(|id| members[id])).collect::<Vec<_>>(),
+            "phase_ticks": self.paths.iter().map(|path| path.spans).collect::<Vec<_>>(),
             "transfer": self.transfer.as_ref().map(|transfer| members[transfer.guest]),
         })
     }
