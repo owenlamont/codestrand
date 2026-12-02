@@ -154,6 +154,11 @@ fn cross_column(guest_fraction: f64) {
         Some((6, builder.height() * guest_fraction)),
     );
     Builder::columns(&mut source, &[vec![0, 1, 2, 3], vec![4, 5, 6]]);
+    let cells = std::array::from_fn(|id| source.gutters[id].unwrap());
+    let first = super::cross_candidate(&cells, 0.001);
+    let entering = first.iter().find(|(id, _)| *id == 6).unwrap().1;
+    assert_eq!(entering.low.x, cells[1].low.x);
+    assert_eq!(entering.high.x, cells[1].high.x);
     let insert = Cross::plan(&source, 4.0).unwrap();
     let mut previous = source;
     for tick in 0..=insert.duration() {

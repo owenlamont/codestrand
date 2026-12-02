@@ -316,9 +316,8 @@ pub(super) fn cross_candidate(source: &[Tile; 7], progress: f32) -> Vec<(usize, 
     let left = source[0].low.x;
     let right = source[6].high.x;
     let bottom = source[3].low.y;
-    let reveal = (progress * 4.0).min(1.0);
-    let left_cut = split - (split - left) * reveal;
-    let right_cut = split + (right - split) * reveal;
+    let left_cut = left;
+    let right_cut = right;
     let mut pieces = vec![(0, source[0])];
     let mut add = |id, x0, y0, x1, y1| {
         if x1 > x0 && y1 > y0 {
@@ -373,10 +372,8 @@ pub(super) fn cross_candidate(source: &[Tile; 7], progress: f32) -> Vec<(usize, 
     );
     add(5, right_cut, source[5].low.y, right, source[5].high.y);
     let cap_x = mix(right, split);
-    let cap_y = mix(source[6].low.y, source[6].high.y);
-    add(5, cap_x, source[6].low.y, right, cap_y);
+    add(5, cap_x, source[6].low.y, right, source[6].high.y);
     add(6, split, source[6].low.y, cap_x, source[6].high.y);
-    add(6, cap_x, cap_y, right, source[6].high.y);
     pieces
 }
 

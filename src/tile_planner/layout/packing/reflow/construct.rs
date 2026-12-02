@@ -76,8 +76,7 @@ impl Motion {
                 } else {
                     before.blend_edges(
                         after,
-                        crate::tile_planner::model::count(tick)
-                            / crate::tile_planner::model::count(*ticks),
+                        super::super::timing::progress(tick, *ticks),
                     )
                 };
                 for (cell, head) in
@@ -163,7 +162,10 @@ impl Builder {
             self.current = after;
             return;
         }
-        let duration = (travel / swap::MAX_EDGE_STEP_PX).ceil().max(1.0);
+        let duration = (travel
+            / (super::super::timing::REFLOW_LINEAR_FRACTION * swap::MAX_EDGE_STEP_PX))
+            .ceil()
+            .max(1.0);
         assert!(duration.is_finite() && f64::from(duration) <= f64::from(u32::MAX));
         #[expect(
             clippy::cast_possible_truncation,
@@ -344,6 +346,31 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_resize_uses_the_swap_speed_curve() {
+        let space = Space::new(4.0, 1.0);
+        let before = super::super::endpoint::select(
+            space,
+            &[2.0, 1.0],
+            &[true; 2],
+            &Layout::default(),
+        );
+        let mut builder = Builder::new(before.clone(), space);
+        builder.resize(before.swapped(0, 1));
+        let motion = &builder.moves[0];
+        let first = swap::edge_travel(&motion.sample(0), &motion.sample(1));
+        let middle = motion.duration() / 2;
+        let cruise =
+            swap::edge_travel(&motion.sample(middle), &motion.sample(middle + 1));
+        assert!(first < cruise);
+        for tick in 1..=motion.duration() {
+            assert!(
+                swap::edge_travel(&motion.sample(tick - 1), &motion.sample(tick))
+                    <= swap::MAX_EDGE_STEP_PX + 0.001
+            );
+        }
+    }
 
     #[test]
     fn same_column_roll_preserves_survivor_minimum() {
