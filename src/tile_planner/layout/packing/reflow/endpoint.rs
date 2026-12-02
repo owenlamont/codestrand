@@ -43,6 +43,7 @@ struct Field {
     width: f64,
     height: f64,
     gap: f64,
+    minimum_heads: Vec<glam::DVec2>,
 }
 
 impl Field {
@@ -58,10 +59,13 @@ impl Field {
         };
         let width = self.width - self.gap;
         let height = self.height - self.gap;
-        let floor = f64::from(MIN_TILE_SIDE_PX) + 0.001;
+        let floor = self.minimum_heads.iter().copied().fold(
+            glam::DVec2::splat(f64::from(MIN_TILE_SIDE_PX)),
+            glam::DVec2::max,
+        ) + glam::DVec2::splat(0.001);
         let stacked = split(
             self.height - 2.0 * self.gap,
-            floor.max(width / WIDE_CAP),
+            floor.y.max(width / WIDE_CAP),
             width * TALL_CAP,
         )
         .map(|first| {
@@ -79,7 +83,7 @@ impl Field {
         });
         let adjacent = split(
             self.width - 2.0 * self.gap,
-            floor.max(height / TALL_CAP),
+            floor.x.max(height / TALL_CAP),
             height * WIDE_CAP,
         )
         .map(|first| {
@@ -136,12 +140,22 @@ impl Field {
                 + blend / f64::from(u32::try_from(columns).expect("bounded columns"))
         };
         let width = self.width * share;
-        let low = (f64::from(MIN_TILE_SIDE_PX) + self.gap + 0.001)
+        let minimum = self
+            .minimum_heads
+            .get(start..stop)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .fold(
+                glam::DVec2::splat(f64::from(MIN_TILE_SIDE_PX)),
+                glam::DVec2::max,
+            );
+        let low = (minimum.y + self.gap + 0.001)
             .max((width - self.gap) / WIDE_CAP + self.gap);
         let high = TALL_CAP * (width - self.gap) + self.gap;
         let members =
             f64::from(u32::try_from(selected.len()).expect("bounded repositories"));
-        if width < f64::from(MIN_TILE_SIDE_PX) + self.gap + 0.001
+        if width < minimum.x + self.gap + 0.001
             || low * members > self.height
             || high * members < self.height
         {
@@ -352,6 +366,7 @@ pub(super) fn select(
         .collect();
     order.sort_by(|&a, &b| counts[b].total_cmp(&counts[a]).then(a.cmp(&b)));
     let result = Layout {
+        minimum_heads: previous.minimum_heads.clone(),
         tiles: vec![None; counts.len()],
         gutters: vec![None; counts.len()],
         columns: Vec::new(),
@@ -365,6 +380,10 @@ pub(super) fn select(
         width: size.x,
         height: size.y,
         gap: f64::from(space.gap),
+        minimum_heads: order
+            .iter()
+            .map(|&id| previous.minimum_head(id).as_dvec2())
+            .collect(),
     };
     let weights: Vec<_> = order
         .iter()
@@ -500,6 +519,7 @@ mod tests {
                 width,
                 height,
                 gap: 4.0,
+                minimum_heads: Vec::new(),
             };
             let bands = field.pair(&[75.0, 25.0], 0).unwrap();
             let areas: Vec<_> = bands
@@ -529,6 +549,7 @@ mod tests {
             width: 1248.0,
             height: 636.0,
             gap: 4.0,
+            minimum_heads: Vec::new(),
         };
         for count in [1, 2, 4, 8, 16, 32, 64, 128, 256] {
             let weights: Vec<_> = (1..=count).rev().map(f64::from).collect();

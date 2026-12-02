@@ -382,7 +382,8 @@ impl Packing {
                 }
             })
             .collect();
-        let planned = tile_planner::plan_with_services(
+        let minimum_heads = crate::scene::minimum_title_sizes(&labels);
+        let planned = tile_planner::plan_with_head_sizes(
             tile_planner::Timeline {
                 live_files: &live_files,
                 births: &windows,
@@ -395,6 +396,7 @@ impl Packing {
                 commits: services,
                 lifetime: service_lifetime,
             },
+            &minimum_heads,
         )?;
         let growth = planned.growth;
         let program = planned.plan;
@@ -501,6 +503,14 @@ impl Packing {
             .is_some_and(|program| program.exchanges(tick, repository))
     }
 
+    pub(crate) fn archive_fade(&self, tick: u64, repository: usize) -> Option<f32> {
+        self.lifecycle.as_ref()?.archive_fade(
+            usize::try_from(tick).expect("bounded layout tick"),
+            repository,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn archive_progress(&self, tick: u64, repository: usize) -> Option<f32> {
         self.lifecycle.as_ref()?.archive_progress(
             usize::try_from(tick).expect("bounded archive tick"),
@@ -653,6 +663,9 @@ impl Packing {
 
     fn layout_at(&self, tick: usize, births: &[(usize, u64)]) -> tile_planner::Layout {
         let program = self.lifecycle.as_ref().expect("nonempty packing schedule");
+        if births.is_empty() {
+            return program.sample(tick);
+        }
         let tick =
             program
                 .birth_intervals()
@@ -1017,11 +1030,11 @@ mod tests {
             let (regions, _, scales) = packing.sample(tick).unwrap();
             let input = &packing.inputs[usize::try_from(tick).unwrap()][1];
             let turn = |point: Vec2| {
-                if packing.rotated[1] {
+                (if packing.rotated[1] {
                     point.perp()
                 } else {
                     point
-                }
+                }) * regions[1].stretch
             };
             let shape: Vec<_> = input.outline.iter().copied().map(turn).collect();
             let tile = regions[1].tile.unwrap();
@@ -1031,7 +1044,13 @@ mod tests {
                 input.height / packing.overview_growth(),
                 Vec2::splat(0.5),
             );
-            assert!((scales[1] - fit.scale).abs() < 1e-6, "tick {tick}");
+            assert!(
+                (scales[1] - fit.scale).abs() < 1e-6,
+                "tick {tick}: scale={} fit={} stretch={:?}",
+                scales[1],
+                fit.scale,
+                regions[1].stretch
+            );
         }
     }
 

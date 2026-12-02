@@ -143,7 +143,25 @@ impl Builder {
     }
 
     pub fn minimum(&self) -> f64 {
-        16.0 + f64::from(self.space.gap) + 0.001
+        self.current
+            .tiles
+            .iter()
+            .enumerate()
+            .filter_map(|(id, tile)| {
+                tile.map(|_| f64::from(self.current.minimum_head(id).y))
+            })
+            .fold(16.0, f64::max)
+            + f64::from(self.space.gap)
+            + 0.001
+    }
+
+    pub fn minimum_width(&self, members: &[usize]) -> f64 {
+        members
+            .iter()
+            .map(|&id| f64::from(self.current.minimum_head(id).x))
+            .fold(16.0, f64::max)
+            + f64::from(self.space.gap)
+            + 0.001
     }
     pub fn height(&self) -> f64 {
         self.field.high.y - self.field.low.y
@@ -333,16 +351,21 @@ impl Builder {
         let widths: Vec<_> = members
             .iter()
             .map(|column| {
+                if column.is_empty() {
+                    return 0.0;
+                }
                 let cell = self.cell(column[0]);
                 cell.high.x - cell.low.x
             })
             .collect();
         let floors: Vec<_> = (0..members.len())
             .map(|index| {
-                if selected.contains(&index) {
-                    floor
+                if members[index].is_empty() {
+                    0.0
+                } else if selected.contains(&index) {
+                    floor.max(self.minimum_width(&members[index]))
                 } else {
-                    self.minimum()
+                    self.minimum_width(&members[index])
                 }
             })
             .collect();
@@ -359,6 +382,9 @@ impl Builder {
         let mut after = self.current.clone();
         let mut left = self.field.low.x;
         for ((column, width), minimum) in members.iter().zip(widths).zip(floors) {
+            if column.is_empty() {
+                continue;
+            }
             let width = minimum
                 + (width - minimum).max(0.0) * (self.width() - required) / surplus;
             for &id in column {
@@ -390,11 +416,12 @@ impl Builder {
             .expect("second member");
         if a == b {
             let cell = self.cell(first);
-            if cell.high.x - cell.low.x < 2.0 * self.minimum() {
+            let required = 2.0 * self.minimum_width(&[first, second]);
+            if cell.high.x - cell.low.x < required {
                 if members.iter().any(Vec::is_empty) {
                     return None;
                 }
-                self.widen(&[a], 2.0 * self.minimum());
+                self.widen(&[a], required);
             }
         } else if members[a].len() != 1 || members[b].len() != 1 {
             assert_eq!(a.abs_diff(b), 1);
@@ -404,7 +431,10 @@ impl Builder {
                 self.transfer_member(source, destination);
                 self.roll(first, second);
                 self.transfer_member(destination, source);
-                self.resize(original.swapped(first, second));
+                let original = original.swapped(first, second);
+                if original.heads_fit() {
+                    self.resize(original);
+                }
                 return Some(());
             }
             let height_a = self.cell(first).high.y - self.cell(first).low.y;
@@ -440,7 +470,10 @@ impl Builder {
         let motion = Swap::exchange(&self.current, &[[first, second]], self.space.gap)?;
         self.exchange(motion);
         self.resize(aligned.swapped(first, second));
-        self.resize(original.swapped(first, second));
+        let original = original.swapped(first, second);
+        if original.heads_fit() {
+            self.resize(original);
+        }
         Some(())
     }
 }
@@ -453,6 +486,7 @@ mod tests {
     fn partial_seam_alignment_runs_at_the_named_speed() {
         let space = Space::new(4.0, 1.0);
         let mut source = Layout {
+            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 4],
             gutters: vec![None; 4],
             ..Layout::default()

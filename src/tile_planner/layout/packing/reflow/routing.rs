@@ -67,7 +67,9 @@ impl Builder {
     fn prepare_opening(&mut self, index: usize, guest: usize) {
         let columns = self.members();
         let height = self.opening_height(columns[index].len());
-        let required = self.minimum() * self.height() / (0.75 * height) + 0.01;
+        let required = self.minimum_width(&columns[index]) * self.height()
+            / (0.75 * height)
+            + 0.01;
         let cell = self.cell(guest);
         if cell.high.x - cell.low.x < required {
             self.widen(&[index], required);
@@ -345,6 +347,7 @@ mod tests {
         }
         let total = if opening { count } else { 2 * count - 1 };
         let mut layout = Layout {
+            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; total],
             gutters: vec![None; total],
             columns: Vec::new(),

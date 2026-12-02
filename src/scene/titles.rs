@@ -94,6 +94,43 @@ pub(super) fn placement(tile: Tile, ink: Vec2) -> Transform {
         .with_scale(Vec3::new(scale, 1.0, scale))
 }
 
+pub(crate) fn minimum_sizes(labels: &[String]) -> Vec<Vec2> {
+    let mut fonts = title_fonts();
+    let mut shaper = LayoutContext::new();
+    let mut scaler = ScaleContext::new();
+    let mut tessellator = FillTessellator::new();
+    let mut remaining = MESH_BYTES;
+    labels
+        .iter()
+        .map(|label| {
+            let Some((_, ink, bytes)) = title_mesh(
+                label,
+                &mut fonts,
+                &mut shaper,
+                &mut scaler,
+                &mut tessellator,
+                remaining.min(MAX_TITLE_BYTES),
+            ) else {
+                return Vec2::ZERO;
+            };
+            remaining -= bytes;
+            minimum_size(ink)
+                * ((crate::model::framing::DISTANCE - PLANE)
+                    / (crate::model::framing::DISTANCE
+                        - crate::model::framing::FIELD_HEIGHT))
+        })
+        .collect()
+}
+
+fn minimum_size(ink: Vec2) -> Vec2 {
+    let relative = ink / ink.y;
+    let padded = relative + Vec2::splat(2.0 * GLYPH_PADDING);
+    let clearance = (Vec2::splat(GLYPH_PADDING) / padded).max(Vec2::splat(PADDING));
+    (relative * MIN_INK_PIXELS / (1.0 - 2.0 * PADDING))
+        .max(padded * MIN_INK_PIXELS)
+        .max(Vec2::splat(MIN_CLEARANCE_PIXELS) / clearance)
+}
+
 fn screen_line(a: Vec4, b: Vec4, half_viewport: Vec2) -> Vec3 {
     // Project the edge as a line even when an endpoint is behind the camera.
     let homogeneous = |point: Vec4| (point.xy() * half_viewport).extend(point.w);
@@ -571,6 +608,23 @@ fn path(outline: &Outline) -> Path {
 mod tests {
     use super::*;
     use crate::scene::{Playback, SceneCamera};
+
+    #[test]
+    fn minimum_title_sizes_preserve_ink_and_clearance_as_heads_expand() {
+        for aspect in [0.5, 1.0, 2.0, 5.0, 24.0, 80.0] {
+            let ink = Vec2::new(aspect, 1.0);
+            let minimum = minimum_size(ink);
+            for growth in [Vec2::ONE, Vec2::new(4.0, 1.0), Vec2::new(1.0, 4.0)] {
+                let size = minimum * growth;
+                let scale = (size * (1.0 - 2.0 * PADDING) / ink)
+                    .min(size / (ink + Vec2::splat(2.0 * GLYPH_PADDING)))
+                    .min_element();
+                let clearance = (size - ink * scale).min_element() * 0.5;
+                assert!(scale >= MIN_INK_PIXELS - 0.0001);
+                assert!(clearance >= minimum_clearance(scale) - 0.0001);
+            }
+        }
+    }
 
     #[test]
     fn thin_title_tiles_keep_a_buffer_on_both_axes() {

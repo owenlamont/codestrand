@@ -5,6 +5,14 @@ pub struct Pacing {
 }
 
 impl Pacing {
+    #[cfg(test)]
+    pub(crate) fn pause_at(&self, layout: usize) -> Option<(usize, usize, usize)> {
+        let end = self
+            .pauses
+            .partition_point(|&(_, start, _)| start <= layout);
+        end.checked_sub(1).map(|index| self.pauses[index])
+    }
+
     pub fn has_pauses(&self) -> bool {
         !self.pauses.is_empty()
     }

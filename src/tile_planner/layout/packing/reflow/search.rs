@@ -70,6 +70,7 @@ impl Key {
             .collect();
         let count = rectangles.len() / 2;
         Layout {
+            minimum_heads: std::sync::Arc::default(),
             tiles: rectangles[..count].to_vec(),
             gutters: rectangles[count..].to_vec(),
             columns: self.columns.clone(),
@@ -370,6 +371,7 @@ mod tests {
                 .collect();
             align_drawn_layout(
                 &Layout {
+                    minimum_heads: std::sync::Arc::default(),
                     tiles,
                     gutters,
                     columns: Slots(columns).columns(),
@@ -685,6 +687,7 @@ mod tests {
     fn columns(counts: &[usize]) -> Layout {
         let count = counts.iter().sum();
         let mut layout = Layout {
+            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; count],
             gutters: vec![None; count],
             columns: Vec::new(),
@@ -1012,6 +1015,7 @@ mod tests {
     fn nine_place_walk_is_one_planned_insert() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
+            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 10],
             gutters: vec![None; 10],
             columns: Vec::new(),

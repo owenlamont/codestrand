@@ -80,6 +80,7 @@ pub(super) fn audit(
 
 fn empty(count: usize) -> Layout {
     Layout {
+        minimum_heads: std::sync::Arc::default(),
         tiles: vec![None; count],
         gutters: vec![None; count],
         columns: Vec::new(),

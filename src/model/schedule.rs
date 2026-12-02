@@ -54,6 +54,25 @@ pub(super) struct Clock {
 }
 
 impl Clock {
+    #[cfg(test)]
+    pub(super) fn inspect_mapping(&self, tick: u64) -> serde_json::Value {
+        let next = self.presentation.applied(tick);
+        let last = next.checked_sub(1).map(|last| {
+            [
+                self.history.services[last].tick,
+                self.presentation.services[last].tick,
+            ]
+        });
+        let upcoming = self.history.services.get(next).map(|service| service.tick);
+        let (floor, running) =
+            last.map_or((0, tick), |[source, shown]| (source, source + tick - shown));
+        let content = upcoming.map_or(running, |limit| {
+            running.min(limit.saturating_sub(1).max(floor))
+        });
+        serde_json::json!({"last": last, "next": upcoming,
+            "pause": self.pacing.pause_at(usize::try_from(content).expect("bounded content tick"))})
+    }
+
     pub(super) fn replay_bytes(&self) -> u128 {
         self.history.replay_bytes()
             + self.presentation.replay_bytes()
@@ -1039,6 +1058,8 @@ mod tests {
             assert_eq!(clock.rows(tick).0, tick.min(end), "tick {tick}");
         }
         assert!(clock.rows(end).1 < write);
+        assert_eq!(clock.rows(end), (end, write - 1));
+        assert_eq!(clock.inspect_mapping(end)["next"], write);
         assert_eq!(clock.rows(end + 121).0, end + 1);
     }
 

@@ -230,8 +230,8 @@ impl Cross {
         heads[5] = slots.iter().map(|&id| target.tiles[id].unwrap()).collect();
         if heads.iter().any(|phase| {
             phase.iter().enumerate().any(|(index, head)| {
-                !(index == 0 && cells[0].high.y <= cells[0].low.y)
-                    && head.pixels().min_element() < 16.0 - 0.001
+                !(source.head_fits(slots[index], *head)
+                    || index == 0 && cells[0].high.y <= cells[0].low.y)
             })
         }) {
             return None;

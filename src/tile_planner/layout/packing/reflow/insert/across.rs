@@ -92,6 +92,7 @@ impl Across {
             return None;
         }
         let mut local = Layout {
+            minimum_heads: (0..=dummy).map(|id| source.minimum_head(id)).collect(),
             tiles: vec![None; dummy + 1],
             gutters: vec![None; dummy + 1],
             columns: Vec::new(),
@@ -333,6 +334,7 @@ mod tests {
     fn layout(counts: &[usize]) -> Layout {
         let count = counts.iter().sum();
         let mut source = Layout {
+            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; count],
             gutters: vec![None; count],
             columns: Vec::new(),

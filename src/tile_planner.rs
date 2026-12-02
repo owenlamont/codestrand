@@ -23,6 +23,8 @@ pub use layout::packing::{Space, Tile};
 pub use model::RepositoryExit;
 pub use pacing::Pacing;
 
+pub const REPOSITORY_FADE_TICKS: u64 = 150;
+
 pub(crate) use layout::packing::{MAX_REBALANCE_TILES, timing};
 #[cfg(test)]
 pub(crate) use layout::packing::{MIN_TILE_SIDE_PX, minimum_tile_span};
@@ -99,6 +101,7 @@ pub fn plan(
     )
 }
 
+#[cfg(test)]
 pub fn plan_with_services(
     timeline: Timeline<'_>,
     gutter: f32,
@@ -106,9 +109,27 @@ pub fn plan_with_services(
     planning_time: Option<std::time::Duration>,
     services: Services<'_>,
 ) -> Result<Planned, Error> {
+    plan_with_head_sizes(timeline, gutter, memory_limit, planning_time, services, &[])
+}
+
+pub fn plan_with_head_sizes(
+    timeline: Timeline<'_>,
+    gutter: f32,
+    memory_limit: u128,
+    planning_time: Option<std::time::Duration>,
+    services: Services<'_>,
+    minimum_heads: &[glam::Vec2],
+) -> Result<Planned, Error> {
     #[cfg(test)]
     if diagnostics::record(timeline, gutter) {
         return Err(Error::Captured);
     }
-    layout::packing::plan(timeline, gutter, memory_limit, planning_time, services)
+    layout::packing::plan(
+        timeline,
+        gutter,
+        memory_limit,
+        planning_time,
+        services,
+        minimum_heads,
+    )
 }

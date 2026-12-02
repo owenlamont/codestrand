@@ -167,7 +167,7 @@ fn active(timeline: Timeline<'_>, tick: usize) -> Vec<bool> {
         .map(|(&(start, _), exit)| {
             start <= tick
                 && exit.is_none_or(|exit| {
-                    exit.end > u64::try_from(tick).expect("bounded tick")
+                    exit.start > u64::try_from(tick).expect("bounded tick")
                 })
         })
         .collect()
@@ -176,6 +176,7 @@ fn active(timeline: Timeline<'_>, tick: usize) -> Vec<bool> {
 fn settled_layout_is_legal(layout: &Layout, space: Space) -> bool {
     let tiles: Vec<_> = layout.tiles.iter().flatten().collect();
     if tiles.is_empty()
+        || !layout.heads_fit()
         || tiles.iter().any(|tile| {
             tile.pixels().min_element() < 16.0 - 0.001
                 || !(0.5 - 1e-6..=5.0 + 1e-6).contains(&tile.ground_aspect())
@@ -307,6 +308,47 @@ fn check_memory(
     }
     Ok(())
 }
+
+fn opening_layout(
+    space: Space,
+    counts: &[f32],
+    active: &[bool],
+    minimum_heads: &[glam::Vec2],
+) -> Layout {
+    endpoint::select(
+        space,
+        counts,
+        active,
+        &Layout {
+            minimum_heads: minimum_heads.into(),
+            ..Layout::default()
+        },
+    )
+}
+
+fn after_archive_fade(
+    sequence: &Sequence,
+    previous: Option<&Event>,
+    earliest: usize,
+) -> usize {
+    if sequence
+        .before
+        .tiles
+        .iter()
+        .zip(&sequence.after.tiles)
+        .any(|(before, after)| before.is_some() && after.is_none())
+    {
+        let stationary = previous.map_or(0, |event| event.start + event.sequence.ticks);
+        earliest.max(
+            stationary
+                + usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
+                    .expect("bounded fade"),
+        )
+    } else {
+        earliest
+    }
+}
+
 impl Program {
     pub fn retained_bytes(&self) -> u128 {
         std::mem::size_of::<Self>() as u128
@@ -383,6 +425,7 @@ impl Program {
     pub(crate) fn occupied_transfer_heads(space: Space) -> Vec<[super::Tile; 3]> {
         let mut builder = Builder::new(Layout::default(), space);
         let mut layout = Layout {
+            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 4],
             gutters: vec![None; 4],
             columns: Vec::new(),
@@ -422,6 +465,7 @@ impl Program {
     ) -> Vec<super::Tile> {
         let mut builder = Builder::new(Layout::default(), space);
         let mut layout = Layout {
+            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; members + 1],
             gutters: vec![None; members + 1],
             columns: Vec::new(),
@@ -483,6 +527,7 @@ impl Program {
             2 * 1024 * 1024 * 1024,
             None,
             crate::tile_planner::Services::default(),
+            &[],
         )
         .expect("test plan fits RAM budget")
     }
@@ -512,12 +557,31 @@ impl Program {
         )
     }
 
+    #[cfg(test)]
     pub fn compile_with_services(
         timeline: Timeline<'_>,
         space: Space,
         memory_limit: u128,
         planning_time: Option<Duration>,
         services: crate::tile_planner::Services<'_>,
+    ) -> Result<Self, crate::tile_planner::Error> {
+        Self::compile_with_head_sizes(
+            timeline,
+            space,
+            memory_limit,
+            planning_time,
+            services,
+            &[],
+        )
+    }
+
+    pub fn compile_with_head_sizes(
+        timeline: Timeline<'_>,
+        space: Space,
+        memory_limit: u128,
+        planning_time: Option<Duration>,
+        services: crate::tile_planner::Services<'_>,
+        minimum_heads: &[glam::Vec2],
     ) -> Result<Self, crate::tile_planner::Error> {
         Self::compile_bounded(
             timeline,
@@ -526,6 +590,7 @@ impl Program {
             memory_limit,
             planning_time,
             services,
+            minimum_heads,
         )
     }
 
@@ -536,11 +601,15 @@ impl Program {
         memory_limit: u128,
         planning_time: Option<Duration>,
         services: crate::tile_planner::Services<'_>,
+        minimum_heads: &[glam::Vec2],
     ) -> Result<Self, crate::tile_planner::Error> {
         let landed_counts = landed_counts(timeline);
-        let initial = active(timeline, 0);
-        let opening =
-            endpoint::select(space, &landed_counts(0), &initial, &Layout::default());
+        let opening = opening_layout(
+            space,
+            &landed_counts(0),
+            &active(timeline, 0),
+            minimum_heads,
+        );
         let mut retained = std::mem::size_of::<Self>() as u128 + opening.heap_bytes();
         check_memory(0, retained, memory_limit)?;
         let states = changed_states(timeline);
@@ -576,7 +645,6 @@ impl Program {
             }
             if let Some(previous) = events.last_mut()
                 && arrived < previous.start + previous.sequence.ticks
-                && target != current
             {
                 retained -= previous.sequence.heap_bytes();
                 previous.finish_started(arrived);
@@ -602,10 +670,10 @@ impl Program {
                 ready,
                 super::search::Budget::event(planning_time, began),
             )?;
-            let swaps = plan.primitives;
             let sequence =
                 Sequence::grouped(current, target.clone(), plan.motions, plan.groups);
             layout = clock.drain(&sequence, layout);
+            layout = after_archive_fade(&sequence, events.last(), layout);
             worst_planning = worst_planning.max(began.elapsed());
             retained += sequence.heap_bytes();
             events.push(Event::scheduled(
@@ -614,7 +682,7 @@ impl Program {
                 layout,
                 sequence,
                 pending_birth,
-                swaps,
+                plan.primitives,
             ));
             check_memory(ready, retained + super::buffer_bytes(&events), memory_limit)?;
             current = target;
@@ -678,6 +746,9 @@ impl Program {
             "source": self.source_tick(tick),
             "field": [self.field().low.x, self.field().low.y, self.field().high.x, self.field().high.y],
             "heads": bounds(&self.sample(tick)),
+            "archive_fades": (0..self.opening.tiles.len()).filter_map(|repository| {
+                self.archive_fade_interval(repository).map(|(start, end)| [repository, start, end])
+            }).collect::<Vec<_>>(),
             "target": bounds(event.map_or(&self.opening, |event| &event.sequence.after)),
             "event": event.map(|event| [event.source, event.padding_start, event.start, event.start + event.sequence.ticks, event.end]),
             "pending_birth": event.and_then(|event| event.pending_birth),
@@ -769,6 +840,27 @@ impl Program {
             .flat_map(Event::birth_intervals)
             .collect()
     }
+    pub fn archive_fade(&self, tick: usize, repository: usize) -> Option<f32> {
+        let (start, end) = self.archive_fade_interval(repository)?;
+        Some(super::timing::progress(
+            tick.saturating_sub(start),
+            end - start,
+        ))
+    }
+
+    fn archive_fade_interval(&self, repository: usize) -> Option<(usize, usize)> {
+        let event = self.events.iter().find(|event| {
+            event.sequence.before.tiles[repository].is_some()
+                && event.sequence.after.tiles[repository].is_none()
+        })?;
+        let duration = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
+            .expect("bounded fade");
+        let end = event.start;
+        let start = end.saturating_sub(duration);
+        Some((start, end))
+    }
+
+    #[cfg(test)]
     pub fn archive_progress(&self, tick: usize, repository: usize) -> Option<f32> {
         let event = self.events.iter().find(|event| {
             event.sequence.before.tiles[repository].is_some()
@@ -1501,7 +1593,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_fade_advances_with_closure_while_source_time_advances() {
+    fn archive_fades_at_full_size_before_closure() {
         let rows = vec![vec![4.0, 1.0]; 301];
         let plan = Program::compile(
             Timeline {
@@ -1515,13 +1607,20 @@ mod tests {
             Space::new(4.0, 1.0),
         );
         let event = &plan.events[0];
-        assert_eq!(plan.archive_progress(event.start, 0), Some(0.0));
-        let middle = event.start + event.sequence.motions[0].end / 2;
+        let fade_start = event.start
+            - usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS).unwrap();
+        assert_eq!(plan.archive_fade(fade_start, 0), Some(0.0));
+        let original = plan.sample(fade_start).tiles[0];
+        for tick in fade_start..=event.start {
+            assert_eq!(plan.sample(tick).tiles[0], original, "tick {tick}");
+        }
+        let middle = usize::midpoint(fade_start, event.start);
         assert_eq!(plan.source_tick(middle), middle);
-        let progress = plan.archive_progress(middle, 0).unwrap();
+        let progress = plan.archive_fade(middle, 0).unwrap();
         assert!((0.0..1.0).contains(&progress));
         assert!(plan.sample(middle).tiles[0].is_some());
-        assert_eq!(plan.archive_progress(event.end, 0), Some(1.0));
+        assert_eq!(plan.archive_fade(event.start, 0), Some(1.0));
+        assert_eq!(plan.archive_fade(event.end, 0), Some(1.0));
         assert!(plan.sample(event.end).tiles[0].is_none());
     }
 

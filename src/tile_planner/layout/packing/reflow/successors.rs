@@ -44,7 +44,11 @@ fn birth(
             .filter(|column| !column.is_empty())
             .count();
         let width = builder.width() / f64::from(u32::try_from(occupied).ok()?);
-        if width < builder.minimum() {
+        if expected
+            .0
+            .iter()
+            .any(|column| width < builder.minimum_width(column))
+        {
             return None;
         }
         let mut left = builder.field.low.x;
@@ -85,6 +89,44 @@ fn birth(
     Some(())
 }
 
+fn reserve_transfer_width(
+    builder: &mut Builder,
+    slots: &Slots,
+    source: usize,
+    destination: usize,
+    affected: &[usize],
+) -> Option<()> {
+    let floor = 4.0 * builder.minimum_width(affected);
+    let selected: Vec<_> = [source, destination]
+        .into_iter()
+        .filter(|&column| !slots.0[column].is_empty())
+        .collect();
+    let per_column = floor / f64::from(u32::try_from(selected.len()).ok()?);
+    let required: f64 = slots
+        .0
+        .iter()
+        .enumerate()
+        .map(|(index, members)| {
+            if members.is_empty() {
+                0.0
+            } else if selected.contains(&index) {
+                per_column.max(builder.minimum_width(members))
+            } else {
+                builder.minimum_width(members)
+            }
+        })
+        .sum();
+    if required <= builder.width()
+        && selected.iter().any(|&index| {
+            let cell = builder.cell(slots.0[index][0]);
+            cell.high.x - cell.low.x < per_column
+        })
+    {
+        builder.widen(&selected, per_column);
+    }
+    Some(())
+}
+
 fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<()> {
     let slots = Slots::from_layout(&builder.current);
     aligned_columns(&builder.current, [source, destination])?;
@@ -103,6 +145,7 @@ fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<
         .chain(&slots.0[destination])
         .copied()
         .collect();
+    reserve_transfer_width(builder, &slots, source, destination, &affected)?;
     let bounds = super::geometry::rectangle_bounds(
         &affected
             .iter()
@@ -131,7 +174,7 @@ fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<
             }
             if f64::from(u32::try_from(rows.len()).ok()?) * builder.minimum()
                 > builder.height()
-                || width < builder.minimum()
+                || width < builder.minimum_width(rows)
             {
                 return None;
             }
@@ -336,9 +379,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn splitting_a_narrow_column_reserves_title_width() {
+        let space = Space::new(4.0, 1.0);
+        let mut before = Layout {
+            minimum_heads: vec![glam::Vec2::new(70.0, 16.0); 3].into(),
+            tiles: vec![None; 3],
+            gutters: vec![None; 3],
+            columns: Vec::new(),
+        };
+        let builder = Builder::new(before.clone(), space);
+        let right = builder.field.high.x;
+        builder.column(
+            &mut before,
+            &[0],
+            0,
+            builder.field.low.x,
+            right - 80.0,
+            None,
+        );
+        builder.column(&mut before, &[1, 2], 1, right - 80.0, right, None);
+        Builder::columns(&mut before, &[vec![0], vec![1, 2], vec![]]);
+        let route = construct(
+            &before,
+            &before,
+            space,
+            Action::Transfer {
+                source: 1,
+                destination: 2,
+            },
+        )
+        .unwrap();
+        for motion in route.moves {
+            for tick in 0..=motion.duration() {
+                assert!(motion.sample(tick).heads_fit(), "tick {tick}");
+            }
+        }
+    }
+
+    #[test]
     fn empty_end_opening_and_transfer_are_two_separate_actions() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
+            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 2],
             gutters: vec![None; 2],
             columns: Vec::new(),

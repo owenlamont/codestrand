@@ -1579,7 +1579,7 @@ impl Simulation {
         let (layout, source) = self.clock.rows(self.state.tick);
         let u = self
             .packing
-            .archive_progress(layout, repository)
+            .archive_fade(layout, repository)
             .unwrap_or_else(|| {
                 lifecycle::progress(tick_time(source), end, lifecycle::REPOSITORY_EXIT)
             });
@@ -1787,11 +1787,16 @@ impl Simulation {
     }
 
     #[cfg(test)]
-    pub(crate) fn inspect_clock(&self) -> serde_json::Value {
+    pub(crate) fn inspect_clock(&self, previous_layout: u64) -> serde_json::Value {
         let (layout, source) = self.clock.rows(self.state.tick);
+        let tick_heads: Vec<_> = (previous_layout..=layout).map(|tick| {
+            serde_json::json!({"tick": tick, "heads": self.packing.inspect_motion(tick)["heads"]})
+        }).collect();
         serde_json::json!({
             "presentation": self.state.tick, "layout": layout, "source": source,
             "planner": self.packing.inspect_motion(layout),
+            "tick_heads": tick_heads,
+            "mapping": self.clock.inspect_mapping(self.state.tick),
         })
     }
 

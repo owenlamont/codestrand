@@ -6,7 +6,7 @@ use crate::timeline::Event;
 pub(super) const EXIT: f32 = 1.2;
 pub(super) const REPOSITORY_EXIT: f32 = 2.5;
 const REFLOW: f32 = 4.0;
-const FADE_TICKS: u64 = 5 * TICK_RATE as u64 / 2;
+const FADE_TICKS: u64 = crate::tile_planner::REPOSITORY_FADE_TICKS;
 const REFLOW_TICKS: u64 = 4 * TICK_RATE as u64;
 const STAGGERED_REFLOW_TICKS: u64 = 5 * TICK_RATE as u64;
 pub(super) const MAX_BIRTH_ARCHIVE_WAIT: u64 =
@@ -919,6 +919,18 @@ mod tests {
                     sim.packing.archive_progress(sim.clock.rows(tick).0, 0) == Some(1.0)
                 })
                 .expect("archive finishes within playback");
+            let mut fading_tile = None;
+            let mut fading_samples = 0;
+            for tick in 0..closed {
+                sim.advance_to(u32::try_from(tick).unwrap(), 60);
+                let alpha = sim.repository_effect(0).1;
+                if alpha > 0.0 && alpha < 1.0 {
+                    let tile = sim.layout().repositories[0].tile.expect("fading tile");
+                    assert_eq!(*fading_tile.get_or_insert(tile), tile, "tick {tick}");
+                    fading_samples += 1;
+                }
+            }
+            assert!(fading_samples >= FADE_TICKS - 1);
             at(&mut sim, super::super::tick_time(closed).lossy_secs_f32());
             assert_eq!(sim.repository_effect(0).1, 0.0);
             assert!(sim.end_tick() >= closed);

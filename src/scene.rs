@@ -50,6 +50,7 @@ mod settings;
 mod static_tests;
 mod styling;
 mod titles;
+pub(crate) use titles::minimum_sizes as minimum_title_sizes;
 
 pub(super) use loading::{Loading, Selection};
 

@@ -25,6 +25,7 @@ pub(super) struct Transfer {
     distances: [f32; 5],
     crossing: f32,
     reversed: bool,
+    minimum_heads: Vec<Vec2>,
 }
 
 struct Geometry {
@@ -45,6 +46,15 @@ fn intersection(a: Tile, b: Tile) -> Tile {
 }
 
 impl Transfer {
+    #[cfg(test)]
+    pub(super) fn phase_ticks(&self) -> [usize; 5] {
+        let mut spans = self.spans;
+        if self.reversed {
+            spans.reverse();
+        }
+        spans
+    }
+
     pub(super) fn participants(&self) -> &[usize] {
         &self.affected
     }
@@ -65,6 +75,7 @@ impl Transfer {
             + super::buffer_bytes(&self.affected)
             + super::buffer_bytes(&self.start_areas)
             + super::buffer_bytes(&self.end_areas)
+            + super::buffer_bytes(&self.minimum_heads)
     }
     pub(super) fn plan(
         from: &Layout,
@@ -146,6 +157,7 @@ impl Transfer {
             .chain(from.columns[destination].members())
             .collect();
         let local_guest = affected.iter().position(|&id| id == guest)?;
+        let minimum_heads = affected.iter().map(|&id| from.minimum_head(id)).collect();
         let mut start_areas: Vec<_> = affected
             .iter()
             .map(|&id| from.gutters[id].map_or(0.0, area))
@@ -202,6 +214,7 @@ impl Transfer {
             distances: [0.0; 5],
             crossing: 0.5,
             reversed: false,
+            minimum_heads,
         };
         for offset in 0_u16..63 {
             let step = if offset.is_multiple_of(2) {
@@ -230,7 +243,8 @@ impl Transfer {
         let source_middle = middle.cells[guest]?;
         let destination_middle = middle.cells[virtual_guest]?;
         let common_y = intersection(source_middle, destination_middle);
-        let size = Vec2::splat(16.0 + gap) * 2.0 / framing::VIEWPORT;
+        let size =
+            (self.minimum_heads[guest] + Vec2::splat(gap)) * 2.0 / framing::VIEWPORT;
         let padding = Vec2::splat(gap) / framing::VIEWPORT;
         let y = (common_y.low.y + common_y.high.y - size.y) * 0.5;
         let park = |cell: Tile| {
@@ -319,7 +333,9 @@ impl Transfer {
                 })
                 .sum::<f64>();
             if (covered - area(*head)).abs() > 0.01
-                || self.inset(*head).pixels().min_element() < 16.0 - 1e-3
+                || (self.inset(*head).pixels() + Vec2::splat(1e-3))
+                    .cmplt(self.minimum_heads[guest])
+                    .any()
                 || edge_step(&previous, &current, |cell| self.inset(cell))
                     > MAX_EDGE_STEP_PX + 1e-3
                 || geometry
@@ -327,8 +343,12 @@ impl Transfer {
                     .iter()
                     .enumerate()
                     .filter(|&(id, _)| id != guest && id != virtual_guest)
-                    .filter_map(|(_, &cell)| cell)
-                    .any(|cell| self.inset(cell).pixels().min_element() < 16.0 - 1e-3)
+                    .filter_map(|(id, &cell)| cell.map(|cell| (id, cell)))
+                    .any(|(id, cell)| {
+                        (self.inset(cell).pixels() + Vec2::splat(1e-3))
+                            .cmplt(self.minimum_heads[id])
+                            .any()
+                    })
             {
                 return None;
             }
@@ -619,10 +639,48 @@ mod tests {
     use glam::DVec2;
 
     #[test]
+    fn opening_a_column_preserves_the_guests_title_width() {
+        use super::super::{Space, construct::Builder};
+        let space = Space::new(4.0, 1.0);
+        let mut before = Layout {
+            tiles: vec![None; 3],
+            gutters: vec![None; 3],
+            minimum_heads: vec![
+                Vec2::splat(16.0),
+                Vec2::splat(16.0),
+                Vec2::new(70.0, 16.0),
+            ]
+            .into(),
+            ..Layout::default()
+        };
+        let mut builder = Builder::new(before.clone(), space);
+        let right = builder.field.high.x;
+        builder.column(
+            &mut before,
+            &[0],
+            0,
+            builder.field.low.x,
+            right - 80.0,
+            None,
+        );
+        builder.column(&mut before, &[1, 2], 1, right - 80.0, right, None);
+        Builder::columns(&mut before, &[vec![0], vec![1, 2]]);
+        builder.current = before;
+        builder.open_column(1);
+        for motion in &builder.moves {
+            for tick in 0..=motion.duration() {
+                let layout = motion.sample(tick);
+                assert!(layout.head_fits(2, layout.tiles[2].unwrap()), "tick {tick}");
+            }
+        }
+    }
+
+    #[test]
     fn a_narrow_opening_crosses_after_the_receiving_lane_can_hold_its_head() {
         use super::super::{Space, construct::Builder, sequence::Sequence, swap::Swap};
         let space = Space::new(0.0, 1.0);
         let mut before = Layout {
+            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 3],
             gutters: vec![None; 3],
             columns: Vec::new(),
@@ -686,6 +744,7 @@ mod tests {
             })
             .collect();
         Layout {
+            minimum_heads: std::sync::Arc::default(),
             tiles,
             gutters,
             columns,

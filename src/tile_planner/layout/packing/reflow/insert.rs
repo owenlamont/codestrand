@@ -88,6 +88,24 @@ impl Insert {
                 .push((cell.high.y - gutter.low.y) / (gutter.high.y - gutter.low.y));
         }
         let combined = Layout {
+            minimum_heads: if source.minimum_heads.is_empty() {
+                std::sync::Arc::default()
+            } else {
+                let minimum = ordered
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &id)| {
+                        let floor = source.minimum_head(id);
+                        Vec2::new(
+                            floor.x,
+                            (floor.y + gap)
+                                / (boundaries[index + 1] - boundaries[index])
+                                - gap,
+                        )
+                    })
+                    .fold(Vec2::ZERO, Vec2::max);
+                vec![source.minimum_head(guest), minimum].into()
+            },
             gutters: vec![source.gutters[guest], Some(gutter)],
             tiles: vec![source.tiles[guest], Some(glass)],
             columns: Vec::new(),

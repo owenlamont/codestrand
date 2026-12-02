@@ -89,6 +89,7 @@ struct Path {
     rotation: bool,
     flip_cross: bool,
     spans: [usize; 4],
+    minimum_heads: [Vec2; 2],
 }
 
 impl Swap {
@@ -119,7 +120,8 @@ impl Swap {
     pub(super) fn inspect(&self, members: &[usize]) -> serde_json::Value {
         serde_json::json!({
             "swaps": self.paths.iter().map(|path| path.pair.map(|id| members[id])).collect::<Vec<_>>(),
-            "phase_ticks": self.paths.iter().map(|path| path.spans).collect::<Vec<_>>(),
+            "phase_ticks": self.paths.iter().map(|path| path.spans.to_vec())
+                .chain(self.transfer.iter().map(|transfer| transfer.phase_ticks().to_vec())).collect::<Vec<_>>(),
             "transfer": self.transfer.as_ref().map(|transfer| members[transfer.guest]),
         })
     }
@@ -411,9 +413,7 @@ impl Path {
             std::mem::swap(&mut first, &mut second);
             std::mem::swap(&mut a, &mut b);
         }
-        if from.tiles[a]?.pixels().min_element() < 16.0 - 0.001
-            || from.tiles[b]?.pixels().min_element() < 16.0 - 0.001
-        {
+        if !from.head_fits(a, from.tiles[a]?) || !from.head_fits(b, from.tiles[b]?) {
             return None;
         }
         let union = Tile {
@@ -441,8 +441,8 @@ impl Path {
             && (end_b.high[cross_axis] - union.high[cross_axis]).abs() < 1e-6
             && (end_b.high[axis] - end_a.low[axis]).abs() < 1e-6;
         if (!rotation && !exchange)
-            || target.tiles[a]?.pixels().min_element() < 16.0 - 0.001
-            || target.tiles[b]?.pixels().min_element() < 16.0 - 0.001
+            || !target.head_fits(a, target.tiles[a]?)
+            || !target.head_fits(b, target.tiles[b]?)
         {
             return None;
         }
@@ -465,6 +465,7 @@ impl Path {
             rotation,
             flip_cross: upper_rotation,
             spans: [0; 4],
+            minimum_heads: [from.minimum_head(a), from.minimum_head(b)],
         };
         for phase in 0..if rotation { 2 } else { 4 } {
             swap.spans[phase] = swap.phase_ticks(phase)?;
@@ -477,8 +478,10 @@ impl Path {
         let end = self.quads(phase, 1.0);
         if [begin, end].into_iter().any(|rectangles| {
             [0, 2].into_iter().any(|index| {
-                self.inset(rectangles[index]).pixels().min_element()
-                    < super::super::MIN_TILE_SIDE_PX
+                self.inset(rectangles[index])
+                    .pixels()
+                    .cmplt(self.minimum_heads[index / 2])
+                    .any()
             })
         }) {
             return None;
@@ -658,6 +661,7 @@ mod tests {
 
     fn from_cells(cells: &[[f64; 4]]) -> Layout {
         Layout {
+            minimum_heads: std::sync::Arc::default(),
             columns: Vec::new(),
             gutters: cells
                 .iter()
@@ -871,6 +875,7 @@ mod tests {
                 })
                 .collect(),
             gutters: cells.iter().map(|r| Some(r.tile())).collect(),
+            minimum_heads: std::sync::Arc::default(),
         }
     }
 
@@ -923,6 +928,7 @@ mod tests {
         .tile();
         let from = Layout {
             columns: Vec::new(),
+            minimum_heads: std::sync::Arc::default(),
             tiles: cells
                 .iter()
                 .map(|cell| {
