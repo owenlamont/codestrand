@@ -106,7 +106,9 @@ thresholds.
 | — | Pre-cap spread, mean and median px, cap cost, floor-bound share | Reported |
 
 In the default overview, background may appear only in tile gutters or during an
-archive closure. An empty field may remain empty until a repository or commit arrives.
+~~archive closure~~ archive fade or closure inside the archived tile's frozen rectangle.
+Archived glass, floor and contents fade together for 2.5 s before geometry closes.
+An empty field may remain empty until a repository or commit arrives.
 Births, swaps and rebalances leave no uncovered non-gutter area; whole-playback checks
 allow only floating-point rounding tolerance. Swap cover includes both heads and tails.
 Density entitlement is the legal slicing partition closest to proportional live-file

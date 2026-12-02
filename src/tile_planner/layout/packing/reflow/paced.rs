@@ -749,6 +749,14 @@ impl Program {
             "archive_fades": (0..self.opening.tiles.len()).filter_map(|repository| {
                 self.archive_fade_interval(repository).map(|(start, end)| [repository, start, end])
             }).collect::<Vec<_>>(),
+            "archive_regions": self.events.iter().filter(|event| {
+                event.start.saturating_sub(usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS).expect("bounded fade")) <= tick
+                    && tick < event.start + event.sequence.ticks
+            }).flat_map(|event| event.sequence.before.tiles.iter().enumerate().filter_map(|(id, tile)| {
+                tile.filter(|_| event.sequence.after.tiles[id].is_none()).map(|tile| {
+                    serde_json::json!({"id": id, "rect": [tile.low.x, tile.low.y, tile.high.x, tile.high.y]})
+                })
+            })).collect::<Vec<_>>(),
             "target": bounds(event.map_or(&self.opening, |event| &event.sequence.after)),
             "event": event.map(|event| [event.source, event.padding_start, event.start, event.start + event.sequence.ticks, event.end]),
             "pending_birth": event.and_then(|event| event.pending_birth),

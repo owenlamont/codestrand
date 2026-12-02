@@ -1655,9 +1655,9 @@ fn sync_repository_regions(world: &mut World, simulation: &Simulation) {
         .map(|(entity, glass)| (entity, glass.0))
         .collect();
     for (entity, repository) in entities {
-        let (grey, _, _) = simulation.repository_effect(repository);
+        let (grey, alpha, _) = simulation.repository_effect(repository);
 
-        fade(world, entity, grey, 1.0);
+        fade(world, entity, grey, alpha);
     }
 }
 fn sync_files(

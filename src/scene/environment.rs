@@ -365,6 +365,7 @@ pub(super) fn apply(world: &mut World, name: ThemeName) {
             _ => Color::WHITE,
         },
         base_color_texture: tile_floor,
+        alpha_mode: AlphaMode::Blend,
         unlit: true,
         ..default()
     };
@@ -409,14 +410,23 @@ pub(super) fn place_tile_floor(world: &mut World, simulation: &Simulation) {
             )
         },
     );
-    let positions: Vec<_> = (0..simulation.layout().repositories.len())
-        .filter_map(|index| simulation.visible_repository_tile(index))
-        .chain(
+    let tiles: Vec<_> = (0..simulation.layout().repositories.len())
+        .filter_map(|index| {
             simulation
-                .repository_trails()
-                .into_iter()
-                .map(|(_, tail)| tail),
-        )
+                .visible_repository_tile(index)
+                .map(|tile| (index, tile))
+        })
+        .chain(simulation.repository_trails())
+        .collect();
+    let colors: Vec<_> = tiles
+        .iter()
+        .flat_map(|(index, _)| {
+            [[1.0, 1.0, 1.0, simulation.repository_effect(*index).1]; 6]
+        })
+        .collect();
+    let positions: Vec<_> = tiles
+        .into_iter()
+        .map(|(_, tile)| tile)
         .flat_map(|tile| glass_positions(Some(tile)))
         .map(|[x, _, z]| {
             // Project the finish onto the floor along sightlines through the glass edges.
@@ -438,9 +448,9 @@ pub(super) fn place_tile_floor(world: &mut World, simulation: &Simulation) {
     let meshes = world.resource::<Assets<Mesh>>();
     let current = meshes.get(&mesh).expect("tile floor mesh");
     if matches!(
-        (current.attribute(Mesh::ATTRIBUTE_POSITION), current.attribute(Mesh::ATTRIBUTE_UV_0)),
-        (Some(VertexAttributeValues::Float32x3(old_positions)), Some(VertexAttributeValues::Float32x2(old_uvs)))
-            if *old_positions == positions && *old_uvs == uvs
+        (current.attribute(Mesh::ATTRIBUTE_POSITION), current.attribute(Mesh::ATTRIBUTE_UV_0), current.attribute(Mesh::ATTRIBUTE_COLOR)),
+        (Some(VertexAttributeValues::Float32x3(old_positions)), Some(VertexAttributeValues::Float32x2(old_uvs)), Some(VertexAttributeValues::Float32x4(old_colors)))
+            if *old_positions == positions && *old_uvs == uvs && *old_colors == colors
     ) {
         return;
     }
@@ -452,6 +462,7 @@ pub(super) fn place_tile_floor(world: &mut World, simulation: &Simulation) {
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
 }
 
 pub(super) fn place_ground(world: &mut World) {
@@ -562,8 +573,7 @@ mod tests {
         assert_eq!(bands, 8);
     }
 
-    #[test]
-    fn archived_tile_floor_follows_the_footprint_until_closure() {
+    fn archive_simulation() -> Simulation {
         let histories = [0, 4 * 86_400, 8 * 86_400]
             .into_iter()
             .enumerate()
@@ -576,7 +586,7 @@ mod tests {
                 events
             })
             .collect();
-        let mut simulation = Simulation::with_repositories(
+        Simulation::with_repositories(
             crate::repositories::merge(histories),
             &crate::model::Options {
                 seconds_per_day: 0.05,
@@ -588,7 +598,12 @@ mod tests {
             &crate::theme::Theme::neon(),
             &crate::contributors::Mappings::default(),
             &["One".into(), "Two".into(), "Three".into()],
-        );
+        )
+    }
+
+    #[test]
+    fn archived_glass_and_floor_fade_together_before_closure() {
+        let mut simulation = archive_simulation();
         simulation.repository_boundary = Boundary::Glass;
         let mut world = World::new();
         world.init_resource::<Assets<StandardMaterial>>();
@@ -623,6 +638,7 @@ mod tests {
                 continue;
             }
             place_tile_floor(&mut world, &simulation);
+            super::super::restore_lifecycle_materials(&mut world);
             super::super::sync_repository_regions(&mut world, &simulation);
             let meshes = world.resource::<Assets<Mesh>>();
             let Some(VertexAttributeValues::Float32x3(positions)) = meshes
@@ -639,6 +655,26 @@ mod tests {
                 .filter(|region| region.tile.is_some())
                 .count();
             assert_eq!(positions.len(), tiles * vertices);
+            let Some(VertexAttributeValues::Float32x4(colors)) =
+                meshes.get(&floor).unwrap().attribute(Mesh::ATTRIBUTE_COLOR)
+            else {
+                panic!("tile floor colors are missing");
+            };
+            for (region, colors) in simulation
+                .layout()
+                .repositories
+                .iter()
+                .enumerate()
+                .filter(|(_, region)| region.tile.is_some())
+                .zip(colors.chunks_exact(vertices))
+            {
+                let expected = simulation.repository_effect(region.0).1;
+                assert!(
+                    colors
+                        .iter()
+                        .all(|color| (color[3] - expected).abs() < f32::EPSILON)
+                );
+            }
             if simulation.visible_repository_tile(1).is_none() {
                 assert!(saw_closing_floor);
                 assert_eq!(world.get::<Visibility>(glass), Some(&Visibility::Hidden));
@@ -655,7 +691,7 @@ mod tests {
                 .unwrap()
                 .base_color
                 .to_srgba();
-            assert!((color.alpha - opacity).abs() < f32::EPSILON);
+            assert!((color.alpha - opacity * alpha).abs() < f32::EPSILON);
             saw_closing_floor = true;
         }
         panic!("the archived tile never closed");
