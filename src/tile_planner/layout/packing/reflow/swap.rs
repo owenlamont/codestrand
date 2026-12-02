@@ -92,6 +92,7 @@ struct Path {
 }
 
 impl Swap {
+    #[cfg(test)]
     pub(super) fn lane_ticks(&self) -> usize {
         self.paths
             .iter()
@@ -330,6 +331,26 @@ impl Swap {
     }
 
     #[cfg(test)]
+    pub(super) fn phase_window(&self, tick: usize) -> Option<(usize, usize, usize)> {
+        let [path] = self.paths.as_slice() else {
+            return None;
+        };
+        let mut remaining = tick;
+        for (phase, &span) in path.spans.iter().enumerate() {
+            if remaining < span {
+                return Some((phase, tick - remaining, tick - remaining + span));
+            }
+            remaining = remaining.saturating_sub(span);
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(super) fn rolling_phase(&self, tick: usize) -> Option<usize> {
+        self.phase_window(tick).map(|(phase, _, _)| phase)
+    }
+
+    #[cfg(test)]
     pub(super) fn raw_parts(&self, tick: usize) -> Vec<(usize, Tile)> {
         assert!(self.transfer.is_none());
         self.paths
@@ -508,16 +529,23 @@ impl Path {
         let cut = self.cut;
         let middle = self.cross_cut;
         let end = self.end_cut;
+        let length = match phase {
+            0 | 3 => middle.max(cross - middle),
+            1 => cut.max(along - cut),
+            _ => end.max(along - end),
+        };
+        let advance =
+            |from: f32, to: f32| from + (to - from).clamp(-length * t, length * t);
         let rectangles = match phase {
             0 => [
-                [0.0, 0.0, cut, cross + (middle - cross) * t],
-                [0.0, cross + (middle - cross) * t, cut, cross],
-                [cut, middle * t, along, cross],
-                [cut, 0.0, along, middle * t],
+                [0.0, 0.0, cut, advance(cross, middle)],
+                [0.0, advance(cross, middle), cut, cross],
+                [cut, advance(0.0, middle), along, cross],
+                [cut, 0.0, along, advance(0.0, middle)],
             ],
             1 => {
-                let p = cut + (along - cut) * t;
-                let q = cut * (1.0 - t);
+                let p = advance(cut, along);
+                let q = advance(cut, 0.0);
                 [
                     [0.0, 0.0, p, middle],
                     [0.0, middle, q, cross],
@@ -526,8 +554,8 @@ impl Path {
                 ]
             }
             2 => {
-                let p = end * t;
-                let q = along - (along - end) * t;
+                let p = advance(0.0, end);
+                let q = advance(along, end);
                 [
                     [p, 0.0, along, middle],
                     [0.0, 0.0, p, middle],
@@ -536,10 +564,10 @@ impl Path {
                 ]
             }
             _ => [
-                [end, 0.0, along, middle + (cross - middle) * t],
-                [0.0, 0.0, end, middle * (1.0 - t)],
-                [0.0, middle * (1.0 - t), end, cross],
-                [end, middle + (cross - middle) * t, along, cross],
+                [end, 0.0, along, advance(middle, cross)],
+                [0.0, 0.0, end, advance(middle, 0.0)],
+                [0.0, advance(middle, 0.0), end, cross],
+                [end, advance(middle, cross), along, cross],
             ],
         };
         rectangles.map(|r| {

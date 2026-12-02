@@ -543,6 +543,7 @@ impl Program {
                 "end": event.start + motion.end,
                 "primitive": match &motion.motion {
                     super::construct::Motion::Exchange(swap) => swap.inspect(&motion.members),
+                    super::construct::Motion::Insert(insert) => insert.inspect(&motion.members, tick - event.start - motion.start),
                     super::construct::Motion::Resize { before, after, .. } => serde_json::json!({
                         "births": motion.members.iter().enumerate().filter_map(|(local, &id)| {
                             let absent = |cell: Option<super::Tile>| cell.is_none_or(|cell| !cell.high.cmpgt(cell.low).all());
@@ -876,6 +877,8 @@ mod tests {
             let motions: Vec<_> = event.sequence.motions.iter().map(|motion| {
                 let primitive = match &motion.motion {
                     super::super::construct::Motion::Exchange(swap) => swap.inspect(&motion.members),
+                    super::super::construct::Motion::Insert(insert) => insert.inspect(&motion.members, 0),
+
                     super::super::construct::Motion::Resize { .. } => serde_json::json!({"resize": true}),
                 };
                 serde_json::json!({"start": event.start + motion.start, "end": event.start + motion.end,

@@ -2,11 +2,14 @@
 
 use crate::tile_planner::model::count;
 
-pub(super) const RAMP_FRACTION: f32 = 0.125;
-pub(super) const REFLOW_LINEAR_FRACTION: f32 = 1.0 - RAMP_FRACTION;
+pub(super) const REFLOW_LINEAR_FRACTION: f32 = 1.0;
 
 pub(crate) fn progress(elapsed: usize, duration: usize) -> f32 {
-    ease(elapsed, duration, RAMP_FRACTION)
+    if duration == 0 {
+        1.0
+    } else {
+        count(elapsed.min(duration)) / count(duration)
+    }
 }
 
 pub(crate) fn birth_ease(elapsed: usize, duration: usize) -> f32 {
@@ -42,16 +45,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn motion_accelerates_symmetrically_and_holds_steady_speed() {
+    fn motion_holds_steady_speed_from_the_first_tick() {
         let duration = 240;
         let speed = |tick| progress(tick + 1, duration) - progress(tick, duration);
         let middle = speed(duration / 2);
-        assert!(speed(0) < middle / 10.0);
-        for tick in 0..duration / 8 {
-            assert!(speed(tick) < speed(tick + 1));
-            assert!((speed(tick) - speed(duration - tick - 1)).abs() < 1e-6);
-        }
-        for tick in duration / 8..duration * 7 / 8 {
+        for tick in 0..duration {
             assert!((speed(tick) - middle).abs() < 1e-6);
         }
     }

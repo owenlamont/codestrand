@@ -329,6 +329,9 @@ impl Sequence {
                 match &scheduled.motion {
                     Motion::Exchange(swap) => swap.gutter_cells(tick - scheduled.start),
                     Motion::Resize { .. } => Vec::new(),
+                    Motion::Insert(insert) => {
+                        insert.gutter_cells(tick - scheduled.start)
+                    }
                 }
             })
             .collect()
@@ -402,13 +405,16 @@ impl Sequence {
         rectangles.extend(visible);
         for &index in active {
             let scheduled = &self.motions[index];
-            if let Motion::Exchange(swap) = &scheduled.motion {
-                rectangles.extend(
-                    swap.gutter_cells(tick - scheduled.start)
-                        .into_iter()
-                        .flat_map(|(cell, padding)| gutter_bands(cell, padding)),
-                );
-            }
+            let cells = match &scheduled.motion {
+                Motion::Exchange(swap) => swap.gutter_cells(tick - scheduled.start),
+                Motion::Insert(insert) => insert.gutter_cells(tick - scheduled.start),
+                Motion::Resize { .. } => Vec::new(),
+            };
+            rectangles.extend(
+                cells
+                    .into_iter()
+                    .flat_map(|(cell, padding)| gutter_bands(cell, padding)),
+            );
         }
         Ok(rectangles)
     }

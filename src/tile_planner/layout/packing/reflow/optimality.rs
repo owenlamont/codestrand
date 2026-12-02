@@ -222,6 +222,7 @@ fn measured(first: &[f32], landed: &[f32]) -> (usize, usize) {
             .iter()
             .map(|motion| match motion {
                 Motion::Resize { .. } => 0,
+                Motion::Insert(_) => 1,
                 Motion::Exchange(swap) => {
                     let (swaps, transfers) = swap.primitive_counts();
                     swaps + transfers
@@ -357,6 +358,7 @@ fn measure_optimality_gap() {
                 .iter()
                 .map(|motion| match motion {
                     Motion::Resize { .. } => 0,
+                    Motion::Insert(_) => 1,
                     Motion::Exchange(swap) => {
                         let (swaps, transfers) = swap.primitive_counts();
                         swaps + transfers

@@ -85,13 +85,19 @@ impl Layout {
                 .sum::<u128>()
     }
 
-    fn blend_edges(&self, to: &Self, progress: f32) -> Self {
+    fn advance_edges(&self, to: &Self, tick: usize) -> Self {
         let mut layout = self.clone();
+        let distance = glam::Vec2::splat(
+            crate::tile_planner::model::count(tick) * swap::MAX_EDGE_STEP_PX,
+        ) / (crate::tile_planner::model::framing::VIEWPORT * 0.5);
+        let advance = |from: glam::Vec2, to: glam::Vec2| {
+            from + (to - from).clamp(-distance, distance)
+        };
         let blend = |rects: &mut [Option<Tile>], target: &[Option<Tile>]| {
             for (rect, goal) in rects.iter_mut().zip(target) {
                 if let (Some(rect), Some(goal)) = (rect, goal) {
-                    rect.low += (goal.low - rect.low) * progress;
-                    rect.high += (goal.high - rect.high) * progress;
+                    rect.low = advance(rect.low, goal.low);
+                    rect.high = advance(rect.high, goal.high);
                 }
             }
         };

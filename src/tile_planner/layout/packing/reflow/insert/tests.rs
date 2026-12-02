@@ -36,7 +36,8 @@ fn audit(
         let head = head.unwrap();
         assert!(
             head.pixels().min_element() >= 16.0 - 0.001,
-            "head floor {tick}/{id}"
+            "head floor {tick}/{id}: {:?}",
+            head.pixels()
         );
         let old = previous.tiles[id].unwrap();
         let step = ((head.low - old.low).abs().max((head.high - old.high).abs())
@@ -104,6 +105,14 @@ fn a_tile_inserts_three_places_up_one_column() {
         for tick in 0..=insert.duration() {
             let (frame, tails) = insert.frame(tick);
             audit(builder.field.tile(), &previous, &frame, &tails, tick);
+            if tick > 0
+                && tick < insert.duration()
+                && insert.motion.rolling_phase(tick - 1)
+                    == insert.motion.rolling_phase(tick + 1)
+            {
+                let next = insert.frame(tick + 1).0;
+                assert_cut_velocity(&previous, &frame, &next, tick);
+            }
             previous = frame;
         }
         assert!(
@@ -184,4 +193,98 @@ fn full_edge_insert_shifts_five_tiles_and_crosses_the_turn() {
 #[test]
 fn partial_edge_insert_keeps_its_guest_attached() {
     cross_column(1.0 / 3.0);
+}
+
+#[test]
+fn cross_insert_supports_different_column_memberships() {
+    for left_count in 2..=6 {
+        for right_count in 2..=5 {
+            let count = left_count + right_count;
+            let mut source = empty(count);
+            let builder = Builder::new(source.clone(), Space::new(4.0, 1.0));
+            let left: Vec<_> = (0..left_count).collect();
+            let right: Vec<_> = (left_count..count).collect();
+            builder.column(&mut source, &left, 0, builder.field.low.x, 0.0, None);
+            builder.column(
+                &mut source,
+                &right,
+                1,
+                0.0,
+                builder.field.high.x,
+                Some((
+                    count - 1,
+                    builder.height() * 1.5
+                        / f64::from(u32::try_from(left_count).unwrap()),
+                )),
+            );
+            Builder::columns(&mut source, &[left, right]);
+            let insert = Cross::plan(&source, 4.0).unwrap();
+            let mut previous = source;
+            for tick in 0..=insert.duration() {
+                let (frame, tails) = insert.frame(tick);
+                audit(builder.field.tile(), &previous, &frame, &tails, tick);
+                previous = frame;
+            }
+        }
+    }
+}
+
+#[test]
+fn nine_place_walk_is_one_insert() {
+    let mut source = empty(10);
+    let builder = Builder::new(source.clone(), Space::new(4.0, 1.0));
+    let order: Vec<_> = (0..10).collect();
+    builder.column(
+        &mut source,
+        &order,
+        0,
+        builder.field.low.x,
+        builder.field.high.x,
+        None,
+    );
+    Builder::columns(&mut source, &[order]);
+    let passed: Vec<_> = (0..9).collect();
+    let insert = Insert::plan(&source, 9, &passed, 4.0).unwrap();
+    let mut previous = source.clone();
+    for tick in 0..=insert.duration() {
+        let (frame, tails) = insert.frame(tick);
+        audit(builder.field.tile(), &previous, &frame, &tails, tick);
+        previous = frame;
+    }
+    let expected: Vec<_> = std::iter::once(9).chain(0..9).collect();
+    assert_eq!(
+        insert.target.columns[0].members().collect::<Vec<_>>(),
+        expected
+    );
+    let sequence = super::super::sequence::Sequence::new(
+        source,
+        insert.target.clone(),
+        vec![super::super::construct::Motion::Insert(Box::new(insert))],
+    );
+    assert_eq!(sequence.motions.len(), 1);
+    sequence.audit(Space::new(4.0, 1.0));
+}
+
+fn assert_cut_velocity(previous: &Layout, frame: &Layout, next: &Layout, tick: usize) {
+    for id in 0..3 {
+        for edge in [0, 1] {
+            let coordinate = |layout: &Layout| {
+                if edge == 0 {
+                    layout.tiles[id].unwrap().low.y
+                } else {
+                    layout.tiles[id].unwrap().high.y
+                }
+            };
+            let first =
+                (coordinate(frame) - coordinate(previous)) * framing::VIEWPORT.y * 0.5;
+            let second =
+                (coordinate(next) - coordinate(frame)) * framing::VIEWPORT.y * 0.5;
+            assert!(
+                !(first * second > 0.001
+                    && first.abs() < swap::MAX_EDGE_STEP_PX * 0.75
+                    && second.abs() < swap::MAX_EDGE_STEP_PX * 0.75),
+                "sustained slow boundary {tick}/{id}/{edge}: {first}/{second}"
+            );
+        }
+    }
 }

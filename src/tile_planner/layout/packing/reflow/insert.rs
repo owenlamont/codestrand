@@ -17,6 +17,42 @@ pub(super) struct Insert {
 }
 
 impl Insert {
+    #[cfg(test)]
+    pub(super) fn gutter_cells(&self, tick: usize) -> Vec<(Tile, Vec2)> {
+        let mut cells = self.motion.gutter_cells(tick);
+        let layout = self.frame(tick).0;
+        let padding = Vec2::splat(self.gap) / framing::VIEWPORT;
+        for (index, (owner, raw)) in self.motion.raw_parts(tick).into_iter().enumerate()
+        {
+            if owner != 1 || index % 2 == 0 || !raw.high.cmpgt(raw.low).all() {
+                continue;
+            }
+            for (band, &id) in self.passed.iter().enumerate() {
+                let head = layout.gutters[id].unwrap();
+                let low = if band == 0 {
+                    raw.low.y
+                } else {
+                    raw.low.y.max(head.low.y)
+                };
+                let high = if band + 1 == self.passed.len() {
+                    raw.high.y
+                } else {
+                    raw.high.y.min(head.high.y)
+                };
+                if high > low {
+                    cells.push((
+                        Tile {
+                            low: Vec2::new(raw.low.x, low),
+                            high: Vec2::new(raw.high.x, high),
+                        },
+                        padding,
+                    ));
+                }
+            }
+        }
+        cells
+    }
+
     pub(super) fn plan(
         source: &Layout,
         guest: usize,
@@ -110,6 +146,87 @@ impl Insert {
         self.motion.duration()
     }
 
+    #[cfg(test)]
+    pub(super) fn inspect(&self, members: &[usize], tick: usize) -> serde_json::Value {
+        serde_json::json!({
+            "insert": members,
+            "delegated_swap_phase": self.motion.rolling_phase(tick),
+            "phase_ticks": self.motion.inspect(&[0, 1])["phase_ticks"],
+        })
+    }
+
+    pub(super) fn participants(&self) -> Vec<usize> {
+        std::iter::once(self.guest)
+            .chain(self.passed.iter().copied())
+            .collect()
+    }
+
+    pub(super) fn retain_members(&mut self, members: &[usize]) {
+        self.source.retain_members(members);
+        self.target.retain_members(members);
+        self.guest = members
+            .binary_search(&self.guest)
+            .expect("insert guest retained");
+        for id in &mut self.passed {
+            *id = members.binary_search(id).expect("passed tile retained");
+        }
+    }
+
+    pub(super) fn heap_bytes(&self) -> u128 {
+        self.source.heap_bytes()
+            + self.target.heap_bytes()
+            + self.motion.heap_bytes()
+            + super::buffer_bytes(&self.passed)
+            + super::buffer_bytes(&self.boundaries)
+    }
+
+    fn cuts(&self, tick: usize, raw_head: Tile) -> Vec<f32> {
+        let movement = self.motion.phase_window(tick).map(|(phase, start, end)| {
+            let from = self.motion.sample(start).gutters[1].unwrap();
+            let to = self.motion.sample(end).gutters[1].unwrap();
+            let travel = self
+                .motion
+                .raw_parts(start)
+                .iter()
+                .zip(self.motion.raw_parts(end))
+                .enumerate()
+                .filter(|(index, _)| index % 2 == 0)
+                .map(|(_, ((_, a), (_, b)))| {
+                    ((a.low - b.low).abs().max((a.high - b.high).abs())
+                        * framing::VIEWPORT
+                        * 0.5)
+                        .max_element()
+                })
+                .fold(0.0_f32, f32::max);
+            let distance = travel * crate::tile_planner::model::count(tick - start)
+                / crate::tile_planner::model::count(end - start)
+                / (framing::VIEWPORT.y * 0.5);
+            (phase, from, to, distance)
+        });
+        self.boundaries
+            .iter()
+            .map(|&fraction| {
+                let Some((phase, from, to, mut distance)) =
+                    movement.filter(|_| fraction > 0.0 && fraction < 1.0)
+                else {
+                    return raw_head.low.y
+                        + fraction * (raw_head.high.y - raw_head.low.y);
+                };
+                let begin = from.low.y + fraction * (from.high.y - from.low.y);
+                let end = to.low.y + fraction * (to.high.y - to.low.y);
+                if phase == 1 {
+                    let clearance = if to.low.y < from.low.y {
+                        begin - from.low.y
+                    } else {
+                        from.high.y - begin
+                    };
+                    distance = (distance - clearance).max(0.0);
+                }
+                begin + (end - begin).clamp(-distance, distance)
+            })
+            .collect()
+    }
+
     pub(super) fn frame(&self, tick: usize) -> (Layout, Vec<(usize, Tile)>) {
         let combined = self.motion.sample(tick);
         let head = combined.tiles[1].unwrap();
@@ -119,13 +236,7 @@ impl Insert {
         layout.gutters[self.guest] = combined.gutters[0];
         let mut trails = Vec::new();
         let padding = self.gap / framing::VIEWPORT.y;
-        let cuts: Vec<_> = self
-            .boundaries
-            .iter()
-            .map(|&fraction| {
-                raw_head.low.y + fraction * (raw_head.high.y - raw_head.low.y)
-            })
-            .collect();
+        let cuts = self.cuts(tick, raw_head);
         for (index, &id) in self.passed.iter().enumerate() {
             let low = cuts[index];
             let high = cuts[index + 1];
@@ -298,7 +409,12 @@ pub(super) fn visible_parts(raw: &[Tile], field: Tile, gap: Vec2) -> Vec<Tile> {
         }
     }
     let mut union = Vec::new();
-    for piece in pieces {
+    for mut piece in pieces {
+        piece.low = piece.low.max(glass.low);
+        piece.high = piece.high.min(glass.high);
+        if !piece.high.cmpgt(piece.low).all() {
+            continue;
+        }
         let mut addition = vec![piece];
         for &old in &union {
             addition = addition
@@ -312,68 +428,101 @@ pub(super) fn visible_parts(raw: &[Tile], field: Tile, gap: Vec2) -> Vec<Tile> {
 }
 
 pub(super) fn cross_candidate(source: &[Tile; 7], progress: f32) -> Vec<(usize, Tile)> {
+    cross_parts(source, 3, progress)
+}
+
+pub(super) fn cross_parts(
+    source: &[Tile],
+    turn: usize,
+    progress: f32,
+) -> Vec<(usize, Tile)> {
+    cross_cells(source, turn, progress)
+        .into_iter()
+        .filter(|(_, cell)| cell.high.cmpgt(cell.low).all())
+        .collect()
+}
+
+pub(super) fn cross_cells(
+    source: &[Tile],
+    turn: usize,
+    progress: f32,
+) -> Vec<(usize, Tile)> {
+    let guest = source.len() - 1;
     let split = source[0].high.x;
     let left = source[0].low.x;
-    let right = source[6].high.x;
-    let bottom = source[3].low.y;
-    let left_cut = left;
-    let right_cut = right;
+    let right = source[guest].high.x;
+    let bottom = source[turn].low.y;
     let mut pieces = vec![(0, source[0])];
     let mut add = |id, x0, y0, x1, y1| {
-        if x1 > x0 && y1 > y0 {
-            pieces.push((
-                id,
-                Tile {
-                    low: Vec2::new(x0, y0),
-                    high: Vec2::new(x1, y1),
-                },
-            ));
-        }
+        pieces.push((
+            id,
+            Tile {
+                low: Vec2::new(x0, y0),
+                high: Vec2::new(x1, y1),
+            },
+        ));
     };
     let mix = |a: f32, b: f32| a + (b - a) * progress;
     add(
-        6,
-        left_cut,
+        guest,
+        left,
         mix(source[1].high.y, source[1].low.y),
         split,
         source[1].high.y,
     );
-    for id in 1..=3 {
+    for id in 1..=turn {
         let cell = source[id];
-        let next = source[(id + 1).min(3)];
-        let low = if id == 3 {
+        let next = source[(id + 1).min(turn)];
+        let low = if id == turn {
             bottom
         } else {
             mix(cell.low.y, next.low.y)
         };
-        let high = if id == 3 {
+        let high = if id == turn {
             mix(cell.high.y, bottom)
         } else {
             mix(cell.high.y, next.high.y)
         };
-        add(id, left, cell.low.y, left_cut, cell.high.y);
-        add(id, left_cut, low, split, high);
+        add(id, left, low, split, high);
     }
-    add(3, split, bottom, right_cut, mix(bottom, source[4].high.y));
     add(
-        4,
+        turn,
         split,
-        mix(source[4].low.y, source[5].low.y),
-        right_cut,
-        mix(source[4].high.y, source[5].high.y),
+        bottom,
+        right,
+        mix(bottom, source[turn + 1].high.y),
     );
-    add(4, right_cut, source[4].low.y, right, source[4].high.y);
+    for id in turn + 1..guest - 1 {
+        add(
+            id,
+            split,
+            mix(source[id].low.y, source[id + 1].low.y),
+            right,
+            mix(source[id].high.y, source[id + 1].high.y),
+        );
+    }
     add(
-        5,
+        guest - 1,
         split,
-        mix(source[5].low.y, source[6].low.y),
-        right_cut,
-        source[6].low.y,
+        mix(source[guest - 1].low.y, source[guest].low.y),
+        right,
+        source[guest].low.y,
     );
-    add(5, right_cut, source[5].low.y, right, source[5].high.y);
     let cap_x = mix(right, split);
-    add(5, cap_x, source[6].low.y, right, source[6].high.y);
-    add(6, split, source[6].low.y, cap_x, source[6].high.y);
+    add(
+        guest - 1,
+        cap_x,
+        source[guest].low.y,
+        right,
+        source[guest].high.y,
+    );
+    add(
+        guest,
+        split,
+        source[guest].low.y,
+        cap_x,
+        source[guest].high.y,
+    );
     pieces
 }
 
