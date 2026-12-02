@@ -112,6 +112,7 @@ pub(crate) fn plan(
     timeline: crate::tile_planner::Timeline<'_>,
     gutter: f32,
     memory_limit: u128,
+    planning_time: Option<std::time::Duration>,
 ) -> Result<crate::tile_planner::Planned, crate::tile_planner::Error> {
     use crate::tile_planner::{Error, Planned};
     let repositories = timeline.births.len();
@@ -153,10 +154,11 @@ pub(crate) fn plan(
         .sqrt()
         .max(1.0);
     Ok(Planned {
-        plan: crate::tile_planner::MotionPlan::compile_with_memory_limit(
+        plan: crate::tile_planner::MotionPlan::compile_with_limits(
             timeline,
             Space::new(gutter, growth),
             memory_limit,
+            planning_time,
         )?,
         growth,
     })

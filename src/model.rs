@@ -137,6 +137,7 @@ impl FragmentPace {
 #[derive(Clone)]
 pub(super) struct Options {
     pub available_memory: u64,
+    pub planning_time: Option<std::time::Duration>,
     pub contributor_inactivity_days: u32,
     pub repository_ends: Vec<Option<i64>>,
     pub repository_archived: Vec<bool>,
@@ -250,6 +251,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             available_memory: 2 * 1024 * 1024 * 1024,
+            planning_time: None,
             contributor_inactivity_days: 60,
             repository_ends: Vec::new(),
             repository_archived: Vec::new(),
@@ -1398,6 +1400,7 @@ impl Simulation {
         &self,
         samples: crate::layout::packing::Inputs,
         motion_memory: u128,
+        planning_time: Option<std::time::Duration>,
     ) -> anyhow::Result<crate::layout::packing::Packing> {
         let _phase = self.trace.phase(Phase::PlanTiles);
         let services: Vec<_> = self
@@ -1413,6 +1416,7 @@ impl Simulation {
             &services,
             lifetime,
             motion_memory,
+            planning_time,
         )
     }
 
@@ -1473,7 +1477,8 @@ impl Simulation {
         self.push_regions(&mut samples, &mut pending, &labels, threads);
         self.trace.add_ticks(&mut self.tick_times);
         self.progress.report(Stage::Tiles, 0, 1);
-        self.packing = self.compile_packing(samples, motion_memory)?;
+        self.packing =
+            self.compile_packing(samples, motion_memory, options.planning_time)?;
         let pacing = self.packing.pacing();
         self.schedule = self.schedule.paced(&pacing);
         planning_memory::check(

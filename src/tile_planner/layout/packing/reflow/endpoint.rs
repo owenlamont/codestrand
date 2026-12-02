@@ -9,7 +9,7 @@ const WATER_FILL_STEPS: usize = 64;
 const WIDE_CAP: f64 = 5.0;
 const TALL_CAP: f64 = 2.0;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Band {
     start: usize,
     stop: usize,
@@ -245,6 +245,22 @@ impl Field {
                 .map(|(_, bands)| bands);
         }
         (1..=weights.len())
+            .filter(|&columns| {
+                let count = f64::from(u32::try_from(columns).expect("bounded columns"));
+                let members = f64::from(
+                    u32::try_from(weights.len()).expect("bounded repositories"),
+                );
+                let minimum = f64::from(MIN_TILE_SIDE_PX) + self.gap + 0.001;
+                // Each column needs H / (2w - gap) rows. Cauchy bounds their sum
+                // below by H * columns² / (2W - columns * gap).
+                count * minimum <= self.width
+                    && count * (self.height / minimum).floor() >= members
+                    && self.height * count * count
+                        <= members
+                            * (TALL_CAP * (self.width - count * self.gap)
+                                + count * self.gap)
+                            + 1e-8
+            })
             .filter_map(|columns| self.partition(weights, cuts, columns, blend))
             .min_by(|(a, _), (b, _)| a.compare(*b))
             .map(|(_, bands)| bands)
@@ -354,6 +370,31 @@ pub(super) fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feasible_column_filter_matches_exhaustive_selection() {
+        let field = Field {
+            width: 1248.0,
+            height: 636.0,
+            gap: 4.0,
+        };
+        for count in [1, 2, 4, 8, 16, 32, 64, 128, 256] {
+            let weights: Vec<_> = (1..=count).rev().map(f64::from).collect();
+            for blend in [1.0 / 64.0, 2.0 / 64.0, 1.0] {
+                let reference = (1..=weights.len())
+                    .filter_map(|columns| {
+                        field.partition(&weights, &[], columns, blend)
+                    })
+                    .min_by(|(a, _), (b, _)| a.compare(*b))
+                    .map(|(_, bands)| bands);
+                assert_eq!(
+                    field.choose(&weights, &[], blend),
+                    reference,
+                    "count={count} blend={blend}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn equal_counts_across_columns_keep_visible_area_order() {

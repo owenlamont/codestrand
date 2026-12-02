@@ -189,6 +189,13 @@ impl ContributorTravel {
     reason = "each bool is an independent clap switch"
 )]
 struct Source {
+    /// Inclusive improvement budget per tile event, in seconds (0.01–86400).
+    /// Baseline construction may exceed it; results can vary between machines when reached.
+    #[arg(long, default_value_t = 5.0, value_parser = positive_seconds, help_heading = "Advanced settings")]
+    max_planning_time: f32,
+    /// Inclusive planner payload limit in MiB (1–1048576); also bounded by available physical RAM.
+    #[arg(long, default_value_t = 2048, value_parser = clap::value_parser!(u64).range(1..=1_048_576), help_heading = "Advanced settings")]
+    max_memory: u64,
     #[arg(skip)]
     #[serde(skip)]
     preview_selection: Option<mpsc::Sender<scene::Selection>>,
@@ -502,7 +509,12 @@ impl Source {
             names.join(" | ")
         };
         let mut options = model::Options {
-            available_memory,
+            available_memory: available_memory.min(self.max_memory * 1024 * 1024),
+            planning_time: if cfg!(test) {
+                None
+            } else {
+                Some(std::time::Duration::from_secs_f32(self.max_planning_time))
+            },
             contributor_inactivity_days: self.contributor_inactivity_days,
             repository_ends: repositories
                 .iter()
@@ -1375,6 +1387,32 @@ mod tests {
         assert_eq!(source.resolve_range(&seconds(&merged)).unwrap().start, 1);
     }
 
+    #[test]
+    fn advanced_budgets_accept_inclusive_limits_and_reject_invalid_values() {
+        for (option, valid, invalid) in [
+            (
+                "--max-planning-time",
+                ["0.01", "86400"],
+                ["0", "86401", "NaN"],
+            ),
+            ("--max-memory", ["1", "1048576"], ["0", "1048577", "-1"]),
+        ] {
+            for command in [vec!["preview"], vec!["export", "frames"]] {
+                for value in valid {
+                    let args =
+                        [vec!["codestrand"], command.clone(), vec![option, value]]
+                            .concat();
+                    assert!(Cli::try_parse_from(args).is_ok(), "{option}={value}");
+                }
+                for value in invalid {
+                    let args =
+                        [vec!["codestrand"], command.clone(), vec![option, value]]
+                            .concat();
+                    assert!(Cli::try_parse_from(args).is_err(), "{option}={value}");
+                }
+            }
+        }
+    }
     #[test]
     fn diff_reveal_uses_the_same_fixed_distance_in_preview_and_export() {
         for command in [vec!["preview"], vec!["export", "frames"]] {

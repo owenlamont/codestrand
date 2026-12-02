@@ -24,7 +24,7 @@ fn connected(parts: &[Tile]) -> bool {
     seen.iter().all(|value| *value)
 }
 
-fn audit(
+pub(super) fn audit(
     field: Tile,
     previous: &Layout,
     frame: &Layout,
@@ -263,6 +263,47 @@ fn nine_place_walk_is_one_insert() {
     );
     assert_eq!(sequence.motions.len(), 1);
     sequence.audit(Space::new(4.0, 1.0));
+}
+
+#[test]
+fn dense_cross_reserves_height_only_at_the_turns() {
+    let mut source = empty(36);
+    let builder = Builder::new(source.clone(), Space::new(4.0, 1.0));
+    let left: Vec<_> = (0..18).collect();
+    let right: Vec<_> = (18..36).collect();
+    builder.column(&mut source, &left, 0, builder.field.low.x, 0.0, None);
+    builder.column(&mut source, &right, 1, 0.0, builder.field.high.x, None);
+    Builder::columns(&mut source, &[left, right]);
+    let insert = Cross::plan(&source, 4.0).unwrap();
+    let mut previous = source;
+    for tick in 0..=insert.duration() {
+        let (frame, tails) = insert.frame(tick);
+        audit(builder.field.tile(), &previous, &frame, &tails, tick);
+        previous = frame;
+    }
+}
+
+#[test]
+fn cross_insert_rejects_a_staggered_column_seam() {
+    let mut source = empty(4);
+    let builder = Builder::new(source.clone(), Space::new(4.0, 1.0));
+    for (id, left, right, low, high) in [
+        (0, builder.field.low.x, 0.0, 0.0, builder.field.high.y),
+        (1, builder.field.low.x, 100.0, builder.field.low.y, 0.0),
+        (2, 100.0, builder.field.high.x, builder.field.low.y, 0.0),
+        (3, 0.0, builder.field.high.x, 0.0, builder.field.high.y),
+    ] {
+        builder.put(
+            &mut source,
+            id,
+            super::super::swap::Rect {
+                low: glam::DVec2::new(left, low),
+                high: glam::DVec2::new(right, high),
+            },
+        );
+    }
+    Builder::columns(&mut source, &[vec![0, 1], vec![2, 3]]);
+    assert!(super::across::Across::plan(&source, 3, &[0, 1, 2], 4.0).is_none());
 }
 
 fn assert_cut_velocity(previous: &Layout, frame: &Layout, next: &Layout, tick: usize) {

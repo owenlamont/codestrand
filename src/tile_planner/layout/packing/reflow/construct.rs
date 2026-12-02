@@ -15,8 +15,8 @@ pub(super) enum Motion {
         ticks: usize,
     },
     Exchange(Box<Swap>),
-    #[cfg(test)]
     Insert(Box<super::insert::Insert>),
+    Across(Box<super::insert::across::Across>),
 }
 
 impl Motion {
@@ -25,7 +25,10 @@ impl Motion {
             Self::Resize { before, after, .. } => {
                 before.heap_bytes() + after.heap_bytes()
             }
-            #[cfg(test)]
+            Self::Across(insert) => {
+                std::mem::size_of::<super::insert::across::Across>() as u128
+                    + insert.heap_bytes()
+            }
             Self::Insert(insert) => {
                 std::mem::size_of::<super::insert::Insert>() as u128
                     + insert.heap_bytes()
@@ -39,8 +42,8 @@ impl Motion {
         match self {
             Self::Resize { before, .. } => before,
             Self::Exchange(swap) => swap.source(),
-            #[cfg(test)]
             Self::Insert(insert) => &insert.source,
+            Self::Across(insert) => &insert.source,
         }
     }
 
@@ -48,8 +51,8 @@ impl Motion {
         match self {
             Self::Resize { .. } => Vec::new(),
             Self::Exchange(swap) => swap.participants(),
-            #[cfg(test)]
             Self::Insert(insert) => insert.participants(),
+            Self::Across(insert) => insert.participants(),
         }
     }
 
@@ -60,24 +63,24 @@ impl Motion {
                 after.retain_members(members);
             }
             Self::Exchange(swap) => swap.retain_members(members),
-            #[cfg(test)]
             Self::Insert(insert) => insert.retain_members(members),
+            Self::Across(insert) => insert.retain_members(members),
         }
     }
     pub(super) fn target(&self) -> &Layout {
         match self {
             Self::Resize { after, .. } => after,
             Self::Exchange(swap) => swap.target(),
-            #[cfg(test)]
             Self::Insert(insert) => &insert.target,
+            Self::Across(insert) => &insert.target,
         }
     }
     pub(super) fn duration(&self) -> usize {
         match self {
             Self::Resize { ticks, .. } => *ticks,
             Self::Exchange(swap) => swap.duration(),
-            #[cfg(test)]
             Self::Insert(insert) => insert.duration(),
+            Self::Across(insert) => insert.duration(),
         }
     }
 
@@ -106,8 +109,8 @@ impl Motion {
                 result
             }
             Self::Exchange(swap) => swap.sample(tick),
-            #[cfg(test)]
             Self::Insert(insert) => insert.frame(tick).0,
+            Self::Across(insert) => insert.frame(tick).0,
         }
     }
 
@@ -115,8 +118,8 @@ impl Motion {
         match self {
             Self::Resize { .. } => Vec::new(),
             Self::Exchange(swap) => swap.trails(tick),
-            #[cfg(test)]
             Self::Insert(insert) => insert.frame(tick).1,
+            Self::Across(insert) => insert.frame(tick).1,
         }
     }
 }
@@ -382,6 +385,11 @@ impl Builder {
     }
 
     pub fn roll(&mut self, first: usize, second: usize) {
+        self.try_roll(first, second)
+            .expect("reference route has rolling lanes");
+    }
+
+    pub fn try_roll(&mut self, first: usize, second: usize) -> Option<()> {
         let original = self.current.clone();
         let members = self.members();
         let a = members
@@ -395,6 +403,9 @@ impl Builder {
         if a == b {
             let cell = self.cell(first);
             if cell.high.x - cell.low.x < 2.0 * self.minimum() {
+                if members.iter().any(Vec::is_empty) {
+                    return None;
+                }
                 self.widen(&[a], 2.0 * self.minimum());
             }
         } else if members[a].len() != 1 || members[b].len() != 1 {
@@ -406,7 +417,7 @@ impl Builder {
                 self.roll(first, second);
                 self.transfer_member(destination, source);
                 self.resize(original.swapped(first, second));
-                return;
+                return Some(());
             }
             let height_a = self.cell(first).high.y - self.cell(first).low.y;
             let height_b = self.cell(second).high.y - self.cell(second).low.y;
@@ -438,11 +449,11 @@ impl Builder {
             self.resize(aligned);
         }
         let aligned = self.current.clone();
-        let motion = Swap::exchange(&self.current, &[[first, second]], self.space.gap)
-            .expect("aligned rolling swap has two minimum-width lanes");
+        let motion = Swap::exchange(&self.current, &[[first, second]], self.space.gap)?;
         self.exchange(motion);
         self.resize(aligned.swapped(first, second));
         self.resize(original.swapped(first, second));
+        Some(())
     }
 }
 

@@ -1,0 +1,240 @@
+use super::{Layout, columns::Column};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct Slots(pub Vec<Vec<usize>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Action {
+    Swap(usize, usize),
+    SettledSwap(usize, usize),
+    Insert {
+        from: usize,
+        to: usize,
+    },
+    AlignedInsert {
+        from: usize,
+        to: usize,
+    },
+    Transfer {
+        source: usize,
+        destination: usize,
+    },
+    AlignedTransfer {
+        source: usize,
+        destination: usize,
+    },
+    Open,
+    Close,
+    Birth {
+        member: usize,
+        column: usize,
+        row: usize,
+    },
+    Archive {
+        column: usize,
+        row: usize,
+    },
+}
+
+impl Slots {
+    pub fn from_layout(layout: &Layout) -> Self {
+        Self(
+            layout
+                .columns
+                .iter()
+                .map(|column| column.members().collect())
+                .collect(),
+        )
+    }
+
+    pub fn columns(&self) -> Vec<Column> {
+        self.0
+            .iter()
+            .enumerate()
+            .map(|(index, members)| Column {
+                rows: members.iter().map(|&id| vec![id]).collect(),
+                upward: index % 2 == 1,
+                reversed: vec![false; members.len()],
+            })
+            .collect()
+    }
+
+    pub fn heap_bytes(&self) -> u128 {
+        super::buffer_bytes(&self.0)
+            + self.0.iter().map(super::buffer_bytes).sum::<u128>()
+    }
+
+    pub fn apply(&self, action: Action) -> Self {
+        let mut next = self.clone();
+        next.apply_mut(action);
+        next
+    }
+
+    pub fn apply_mut(&mut self, action: Action) -> Action {
+        match action {
+            Action::Swap(a, b) | Action::SettledSwap(a, b) => {
+                for id in self.0.iter_mut().flatten() {
+                    if *id == a {
+                        *id = b;
+                    } else if *id == b {
+                        *id = a;
+                    }
+                }
+                action
+            }
+            Action::Insert { from, to } | Action::AlignedInsert { from, to } => {
+                let mut flat: Vec<_> = self.0.iter().flatten().copied().collect();
+                let guest = flat.remove(from);
+                flat.insert(to, guest);
+                let mut cursor = 0;
+                for column in &mut self.0 {
+                    let end = cursor + column.len();
+                    column.copy_from_slice(&flat[cursor..end]);
+                    cursor = end;
+                }
+                Action::Insert { from: to, to: from }
+            }
+            Action::Transfer {
+                source,
+                destination,
+            }
+            | Action::AlignedTransfer {
+                source,
+                destination,
+            } => {
+                let row = if source < destination {
+                    self.0[source].len() - 1
+                } else {
+                    0
+                };
+                let guest = self.0[source].remove(row);
+                let at = if source < destination {
+                    0
+                } else {
+                    self.0[destination].len()
+                };
+                self.0[destination].insert(at, guest);
+                Action::Transfer {
+                    source: destination,
+                    destination: source,
+                }
+            }
+            Action::Open => {
+                self.0.push(Vec::new());
+                Action::Close
+            }
+            Action::Close => {
+                self.0.pop();
+                Action::Open
+            }
+            Action::Birth {
+                member,
+                column,
+                row,
+            } => {
+                self.0[column].insert(row, member);
+                Action::Archive { column, row }
+            }
+            Action::Archive { column, row } => {
+                let member = self.0[column].remove(row);
+                Action::Birth {
+                    member,
+                    column,
+                    row,
+                }
+            }
+        }
+    }
+
+    pub fn actions(&self, goal: &Self) -> Vec<Action> {
+        let positions: Vec<_> = self
+            .0
+            .iter()
+            .enumerate()
+            .flat_map(|(column, rows)| {
+                rows.iter()
+                    .enumerate()
+                    .map(move |(row, &id)| (column, row, id))
+            })
+            .collect();
+        let mut actions = Vec::new();
+        for pair in positions.windows(2) {
+            actions.push(Action::Swap(pair[0].2, pair[1].2));
+            actions.push(Action::SettledSwap(pair[0].2, pair[1].2));
+        }
+        for (from, &(a, _, _)) in positions.iter().enumerate() {
+            for (to, &(b, _, _)) in positions.iter().enumerate() {
+                if from.abs_diff(to) <= 1 || a.abs_diff(b) > 1 {
+                    continue;
+                }
+                actions.push(Action::Insert { from, to });
+                if a == b {
+                    actions.push(Action::AlignedInsert { from, to });
+                }
+            }
+        }
+        for seam in 1..self.0.len() {
+            for (source, destination) in [(seam - 1, seam), (seam, seam - 1)] {
+                if !self.0[source].is_empty() {
+                    actions.push(Action::Transfer {
+                        source,
+                        destination,
+                    });
+                    actions.push(Action::AlignedTransfer {
+                        source,
+                        destination,
+                    });
+                }
+            }
+        }
+        actions.push(Action::Open);
+        if self.0.last().is_some_and(Vec::is_empty) {
+            actions.push(Action::Close);
+        }
+        for &(column, row, id) in &positions {
+            if !goal.0.iter().flatten().any(|&wanted| wanted == id) {
+                actions.push(Action::Archive { column, row });
+            }
+        }
+        for (column, rows) in goal.0.iter().enumerate() {
+            if column >= self.0.len() {
+                continue;
+            }
+            for (row, &member) in rows.iter().enumerate() {
+                if !positions.iter().any(|&(_, _, id)| member == id)
+                    && row <= self.0[column].len()
+                {
+                    actions.push(Action::Birth {
+                        member,
+                        column,
+                        row,
+                    });
+                }
+            }
+        }
+        actions.sort_unstable();
+        actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_edits_restore_every_slot() {
+        for (count, split) in
+            (1..=8).flat_map(|count| (0..=count).map(move |split| (count, split)))
+        {
+            let before = Slots(vec![(0..split).collect(), (split..count).collect()]);
+            for goal in [before.clone(), Slots(vec![vec![count], Vec::new()])] {
+                let mut scratch = before.clone();
+                for action in before.actions(&goal) {
+                    let undo = scratch.apply_mut(action);
+                    scratch.apply_mut(undo);
+                    assert_eq!(scratch, before, "{action:?}");
+                }
+            }
+        }
+    }
+}

@@ -3,6 +3,57 @@ use super::{Layout, Tile, construct::Motion};
 pub(super) const MAX_SIMULTANEOUS_MOTIONS: Option<usize> = None;
 
 #[derive(Debug)]
+pub(super) struct Compact {
+    members: Vec<usize>,
+    territory: Tile,
+    motion: Motion,
+}
+
+impl Compact {
+    pub fn new(mut motion: Motion) -> Option<Self> {
+        let from = motion.source();
+        let to = motion.target();
+        let mut members: Vec<_> = from
+            .gutters
+            .iter()
+            .zip(&to.gutters)
+            .enumerate()
+            .filter_map(|(id, (from, to))| (from != to).then_some(id))
+            .collect();
+        members.extend(motion.participants());
+        members.sort_unstable();
+        members.dedup();
+        if members.is_empty() {
+            return None;
+        }
+        let territory = members
+            .iter()
+            .flat_map(|&id| [from.gutters[id], to.gutters[id]])
+            .flatten()
+            .reduce(|a, b| Tile {
+                low: a.low.min(b.low),
+                high: a.high.max(b.high),
+            })
+            .expect("moving territory");
+
+        motion.retain_members(&members);
+        Some(Self {
+            members,
+            territory,
+            motion,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn duration(&self) -> usize {
+        self.motion.duration()
+    }
+
+    pub fn heap_bytes(&self) -> u128 {
+        super::buffer_bytes(&self.members) + self.motion.heap_bytes()
+    }
+}
+#[derive(Debug)]
 pub(super) struct Scheduled {
     pub start: usize,
     pub end: usize,
@@ -117,6 +168,21 @@ fn audit_visible(
 }
 
 impl Sequence {
+    #[cfg(test)]
+    pub(super) fn preserves_slot(&self, id: usize) -> bool {
+        self.motions.iter().all(|scheduled| {
+            let Ok(local) = scheduled.members.binary_search(&id) else {
+                return true;
+            };
+            match &scheduled.motion {
+                Motion::Resize { .. } => true,
+                Motion::Exchange(swap) => !swap.relocates(local),
+                Motion::Insert(insert) => !insert.participants().contains(&local),
+                Motion::Across(insert) => !insert.participants().contains(&local),
+            }
+        })
+    }
+
     pub(super) fn heap_bytes(&self) -> u128 {
         self.before.heap_bytes()
             + self.after.heap_bytes()
@@ -131,34 +197,24 @@ impl Sequence {
             + super::buffer_bytes(&self.tracks)
             + self.tracks.iter().map(super::buffer_bytes).sum::<u128>()
     }
+    #[cfg(test)]
     pub fn new(before: Layout, after: Layout, moves: Vec<Motion>) -> Self {
+        Self::from_compact(
+            before,
+            after,
+            moves.into_iter().filter_map(Compact::new).collect(),
+        )
+    }
+
+    pub fn from_compact(before: Layout, after: Layout, moves: Vec<Compact>) -> Self {
         let mut motions = Vec::<Scheduled>::new();
         let mut endings = std::collections::BTreeMap::<usize, Vec<usize>>::new();
-        for mut motion in moves {
-            let from = motion.source();
-            let to = motion.target();
-            let mut members: Vec<_> = from
-                .gutters
-                .iter()
-                .zip(&to.gutters)
-                .enumerate()
-                .filter_map(|(id, (from, to))| (from != to).then_some(id))
-                .collect();
-            members.extend(motion.participants());
-            members.sort_unstable();
-            members.dedup();
-            if members.is_empty() {
-                continue;
-            }
-            let territory = members
-                .iter()
-                .flat_map(|&id| [from.gutters[id], to.gutters[id]])
-                .flatten()
-                .reduce(|a, b| Tile {
-                    low: a.low.min(b.low),
-                    high: a.high.max(b.high),
-                })
-                .expect("moving territory");
+        for compact in moves {
+            let Compact {
+                members,
+                territory,
+                motion,
+            } = compact;
             let mut start = 0;
             for (&end, indices) in endings.iter().rev() {
                 if end <= start {
@@ -201,7 +257,7 @@ impl Sequence {
                 .entry(start + motion.duration())
                 .or_default()
                 .push(motions.len());
-            motion.retain_members(&members);
+
             motions.push(Scheduled {
                 start,
                 end: start + motion.duration(),
@@ -329,6 +385,9 @@ impl Sequence {
                 match &scheduled.motion {
                     Motion::Exchange(swap) => swap.gutter_cells(tick - scheduled.start),
                     Motion::Resize { .. } => Vec::new(),
+                    Motion::Across(insert) => {
+                        insert.gutter_cells(tick - scheduled.start)
+                    }
                     Motion::Insert(insert) => {
                         insert.gutter_cells(tick - scheduled.start)
                     }
@@ -409,6 +468,7 @@ impl Sequence {
                 Motion::Exchange(swap) => swap.gutter_cells(tick - scheduled.start),
                 Motion::Insert(insert) => insert.gutter_cells(tick - scheduled.start),
                 Motion::Resize { .. } => Vec::new(),
+                Motion::Across(insert) => insert.gutter_cells(tick - scheduled.start),
             };
             rectangles.extend(
                 cells
@@ -587,7 +647,8 @@ mod tests {
         for tick in 1..=sequence.ticks {
             let current = sequence.sample(tick);
             assert!(
-                super::super::swap::edge_travel(&previous, &current) <= 8.0 + 0.001,
+                super::super::swap::edge_travel(&previous, &current)
+                    <= super::super::swap::MAX_EDGE_STEP_PX + 0.001,
                 "tick={tick}"
             );
             assert!(

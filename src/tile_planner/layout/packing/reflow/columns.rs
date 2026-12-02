@@ -1,7 +1,7 @@
 use super::{Tile, swap::Rect};
 use glam::DVec2;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 
 pub(crate) struct Column {
     pub rows: Vec<Vec<usize>>,

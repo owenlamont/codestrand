@@ -107,6 +107,7 @@ pub(crate) fn replay(directory: &Path, _verify: bool) -> anyhow::Result<()> {
         },
         saved.gutter,
         2 * 1024 * 1024 * 1024,
+        None,
     )?;
     let elapsed = planning.elapsed();
     if let Some(path) = std::env::var_os("CODESTRAND_GEOMETRY_TRACE") {

@@ -326,7 +326,15 @@ impl Packing {
         exits: Arc<[Option<crate::model::RepositoryExit>]>,
         gutter_scale: f32,
     ) -> anyhow::Result<Self> {
-        Self::from_services(inputs, exits, gutter_scale, &[], 0, 2 * 1024 * 1024 * 1024)
+        Self::from_services(
+            inputs,
+            exits,
+            gutter_scale,
+            &[],
+            0,
+            2 * 1024 * 1024 * 1024,
+            None,
+        )
     }
 
     pub(crate) fn from_services(
@@ -336,6 +344,7 @@ impl Packing {
         services: &[usize],
         service_lifetime: usize,
         memory_limit: u128,
+        planning_time: Option<std::time::Duration>,
     ) -> anyhow::Result<Self> {
         let Inputs {
             labels,
@@ -381,6 +390,7 @@ impl Packing {
             },
             gutter_scale,
             memory_limit,
+            planning_time,
         )?;
         let growth = planned.growth;
         let mut program = planned.plan;

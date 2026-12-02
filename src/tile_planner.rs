@@ -75,10 +75,11 @@ pub fn plan(
     timeline: Timeline<'_>,
     gutter: f32,
     memory_limit: u128,
+    planning_time: Option<std::time::Duration>,
 ) -> Result<Planned, Error> {
     #[cfg(test)]
     if diagnostics::record(timeline, gutter) {
         return Err(Error::Captured);
     }
-    layout::packing::plan(timeline, gutter, memory_limit)
+    layout::packing::plan(timeline, gutter, memory_limit, planning_time)
 }

@@ -1,3 +1,5 @@
+#[path = "insert/across.rs"]
+pub(super) mod across;
 #[path = "insert/cross.rs"]
 pub(super) mod cross;
 use glam::Vec2;
@@ -427,10 +429,12 @@ pub(super) fn visible_parts(raw: &[Tile], field: Tile, gap: Vec2) -> Vec<Tile> {
     union
 }
 
+#[cfg(test)]
 pub(super) fn cross_candidate(source: &[Tile; 7], progress: f32) -> Vec<(usize, Tile)> {
     cross_parts(source, 3, progress)
 }
 
+#[cfg(test)]
 pub(super) fn cross_parts(
     source: &[Tile],
     turn: usize,
@@ -463,6 +467,13 @@ pub(super) fn cross_cells(
         ));
     };
     let mix = |a: f32, b: f32| a + (b - a) * progress;
+    let single_right = guest == turn + 1;
+    let right_cut = if single_right {
+        let middle = f32::midpoint(source[1].low.y, source[1].high.y);
+        bottom + (middle - bottom) * (progress * 2.0).min(1.0)
+    } else {
+        mix(bottom, source[turn + 1].high.y)
+    };
     add(
         guest,
         left,
@@ -485,13 +496,7 @@ pub(super) fn cross_cells(
         };
         add(id, left, low, split, high);
     }
-    add(
-        turn,
-        split,
-        bottom,
-        right,
-        mix(bottom, source[turn + 1].high.y),
-    );
+    add(turn, split, bottom, right, right_cut);
     for id in turn + 1..guest - 1 {
         add(
             id,
@@ -519,7 +524,11 @@ pub(super) fn cross_cells(
     add(
         guest,
         split,
-        source[guest].low.y,
+        if single_right {
+            right_cut
+        } else {
+            source[guest].low.y
+        },
         cap_x,
         source[guest].high.y,
     );

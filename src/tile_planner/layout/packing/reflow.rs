@@ -16,7 +16,6 @@ mod entitlement;
 mod events;
 #[path = "reflow/geometry.rs"]
 mod geometry;
-#[cfg(test)]
 #[path = "reflow/insert.rs"]
 mod insert;
 #[cfg(test)]
@@ -28,6 +27,8 @@ mod motion_quality;
 #[cfg(test)]
 #[path = "reflow/optimality.rs"]
 mod optimality;
+#[path = "reflow/order_bound.rs"]
+mod order_bound;
 #[path = "reflow/paced.rs"]
 pub(crate) mod paced;
 #[cfg(test)]
@@ -38,10 +39,16 @@ mod partition;
 mod reference_columns;
 #[path = "reflow/routing.rs"]
 mod routing;
+#[path = "reflow/search.rs"]
+mod search;
 #[path = "reflow/sequence.rs"]
 mod sequence;
+#[path = "reflow/successors.rs"]
+mod successors;
 #[path = "reflow/swap.rs"]
 mod swap;
+#[path = "reflow/topology.rs"]
+mod topology;
 #[path = "reflow/transfer.rs"]
 mod transfer;
 

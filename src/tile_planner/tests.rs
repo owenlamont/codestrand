@@ -4,7 +4,7 @@ use super::layout::packing::reflow::motion_checks as checks;
 use super::{Planned, RepositoryExit, Timeline};
 
 fn plan(timeline: Timeline<'_>, gutter: f32) -> Result<Planned, super::Error> {
-    super::plan(timeline, gutter, 2 * 1024 * 1024 * 1024)
+    super::plan(timeline, gutter, 2 * 1024 * 1024 * 1024, None)
 }
 
 #[test]

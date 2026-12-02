@@ -93,6 +93,15 @@ struct Path {
 
 impl Swap {
     #[cfg(test)]
+    pub(super) fn relocates(&self, id: usize) -> bool {
+        self.paths.iter().any(|path| path.pair.contains(&id))
+            || self
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.guest == id)
+    }
+
+    #[cfg(test)]
     pub(super) fn lane_ticks(&self) -> usize {
         self.paths
             .iter()
@@ -330,7 +339,6 @@ impl Swap {
             .collect()
     }
 
-    #[cfg(test)]
     pub(super) fn phase_window(&self, tick: usize) -> Option<(usize, usize, usize)> {
         let [path] = self.paths.as_slice() else {
             return None;
@@ -350,7 +358,6 @@ impl Swap {
         self.phase_window(tick).map(|(phase, _, _)| phase)
     }
 
-    #[cfg(test)]
     pub(super) fn raw_parts(&self, tick: usize) -> Vec<(usize, Tile)> {
         assert!(self.transfer.is_none());
         self.paths

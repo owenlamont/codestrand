@@ -1,0 +1,442 @@
+use super::{
+    Action, Builder, Compact, Layout, Plan, Slots, Space, buffer_bytes, builder_bytes,
+    compact_bytes, order_bound, successors,
+};
+
+fn kept_members(before: &[usize], wanted: &[usize]) -> Vec<usize> {
+    let mut tails = Vec::<usize>::new();
+    let mut ends = Vec::<usize>::new();
+    let mut parents = vec![None; before.len()];
+    for (index, id) in before.iter().enumerate() {
+        let rank = wanted.iter().position(|wanted| wanted == id).unwrap();
+        let at = tails.partition_point(|&tail| tail < rank);
+        parents[index] = at.checked_sub(1).map(|previous| ends[previous]);
+        if at == tails.len() {
+            tails.push(rank);
+            ends.push(index);
+        } else {
+            tails[at] = rank;
+            ends[at] = index;
+        }
+    }
+    let mut kept = Vec::new();
+    let mut cursor = ends.last().copied();
+    while let Some(index) = cursor {
+        kept.push(before[index]);
+        cursor = parents[index];
+    }
+    kept
+}
+
+struct Route<'a> {
+    goal: &'a Layout,
+    space: Space,
+    current: Layout,
+    motions: Vec<Compact>,
+    actions: Vec<Action>,
+    limit: u128,
+    peak: u128,
+}
+
+impl Route<'_> {
+    fn make_room(&mut self) -> Option<()> {
+        let builder = Builder::new(self.current.clone(), self.space);
+        let count = self.current.tiles.iter().flatten().count();
+        let capacity = (1..=count)
+            .take_while(|&rows| {
+                f64::from(u32::try_from(rows + 1).unwrap()) * builder.minimum()
+                    <= builder.height()
+            })
+            .last()?;
+        let slots = Slots::from_layout(&self.current);
+        if slots.0.iter().all(|column| column.len() <= capacity) {
+            return Some(());
+        }
+        #[cfg(test)]
+        if std::env::var("CODESTRAND_CONSTRUCTIVE").as_deref() == Ok("1") {
+            eprintln!(
+                "CONSTRUCTIVE spare_lane capacity={capacity} field_height={} minimum={}",
+                builder.height(),
+                builder.minimum()
+            );
+        }
+        let mut sizes: Vec<_> = slots
+            .0
+            .iter()
+            .map(|column| column.len().min(capacity))
+            .collect();
+        let mut extra = count - sizes.iter().sum::<usize>();
+        for size in sizes.iter_mut().rev() {
+            let added = extra.min(capacity - *size);
+            *size += added;
+            extra -= added;
+        }
+        while extra > 0 {
+            let added = extra.min(capacity);
+            sizes.push(added);
+            extra -= added;
+        }
+        let flat: Vec<_> = slots.0.into_iter().flatten().collect();
+        let mut cursor = 0;
+        let safe = Slots(
+            sizes
+                .into_iter()
+                .map(|size| {
+                    let members = flat[cursor..cursor + size].to_vec();
+                    cursor += size;
+                    members
+                })
+                .collect(),
+        );
+        self.cuts(&safe)
+    }
+
+    fn append(&mut self, action: Action, edge: Builder) -> Option<()> {
+        let retained = compact_bytes(&self.motions)
+            + builder_bytes(&edge)
+            + buffer_bytes(&self.actions)
+            + self.goal.heap_bytes();
+        self.peak = self.peak.max(retained);
+        if retained > self.limit {
+            #[cfg(test)]
+            if std::env::var("CODESTRAND_CONSTRUCTIVE").as_deref() == Ok("1") {
+                eprintln!(
+                    "CONSTRUCTIVE memory_limit retained={retained} limit={} actions={}",
+                    self.limit,
+                    self.actions.len()
+                );
+            }
+            return None;
+        }
+        self.current = edge.current;
+        self.motions
+            .extend(edge.moves.into_iter().filter_map(Compact::new));
+        self.actions.push(action);
+        Some(())
+    }
+
+    fn apply(&mut self, action: Action) -> Option<()> {
+        let edge = successors::construct(&self.current, self.goal, self.space, action)?;
+        self.append(action, edge)
+    }
+
+    fn candidate(&self, action: Action) -> Option<(Action, Builder)> {
+        if let Some(edge) =
+            successors::construct(&self.current, self.goal, self.space, action)
+        {
+            return Some((action, edge));
+        }
+        let aligned = match action {
+            Action::Insert { from, to } => Action::AlignedInsert { from, to },
+            Action::Transfer {
+                source,
+                destination,
+            } => Action::AlignedTransfer {
+                source,
+                destination,
+            },
+            _ => return None,
+        };
+        successors::construct(&self.current, self.goal, self.space, aligned)
+            .map(|edge| (aligned, edge))
+    }
+
+    fn insert(
+        &mut self,
+        guest: usize,
+        anchor: Option<usize>,
+        across: bool,
+    ) -> Option<()> {
+        loop {
+            let slots = Slots::from_layout(&self.current);
+            let flat: Vec<_> = slots.0.iter().flatten().copied().collect();
+            let from = flat.iter().position(|&id| id == guest)?;
+            let to = anchor.map_or(flat.len() - 1, |anchor| {
+                let at = flat.iter().position(|&id| id == anchor).unwrap();
+                at - usize::from(from < at)
+            });
+            if from == to {
+                return Some(());
+            }
+            let column_at = |rank| {
+                slots
+                    .0
+                    .iter()
+                    .scan(0, |offset, members| {
+                        *offset += members.len();
+                        Some(*offset)
+                    })
+                    .position(|end| rank < end)
+                    .unwrap()
+            };
+            let source = column_at(from);
+            let destinations: Vec<_> = if from > to {
+                (to..from).collect()
+            } else {
+                (from + 1..=to).rev().collect()
+            };
+            let mut chosen = None;
+            for next in destinations {
+                let destination = column_at(next);
+                if source.abs_diff(destination) > 1 {
+                    continue;
+                }
+                let action = if from.abs_diff(next) == 1 {
+                    Action::SettledSwap(flat[from.min(next)], flat[from.max(next)])
+                } else if source == destination || across {
+                    Action::Insert { from, to: next }
+                } else {
+                    continue;
+                };
+                if let Some(candidate) = self.candidate(action) {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            if chosen.is_none() {
+                let previous = self.actions.len();
+                if self.make_room().is_some() && self.actions.len() > previous {
+                    continue;
+                }
+            }
+            let (action, edge) = chosen?;
+            self.append(action, edge)?;
+        }
+    }
+
+    fn cuts(&mut self, wanted: &Slots) -> Option<()> {
+        while self.current.columns.len() < wanted.0.len() {
+            self.apply(Action::Open)?;
+        }
+        loop {
+            let slots = Slots::from_layout(&self.current);
+            if slots == *wanted {
+                return Some(());
+            }
+            if slots.0.len() > wanted.0.len() && slots.0.last()?.is_empty() {
+                self.apply(Action::Close)?;
+                continue;
+            }
+            let mut actual = 0;
+            let mut desired = 0;
+            let mut chosen = None;
+            for seam in 0..slots.0.len() - 1 {
+                actual += slots.0[seam].len();
+                desired += wanted.0.get(seam).map_or(0, Vec::len);
+                let action = if actual > desired && !slots.0[seam].is_empty() {
+                    Action::Transfer {
+                        source: seam,
+                        destination: seam + 1,
+                    }
+                } else if actual < desired && !slots.0[seam + 1].is_empty() {
+                    Action::Transfer {
+                        source: seam + 1,
+                        destination: seam,
+                    }
+                } else {
+                    continue;
+                };
+                if let Some(candidate) = self.candidate(action) {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            #[cfg(test)]
+            if chosen.is_none()
+                && std::env::var("CODESTRAND_CONSTRUCTIVE").as_deref() == Ok("1")
+            {
+                eprintln!(
+                    "CONSTRUCTIVE stuck_cuts actions={} actual={:?} wanted={:?}",
+                    self.actions.len(),
+                    slots.0.iter().map(Vec::len).collect::<Vec<_>>(),
+                    wanted.0.iter().map(Vec::len).collect::<Vec<_>>()
+                );
+            }
+            let (action, edge) = chosen?;
+            self.append(action, edge)?;
+        }
+    }
+}
+
+pub(in super::super) fn plan(
+    before: &Layout,
+    goal: &Layout,
+    space: Space,
+    limit: u128,
+) -> Option<Plan> {
+    let before_slots = Slots::from_layout(before);
+    let goal_slots = Slots::from_layout(goal);
+    if before_slots
+        .0
+        .iter()
+        .flatten()
+        .any(|id| !goal_slots.0.iter().flatten().any(|other| id == other))
+        || goal_slots
+            .0
+            .iter()
+            .flatten()
+            .any(|id| !before_slots.0.iter().flatten().any(|other| id == other))
+    {
+        return membership_plan(before, goal, space, limit);
+    }
+    let present: Vec<_> = before
+        .columns
+        .iter()
+        .flat_map(super::super::columns::Column::members)
+        .collect();
+    let wanted = Slots::from_layout(goal);
+    let order: Vec<_> = wanted.0.iter().flatten().copied().collect();
+    if present.len() != order.len() || present.iter().any(|id| !order.contains(id)) {
+        return None;
+    }
+    let kept = kept_members(&present, &order);
+    let crosses_columns = present.iter().filter(|id| !kept.contains(id)).any(|&id| {
+        before
+            .columns
+            .iter()
+            .position(|column| column.members().any(|member| member == id))
+            != wanted.0.iter().position(|members| members.contains(&id))
+    });
+    for across in [true, false] {
+        let mut route = Route {
+            goal,
+            space,
+            current: before.clone(),
+            motions: Vec::new(),
+            actions: Vec::new(),
+            limit,
+            peak: 0,
+        };
+        if crosses_columns && route.make_room().is_none() {
+            continue;
+        }
+        let succeeded = order
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, id)| !kept.contains(id))
+            .try_for_each(|(position, &guest)| {
+                route.insert(guest, order.get(position + 1).copied(), across)
+            });
+        if succeeded.is_none() || route.cuts(&wanted).is_none() {
+            continue;
+        }
+        let mut terminal = Builder::new(route.current, space);
+        terminal.resize(goal.clone());
+        route
+            .motions
+            .extend(terminal.moves.into_iter().filter_map(Compact::new));
+        let peak = route
+            .peak
+            .max(compact_bytes(&route.motions) + buffer_bytes(&route.actions));
+        if peak > limit {
+            return None;
+        }
+        return Some(Plan {
+            lower_bound: order_bound::estimate(before, goal).0,
+            limit_hit: None,
+            primitives: route.actions.len(),
+            motions: route.motions,
+            expanded: 0,
+            peak_bytes: peak,
+            actions: route.actions,
+        });
+    }
+    None
+}
+
+fn membership_plan(
+    before: &Layout,
+    goal: &Layout,
+    space: Space,
+    limit: u128,
+) -> Option<Plan> {
+    let mut route = Route {
+        goal,
+        space,
+        current: before.clone(),
+        motions: Vec::new(),
+        actions: Vec::new(),
+        limit,
+        peak: 0,
+    };
+    let wanted = Slots::from_layout(goal);
+    let departing: Vec<_> = before
+        .columns
+        .iter()
+        .flat_map(super::super::columns::Column::members)
+        .filter(|id| !wanted.0.iter().flatten().any(|other| other == id))
+        .collect();
+    for id in departing {
+        let slots = Slots::from_layout(&route.current);
+        let column = slots.0.iter().position(|members| members.contains(&id))?;
+        let row = slots.0[column].iter().position(|&member| member == id)?;
+        route.apply(Action::Archive { column, row })?;
+    }
+    let survivors = Slots::from_layout(&route.current);
+    let arriving: Vec<_> = wanted
+        .0
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|id| !survivors.0.iter().flatten().any(|other| other == id))
+        .collect();
+    let mut collapsed = goal.clone();
+    let mut births = Vec::new();
+    for member in arriving {
+        let slots = Slots::from_layout(&collapsed);
+        let column = slots
+            .0
+            .iter()
+            .position(|members| members.contains(&member))?;
+        let row = slots.0[column].iter().position(|&id| id == member)?;
+        collapsed = successors::construct(
+            &collapsed,
+            goal,
+            space,
+            Action::Archive { column, row },
+        )?
+        .current;
+        births.push(Action::Birth {
+            member,
+            column,
+            row,
+        });
+    }
+    let prefix_bytes = compact_bytes(&route.motions)
+        + buffer_bytes(&route.actions)
+        + buffer_bytes(&births);
+    let middle = plan(
+        &route.current,
+        &collapsed,
+        space,
+        limit.checked_sub(prefix_bytes)?,
+    )?;
+    route.peak = route.peak.max(prefix_bytes + middle.peak_bytes);
+    route.motions.extend(middle.motions);
+    route.actions.extend(middle.actions);
+    route.current = collapsed;
+    for action in births.into_iter().rev() {
+        route.apply(action)?;
+    }
+    let mut terminal = Builder::new(route.current, space);
+    terminal.resize(goal.clone());
+    route
+        .motions
+        .extend(terminal.moves.into_iter().filter_map(Compact::new));
+    let peak = route
+        .peak
+        .max(compact_bytes(&route.motions) + buffer_bytes(&route.actions));
+    if peak > limit {
+        return None;
+    }
+    Some(Plan {
+        lower_bound: order_bound::estimate(before, goal).0,
+        limit_hit: None,
+        primitives: route.actions.len(),
+        motions: route.motions,
+        expanded: 0,
+        peak_bytes: peak,
+        actions: route.actions,
+    })
+}

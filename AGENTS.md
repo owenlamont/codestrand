@@ -52,8 +52,10 @@ Owen is the first user and speaks for himself, not for other users.
 He runs Codestrand on work repositories whose code must stay on his machine.
 Large histories across many repositories should play without tuning the planner.
 Options describe simple, observable properties of the result.
-Do not expose controls that trade planning time against memory;
-a future optional maximum-memory bound is the exception he has named.
+Advanced settings may bound planning time per event and maximum planner memory.
+Always finish a legal baseline, even when it exceeds the time budget; use remaining
+time to improve it. Report limit hits and the gap to the proven lower bound.
+Results may vary between machines only when a limit binds.
 A feature needs a precedent in a comparable tool; Gource is the nearest reference.
 Every range bound says whether it is inclusive or exclusive.
 Revise this model when real user feedback supplies better evidence.

@@ -141,6 +141,22 @@ impl Builder {
             self.exchange(motion);
             return;
         }
+        self.transfer_adjacent(source, destination)
+            .expect("adjacent transfer has supported head");
+    }
+
+    pub fn transfer_adjacent(
+        &mut self,
+        source: usize,
+        destination: usize,
+    ) -> Option<()> {
+        let columns = self.members();
+        if columns.iter().any(Vec::is_empty)
+            || columns[source].len() < 2
+            || source.abs_diff(destination) != 1
+        {
+            return None;
+        }
         let guest = if source < destination {
             *columns[source].last().expect("transfer guest")
         } else {
@@ -151,6 +167,9 @@ impl Builder {
         let mut left = self.cell(columns[left_column][0]).low.x;
         let mut right = self.cell(columns[right_column][0]).high.x;
         if right - left < 4.0 * self.minimum() {
+            if number(columns.len() + 2) * self.minimum() > self.width() {
+                return None;
+            }
             self.widen(&[source, destination], 2.0 * self.minimum());
             left = self.cell(columns[left_column][0]).low.x;
             right = self.cell(columns[right_column][0]).high.x;
@@ -158,10 +177,9 @@ impl Builder {
         let height = (4.0 * self.minimum())
             .min(self.height() - self.minimum() * number(columns[source].len() - 1))
             .min(self.height() - self.minimum() * number(columns[destination].len()));
-        assert!(
-            height >= self.minimum(),
-            "receiving column retains member capacity"
-        );
+        if height < self.minimum() {
+            return None;
+        }
         let donor_share = (self.minimum() / height).max(0.5);
         let cut = left
             + (right - left)
@@ -208,9 +226,9 @@ impl Builder {
             );
         }
         Self::columns(&mut after, &target_columns);
-        let motion = Swap::transfer(&self.current, &after, guest, self.space.gap)
-            .expect("aligned adjacent-column transfer has supported head");
+        let motion = Swap::transfer(&self.current, &after, guest, self.space.gap)?;
         self.exchange(motion);
+        Some(())
     }
 
     pub fn open_column(&mut self, source: usize) {
@@ -227,6 +245,7 @@ impl Builder {
         self.exchange(motion);
     }
 
+    #[cfg(test)]
     pub fn route(&mut self, target: &[Vec<usize>]) {
         while self.members() != target {
             let columns = self.members();

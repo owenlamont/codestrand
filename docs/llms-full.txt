@@ -1130,6 +1130,18 @@ codestrand export frames --config codestrand.toml --start-date 2025-06-01
 Codestrand reads a config file only when `--config` names it. A file can enable avatar
 fetching or choose the FFmpeg executable, so treat one from elsewhere like a script.
 
+## Advanced settings
+
+`--max-planning-time` sets the improvement budget for each layout event in seconds.
+The default is 5; the accepted range is 0.01 through 86,400, inclusive. Target selection
+and a legal baseline always finish, even if they exceed this budget. Remaining time
+improves the route. When the limit binds, the result can vary between machines.
+Codestrand reports each limit hit, the route's move count, its lower bound and the gap.
+
+`--max-memory` caps planner memory in MiB, further limited by available physical RAM.
+The default is 2,048; the accepted range is 1 through 1,048,576, inclusive.
+Both settings also work as keys in the TOML file.
+
 ---
 
 Source: https://codestrand.pages.dev/contributors/

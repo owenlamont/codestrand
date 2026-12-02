@@ -1,4 +1,6 @@
-use super::{Layout, construct::Builder, swap::Rect};
+#[cfg(test)]
+use super::Layout;
+use super::{construct::Builder, swap::Rect};
 
 impl Builder {
     pub(super) fn archive(&mut self, id: usize) {
@@ -66,6 +68,7 @@ impl Builder {
         self.current.gutters[id] = None;
     }
 
+    #[cfg(test)]
     fn insert_members(&mut self, target: &Layout, arriving: Vec<usize>) -> usize {
         let mut insertion = Self::new(target.clone(), self.space);
         for id in arriving {
@@ -91,6 +94,7 @@ impl Builder {
         swaps
     }
 
+    #[cfg(test)]
     fn prepare_transfers(&mut self, target_columns: &[Vec<usize>]) {
         if self.current.columns.len() == target_columns.len() {
             for source in 0..target_columns.len().saturating_sub(1) {
@@ -110,6 +114,7 @@ impl Builder {
         }
     }
 
+    #[cfg(test)]
     pub fn construct(&mut self, target: &Layout) -> usize {
         let departing: Vec<_> = self
             .current
