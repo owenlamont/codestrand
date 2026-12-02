@@ -44,6 +44,7 @@ struct Field {
     height: f64,
     gap: f64,
     minimum_heads: Vec<glam::DVec2>,
+    compensate_gutters: bool,
 }
 
 impl Field {
@@ -139,7 +140,18 @@ impl Field {
             (1.0 - blend) * mass
                 + blend / f64::from(u32::try_from(columns).expect("bounded columns"))
         };
-        let width = self.width * share;
+        let members =
+            f64::from(u32::try_from(selected.len()).expect("bounded repositories"));
+        let compensation = if self.compensate_gutters {
+            // More rows lose more visible area to gutters. These width corrections
+            // sum to zero across the selected columns, preserving the field width.
+            let mean = f64::from(u32::try_from(weights.len()).expect("bounded rows"))
+                / f64::from(u32::try_from(columns).expect("bounded columns"));
+            self.gap * (members - mean)
+        } else {
+            0.0
+        };
+        let width = self.width * share + compensation;
         let minimum = self
             .minimum_heads
             .get(start..stop)
@@ -153,8 +165,6 @@ impl Field {
         let low = (minimum.y + self.gap + 0.001)
             .max((width - self.gap) / WIDE_CAP + self.gap);
         let high = TALL_CAP * (width - self.gap) + self.gap;
-        let members =
-            f64::from(u32::try_from(selected.len()).expect("bounded repositories"));
         if width < minimum.x + self.gap + 0.001
             || low * members > self.height
             || high * members < self.height
@@ -325,7 +335,7 @@ impl Field {
     }
 
     fn choose(&self, weights: &[f64], cuts: &[usize], blend: f64) -> Option<Vec<Band>> {
-        if blend == 0.0 {
+        if blend == 0.0 && !self.compensate_gutters {
             return self
                 .partition(weights, cuts, 0, blend)
                 .map(|(_, bands)| bands);
@@ -365,6 +375,38 @@ pub(super) fn select(
         .filter_map(|(id, &live)| live.then_some(id))
         .collect();
     order.sort_by(|&a, &b| counts[b].total_cmp(&counts[a]).then(a.cmp(&b)));
+    if let Some(layout) = select_order(space, counts, &order, previous, false) {
+        return layout;
+    }
+    for descending in [false, true] {
+        order.sort_by(|&a, &b| {
+            counts[b]
+                .total_cmp(&counts[a])
+                .then_with(|| {
+                    let widths = previous
+                        .minimum_head(a)
+                        .x
+                        .total_cmp(&previous.minimum_head(b).x);
+                    if descending { widths.reverse() } else { widths }
+                })
+                .then(a.cmp(&b))
+        });
+        if let Some(layout) = select_order(space, counts, &order, previous, false)
+            .or_else(|| select_order(space, counts, &order, previous, true))
+        {
+            return layout;
+        }
+    }
+    panic!("field admits a title-aware sorted partition");
+}
+
+fn select_order(
+    space: Space,
+    counts: &[f32],
+    order: &[usize],
+    previous: &Layout,
+    compensate_gutters: bool,
+) -> Option<Layout> {
     let result = Layout {
         minimum_heads: previous.minimum_heads.clone(),
         tiles: vec![None; counts.len()],
@@ -372,7 +414,7 @@ pub(super) fn select(
         columns: Vec::new(),
     };
     if order.is_empty() {
-        return result;
+        return Some(result);
     }
     let field = space.field(super::super::GUTTER_MARGIN);
     let size = field.pixels().as_dvec2();
@@ -384,6 +426,7 @@ pub(super) fn select(
             .iter()
             .map(|&id| previous.minimum_head(id).as_dvec2())
             .collect(),
+        compensate_gutters,
     };
     let weights: Vec<_> = order
         .iter()
@@ -403,8 +446,7 @@ pub(super) fn select(
                     .choose(&adjusted, &[], blend)
                     .map(|bands| (adjusted, bands, blend))
             })
-        })
-        .expect("field admits the equal-weight sorted partition");
+        })?;
     let bands = if weights.len() != 2
         && previous.tiles.iter().flatten().count() == order.len()
     {
@@ -423,7 +465,7 @@ pub(super) fn select(
     } else {
         bands
     };
-    place(space, &order, bands, geometry.height, result)
+    Some(place(space, order, bands, geometry.height, result))
 }
 
 fn place(
@@ -493,6 +535,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn equal_rank_tiles_can_group_their_wide_titles() {
+        let previous = Layout {
+            minimum_heads: vec![
+                glam::Vec2::new(800.0, 16.0),
+                glam::Vec2::new(24.0, 16.0),
+                glam::Vec2::new(800.0, 16.0),
+            ]
+            .into(),
+            ..Layout::default()
+        };
+        for gap in [0.0, 4.0] {
+            for counts in [[11.0, 10.0, 10.0], [11.0, 11.0, 10.0]] {
+                let space = Space::new(gap, 1.0);
+                let layout = select(space, &counts, &[true; 3], &previous);
+                assert!(layout.heads_fit());
+                super::super::sequence::Sequence::new(
+                    layout.clone(),
+                    layout,
+                    Vec::new(),
+                )
+                .audit(space);
+            }
+        }
+    }
+
+    #[test]
     fn settled_partitions_keep_the_exact_outer_field() {
         for gap in [0.0, 4.0, 20.0] {
             let space = Space::new(gap, 1.0);
@@ -520,6 +588,7 @@ mod tests {
                 height,
                 gap: 4.0,
                 minimum_heads: Vec::new(),
+                compensate_gutters: false,
             };
             let bands = field.pair(&[75.0, 25.0], 0).unwrap();
             let areas: Vec<_> = bands
@@ -550,6 +619,7 @@ mod tests {
             height: 636.0,
             gap: 4.0,
             minimum_heads: Vec::new(),
+            compensate_gutters: false,
         };
         for count in [1, 2, 4, 8, 16, 32, 64, 128, 256] {
             let weights: Vec<_> = (1..=count).rev().map(f64::from).collect();

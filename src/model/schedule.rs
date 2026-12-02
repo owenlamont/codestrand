@@ -113,7 +113,7 @@ impl Clock {
                 let previous = self
                     .history
                     .services
-                    .partition_point(|service| service.tick <= start)
+                    .partition_point(|service| service.tick < start)
                     .min(self.presentation.services.len())
                     .checked_sub(1);
                 let shown = previous.map_or(start, |index| {
@@ -817,6 +817,15 @@ mod tests {
 
     #[test]
     fn unrelated_travel_keeps_an_active_exchange_moving() {
+        assert_unrelated_travel(62);
+    }
+
+    #[test]
+    fn unrelated_travel_at_exchange_start_keeps_it_moving() {
+        assert_unrelated_travel(61);
+    }
+
+    fn assert_unrelated_travel(service_tick: usize) {
         use crate::tile_planner::{Service as TileService, Services, Timeline};
 
         let mut counts = vec![vec![4.0, 5.0, 6.0, 3.0, 2.0, 1.0]; 400];
@@ -832,7 +841,7 @@ mod tests {
             None,
             Services {
                 commits: &[TileService {
-                    tick: 62,
+                    tick: service_tick,
                     repository: 3,
                 }],
                 lifetime: 158,
@@ -840,13 +849,20 @@ mod tests {
         )
         .unwrap()
         .plan;
-        assert_eq!(plan.sample(62).tiles[3], plan.sample(140).tiles[3]);
-        assert_ne!(plan.sample(62).tiles[0], plan.sample(140).tiles[0]);
+        assert_eq!(
+            plan.sample(service_tick).tiles[3],
+            plan.sample(140).tiles[3]
+        );
+        assert_ne!(
+            plan.sample(service_tick).tiles[0],
+            plan.sample(140).tiles[0]
+        );
+        let service_tick = u64::try_from(service_tick).unwrap();
         let mut events = crate::timeline::synthetic();
         events.truncate(1);
         let mut source = Schedule::new(&events, 1.0, 1.0);
-        source.starts[0] = tick_time(62);
-        source.services[0].tick = 62;
+        source.starts[0] = tick_time(service_tick);
+        source.services[0].tick = service_tick;
         let history = source.paced(&plan.pacing());
         let presentation = history.with_travel(1, |_| 90);
         let mut clock = Clock::new(history, presentation);
@@ -854,8 +870,8 @@ mod tests {
             plan.pacing(),
             plan.motion_intervals().map(|(a, b)| (a as u64, b as u64)),
         );
-        for tick in 62..=140 {
-            assert_eq!(clock.rows(tick), (tick, 61));
+        for tick in service_tick..=140 {
+            assert_eq!(clock.rows(tick), (tick, service_tick - 1));
         }
         for tick in 0..500 {
             let before = clock.rows(tick);
