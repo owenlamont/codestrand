@@ -493,7 +493,7 @@ impl Transfer {
     }
 }
 
-fn subtract(part: Tile, head: Tile) -> Vec<Tile> {
+pub(super) fn subtract(part: Tile, head: Tile) -> Vec<Tile> {
     let cut = intersection(part, head);
     if !cut.high.cmpgt(cut.low).all() {
         return vec![part];

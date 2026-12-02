@@ -17,6 +17,9 @@ mod events;
 #[path = "reflow/geometry.rs"]
 mod geometry;
 #[cfg(test)]
+#[path = "reflow/insert.rs"]
+mod insert;
+#[cfg(test)]
 #[path = "reflow/motion_checks.rs"]
 pub(crate) mod motion_checks;
 #[cfg(test)]

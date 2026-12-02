@@ -321,6 +321,21 @@ impl Swap {
     }
 
     #[cfg(test)]
+    pub(super) fn raw_parts(&self, tick: usize) -> Vec<(usize, Tile)> {
+        assert!(self.transfer.is_none());
+        self.paths
+            .iter()
+            .flat_map(|path| {
+                path.frame(tick)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, cell)| (path.pair[index / 2], cell))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn gutter_cells(&self, tick: usize) -> Vec<(Tile, Vec2)> {
         self.paths
             .iter()
