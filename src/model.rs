@@ -137,6 +137,7 @@ impl FragmentPace {
 #[derive(Clone)]
 pub(super) struct Options {
     pub available_memory: u64,
+    pub memory_cap: Option<u64>,
     pub planning_time: Option<std::time::Duration>,
     pub contributor_inactivity_days: u32,
     pub repository_ends: Vec<Option<i64>>,
@@ -251,6 +252,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             available_memory: 2 * 1024 * 1024 * 1024,
+            memory_cap: None,
             planning_time: None,
             contributor_inactivity_days: 60,
             repository_ends: Vec::new(),

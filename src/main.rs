@@ -193,9 +193,10 @@ struct Source {
     /// Baseline construction may exceed it; results can vary between machines when reached.
     #[arg(long, default_value_t = 5.0, value_parser = positive_seconds, help_heading = "Advanced settings")]
     max_planning_time: f32,
-    /// Inclusive planner payload limit in MiB (1–1048576); also bounded by available physical RAM.
-    #[arg(long, default_value_t = 2048, value_parser = clap::value_parser!(u64).range(1..=1_048_576), help_heading = "Advanced settings")]
-    max_memory: u64,
+    /// Optional inclusive planner payload limit in MiB (1–1048576).
+    /// Unset means available physical RAM; an explicit limit cannot exceed available RAM.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1_048_576), help_heading = "Advanced settings")]
+    max_memory: Option<u64>,
     #[arg(skip)]
     #[serde(skip)]
     preview_selection: Option<mpsc::Sender<scene::Selection>>,
@@ -509,7 +510,10 @@ impl Source {
             names.join(" | ")
         };
         let mut options = model::Options {
-            available_memory: available_memory.min(self.max_memory * 1024 * 1024),
+            available_memory: self.max_memory.map_or(available_memory, |limit| {
+                available_memory.min(limit * 1024 * 1024)
+            }),
+            memory_cap: self.max_memory.map(|limit| limit * 1024 * 1024),
             planning_time: if cfg!(test)
                 && std::env::var_os("CODESTRAND_PACKING_HISTORY").is_none()
             {
@@ -1387,6 +1391,20 @@ mod tests {
         assert_eq!(source.resolve_range(&seconds(&reversed)).unwrap().start, 0);
         let merged = repositories::merge(vec![reversed, vec![event(midnight - 2)]]);
         assert_eq!(source.resolve_range(&seconds(&merged)).unwrap().start, 1);
+    }
+
+    #[test]
+    fn planner_memory_cap_is_optional() {
+        for command in [vec!["preview"], vec!["export", "frames"]] {
+            let cli =
+                Cli::try_parse_from([vec!["codestrand"], command].concat()).unwrap();
+            let (Command::Preview { source, .. } | Command::Export { source, .. }) =
+                cli.command.unwrap()
+            else {
+                panic!("expected playback command");
+            };
+            assert_eq!(source.max_memory, None);
+        }
     }
 
     #[test]
