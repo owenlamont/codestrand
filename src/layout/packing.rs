@@ -900,12 +900,12 @@ impl Packing {
             })
         };
         for index in (0..count - width).rev() {
-            if let Some(step) = permitted(index + width, index, scales[index + width]) {
+            if let Some(step) = permitted(index + width, index, scales[index]) {
                 scales[index] = scales[index].min(scales[index + width] + step);
             }
         }
         for index in width..count {
-            if let Some(step) = permitted(index - width, index, scales[index - width]) {
+            if let Some(step) = permitted(index - width, index, scales[index]) {
                 scales[index] = scales[index].min(scales[index - width] + step);
             }
         }
