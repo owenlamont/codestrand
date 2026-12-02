@@ -6,7 +6,7 @@ use super::{
     Layout, Space, buffer_bytes,
     construct::{Builder, Motion},
     order_bound,
-    sequence::Compact,
+    sequence::{Compact, Group},
     successors,
     topology::{Action, Slots},
 };
@@ -79,6 +79,7 @@ impl Key {
 
 pub(super) struct Plan {
     pub motions: Vec<Compact>,
+    pub groups: Vec<Group>,
     pub primitives: usize,
     pub expanded: usize,
     pub peak_bytes: u128,
@@ -105,6 +106,18 @@ impl Default for Budget {
         Self {
             work: 200_000_000,
             deadline: None,
+        }
+    }
+}
+
+impl Budget {
+    pub fn event(
+        duration: Option<std::time::Duration>,
+        began: std::time::Instant,
+    ) -> Self {
+        Self {
+            work: duration.map_or_else(|| Self::default().work, |_| usize::MAX),
+            deadline: duration.and_then(|duration| began.checked_add(duration)),
         }
     }
 }
@@ -176,6 +189,10 @@ pub(super) fn plan_with_budget(
 
 fn compact_bytes(motions: &Vec<Compact>) -> u128 {
     buffer_bytes(motions) + motions.iter().map(Compact::heap_bytes).sum::<u128>()
+}
+
+fn groups_bytes(groups: &Vec<Group>) -> u128 {
+    buffer_bytes(groups) + groups.iter().map(Group::heap_bytes).sum::<u128>()
 }
 
 #[cfg(test)]
@@ -416,6 +433,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_changed_target_finishes_the_started_primitive_with_exact_topology() {
+        let space = Space::new(4.0, 1.0);
+        for (sizes, actions) in [
+            (
+                vec![3],
+                vec![Action::SettledSwap(0, 1), Action::SettledSwap(0, 2)],
+            ),
+            (vec![2, 2], vec![Action::Swap(1, 2), Action::Swap(0, 2)]),
+            (
+                vec![2],
+                vec![
+                    Action::Open,
+                    Action::Transfer {
+                        source: 0,
+                        destination: 1,
+                    },
+                ],
+            ),
+        ] {
+            let before = columns(&sizes);
+            let mut current = before.clone();
+            let mut motions = Vec::new();
+            let mut groups = Vec::new();
+            let mut first_end = None;
+            for action in actions {
+                let edge =
+                    successors::construct(&current, &before, space, action).unwrap();
+                let mut group = Group::new(0, &current, &edge.current);
+                current = edge.current;
+                let had_motion = !edge.moves.is_empty();
+                motions.extend(edge.moves.into_iter().filter_map(Compact::new));
+                group.end = motions.len();
+                groups.push(group);
+                if had_motion && first_end.is_none() {
+                    first_end = Some(current.clone());
+                }
+            }
+            let mut sequence = super::super::sequence::Sequence::grouped(
+                before, current, motions, groups,
+            );
+            sequence.finish_started(1);
+            assert!(Key::new(&sequence.after) == Key::new(&first_end.unwrap()));
+            sequence.audit(space);
+            let target = columns(&sizes);
+            let replanned =
+                plan(&sequence.after, &target, space, 128 * 1024 * 1024, 0).unwrap();
+            assert_eq!(
+                replanned.primitives,
+                breadth_first(&sequence.after, &target, space).0
+            );
+            super::super::sequence::Sequence::grouped(
+                sequence.after,
+                target,
+                replanned.motions,
+                replanned.groups,
+            )
+            .audit(space);
+        }
+    }
     #[test]
     fn bounded_improvement_returns_the_same_audited_route_on_every_thread_count() {
         let space = Space::new(4.0, 1.0);

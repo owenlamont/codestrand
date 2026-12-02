@@ -1,7 +1,7 @@
 use super::{
-    Action, Budget, Builder, Compact, Error, Key, Layout, LimitHit, Motion,
+    Action, Budget, Builder, Compact, Error, Group, Key, Layout, LimitHit, Motion,
     ParallelIterator, ParallelSlice, Plan, Slots, Space, buffer_bytes, builder_bytes,
-    compact_bytes, estimate, order_bound, successors,
+    compact_bytes, estimate, groups_bytes, order_bound, successors,
 };
 use std::collections::BTreeMap;
 
@@ -288,8 +288,9 @@ impl Layer<'_> {
         stopped: Option<LimitHit>,
     ) -> Result<Plan, Error> {
         let (root, limit) = memory;
-        let motions = replay(self.before, self.goal, self.space, &best.actions);
-        let retained = root + compact_bytes(&motions);
+        let (motions, groups) =
+            replay(self.before, self.goal, self.space, &best.actions);
+        let retained = root + compact_bytes(&motions) + groups_bytes(&groups);
         if retained > limit {
             if let Some(mut plan) = upper.take() {
                 plan.expanded = progress.expanded;
@@ -309,6 +310,7 @@ impl Layer<'_> {
             limit_hit: stopped,
             primitives: best.actions.len(),
             motions,
+            groups,
             expanded: progress.expanded,
             peak_bytes: progress.peak.max(retained),
             actions: best.actions,
@@ -409,19 +411,26 @@ fn replay(
     goal: &Layout,
     space: Space,
     actions: &[Action],
-) -> Vec<Compact> {
+) -> (Vec<Compact>, Vec<Group>) {
     let mut current = before.clone();
     let mut motions = Vec::new();
+    let mut groups = Vec::new();
     for &action in actions {
         let edge = successors::construct(&current, goal, space, action)
             .expect("winning geometry reproducible");
+        let mut group = Group::new(0, &current, &edge.current);
         current = edge.current;
         motions.extend(edge.moves.into_iter().filter_map(Compact::new));
+        group.end = motions.len();
+        groups.push(group);
     }
+    let mut group = Group::new(0, &current, goal);
     let mut terminal = Builder::new(current, space);
     terminal.resize(goal.clone());
     motions.extend(terminal.moves.into_iter().filter_map(Compact::new));
-    motions
+    group.end = motions.len();
+    groups.push(group);
+    (motions, groups)
 }
 struct Progress {
     expanded: usize,
@@ -458,9 +467,9 @@ pub(super) fn plan(
     let root_bytes = before.heap_bytes()
         + goal.heap_bytes()
         + buffer_bytes(&root_actions)
-        + upper
-            .as_ref()
-            .map_or(0, |plan| compact_bytes(&plan.motions));
+        + upper.as_ref().map_or(0, |plan| {
+            compact_bytes(&plan.motions) + groups_bytes(&plan.groups)
+        });
     if root_bytes > limit {
         if let Some(mut plan) = upper.take() {
             plan.limit_hit = Some(LimitHit::Memory);

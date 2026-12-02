@@ -510,7 +510,9 @@ impl Source {
         };
         let mut options = model::Options {
             available_memory: available_memory.min(self.max_memory * 1024 * 1024),
-            planning_time: if cfg!(test) {
+            planning_time: if cfg!(test)
+                && std::env::var_os("CODESTRAND_PACKING_HISTORY").is_none()
+            {
                 None
             } else {
                 Some(std::time::Duration::from_secs_f32(self.max_planning_time))

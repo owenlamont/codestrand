@@ -34,6 +34,18 @@ pub struct Timeline<'a> {
     pub archives: &'a [Option<RepositoryExit>],
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Service {
+    pub tick: usize,
+    pub repository: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Services<'a> {
+    pub commits: &'a [Service],
+    pub lifetime: usize,
+}
+
 pub struct Planned {
     pub plan: MotionPlan,
     pub growth: f32,
@@ -71,15 +83,32 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[cfg(test)]
 pub fn plan(
     timeline: Timeline<'_>,
     gutter: f32,
     memory_limit: u128,
     planning_time: Option<std::time::Duration>,
 ) -> Result<Planned, Error> {
+    plan_with_services(
+        timeline,
+        gutter,
+        memory_limit,
+        planning_time,
+        Services::default(),
+    )
+}
+
+pub fn plan_with_services(
+    timeline: Timeline<'_>,
+    gutter: f32,
+    memory_limit: u128,
+    planning_time: Option<std::time::Duration>,
+    services: Services<'_>,
+) -> Result<Planned, Error> {
     #[cfg(test)]
     if diagnostics::record(timeline, gutter) {
         return Err(Error::Captured);
     }
-    layout::packing::plan(timeline, gutter, memory_limit, planning_time)
+    layout::packing::plan(timeline, gutter, memory_limit, planning_time, services)
 }

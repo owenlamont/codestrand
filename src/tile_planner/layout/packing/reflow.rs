@@ -52,7 +52,7 @@ mod topology;
 #[path = "reflow/transfer.rs"]
 mod transfer;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub tiles: Vec<Option<Tile>>,
     pub gutters: Vec<Option<Tile>>,

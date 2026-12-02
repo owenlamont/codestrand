@@ -1406,7 +1406,11 @@ impl Simulation {
         let services: Vec<_> = self
             .schedule
             .commit_ticks()
-            .map(|tick| usize::try_from(tick).expect("bounded service tick"))
+            .zip(self.events.iter())
+            .map(|(tick, event)| crate::tile_planner::Service {
+                tick: usize::try_from(tick).expect("bounded service tick"),
+                repository: event.repository,
+            })
             .collect();
         let lifetime = self.service_lifetime_ticks();
         crate::layout::packing::Packing::from_services(

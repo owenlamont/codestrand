@@ -3,13 +3,18 @@ use std::time::{Duration, Instant};
 use super::{Layout, Space, construct::Builder, endpoint, sequence::Sequence};
 use crate::tile_planner::Timeline;
 
+#[path = "clock.rs"]
+mod clock;
+
 const COALESCE_TICKS: usize = 60;
 const ORDER_HOLD_TICKS: usize = 180;
 const MEMBERSHIP_LOOK_AHEAD_TICKS: usize = 600;
 
 #[derive(Debug)]
 pub(super) struct Event {
+    #[cfg(test)]
     pub source: usize,
+    #[cfg(test)]
     pub padding_start: usize,
     pub start: usize,
     pub end: usize,
@@ -19,6 +24,42 @@ pub(super) struct Event {
 }
 
 impl Event {
+    fn scheduled(
+        source: usize,
+        padding_start: usize,
+        start: usize,
+        sequence: Sequence,
+        pending_birth: Option<usize>,
+        primitives: usize,
+    ) -> Self {
+        #[cfg(not(test))]
+        let _ = (source, padding_start, pending_birth);
+        Self {
+            #[cfg(test)]
+            source,
+            #[cfg(test)]
+            padding_start,
+            start,
+            end: start
+                + sequence.ticks
+                + usize::from(primitives > 0) * ORDER_HOLD_TICKS,
+            sequence,
+            #[cfg(test)]
+            pending_birth,
+        }
+    }
+
+    fn finish_started(&mut self, arrived: usize) {
+        let target = self.sequence.after.clone();
+        let hold = self.end - self.start - self.sequence.ticks;
+        self.sequence
+            .finish_started(arrived.saturating_sub(self.start));
+        self.end = self.start + self.sequence.ticks;
+        if self.sequence.after == target {
+            self.end += hold;
+        }
+    }
+
     fn birth_intervals(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
         self.sequence
             .before
@@ -48,6 +89,7 @@ pub struct Program {
     pub(super) events: Vec<Event>,
     pub source_end: usize,
     pub worst_planning: Duration,
+    pacing: crate::tile_planner::Pacing,
     #[cfg(test)]
     space: Space,
 }
@@ -208,6 +250,49 @@ fn prepare_birth(
         && settled_layout_is_legal(&collapsed.current, space))
     .then_some(collapsed.current)
 }
+fn search_event(
+    current: &Layout,
+    target: &Layout,
+    space: Space,
+    memory: (u128, u128),
+    ready: usize,
+    budget: super::search::Budget,
+) -> Result<super::search::Plan, crate::tile_planner::Error> {
+    use crate::tile_planner::Error;
+    let (baseline, limit) = memory;
+    let plan = super::search::plan_with_budget(
+        current,
+        target,
+        space,
+        limit.saturating_sub(baseline),
+        ready,
+        budget,
+    )
+    .map_err(|error| match error {
+        Error::MemoryLimit {
+            source_tick,
+            retained,
+            ..
+        } => Error::MemoryLimit {
+            source_tick,
+            retained: baseline + retained,
+            limit,
+        },
+        other @ Error::InvalidTimeline(_) => other,
+        #[cfg(test)]
+        other @ Error::Captured => other,
+    })?;
+    if let Some(limit) = plan.limit_hit {
+        eprintln!(
+            "tile planning limit={limit:?} event={ready} repositories={} count={} bound={} gap={}",
+            target.tiles.iter().flatten().count(),
+            plan.primitives,
+            plan.lower_bound,
+            plan.primitives - plan.lower_bound,
+        );
+    }
+    Ok(plan)
+}
 fn check_memory(
     source_tick: usize,
     retained: u128,
@@ -226,6 +311,7 @@ impl Program {
     pub fn retained_bytes(&self) -> u128 {
         std::mem::size_of::<Self>() as u128
             + self.opening.heap_bytes()
+            + self.pacing.retained_bytes()
             + super::buffer_bytes(&self.events)
             + self
                 .events
@@ -239,13 +325,7 @@ impl Program {
         source: usize,
         births: &[(usize, usize)],
     ) -> Layout {
-        let tick = source
-            + self
-                .events
-                .iter()
-                .take_while(|event| event.source < source)
-                .map(|event| event.end - event.padding_start)
-                .sum::<usize>();
+        let tick = self.layout_tick(source);
         let tick =
             self.birth_intervals()
                 .iter()
@@ -396,8 +476,15 @@ impl Program {
         space: Space,
         look_ahead: usize,
     ) -> Self {
-        Self::compile_bounded(timeline, space, look_ahead, 2 * 1024 * 1024 * 1024, None)
-            .expect("test plan fits RAM budget")
+        Self::compile_bounded(
+            timeline,
+            space,
+            look_ahead,
+            2 * 1024 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services::default(),
+        )
+        .expect("test plan fits RAM budget")
     }
 
     #[cfg(test)]
@@ -409,11 +496,28 @@ impl Program {
         Self::compile_with_limits(timeline, space, memory_limit, None)
     }
 
+    #[cfg(test)]
     pub fn compile_with_limits(
         timeline: Timeline<'_>,
         space: Space,
         memory_limit: u128,
         planning_time: Option<Duration>,
+    ) -> Result<Self, crate::tile_planner::Error> {
+        Self::compile_with_services(
+            timeline,
+            space,
+            memory_limit,
+            planning_time,
+            crate::tile_planner::Services::default(),
+        )
+    }
+
+    pub fn compile_with_services(
+        timeline: Timeline<'_>,
+        space: Space,
+        memory_limit: u128,
+        planning_time: Option<Duration>,
+        services: crate::tile_planner::Services<'_>,
     ) -> Result<Self, crate::tile_planner::Error> {
         Self::compile_bounded(
             timeline,
@@ -421,6 +525,7 @@ impl Program {
             MEMBERSHIP_LOOK_AHEAD_TICKS,
             memory_limit,
             planning_time,
+            services,
         )
     }
 
@@ -430,6 +535,7 @@ impl Program {
         look_ahead: usize,
         memory_limit: u128,
         planning_time: Option<Duration>,
+        services: crate::tile_planner::Services<'_>,
     ) -> Result<Self, crate::tile_planner::Error> {
         let landed_counts = landed_counts(timeline);
         let initial = active(timeline, 0);
@@ -440,18 +546,23 @@ impl Program {
         let states = changed_states(timeline);
         let source_end = timeline.live_files.len() - 1;
         let mut current = opening.clone();
-        let mut events = Vec::new();
-        let (mut cursor, mut source, mut layout) = (1, 0, 0);
+        let mut events: Vec<Event> = Vec::new();
+        let mut clock = clock::Clock::new(timeline, services);
+        let mut cursor = 1;
         let mut worst_planning = Duration::ZERO;
         while cursor < states.len() {
             let ready = ready_event(&states, cursor, source_end);
             while cursor + 1 < states.len() && states[cursor + 1].0 <= ready {
                 cursor += 1;
             }
-            let (_, membership) = &states[cursor];
-            layout += ready - source;
+            let arrived = clock.advance(ready, &events);
+            let mut layout = arrived;
+            if let Some(previous) = events.last_mut() {
+                current = previous.sequence.after.clone();
+                layout = layout.max(previous.end);
+            }
             let began = Instant::now();
-            let (target, pending_birth) = event_target(
+            let (mut target, mut pending_birth) = event_target(
                 &current,
                 &states,
                 cursor,
@@ -459,122 +570,80 @@ impl Program {
                 ready.saturating_add(look_ahead),
                 &landed_counts,
             );
-            #[cfg(not(test))]
-            let _ = pending_birth;
-            let baseline = retained + super::buffer_bytes(&events);
-            let plan = super::search::plan_with_budget(
+            if target == current {
+                cursor += 1;
+                continue;
+            }
+            if let Some(previous) = events.last_mut()
+                && arrived < previous.start + previous.sequence.ticks
+                && target != current
+            {
+                retained -= previous.sequence.heap_bytes();
+                previous.finish_started(arrived);
+                retained += previous.sequence.heap_bytes();
+                current = previous.sequence.after.clone();
+                layout = arrived.max(previous.end);
+                (target, pending_birth) = event_target(
+                    &current,
+                    &states,
+                    cursor,
+                    space,
+                    ready.saturating_add(look_ahead),
+                    &landed_counts,
+                );
+            }
+            let baseline =
+                retained + super::buffer_bytes(&events) + clock.retained_bytes();
+            let plan = search_event(
                 &current,
                 &target,
                 space,
-                memory_limit.saturating_sub(baseline),
+                (baseline, memory_limit),
                 ready,
-                super::search::Budget {
-                    work: planning_time.map_or_else(
-                        || super::search::Budget::default().work,
-                        |_| usize::MAX,
-                    ),
-                    deadline: planning_time
-                        .and_then(|duration| began.checked_add(duration)),
-                },
-            )
-            .map_err(|error| match error {
-                crate::tile_planner::Error::MemoryLimit {
-                    source_tick,
-                    retained: search_bytes,
-                    ..
-                } => crate::tile_planner::Error::MemoryLimit {
-                    source_tick,
-                    retained: baseline + search_bytes,
-                    limit: memory_limit,
-                },
-                other @ crate::tile_planner::Error::InvalidTimeline(_) => other,
-                #[cfg(test)]
-                other @ crate::tile_planner::Error::Captured => other,
-            })?;
+                super::search::Budget::event(planning_time, began),
+            )?;
             let swaps = plan.primitives;
-            if let Some(limit) = plan.limit_hit {
-                eprintln!(
-                    "tile planning limit={limit:?} event={ready} repositories={} count={swaps} bound={} gap={}",
-                    membership.iter().filter(|&&live| live).count(),
-                    plan.lower_bound,
-                    swaps - plan.lower_bound
-                );
-            }
             let sequence =
-                Sequence::from_compact(current, target.clone(), plan.motions);
+                Sequence::grouped(current, target.clone(), plan.motions, plan.groups);
+            layout = clock.drain(&sequence, layout);
             worst_planning = worst_planning.max(began.elapsed());
-            let end =
-                layout + sequence.ticks + usize::from(swaps > 0) * ORDER_HOLD_TICKS;
             retained += sequence.heap_bytes();
-            events.push(Event {
-                source: ready,
-                padding_start: layout,
-                start: layout,
-                end,
+            events.push(Event::scheduled(
+                ready,
+                arrived,
+                layout,
                 sequence,
-                #[cfg(test)]
                 pending_birth,
-            });
+                swaps,
+            ));
             check_memory(ready, retained + super::buffer_bytes(&events), memory_limit)?;
             current = target;
-            layout = end;
-            source = ready;
+
             cursor += 1;
         }
+        let pacing = clock.finish(source_end, &events);
+        check_memory(
+            source_end,
+            retained + super::buffer_bytes(&events) + pacing.retained_bytes(),
+            memory_limit,
+        )?;
         Ok(Self {
             opening,
             events,
             source_end,
             worst_planning,
+            pacing,
             #[cfg(test)]
             space,
         })
     }
 
     pub fn layout_tick(&self, source: usize) -> usize {
-        source
-            + self
-                .events
-                .iter()
-                .take_while(|event| event.source <= source)
-                .map(|event| event.end - event.padding_start)
-                .sum::<usize>()
+        self.pacing.layout_tick(source)
     }
 
     pub fn source_tick(&self, layout: usize) -> usize {
-        let mut padding = 0;
-        for event in &self.events {
-            if layout < event.padding_start {
-                break;
-            }
-            if layout < event.end {
-                return event.source;
-            }
-            padding += event.end - event.padding_start;
-        }
-        layout - padding
-    }
-
-    pub fn pace_services(&mut self, services: &[usize], lifetime: usize) {
-        assert!(services.is_sorted(), "service ticks are ordered");
-        let mut cursor = 0;
-        let mut padding = 0;
-        let mut landing = 0;
-        for event in &mut self.events {
-            while cursor < services.len() && services[cursor] < event.source {
-                landing = services[cursor] + padding + lifetime;
-                cursor += 1;
-            }
-            let duration = event.end - event.start;
-            event.padding_start = event.source + padding;
-            event.start = if event.sequence.ticks == 0 {
-                event.padding_start
-            } else {
-                event.padding_start.max(landing)
-            };
-            event.end = event.start + duration;
-            padding += event.end - event.padding_start;
-        }
+        self.pacing.source_tick(layout)
     }
 
     pub fn sample(&self, tick: usize) -> Layout {
@@ -680,14 +749,8 @@ impl Program {
         self.space.field(super::super::GUTTER_MARGIN)
     }
 
-    pub fn pauses(&self) -> impl Iterator<Item = (usize, usize, usize)> {
-        self.events
-            .iter()
-            .map(|event| (event.source, event.padding_start, event.end))
-    }
-
     pub fn pacing(&self) -> crate::tile_planner::Pacing {
-        crate::tile_planner::Pacing::new(self.pauses())
+        self.pacing.clone()
     }
 
     pub fn birth_intervals(&self) -> Vec<(usize, usize, usize)> {
@@ -1228,7 +1291,7 @@ mod tests {
         assert_eq!(order, [2, 0, 1]);
         assert!(birth.preserves_slot(2));
         birth.audit(space);
-        assert_eq!(plan.events.last().unwrap().sequence.ticks, 0);
+        assert_eq!(plan.events.len(), 1);
     }
 
     #[test]
@@ -1253,19 +1316,148 @@ mod tests {
     }
 
     #[test]
-    fn rays_drain_before_motion_and_unchanged_count_services_survive() {
-        let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 91];
-        rows[90] = vec![1.0, 2.0, 3.0, 4.0];
-        let mut plan = Program::compile(
+    fn a_target_change_during_the_last_primitive_keeps_the_settled_hold() {
+        let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 501];
+        for row in &mut rows[1..62] {
+            *row = vec![3.0, 4.0, 2.0, 1.0];
+        }
+        for row in &mut rows[62..] {
+            *row = vec![3.0, 4.0, 1.0, 2.0];
+        }
+        let services = [(1, 0), (62, 2)].map(|(tick, repository)| {
+            crate::tile_planner::Service { tick, repository }
+        });
+        let plan = Program::compile_with_services(
             Timeline {
                 live_files: &rows,
                 births: &[(0, 0); 4],
                 archives: &[None; 4],
             },
             Space::new(4.0, 1.0),
+            128 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services {
+                commits: &services,
+                lifetime: 0,
+            },
+        )
+        .unwrap();
+        let first = &plan.events[0];
+        let moving_end = first.start + first.sequence.ticks;
+        assert!(first.start < 122 && 122 < moving_end);
+        assert_eq!(first.end, moving_end + ORDER_HOLD_TICKS);
+        assert!(plan.events[1].start >= first.end);
+        assert_eq!(plan.source_tick(moving_end + 30), moving_end + 30);
+    }
+    #[test]
+    fn an_unaffected_service_advances_and_a_new_target_replans_in_flight() {
+        let space = Space::new(4.0, 1.0);
+        let mut rows = vec![vec![6.0, 5.0, 4.0, 3.0, 2.0, 0.0]; 501];
+        for row in &mut rows[1..62] {
+            *row = vec![4.0, 5.0, 6.0, 3.0, 2.0, 0.0];
+        }
+        for row in &mut rows[62..123] {
+            *row = vec![4.0, 5.0, 6.0, 3.0, 2.0, 1.0];
+        }
+        for row in &mut rows[123..] {
+            *row = vec![4.0, 5.0, 6.0, 3.0, 1.0, 2.0];
+        }
+        let services = [(1, 0), (62, 5), (123, 5), (184, 0), (185, 5)].map(
+            |(tick, repository)| crate::tile_planner::Service { tick, repository },
         );
-        let services = [0, 30, 60, 90];
-        plan.pace_services(&services, 158);
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 6],
+                archives: &[None; 6],
+            },
+            space,
+            128 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services {
+                commits: &services,
+                lifetime: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.events.len(), 2);
+        let first = &plan.events[0];
+        let second = &plan.events[1];
+        let original_goal =
+            endpoint::select(space, &rows[61], &[true; 6], &plan.opening);
+        let original = super::super::search::plan(
+            &plan.opening,
+            &original_goal,
+            space,
+            128 * 1024 * 1024,
+            61,
+        )
+        .unwrap();
+        eprintln!(
+            "CLOCK first={}..{} second={}..{} original={} retained={} source62={}",
+            first.start,
+            first.end,
+            second.start,
+            second.end,
+            original.motions.len(),
+            first.sequence.motions.len(),
+            plan.layout_tick(62)
+        );
+        assert_eq!(plan.layout_tick(62), 62);
+        assert!(first.start < 183 && 183 < first.start + first.sequence.ticks);
+        assert!(first.sequence.motions.len() < original.motions.len());
+        assert_eq!(first.sequence.after.tiles, second.sequence.before.tiles);
+        assert_eq!(first.sequence.after.columns, second.sequence.before.columns);
+        let remaining = super::super::search::plan(
+            &second.sequence.before,
+            &second.sequence.after,
+            space,
+            128 * 1024 * 1024,
+            183,
+        )
+        .unwrap();
+        assert_eq!(
+            remaining.primitives,
+            super::super::search::breadth_first(
+                &second.sequence.before,
+                &second.sequence.after,
+                space
+            )
+            .0
+        );
+        assert!(plan.layout_tick(184) > 184);
+        assert!(plan.layout_tick(185) >= plan.layout_tick(184));
+        for event in &plan.events {
+            event.sequence.audit(space);
+        }
+        for tick in 0..plan.last_tick() {
+            assert!(plan.source_tick(tick + 1) - plan.source_tick(tick) <= 1);
+        }
+    }
+    #[test]
+    fn rays_drain_before_motion_and_unchanged_count_services_survive() {
+        let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 91];
+        rows[90] = vec![1.0, 2.0, 3.0, 4.0];
+        let services = [0, 30, 60, 90].map(|tick| crate::tile_planner::Service {
+            tick,
+            repository: 0,
+        });
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 4],
+                archives: &[None; 4],
+            },
+            Space::new(4.0, 1.0),
+            2 * 1024 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services {
+                commits: &services,
+                lifetime: 158,
+            },
+        )
+        .unwrap();
+
         let event = &plan.events[0];
         assert_eq!(event.start, 60 + 158);
         for tick in event.padding_start..event.start {
@@ -1273,7 +1465,7 @@ mod tests {
             assert_eq!(plan.source_tick(tick), 90);
         }
         assert_eq!(
-            services.map(|tick| plan.layout_tick(tick)),
+            services.map(|service| plan.layout_tick(service.tick)),
             [0, 30, 60, event.end]
         );
         for tick in 0..plan.layout_tick(91) {
@@ -1282,7 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_fade_advances_with_closure_while_source_time_is_held() {
+    fn archive_fade_advances_with_closure_while_source_time_advances() {
         let rows = vec![vec![4.0, 1.0]; 61];
         let plan = Program::compile(
             Timeline {
@@ -1298,7 +1490,7 @@ mod tests {
         let event = &plan.events[0];
         assert_eq!(plan.archive_progress(event.start, 0), Some(0.0));
         let middle = event.start + event.sequence.motions[0].end / 2;
-        assert_eq!(plan.source_tick(middle), 30);
+        assert_eq!(plan.source_tick(middle), middle);
         let progress = plan.archive_progress(middle, 0).unwrap();
         assert!((0.0..1.0).contains(&progress));
         assert!(plan.sample(middle).tiles[0].is_some());

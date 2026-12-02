@@ -287,14 +287,15 @@ gutters and contributors shrink together. The overview and fixed camera paths ke
 comparable framing across collections. Fly in during preview to see smaller details.
 The top wordmark and bottom caption reserve their own strips in the overview.
 Shared gutters separate neighbouring tiles, with no contributor band. Each tile's weight
-comes from its live file and directory count. A reflow starts when the ratio between a
-tile's held and live shares exceeds 1.5 in either direction, or when more than 5% of the
-total weight would need to shift between tiles. The weights ease over two seconds
-towards the counts at the end of the transition. A commit due during a resize can wait
-for the edges to settle. Successive births can defer a pending weight change for up to
-two seconds, unless archive reclaim takes priority. Empty active repositories weigh
-as one item.
-The split tree and aspect limits also affect each tile's area.
+comes from its live file count; empty active repositories weigh as one file. Columns
+and aspect limits also affect each tile's area.
+
+History advances while tiles move. The first commit needing a moving tile's final
+position or size waits for it to settle; later commits remain in order. Outstanding
+rays land before their repository moves. When the target changes, moves already under
+way finish and unstarted moves are replaced. After a rearrangement settles, its order
+stays for at least three seconds while history continues.
+
 Each repository keeps file identity,
 local layout and one uniform scale, with a fixed quarter-turn chosen for its history.
 Content grows to use the space in roomy tiles and scales down as its tile shrinks.

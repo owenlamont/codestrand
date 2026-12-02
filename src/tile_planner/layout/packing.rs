@@ -113,9 +113,23 @@ pub(crate) fn plan(
     gutter: f32,
     memory_limit: u128,
     planning_time: Option<std::time::Duration>,
+    services: crate::tile_planner::Services<'_>,
 ) -> Result<crate::tile_planner::Planned, crate::tile_planner::Error> {
     use crate::tile_planner::{Error, Planned};
     let repositories = timeline.births.len();
+    if services
+        .commits
+        .windows(2)
+        .any(|pair| pair[0].tick > pair[1].tick)
+        || services.commits.iter().any(|service| {
+            service.repository >= repositories
+                || service.tick >= timeline.live_files.len()
+        })
+    {
+        return Err(Error::InvalidTimeline(
+            "services must be ordered and belong to the count history",
+        ));
+    }
     if !gutter.is_finite() || !(0.0..=20.0).contains(&gutter) {
         return Err(Error::InvalidTimeline(
             "gutter must be between zero and twenty pixels",
@@ -154,11 +168,12 @@ pub(crate) fn plan(
         .sqrt()
         .max(1.0);
     Ok(Planned {
-        plan: crate::tile_planner::MotionPlan::compile_with_limits(
+        plan: crate::tile_planner::MotionPlan::compile_with_services(
             timeline,
             Space::new(gutter, growth),
             memory_limit,
             planning_time,
+            services,
         )?,
         growth,
     })

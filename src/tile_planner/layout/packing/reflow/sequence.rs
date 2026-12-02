@@ -3,6 +3,121 @@ use super::{Layout, Tile, construct::Motion};
 pub(super) const MAX_SIMULTANEOUS_MOTIONS: Option<usize> = None;
 
 #[derive(Debug)]
+pub(super) struct Group {
+    pub end: usize,
+    change: ColumnChange,
+}
+
+#[derive(Debug)]
+struct RowChange {
+    column: usize,
+    row: usize,
+    members: Vec<usize>,
+    reversed: bool,
+}
+
+#[derive(Debug)]
+enum ColumnChange {
+    Rows(Vec<RowChange>),
+    Columns {
+        first: usize,
+        removed: usize,
+        columns: Vec<super::columns::Column>,
+    },
+}
+
+impl Group {
+    pub fn new(end: usize, before: &Layout, after: &Layout) -> Self {
+        let unchanged_cuts = before.columns.len() == after.columns.len()
+            && before
+                .columns
+                .iter()
+                .zip(&after.columns)
+                .all(|(a, b)| a.rows.len() == b.rows.len() && a.upward == b.upward);
+        if unchanged_cuts {
+            let mut rows = Vec::new();
+            for (column, (old, next)) in
+                before.columns.iter().zip(&after.columns).enumerate()
+            {
+                for row in (0..old.rows.len()).filter(|&row| {
+                    old.rows[row] != next.rows[row]
+                        || old.reversed[row] != next.reversed[row]
+                }) {
+                    rows.push(RowChange {
+                        column,
+                        row,
+                        members: next.rows[row].clone(),
+                        reversed: next.reversed[row],
+                    });
+                }
+            }
+            return Self {
+                end,
+                change: ColumnChange::Rows(rows),
+            };
+        }
+        let first = before
+            .columns
+            .iter()
+            .zip(&after.columns)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = before.columns[first..]
+            .iter()
+            .rev()
+            .zip(after.columns[first..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        Self {
+            end,
+            change: ColumnChange::Columns {
+                first,
+                removed: before.columns.len() - first - suffix,
+                columns: after.columns[first..after.columns.len() - suffix].to_vec(),
+            },
+        }
+    }
+
+    pub fn heap_bytes(&self) -> u128 {
+        match &self.change {
+            ColumnChange::Rows(rows) => {
+                super::buffer_bytes(rows)
+                    + rows
+                        .iter()
+                        .map(|row| super::buffer_bytes(&row.members))
+                        .sum::<u128>()
+            }
+            ColumnChange::Columns { columns, .. } => {
+                super::buffer_bytes(columns)
+                    + columns
+                        .iter()
+                        .map(super::columns::Column::heap_bytes)
+                        .sum::<u128>()
+            }
+        }
+    }
+
+    fn apply(&self, layout: &mut Layout) {
+        match &self.change {
+            ColumnChange::Rows(rows) => {
+                for row in rows {
+                    layout.columns[row.column].rows[row.row].clone_from(&row.members);
+                    layout.columns[row.column].reversed[row.row] = row.reversed;
+                }
+            }
+            ColumnChange::Columns {
+                first,
+                removed,
+                columns,
+            } => {
+                layout
+                    .columns
+                    .splice(*first..first + removed, columns.iter().cloned());
+            }
+        }
+    }
+}
+#[derive(Debug)]
 pub(super) struct Compact {
     members: Vec<usize>,
     territory: Tile,
@@ -60,6 +175,7 @@ pub(super) struct Scheduled {
     pub members: Vec<usize>,
     territory: Tile,
     pub motion: Motion,
+    group: usize,
 }
 
 impl Scheduled {
@@ -85,6 +201,7 @@ pub(super) struct Sequence {
     pub motions: Vec<Scheduled>,
     pub ticks: usize,
     tracks: Vec<Vec<usize>>,
+    groups: Vec<Group>,
 }
 
 fn overlap(a: Tile, b: Tile) -> bool {
@@ -196,6 +313,8 @@ impl Sequence {
                 .sum::<u128>()
             + super::buffer_bytes(&self.tracks)
             + self.tracks.iter().map(super::buffer_bytes).sum::<u128>()
+            + super::buffer_bytes(&self.groups)
+            + self.groups.iter().map(Group::heap_bytes).sum::<u128>()
     }
     #[cfg(test)]
     pub fn new(before: Layout, after: Layout, moves: Vec<Motion>) -> Self {
@@ -206,10 +325,21 @@ impl Sequence {
         )
     }
 
+    #[cfg(test)]
     pub fn from_compact(before: Layout, after: Layout, moves: Vec<Compact>) -> Self {
+        let groups = vec![Group::new(moves.len(), &before, &after)];
+        Self::grouped(before, after, moves, groups)
+    }
+
+    pub fn grouped(
+        before: Layout,
+        after: Layout,
+        moves: Vec<Compact>,
+        groups: Vec<Group>,
+    ) -> Self {
         let mut motions = Vec::<Scheduled>::new();
         let mut endings = std::collections::BTreeMap::<usize, Vec<usize>>::new();
-        for compact in moves {
+        for (index, compact) in moves.into_iter().enumerate() {
             let Compact {
                 members,
                 territory,
@@ -259,6 +389,7 @@ impl Sequence {
                 .push(motions.len());
 
             motions.push(Scheduled {
+                group: groups.partition_point(|group| group.end <= index),
                 start,
                 end: start + motion.duration(),
                 members,
@@ -279,6 +410,7 @@ impl Sequence {
             motions,
             ticks,
             tracks,
+            groups,
         }
     }
 
@@ -289,6 +421,10 @@ impl Sequence {
         if tick >= self.ticks {
             return self.after.clone();
         }
+        self.sample_geometry(tick)
+    }
+
+    fn sample_geometry(&self, tick: usize) -> Layout {
         let mut result = self.before.clone();
         let mut active = Vec::new();
         for (id, track) in self.tracks.iter().enumerate() {
@@ -324,6 +460,55 @@ impl Sequence {
             }
         }
         result
+    }
+
+    pub fn finish_started(&mut self, changed_at: usize) {
+        let mut started = vec![false; self.groups.len()];
+        for motion in &self.motions {
+            started[motion.group] |= motion.start < changed_at;
+        }
+        for (index, group) in self.groups.iter().enumerate() {
+            let begin = index
+                .checked_sub(1)
+                .map_or(0, |prior| self.groups[prior].end);
+            if begin == group.end {
+                let next = self.motions.iter().find(|motion| motion.group > index);
+                let previous = self
+                    .motions
+                    .iter()
+                    .rev()
+                    .find(|motion| motion.group < index);
+                let at =
+                    if matches!(group.change, ColumnChange::Columns { removed: 0, .. })
+                    {
+                        next.map_or(self.ticks, |motion| motion.start)
+                    } else {
+                        previous.map_or(0, |motion| motion.end)
+                    };
+                started[index] = at < changed_at;
+            }
+        }
+        self.motions.retain(|motion| started[motion.group]);
+        for track in &mut self.tracks {
+            track.clear();
+        }
+        for (index, motion) in self.motions.iter().enumerate() {
+            for &member in &motion.members {
+                self.tracks[member].push(index);
+            }
+        }
+        self.ticks = self
+            .motions
+            .iter()
+            .map(|motion| motion.end)
+            .max()
+            .unwrap_or(0);
+        self.after = self.sample_geometry(self.ticks);
+        for (group, started) in self.groups.iter().zip(started) {
+            if started {
+                group.apply(&mut self.after);
+            }
+        }
     }
 
     fn active(&self, tick: usize) -> Vec<usize> {
@@ -577,6 +762,22 @@ impl Sequence {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retaining_a_later_row_swap_does_not_apply_an_unstarted_swap() {
+        let make = |order: Vec<usize>| {
+            let mut layout = Layout::default();
+            super::super::construct::Builder::columns(&mut layout, &[order]);
+            layout
+        };
+        let before = make(vec![0, 1, 2, 3]);
+        let after_first = make(vec![1, 0, 2, 3]);
+        let after_both = make(vec![1, 0, 3, 2]);
+        let later = Group::new(2, &after_first, &after_both);
+        let mut interrupted = before;
+        later.apply(&mut interrupted);
+        assert_eq!(interrupted.columns, make(vec![0, 1, 3, 2]).columns);
+    }
+
     use super::super::{construct::Builder, endpoint};
     use super::*;
     use crate::tile_planner::Space;

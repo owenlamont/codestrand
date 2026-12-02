@@ -341,7 +341,7 @@ impl Packing {
         inputs: Inputs,
         exits: Arc<[Option<crate::model::RepositoryExit>]>,
         gutter_scale: f32,
-        services: &[usize],
+        services: &[tile_planner::Service],
         service_lifetime: usize,
         memory_limit: u128,
         planning_time: Option<std::time::Duration>,
@@ -382,7 +382,7 @@ impl Packing {
                 }
             })
             .collect();
-        let planned = tile_planner::plan(
+        let planned = tile_planner::plan_with_services(
             tile_planner::Timeline {
                 live_files: &live_files,
                 births: &windows,
@@ -391,14 +391,17 @@ impl Packing {
             gutter_scale,
             memory_limit,
             planning_time,
+            tile_planner::Services {
+                commits: services,
+                lifetime: service_lifetime,
+            },
         )?;
         let growth = planned.growth;
-        let mut program = planned.plan;
+        let program = planned.plan;
         eprintln!(
             "tile planning worst_event_ms={:.3}",
             program.worst_planning.as_secs_f64() * 1000.0
         );
-        program.pace_services(services, service_lifetime);
         let samples = samples(items, &windows, &births, order[0], &exits);
         let rotated = vec![false; first.len()];
         let mut packing = Self {

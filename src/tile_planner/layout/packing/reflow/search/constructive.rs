@@ -1,6 +1,6 @@
 use super::{
-    Action, Builder, Compact, Layout, Plan, Slots, Space, buffer_bytes, builder_bytes,
-    compact_bytes, order_bound, successors,
+    Action, Builder, Compact, Group, Layout, Plan, Slots, Space, buffer_bytes,
+    builder_bytes, compact_bytes, groups_bytes, order_bound, successors,
 };
 
 fn kept_members(before: &[usize], wanted: &[usize]) -> Vec<usize> {
@@ -34,11 +34,40 @@ struct Route<'a> {
     current: Layout,
     motions: Vec<Compact>,
     actions: Vec<Action>,
+    groups: Vec<Group>,
     limit: u128,
     peak: u128,
 }
 
 impl Route<'_> {
+    fn finish(mut self, before: &Layout) -> Option<Plan> {
+        let mut group = Group::new(self.motions.len(), &self.current, self.goal);
+        let mut terminal = Builder::new(self.current, self.space);
+        terminal.resize(self.goal.clone());
+        self.motions
+            .extend(terminal.moves.into_iter().filter_map(Compact::new));
+        group.end = self.motions.len();
+        self.groups.push(group);
+        let peak = self.peak.max(
+            compact_bytes(&self.motions)
+                + buffer_bytes(&self.actions)
+                + groups_bytes(&self.groups),
+        );
+        if peak > self.limit {
+            return None;
+        }
+        Some(Plan {
+            lower_bound: order_bound::estimate(before, self.goal).0,
+            limit_hit: None,
+            primitives: self.actions.len(),
+            motions: self.motions,
+            expanded: 0,
+            peak_bytes: peak,
+            actions: self.actions,
+            groups: self.groups,
+        })
+    }
+
     fn make_room(&mut self) -> Option<()> {
         let builder = Builder::new(self.current.clone(), self.space);
         let count = self.current.tiles.iter().flatten().count();
@@ -95,6 +124,7 @@ impl Route<'_> {
         let retained = compact_bytes(&self.motions)
             + builder_bytes(&edge)
             + buffer_bytes(&self.actions)
+            + groups_bytes(&self.groups)
             + self.goal.heap_bytes();
         self.peak = self.peak.max(retained);
         if retained > self.limit {
@@ -108,9 +138,12 @@ impl Route<'_> {
             }
             return None;
         }
+        let mut group = Group::new(0, &self.current, &edge.current);
         self.current = edge.current;
         self.motions
             .extend(edge.moves.into_iter().filter_map(Compact::new));
+        group.end = self.motions.len();
+        self.groups.push(group);
         self.actions.push(action);
         Some(())
     }
@@ -304,6 +337,7 @@ pub(in super::super) fn plan(
             current: before.clone(),
             motions: Vec::new(),
             actions: Vec::new(),
+            groups: Vec::new(),
             limit,
             peak: 0,
         };
@@ -321,26 +355,7 @@ pub(in super::super) fn plan(
         if succeeded.is_none() || route.cuts(&wanted).is_none() {
             continue;
         }
-        let mut terminal = Builder::new(route.current, space);
-        terminal.resize(goal.clone());
-        route
-            .motions
-            .extend(terminal.moves.into_iter().filter_map(Compact::new));
-        let peak = route
-            .peak
-            .max(compact_bytes(&route.motions) + buffer_bytes(&route.actions));
-        if peak > limit {
-            return None;
-        }
-        return Some(Plan {
-            lower_bound: order_bound::estimate(before, goal).0,
-            limit_hit: None,
-            primitives: route.actions.len(),
-            motions: route.motions,
-            expanded: 0,
-            peak_bytes: peak,
-            actions: route.actions,
-        });
+        return route.finish(before);
     }
     None
 }
@@ -357,6 +372,7 @@ fn membership_plan(
         current: before.clone(),
         motions: Vec::new(),
         actions: Vec::new(),
+        groups: Vec::new(),
         limit,
         peak: 0,
     };
@@ -405,7 +421,8 @@ fn membership_plan(
     }
     let prefix_bytes = compact_bytes(&route.motions)
         + buffer_bytes(&route.actions)
-        + buffer_bytes(&births);
+        + buffer_bytes(&births)
+        + groups_bytes(&route.groups);
     let middle = plan(
         &route.current,
         &collapsed,
@@ -413,30 +430,18 @@ fn membership_plan(
         limit.checked_sub(prefix_bytes)?,
     )?;
     route.peak = route.peak.max(prefix_bytes + middle.peak_bytes);
+    let offset = route.motions.len();
+    route
+        .groups
+        .extend(middle.groups.into_iter().map(|mut group| {
+            group.end += offset;
+            group
+        }));
     route.motions.extend(middle.motions);
     route.actions.extend(middle.actions);
     route.current = collapsed;
     for action in births.into_iter().rev() {
         route.apply(action)?;
     }
-    let mut terminal = Builder::new(route.current, space);
-    terminal.resize(goal.clone());
-    route
-        .motions
-        .extend(terminal.moves.into_iter().filter_map(Compact::new));
-    let peak = route
-        .peak
-        .max(compact_bytes(&route.motions) + buffer_bytes(&route.actions));
-    if peak > limit {
-        return None;
-    }
-    Some(Plan {
-        lower_bound: order_bound::estimate(before, goal).0,
-        limit_hit: None,
-        primitives: route.actions.len(),
-        motions: route.motions,
-        expanded: 0,
-        peak_bytes: peak,
-        actions: route.actions,
-    })
+    route.finish(before)
 }
