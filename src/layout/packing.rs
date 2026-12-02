@@ -508,7 +508,6 @@ impl Packing {
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn rebalances(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.lifecycle.iter().flat_map(|program| {
             program

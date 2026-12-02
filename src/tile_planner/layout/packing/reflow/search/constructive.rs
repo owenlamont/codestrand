@@ -41,6 +41,9 @@ struct Route<'a> {
 
 impl Route<'_> {
     fn finish(mut self, before: &Layout) -> Option<Plan> {
+        if !super::reaches_goal(&self.current, self.goal) {
+            return None;
+        }
         let mut group = Group::new(self.motions.len(), &self.current, self.goal);
         let mut terminal = Builder::new(self.current, self.space);
         terminal.resize(self.goal.clone());
@@ -227,6 +230,15 @@ impl Route<'_> {
                 }
             }
             if chosen.is_none() {
+                let next = if from < to { from + 1 } else { from - 1 };
+                let destination = column_at(next);
+                if source != destination
+                    && self
+                        .prepare_swap(flat[from], flat[next], source, destination)
+                        .is_some()
+                {
+                    continue;
+                }
                 let previous = self.actions.len();
                 if self.make_room().is_some() && self.actions.len() > previous {
                     continue;
@@ -235,6 +247,33 @@ impl Route<'_> {
             let (action, edge) = chosen?;
             self.append(action, edge)?;
         }
+    }
+
+    fn prepare_swap(
+        &mut self,
+        first: usize,
+        second: usize,
+        source: usize,
+        destination: usize,
+    ) -> Option<()> {
+        for (source, destination) in [(source, destination), (destination, source)] {
+            let Some((action, edge)) = self.candidate(Action::Transfer {
+                source,
+                destination,
+            }) else {
+                continue;
+            };
+            let swap = Action::SettledSwap(first, second);
+            let Some(swapped) =
+                successors::construct(&edge.current, self.goal, self.space, swap)
+            else {
+                continue;
+            };
+            self.append(action, edge)?;
+            self.append(swap, swapped)?;
+            return Some(());
+        }
+        None
     }
 
     fn cuts(&mut self, wanted: &Slots) -> Option<()> {

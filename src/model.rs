@@ -1152,7 +1152,7 @@ impl Simulation {
         {
             let _phase = trace.phase(Phase::WindowClock);
             let mut clock = schedule::Clock::new(history.clone(), schedule.clone());
-            clock.set_pacing(self.packing.pacing());
+            clock.set_pacing(self.packing.pacing(), self.packing.rebalances());
             self.births = self.births_for(&schedule);
             self.departures = departures
                 .iter()
@@ -1499,7 +1499,7 @@ impl Simulation {
             self.packing.motion_bytes(),
         )?;
         self.clock = schedule::Clock::new(self.schedule.clone(), self.schedule.clone());
-        self.clock.set_pacing(pacing);
+        self.clock.set_pacing(pacing, self.packing.rebalances());
         self.departures = self
             .departures
             .iter()

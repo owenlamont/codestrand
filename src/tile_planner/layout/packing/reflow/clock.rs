@@ -10,6 +10,7 @@ pub(super) struct Clock<'a> {
     padding: usize,
     landings: Vec<usize>,
     pauses: Vec<(usize, usize, usize)>,
+    scheduled: Vec<usize>,
 }
 
 impl<'a> Clock<'a> {
@@ -42,6 +43,7 @@ impl<'a> Clock<'a> {
             padding: 0,
             landings: vec![0; timeline.births.len()],
             pauses: Vec::new(),
+            scheduled: Vec::new(),
         }
     }
 
@@ -83,6 +85,7 @@ impl<'a> Clock<'a> {
                 .max(arrival);
             self.pause(service.tick, arrival, settled);
             self.landings[service.repository] = settled + self.lifetime;
+            self.scheduled.push(settled);
             self.cursor += 1;
         }
         source + self.padding
@@ -104,7 +107,7 @@ impl<'a> Clock<'a> {
         let end = source_end + self.padding;
         let settled = events.last().map_or(end, |event| event.end.max(end));
         self.pause(source_end, end, settled);
-        Pacing::new(self.pauses.into_iter())
+        Pacing::new(self.pauses.into_iter()).with_services(self.scheduled)
     }
 
     pub fn retained_bytes(&self) -> u128 {
@@ -115,5 +118,6 @@ impl<'a> Clock<'a> {
         services
             + super::super::buffer_bytes(&self.landings)
             + super::super::buffer_bytes(&self.pauses)
+            + super::super::buffer_bytes(&self.scheduled)
     }
 }

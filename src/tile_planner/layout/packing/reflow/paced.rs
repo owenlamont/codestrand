@@ -736,7 +736,6 @@ impl Program {
         })
     }
 
-    #[cfg(test)]
     pub fn motion_intervals(&self) -> impl Iterator<Item = (usize, usize)> {
         self.events
             .iter()

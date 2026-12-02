@@ -145,6 +145,13 @@ fn builder_bytes(builder: &Builder) -> u128 {
         + builder.moves.iter().map(Motion::heap_bytes).sum::<u128>()
 }
 
+fn reaches_goal(current: &Layout, goal: &Layout) -> bool {
+    Slots::from_layout(current) == Slots::from_layout(goal)
+        && (current == goal
+            || current.aligned_columns() && goal.aligned_columns()
+            || super::compatible(&current.gutters, &goal.gutters))
+}
+
 #[cfg(test)]
 pub(super) fn plan(
     before: &Layout,
@@ -207,7 +214,7 @@ pub(super) fn breadth_first(
     for depth in 0.. {
         let best = frontier
             .iter()
-            .filter(|(layout, _)| Slots::from_layout(layout) == wanted)
+            .filter(|(layout, _)| reaches_goal(layout, goal))
             .map(|(layout, elapsed)| {
                 let mut settle = Builder::new(layout.clone(), space);
                 settle.resize(goal.clone());
@@ -257,6 +264,26 @@ pub(super) fn breadth_first(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_swap_preserves_separation_during_terminal_resize() {
+        let space = Space::new(4.0, 1.0);
+        let before = super::super::endpoint::select(
+            space,
+            &[63.0, 31.0, 1.0, 32.0, 1.0, 68.0, 30.0, 97.0],
+            &[true; 8],
+            &Layout::default(),
+        );
+        let goal = super::super::endpoint::select(
+            space,
+            &[15.0, 73.0, 17.0, 25.0, 40.0, 67.0, 63.0, 90.0],
+            &[true; 8],
+            &before,
+        );
+        let result = plan(&before, &goal, space, 128 * 1024 * 1024, 0).unwrap();
+        super::super::sequence::Sequence::from_compact(before, goal, result.motions)
+            .audit(space);
+    }
 
     fn align_drawn_layout(source: &Layout, space: Space) -> Layout {
         let columns = Slots::from_layout(source).0;

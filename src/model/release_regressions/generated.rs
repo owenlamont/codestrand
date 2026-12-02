@@ -752,6 +752,29 @@ fn parked_avatars_follow_moving_berths_during_archive_reflow() {
 }
 
 #[test]
+fn a_fast_berth_leaves_its_parked_contributor_speed_limited() {
+    let history = History {
+        repositories: 4,
+        files_per_repo: 1,
+        skew: Skew::Balanced,
+        archive: 0,
+        shared_contributor: true,
+        writes: vec![0, 0, 0, 0, 0, 2],
+    };
+    history.replay(CI_TICK_LIMIT).unwrap();
+    let (events, labels, options) = history.scenario(None);
+    let error = replay(
+        events,
+        &labels,
+        &options,
+        CI_TICK_LIMIT,
+        Fault::FastContributor,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("relative to dock"), "{error}");
+}
+
+#[test]
 fn archive_and_rank_change_under_sustained_writes() {
     let history = History {
         repositories: 3,

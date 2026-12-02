@@ -72,16 +72,19 @@ impl Clock {
         }
     }
 
-    pub(super) fn set_pacing(&mut self, pacing: crate::tile_planner::Pacing) {
+    pub(super) fn set_pacing(
+        &mut self,
+        pacing: crate::tile_planner::Pacing,
+        intervals: impl Iterator<Item = (u64, u64)>,
+    ) {
         self.pacing = std::sync::Arc::new(pacing);
-        self.rebalances.clear();
+        self.set_rebalances(intervals);
     }
 
     pub(super) fn paced(&self) -> bool {
         self.pacing.has_pauses()
     }
 
-    #[cfg(test)]
     pub(super) fn set_rebalances(
         &mut self,
         intervals: impl Iterator<Item = (u64, u64)>,
@@ -192,9 +195,14 @@ impl Clock {
 impl Schedule {
     pub(super) fn paced(&self, pacing: &crate::tile_planner::Pacing) -> Self {
         let mut result = self.clone();
-        for (start, service) in result.starts.iter_mut().zip(&mut result.services) {
+        for (index, (start, service)) in result
+            .starts
+            .iter_mut()
+            .zip(&mut result.services)
+            .enumerate()
+        {
             let source = usize::try_from(service.tick).expect("bounded service tick");
-            let layout = pacing.layout_tick(source);
+            let layout = pacing.service_tick(index, source);
             *start = start.after(tick_time((layout - source) as u64));
             service.tick = layout as u64;
             if first_tick(*start) != service.tick {
@@ -789,6 +797,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unrelated_travel_keeps_an_active_exchange_moving() {
+        use crate::tile_planner::{Service as TileService, Services, Timeline};
+
+        let mut counts = vec![vec![4.0, 5.0, 6.0, 3.0, 2.0, 1.0]; 400];
+        counts[0] = vec![6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
+        let plan = crate::tile_planner::plan_with_services(
+            Timeline {
+                live_files: &counts,
+                births: &[(0, 0); 6],
+                archives: &[None; 6],
+            },
+            4.0,
+            128 * 1024 * 1024,
+            None,
+            Services {
+                commits: &[TileService {
+                    tick: 62,
+                    repository: 3,
+                }],
+                lifetime: 158,
+            },
+        )
+        .unwrap()
+        .plan;
+        assert_eq!(plan.sample(62).tiles[3], plan.sample(140).tiles[3]);
+        assert_ne!(plan.sample(62).tiles[0], plan.sample(140).tiles[0]);
+        let mut events = crate::timeline::synthetic();
+        events.truncate(1);
+        let mut source = Schedule::new(&events, 1.0, 1.0);
+        source.starts[0] = tick_time(62);
+        source.services[0].tick = 62;
+        let history = source.paced(&plan.pacing());
+        let presentation = history.with_travel(1, |_| 90);
+        let mut clock = Clock::new(history, presentation);
+        clock.set_pacing(
+            plan.pacing(),
+            plan.motion_intervals().map(|(a, b)| (a as u64, b as u64)),
+        );
+        for tick in 62..=140 {
+            assert_eq!(clock.rows(tick), (tick, 61));
+        }
+        for tick in 0..500 {
+            let before = clock.rows(tick);
+            let after = clock.rows(tick + 1);
+            assert!(
+                (before.0..=before.0 + 1).contains(&after.0),
+                "layout at {tick}"
+            );
+            assert!(
+                (before.1..=before.1 + 1).contains(&after.1),
+                "source at {tick}"
+            );
+        }
+    }
+
+    #[test]
     fn tile_padding_and_travel_waits_do_not_skip_either_clock() {
         let mut events = crate::timeline::synthetic();
         events.truncate(2);
@@ -802,7 +866,7 @@ mod tests {
             layout.with_travel(events.len(), |index| if index == 1 { 60 } else { 0 });
         let arrival = shown.services[1].tick;
         let mut clock = Clock::new(layout, shown);
-        clock.set_pacing(pacing);
+        clock.set_pacing(pacing, std::iter::empty());
         assert_eq!(clock.present(Time::INFINITY), Time::INFINITY);
         for tick in 0..arrival + 10 {
             let before = clock.rows(tick);

@@ -178,22 +178,10 @@ impl Builder {
     }
 
     pub fn resize(&mut self, after: Layout) {
-        let aligned_columns = |layout: &Layout| {
-            layout.columns.iter().all(|column| {
-                let mut cells = column.members().filter_map(|id| layout.gutters[id]);
-                let Some(first) = cells.next() else {
-                    return true;
-                };
-                cells.all(|cell| {
-                    (cell.low.x - first.low.x).abs() < 1e-6
-                        && (cell.high.x - first.high.x).abs() < 1e-6
-                })
-            })
-        };
         if let Some(Motion::Resize { before, .. }) = self.moves.last()
             && before.columns == after.columns
-            && aligned_columns(before)
-            && aligned_columns(&after)
+            && before.aligned_columns()
+            && after.aligned_columns()
             && before
                 .tiles
                 .iter()

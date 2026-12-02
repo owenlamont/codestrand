@@ -31,7 +31,8 @@ impl Simulation {
 
     fn update_window_clock(&mut self, history: &Schedule, departures: &[Time]) {
         self.clock = schedule::Clock::new(history.clone(), self.schedule.clone());
-        self.clock.set_pacing(self.packing.pacing());
+        self.clock
+            .set_pacing(self.packing.pacing(), self.packing.rebalances());
         self.departures = departures
             .iter()
             .map(|&t| self.clock.present_layout(t))

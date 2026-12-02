@@ -8,6 +8,60 @@ fn plan(timeline: Timeline<'_>, gutter: f32) -> Result<Planned, super::Error> {
 }
 
 #[test]
+fn same_tick_services_keep_their_individual_waits() {
+    let mut counts = vec![vec![4.0, 5.0, 6.0, 3.0, 2.0, 1.0]; 400];
+    counts[0] = vec![6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
+    let commits = [3, 0].map(|repository| super::Service {
+        tick: 62,
+        repository,
+    });
+    let result = super::plan_with_services(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 6],
+            archives: &[None; 6],
+        },
+        4.0,
+        128 * 1024 * 1024,
+        None,
+        super::Services {
+            commits: &commits,
+            lifetime: 0,
+        },
+    )
+    .unwrap();
+    let pacing = result.plan.pacing();
+    assert_eq!(pacing.service_tick(0, 62), 62);
+    assert!(pacing.service_tick(1, 62) > 62);
+    assert_eq!(pacing.service_tick(1, 62), pacing.layout_tick(62));
+    checks::hard(&result.plan, result.plan.field(), 4.0, counts.len()).unwrap();
+}
+
+#[test]
+fn zero_improvement_time_keeps_a_legal_baseline() {
+    let mut counts = vec![vec![212.0, 115.0, 100.0, 189.0, 104.0]; 650];
+    counts[70..240].fill(vec![212.0, 29.0, 100.0, 321.0, 104.0]);
+    counts[240..].fill(vec![212.0, 0.0, 100.0, 321.0, 104.0]);
+    let mut archives = [None; 5];
+    archives[1] = Some(RepositoryExit {
+        start: 100,
+        end: 240,
+    });
+    let result = super::plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 5],
+            archives: &archives,
+        },
+        4.0,
+        1024 * 1024 * 1024,
+        Some(std::time::Duration::ZERO),
+    )
+    .unwrap();
+    checks::hard(&result.plan, result.plan.field(), 4.0, counts.len()).unwrap();
+}
+
+#[test]
 fn a_repository_reopening_an_empty_field_covers_it_immediately() {
     let mut counts = vec![vec![1.0, 0.0]; 950];
     for row in &mut counts[120..] {

@@ -454,7 +454,8 @@ mod tests {
                     |index| if index == 1 { padding } else { 0 },
                 );
             sim.clock = Clock::new(history.clone(), sim.schedule.clone());
-            sim.clock.set_pacing(sim.packing.pacing());
+            sim.clock
+                .set_pacing(sim.packing.pacing(), sim.packing.rebalances());
             let end = sim.end_tick();
             let last_visible = (0..end)
                 .rev()

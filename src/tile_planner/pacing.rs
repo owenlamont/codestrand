@@ -1,6 +1,7 @@
 #[derive(Clone, Debug, Default)]
 pub struct Pacing {
     pauses: Vec<(usize, usize, usize)>,
+    services: Vec<usize>,
 }
 
 impl Pacing {
@@ -10,7 +11,20 @@ impl Pacing {
     pub(crate) fn new(pauses: impl Iterator<Item = (usize, usize, usize)>) -> Self {
         Self {
             pauses: pauses.collect(),
+            services: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_services(mut self, services: Vec<usize>) -> Self {
+        self.services = services;
+        self
+    }
+
+    pub fn service_tick(&self, index: usize, source: usize) -> usize {
+        self.services
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| self.layout_tick(source))
     }
 
     pub fn source_tick(&self, layout: usize) -> usize {
@@ -33,8 +47,8 @@ impl Pacing {
 
     pub fn retained_bytes(&self) -> u128 {
         (std::mem::size_of::<Self>()
-            + self.pauses.capacity() * std::mem::size_of::<(usize, usize, usize)>())
-            as u128
+            + self.pauses.capacity() * std::mem::size_of::<(usize, usize, usize)>()
+            + self.services.capacity() * std::mem::size_of::<usize>()) as u128
     }
 }
 

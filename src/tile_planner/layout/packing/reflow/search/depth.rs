@@ -189,7 +189,7 @@ impl Worker<'_> {
             return Ok(());
         }
         let key = Key::new(current);
-        if key.slots == Slots::from_layout(self.goal) {
+        if super::reaches_goal(current, self.goal) {
             return self.record_goal(current, key, elapsed, path);
         }
         if self
@@ -390,7 +390,7 @@ impl Layer<'_> {
         actions: &[(usize, Action)],
         threads: usize,
     ) -> Result<Vec<Outcome>, Error> {
-        if Slots::from_layout(self.before) == Slots::from_layout(self.goal) {
+        if super::reaches_goal(self.before, self.goal) {
             return self.branch(None).map(|outcome| vec![outcome]);
         }
         actions

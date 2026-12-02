@@ -60,6 +60,19 @@ pub struct Layout {
 }
 
 impl Layout {
+    fn aligned_columns(&self) -> bool {
+        self.columns.iter().all(|column| {
+            let mut cells = column.members().filter_map(|id| self.gutters[id]);
+            let Some(first) = cells.next() else {
+                return true;
+            };
+            cells.all(|cell| {
+                (cell.low.x - first.low.x).abs() < 1e-6
+                    && (cell.high.x - first.high.x).abs() < 1e-6
+            })
+        })
+    }
+
     fn retain_members(&mut self, members: &[usize]) {
         self.tiles = members.iter().map(|&id| self.tiles[id]).collect();
         self.gutters = members.iter().map(|&id| self.gutters[id]).collect();
@@ -118,7 +131,6 @@ fn buffer_bytes<T>(buffer: &Vec<T>) -> u128 {
     buffer.capacity() as u128 * std::mem::size_of::<T>() as u128
 }
 
-#[cfg(test)]
 fn compatible(from: &[Option<Tile>], to: &[Option<Tile>]) -> bool {
     let pairs: Vec<_> = from
         .iter()
@@ -127,7 +139,7 @@ fn compatible(from: &[Option<Tile>], to: &[Option<Tile>]) -> bool {
         .collect();
     for (i, &(a, end_a)) in pairs.iter().enumerate() {
         for &(b, end_b) in &pairs[..i] {
-            // A shared separating direction stays separated throughout the ease.
+            // Equal-speed edge motion preserves a separating direction shared by both endpoints.
             let before = a.high.cmple(b.low);
             let after = end_a.high.cmple(end_b.low);
             let reverse_before = b.high.cmple(a.low);
