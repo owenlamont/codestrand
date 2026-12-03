@@ -13,7 +13,7 @@ use bevy::{
     },
 };
 
-use super::{PreviewCamera, SceneCamera, glass_positions};
+use super::{PreviewCamera, SceneCamera, glass_positions, ordering::FadingTileFloor};
 use crate::{
     model::{Simulation, framing::GLASS_BOTTOM},
     repositories::Boundary,
@@ -34,10 +34,15 @@ struct Environment {
     plane: Entity,
     sun: Option<Entity>,
     material: Handle<StandardMaterial>,
-    tile_floor: Entity,
-    tile_mesh: Handle<Mesh>,
-    tile_material: Handle<StandardMaterial>,
+    tile_floor: Floor,
+    fading_floor: Floor,
     textures: Vec<(ThemeName, EnvironmentImages)>,
+}
+
+struct Floor {
+    entity: Entity,
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
 }
 
 struct EnvironmentImages {
@@ -274,14 +279,32 @@ pub(super) fn setup(world: &mut World, name: ThemeName, mesh: Handle<Mesh>) {
             NoFrustumCulling,
         ))
         .id();
-    let tile_material =
+    let tile_floor = spawn_floor(world);
+    let fading_floor = spawn_floor(world);
+    world
+        .entity_mut(fading_floor.entity)
+        .insert(FadingTileFloor);
+    world.insert_resource(Environment {
+        plane,
+        sun: None,
+        material,
+        tile_floor,
+        fading_floor,
+        textures: Vec::new(),
+    });
+    apply(world, name);
+    place_ground(world);
+}
+
+fn spawn_floor(world: &mut World) -> Floor {
+    let material =
         world
             .resource_mut::<Assets<StandardMaterial>>()
             .add(StandardMaterial {
                 unlit: true,
                 ..default()
             });
-    let tile_mesh = world.resource_mut::<Assets<Mesh>>().add(
+    let mesh = world.resource_mut::<Assets<Mesh>>().add(
         Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
@@ -290,28 +313,22 @@ pub(super) fn setup(world: &mut World, name: ThemeName, mesh: Handle<Mesh>) {
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3])
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0; 2]; 3]),
     );
-    let tile_floor = super::spawn_in_field(
+    let entity = super::spawn_in_field(
         world,
         (
-            Mesh3d(tile_mesh.clone()),
-            MeshMaterial3d(tile_material.clone()),
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(material.clone()),
             Transform::IDENTITY,
             Visibility::Hidden,
             NoFrustumCulling,
         ),
     )
     .id();
-    world.insert_resource(Environment {
-        plane,
-        sun: None,
+    Floor {
+        entity,
+        mesh,
         material,
-        tile_floor,
-        tile_mesh,
-        tile_material,
-        textures: Vec::new(),
-    });
-    apply(world, name);
-    place_ground(world);
+    }
 }
 
 pub(super) fn install(world: &mut World, name: ThemeName, textures: Textures) {
@@ -340,7 +357,8 @@ pub(super) fn apply(world: &mut World, name: ThemeName) {
     }
     let environment = world.resource::<Environment>();
     let material = environment.material.clone();
-    let tile_material = environment.tile_material.clone();
+    let tile_material = environment.tile_floor.material.clone();
+    let fading_material = environment.fading_floor.material.clone();
     let (_, images) = environment
         .textures
         .iter()
@@ -356,18 +374,24 @@ pub(super) fn apply(world: &mut World, name: ThemeName) {
         .get_mut(&material)
         .expect("ground material")
         .base_color_texture = Some(ground);
-    *materials
-        .get_mut(&tile_material)
-        .expect("tile floor material") = StandardMaterial {
+    let finish = StandardMaterial {
         base_color: match name {
             ThemeName::Neon => Color::srgb(0.02, 0.036, 0.06),
             ThemeName::Phosphor => Color::BLACK,
             _ => Color::WHITE,
         },
         base_color_texture: tile_floor,
-        alpha_mode: AlphaMode::Blend,
         unlit: true,
         ..default()
+    };
+    *materials
+        .get_mut(&tile_material)
+        .expect("tile floor material") = finish.clone();
+    *materials
+        .get_mut(&fading_material)
+        .expect("fading floor material") = StandardMaterial {
+        alpha_mode: AlphaMode::Blend,
+        ..finish
     };
     let mut camera = world.query_filtered::<Entity, With<SceneCamera>>();
     if let Ok(entity) = camera.single(world) {
@@ -385,8 +409,8 @@ pub(super) fn place_tile_floor(world: &mut World, simulation: &Simulation) {
     let Some(environment) = world.get_resource::<Environment>() else {
         return;
     };
-    let entity = environment.tile_floor;
-    let mesh = environment.tile_mesh.clone();
+    let floors = [&environment.tile_floor, &environment.fading_floor]
+        .map(|floor| (floor.entity, floor.mesh.clone()));
     let mut camera =
         world.query_filtered::<(&Transform, &Projection), With<SceneCamera>>();
     let Ok((pose, Projection::Perspective(projection))) = camera.single(world) else {
@@ -397,7 +421,9 @@ pub(super) fn place_tile_floor(world: &mut World, simulation: &Simulation) {
     if !matches!(simulation.repository_boundary, Boundary::Glass)
         || eye.y <= GLASS_BOTTOM
     {
-        super::set_visible(world, entity, false);
+        for (entity, _) in floors {
+            super::set_visible(world, entity, false);
+        }
         return;
     }
     let (focus, distance) = simulation.planner_view();
@@ -410,43 +436,47 @@ pub(super) fn place_tile_floor(world: &mut World, simulation: &Simulation) {
             )
         },
     );
-    let tiles: Vec<_> = (0..simulation.layout().repositories.len())
+    let (solid, fading): (Vec<_>, Vec<_>) = (0..simulation.layout().repositories.len())
         .filter_map(|index| {
             simulation
                 .visible_repository_tile(index)
                 .map(|tile| (index, tile))
         })
         .chain(simulation.repository_trails())
-        .collect();
-    let colors: Vec<_> = tiles
-        .iter()
-        .flat_map(|(index, _)| {
-            [[1.0, 1.0, 1.0, simulation.repository_effect(*index).1]; 6]
-        })
-        .collect();
-    let positions: Vec<_> = tiles
-        .into_iter()
-        .map(|(_, tile)| tile)
-        .flat_map(|tile| glass_positions(Some(tile)))
-        .map(|[x, _, z]| {
-            // Project the finish onto the floor along sightlines through the glass edges.
-            let scale = (eye.y - TILE_FLOOR_Y) / (eye.y - GLASS_BOTTOM);
-            let point = eye.xz() + (Vec2::new(x, z) - eye.xz()) * scale;
-            [point.x, TILE_FLOOR_Y, point.y]
-        })
-        .collect();
-    super::set_visible(world, entity, !positions.is_empty());
-    if positions.is_empty() {
-        return;
+        .map(|(index, tile)| (tile, simulation.repository_effect(index).1))
+        .filter(|(_, alpha)| *alpha > 0.0)
+        .partition(|(_, alpha)| *alpha >= 1.0);
+    let scale = (eye.y - TILE_FLOOR_Y) / (eye.y - GLASS_BOTTOM);
+    for ((entity, mesh), tiles) in floors.into_iter().zip([solid, fading]) {
+        super::set_visible(world, entity, !tiles.is_empty());
+        if tiles.is_empty() {
+            continue;
+        }
+        let mut positions = Vec::with_capacity(tiles.len() * 6);
+        let mut uvs = Vec::with_capacity(tiles.len() * 6);
+        let mut colors = Vec::with_capacity(tiles.len() * 6);
+        for (tile, alpha) in tiles {
+            for [x, _, z] in glass_positions(Some(tile)) {
+                // Project the finish onto the floor along sightlines through the glass edges.
+                let point = eye.xz() + (Vec2::new(x, z) - eye.xz()) * scale;
+                positions.push([point.x, TILE_FLOOR_Y, point.y]);
+                uvs.push(((point - centre) / width + Vec2::splat(0.5)).to_array());
+                colors.push([1.0, 1.0, 1.0, alpha]);
+            }
+        }
+        update_floor_mesh(world, &mesh, positions, uvs, colors);
     }
-    let uvs: Vec<_> = positions
-        .iter()
-        .map(|&[x, _, z]| {
-            ((Vec2::new(x, z) - centre) / width + Vec2::splat(0.5)).to_array()
-        })
-        .collect();
+}
+
+fn update_floor_mesh(
+    world: &mut World,
+    mesh: &Handle<Mesh>,
+    positions: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    colors: Vec<[f32; 4]>,
+) {
     let meshes = world.resource::<Assets<Mesh>>();
-    let current = meshes.get(&mesh).expect("tile floor mesh");
+    let current = meshes.get(mesh).expect("tile floor mesh");
     if matches!(
         (current.attribute(Mesh::ATTRIBUTE_POSITION), current.attribute(Mesh::ATTRIBUTE_UV_0), current.attribute(Mesh::ATTRIBUTE_COLOR)),
         (Some(VertexAttributeValues::Float32x3(old_positions)), Some(VertexAttributeValues::Float32x2(old_uvs)), Some(VertexAttributeValues::Float32x4(old_colors)))
@@ -455,7 +485,7 @@ pub(super) fn place_tile_floor(world: &mut World, simulation: &Simulation) {
         return;
     }
     let mut meshes = world.resource_mut::<Assets<Mesh>>();
-    let mut mesh = meshes.get_mut(&mesh).expect("tile floor mesh");
+    let mut mesh = meshes.get_mut(mesh).expect("tile floor mesh");
     mesh.insert_attribute(
         Mesh::ATTRIBUTE_NORMAL,
         vec![[0.0, 1.0, 0.0]; positions.len()],
@@ -615,7 +645,6 @@ mod tests {
             Transform::from_xyz(0.0, 60.0, 0.0),
         ));
         setup(&mut world, ThemeName::Neon, Handle::default());
-        let floor = world.resource::<Environment>().tile_mesh.clone();
         let material = super::super::repository_glass_material(simulation.theme(), 1);
         let opacity = material.base_color.to_srgba().alpha;
         let material = world
@@ -629,7 +658,6 @@ mod tests {
                 Visibility::Hidden,
             ))
             .id();
-        let vertices = glass_positions(None).len();
         let mut saw_closing_floor = false;
         for frame in 0..=simulation.frames(60).unwrap() {
             simulation.advance_to(frame, 60);
@@ -640,39 +668,26 @@ mod tests {
             place_tile_floor(&mut world, &simulation);
             super::super::restore_lifecycle_materials(&mut world);
             super::super::sync_repository_regions(&mut world, &simulation);
-            let meshes = world.resource::<Assets<Mesh>>();
-            let Some(VertexAttributeValues::Float32x3(positions)) = meshes
-                .get(&floor)
-                .unwrap()
-                .attribute(Mesh::ATTRIBUTE_POSITION)
-            else {
-                panic!("tile floor positions are missing");
-            };
-            let tiles = simulation
-                .layout()
-                .repositories
-                .iter()
-                .filter(|region| region.tile.is_some())
-                .count();
-            assert_eq!(positions.len(), tiles * vertices);
-            let Some(VertexAttributeValues::Float32x4(colors)) =
-                meshes.get(&floor).unwrap().attribute(Mesh::ATTRIBUTE_COLOR)
-            else {
-                panic!("tile floor colors are missing");
-            };
-            for (region, colors) in simulation
-                .layout()
-                .repositories
-                .iter()
-                .enumerate()
-                .filter(|(_, region)| region.tile.is_some())
-                .zip(colors.chunks_exact(vertices))
-            {
-                let expected = simulation.repository_effect(region.0).1;
+            let floor = &world.resource::<Environment>().fading_floor;
+            if alpha > 0.0 && simulation.visible_repository_tile(1).is_some() {
+                let meshes = world.resource::<Assets<Mesh>>();
+                let Some(VertexAttributeValues::Float32x4(colors)) = meshes
+                    .get(&floor.mesh)
+                    .unwrap()
+                    .attribute(Mesh::ATTRIBUTE_COLOR)
+                else {
+                    panic!("tile floor colors are missing");
+                };
+                assert_eq!(colors.len(), glass_positions(None).len());
                 assert!(
                     colors
                         .iter()
-                        .all(|color| (color[3] - expected).abs() < f32::EPSILON)
+                        .all(|color| (color[3] - alpha).abs() < f32::EPSILON)
+                );
+            } else {
+                assert_eq!(
+                    world.get::<Visibility>(floor.entity),
+                    Some(&Visibility::Hidden)
                 );
             }
             if simulation.visible_repository_tile(1).is_none() {

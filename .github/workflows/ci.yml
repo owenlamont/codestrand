@@ -68,6 +68,7 @@ jobs:
           mkdir -m 700 "$XDG_RUNTIME_DIR"
           vulkaninfo --summary
           cargo test --locked --test render_export -- --ignored
+          cargo test --locked --bin codestrand oblique_camera_keeps_tile_colors -- --ignored
       - name: Export with no network, tracing socket calls
         if: steps.changes.outputs.rust == 'true'
         timeout-minutes: 10

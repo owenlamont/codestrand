@@ -31,9 +31,9 @@ fn prepare_palette(world: &mut World) -> (Entity, Handle<Mesh>) {
     let environment = world.resource::<Environment>();
     let (plane, floor, ground, finish) = (
         environment.plane,
-        environment.tile_floor,
+        environment.tile_floor.entity,
         environment.material.clone(),
-        environment.tile_material.clone(),
+        environment.tile_floor.material.clone(),
     );
     for (handle, color) in [
         (ground, Color::srgb(1.0, 0.0, 0.0)),
@@ -332,4 +332,359 @@ fn background_detector_rejects_an_interior_hole() {
     assert_eq!(background_pixels(&image, &observation), 0);
     image.put_pixel(5, 5, image::Rgb([255, 0, 0]));
     assert_eq!(background_pixels(&image, &observation), 1);
+}
+
+const COLOR_POSES: [(Vec3, Vec3, Vec3); 6] = [
+    (Vec3::new(0.0, 60.0, 0.0), Vec3::ZERO, Vec3::NEG_Z),
+    (Vec3::new(24.0, 34.0, 51.0), Vec3::ZERO, Vec3::Y),
+    (
+        Vec3::new(55.0, 7.0, 48.0),
+        Vec3::new(4.0, 0.0, -3.0),
+        Vec3::Y,
+    ),
+    (
+        Vec3::new(55.0, 7.0, 48.0),
+        Vec3::new(-4.0, -4.0, 4.0),
+        Vec3::Y,
+    ),
+    (
+        Vec3::new(-55.0, 24.0, -50.0),
+        Vec3::new(-3.0, 0.0, 4.0),
+        Vec3::Y,
+    ),
+    (Vec3::new(-105.0, 16.0, 48.0), Vec3::ZERO, Vec3::Y),
+];
+
+fn color_pose(frame: u32) -> Transform {
+    let (eye, focus, up) = COLOR_POSES[frame as usize / 2 % COLOR_POSES.len()];
+    Transform::from_translation(eye).looking_at(focus, up)
+}
+
+#[test]
+fn camera_poses_keep_floors_behind_glass_in_the_expected_pass() {
+    for archive in [false, true] {
+        let mut simulation = history(archive);
+        let mut world = World::new();
+        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<Mesh>>();
+        let camera = world
+            .spawn((
+                SceneCamera,
+                Projection::Perspective(default()),
+                Transform::default(),
+            ))
+            .id();
+        setup(&mut world, ThemeName::Neon, Handle::default());
+        let mut saw_tail = false;
+        let mut saw_fade = false;
+        let mut saw_birth = false;
+        let mut previous_count = 0;
+        for frame in 0..simulation.frames(4).unwrap() {
+            simulation.advance_to(frame, 4);
+            let pose = color_pose(frame);
+            *world.get_mut::<Transform>(camera).unwrap() = pose;
+            place_tile_floor(&mut world, &simulation);
+
+            let trails = simulation.repository_trails();
+            saw_tail |= !trails.is_empty();
+            let live = (0..2).filter_map(|index| {
+                simulation
+                    .visible_repository_tile(index)
+                    .map(|tile| (index, tile))
+            });
+            let visible: Vec<_> = live.chain(trails).collect();
+            saw_birth |= previous_count == 1 && visible.len() > 1;
+            previous_count = visible.len();
+            saw_fade |= check_projected_floors(&world, &simulation, pose, &visible);
+        }
+        if archive {
+            assert!(saw_birth && saw_fade);
+        } else {
+            assert!(saw_tail);
+        }
+    }
+}
+
+fn check_projected_floors(
+    world: &World,
+    simulation: &Simulation,
+    pose: Transform,
+    visible: &[(usize, Tile)],
+) -> bool {
+    let env = world.resource::<Environment>();
+    let materials = world.resource::<Assets<StandardMaterial>>();
+    let meshes = world.resource::<Assets<Mesh>>();
+    let field = simulation.field_space();
+    let to_view = pose.compute_affine().inverse();
+    let mut fading = false;
+    for (floor, mode) in [
+        (&env.tile_floor, AlphaMode::Opaque),
+        (&env.fading_floor, AlphaMode::Blend),
+    ] {
+        let material = materials.get(&floor.material).unwrap();
+        assert_eq!(material.alpha_mode, mode);
+        assert_eq!(material.base_color, Color::srgb(0.02, 0.036, 0.06));
+        let expected: Vec<_> = visible
+            .iter()
+            .filter_map(|&(index, tile)| {
+                let alpha = simulation.repository_effect(index).1;
+                (alpha > 0.0 && (alpha < 1.0) == (mode == AlphaMode::Blend))
+                    .then_some((tile, alpha))
+            })
+            .collect();
+        let visibility = world.get::<Visibility>(floor.entity).unwrap();
+        if expected.is_empty() {
+            assert_eq!(*visibility, Visibility::Hidden);
+            continue;
+        }
+        assert_ne!(*visibility, Visibility::Hidden);
+        fading |= mode == AlphaMode::Blend;
+        let mesh = meshes.get(&floor.mesh).unwrap();
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("floor positions");
+        };
+        let Some(VertexAttributeValues::Float32x4(colors)) =
+            mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("floor colours");
+        };
+        assert_eq!(positions.len(), expected.len() * 6);
+        assert_eq!(colors.len(), positions.len());
+        for ((tile, alpha), (positions, colors)) in expected.into_iter().zip(
+            positions
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .zip(colors.as_chunks::<6>().0),
+        ) {
+            for ((floor, glass), color) in positions
+                .iter()
+                .zip(glass_positions(Some(tile)))
+                .zip(colors)
+            {
+                let floor =
+                    to_view.transform_point3(field.to_world(Vec3::from_array(*floor)));
+                let glass =
+                    to_view.transform_point3(field.to_world(Vec3::from_array(glass)));
+                assert!((floor.normalize() - glass.normalize()).length() < 0.00001);
+                assert!(floor.length() > glass.length());
+                assert!((color[3] - alpha).abs() < f32::EPSILON);
+            }
+        }
+    }
+    fading
+}
+
+#[derive(Resource, Default)]
+struct ColorAudit(Arc<Mutex<BTreeMap<u32, Vec<ColorSample>>>>);
+
+struct ColorSample {
+    repository: usize,
+    pixel: bevy::math::UVec2,
+    expected: [u8; 3],
+    fading: bool,
+}
+
+fn color_camera(mut commands: Commands, frame: Res<Frame>) {
+    commands.insert_resource(crate::scene::ScriptedCamera(color_pose(
+        frame.into_inner().index,
+    )));
+}
+
+fn paint_tile_colors(world: &mut World, opacity: &[f32]) {
+    let environment = world.resource::<Environment>();
+    let plane = environment.plane;
+    let floor = environment.tile_floor.entity;
+    let fading = environment.fading_floor.entity;
+    let ground = environment.material.clone();
+    let finish = environment.tile_floor.material.clone();
+    let fade = environment.fading_floor.material.clone();
+    let mut privileged = vec![plane, floor, fading];
+    let glass: Vec<_> = world
+        .query::<(
+            Entity,
+            &crate::scene::RepositoryGlass,
+            &MeshMaterial3d<StandardMaterial>,
+        )>()
+        .iter(world)
+        .map(|(entity, region, material)| {
+            privileged.push(entity);
+            (region.0, material.0.clone())
+        })
+        .collect();
+    let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+    for (handle, color) in [
+        (ground, LinearRgba::RED),
+        (finish, LinearRgba::BLUE),
+        (fade, LinearRgba::BLUE),
+    ] {
+        let mut material = materials.get_mut(&handle).unwrap();
+        material.base_color = color.into();
+        material.base_color_texture = None;
+    }
+    for (repository, handle) in glass {
+        let color = LinearRgba::new(
+            if repository == 0 { 0.0 } else { 1.0 },
+            1.0,
+            0.0,
+            opacity[repository] * 0.5,
+        );
+        materials.get_mut(&handle).unwrap().base_color = color.into();
+    }
+    for (entity, mut visibility) in world
+        .query_filtered::<(Entity, &mut Visibility), Or<(With<Mesh3d>, With<Node>)>>()
+        .iter_mut(world)
+    {
+        if !privileged.contains(&entity) {
+            *visibility = Visibility::Hidden;
+        }
+    }
+}
+
+fn interior_pixel(
+    camera: &Camera,
+    pose: &GlobalTransform,
+    field: framing::FieldSpace,
+    tile: Tile,
+) -> Option<bevy::math::UVec2> {
+    let project = |point| {
+        let point = framing::field_to_world(point);
+        let point = field.to_world(Vec3::new(point.x, GLASS_BOTTOM, point.y));
+        camera.world_to_viewport(pose, point).ok()
+    };
+    let centre = project(tile.low.midpoint(tile.high))?;
+    if centre.cmplt(Vec2::splat(2.0)).any()
+        || centre
+            .cmpge(camera.logical_viewport_size()? - Vec2::splat(2.0))
+            .any()
+    {
+        return None;
+    }
+    let [a, b, c, d] = tile.corners().map(project);
+    let corners = [a?, b?, c?, d?];
+    for index in 0..corners.len() {
+        let start = corners[index];
+        let edge = corners[(index + 1) % corners.len()] - start;
+        if edge.perp_dot(centre - start).abs() <= 2.0 * edge.length() {
+            return None;
+        }
+    }
+    Some(centre.as_uvec2())
+}
+
+fn sample_tile_colors(world: &mut World) {
+    let simulation = &world.resource::<Playback>().0;
+    let opacity: Vec<_> = (0..simulation.layout().repositories.len())
+        .map(|index| simulation.repository_effect(index).1)
+        .collect();
+    paint_tile_colors(world, &opacity);
+    let camera_entity = world
+        .query_filtered::<Entity, With<SceneCamera>>()
+        .single(world)
+        .unwrap();
+    world
+        .entity_mut(camera_entity)
+        .remove::<(Skybox, bevy::post_process::bloom::Bloom)>();
+    let camera = world.get::<Camera>(camera_entity).unwrap();
+    let pose = world.get::<GlobalTransform>(camera_entity).unwrap();
+    let simulation = &world.resource::<Playback>().0;
+    let field = simulation.field_space();
+    let tiles = (0..opacity.len())
+        .filter_map(|index| {
+            simulation
+                .visible_repository_tile(index)
+                .map(|tile| (index, tile))
+        })
+        .chain(simulation.repository_trails());
+    let mut samples = Vec::new();
+    for (repository, tile) in tiles {
+        let Some(pixel) = interior_pixel(camera, pose, field, tile) else {
+            continue;
+        };
+        let alpha = opacity[repository];
+        let tint_alpha = alpha * 0.5;
+        let expected = LinearRgba::new(
+            (1.0 - alpha) * (1.0 - tint_alpha)
+                + if repository == 0 { 0.0 } else { tint_alpha },
+            tint_alpha,
+            alpha * (1.0 - tint_alpha),
+            1.0,
+        );
+        let [r, g, b, _] = Srgba::from(expected).to_u8_array();
+        samples.push(ColorSample {
+            repository,
+            pixel,
+            expected: [r, g, b],
+            fading: alpha > 0.0 && alpha < 1.0,
+        });
+    }
+    let frame = world.resource::<Frame>().index;
+    world
+        .resource::<ColorAudit>()
+        .0
+        .lock()
+        .unwrap()
+        .insert(frame, samples);
+}
+
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn oblique_camera_keeps_tile_colors_through_birth_swap_and_archive() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, archive) in [("swap", false), ("birth-archive", true)] {
+        let simulation = history(archive);
+        let fps = 4;
+        let frames = simulation.frames(fps).unwrap();
+        let audit = ColorAudit::default();
+        let observations = Arc::clone(&audit.0);
+        let resolution = crate::resolution::Resolution {
+            width: 640,
+            height: 360,
+        };
+        let (mut app, target) =
+            crate::scene::headless(simulation, String::new(), fps, resolution);
+        app.insert_resource(audit)
+            .add_systems(Update, color_camera.before(crate::scene::animate))
+            .add_systems(
+                PostUpdate,
+                sample_tile_colors.after(crate::scene::labels).before(
+                    bevy::camera::visibility::VisibilitySystems::VisibilityPropagate,
+                ),
+            );
+        let directory = root.path().join(name);
+        crate::export::prepare(&directory).unwrap();
+        crate::export::render(&directory, (app, target), Some(frames), fps, None, None)
+            .unwrap();
+        let mut sampled_poses = [0; COLOR_POSES.len()];
+        let mut saw_fade = false;
+        for (&frame, samples) in observations.lock().unwrap().iter() {
+            let pose = frame as usize / 2 % COLOR_POSES.len();
+            sampled_poses[pose] += samples.len();
+            let image = image::open(directory.join(format!("frame-{frame:05}.png")))
+                .unwrap()
+                .to_rgb8();
+            for sample in samples {
+                saw_fade |= sample.fading;
+                let actual = image.get_pixel(sample.pixel.x, sample.pixel.y).0;
+                assert!(
+                    actual
+                        .into_iter()
+                        .zip(sample.expected)
+                        .all(|(a, e)| a.abs_diff(e) <= 4),
+                    "{name} frame {frame}, pose {pose}, tile {} at {}: {actual:?} vs {:?}",
+                    sample.repository,
+                    sample.pixel,
+                    sample.expected,
+                );
+            }
+        }
+        assert!(
+            sampled_poses.into_iter().all(|count| count >= 2),
+            "{sampled_poses:?}"
+        );
+        assert_eq!(saw_fade, archive);
+    }
 }
