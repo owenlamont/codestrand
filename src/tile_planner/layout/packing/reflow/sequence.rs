@@ -803,6 +803,7 @@ mod tests {
     fn seam_swap_restores_column_width_before_unequal_heights() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
+            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 4],
             gutters: vec![None; 4],

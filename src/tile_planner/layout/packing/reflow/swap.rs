@@ -661,6 +661,7 @@ mod tests {
 
     fn from_cells(cells: &[[f64; 4]]) -> Layout {
         Layout {
+            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             columns: Vec::new(),
             gutters: cells
@@ -861,6 +862,7 @@ mod tests {
             high: DVec2::new(x + 240.0, 240.0),
         });
         Layout {
+            allow_title_gap: false,
             columns: Vec::new(),
             tiles: cells
                 .iter()
@@ -927,6 +929,7 @@ mod tests {
         }
         .tile();
         let from = Layout {
+            allow_title_gap: false,
             columns: Vec::new(),
             minimum_heads: std::sync::Arc::default(),
             tiles: cells

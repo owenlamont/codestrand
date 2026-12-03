@@ -88,6 +88,7 @@ impl Insert {
                 .push((cell.high.y - gutter.low.y) / (gutter.high.y - gutter.low.y));
         }
         let combined = Layout {
+            allow_title_gap: false,
             minimum_heads: if source.minimum_heads.is_empty() {
                 std::sync::Arc::default()
             } else {

@@ -44,10 +44,28 @@ struct Field {
     height: f64,
     gap: f64,
     minimum_heads: Vec<glam::DVec2>,
-    compensate_gutters: bool,
+    fit_titles: bool,
 }
 
 impl Field {
+    fn minimum(&self, start: usize, stop: usize) -> glam::DVec2 {
+        self.minimum_heads
+            .get(start..stop)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .fold(
+                glam::DVec2::splat(f64::from(MIN_TILE_SIDE_PX)),
+                glam::DVec2::max,
+            )
+    }
+
+    fn minimum_width(&self, start: usize, stop: usize) -> f64 {
+        let rows = f64::from(u32::try_from(stop - start).expect("bounded rows"));
+        (self.minimum(start, stop).x + self.gap + 0.001)
+            .max((self.height / rows - self.gap) / TALL_CAP + self.gap)
+    }
+
     fn pair(&self, weights: &[f64], previous_columns: usize) -> Option<Vec<Band>> {
         if weights.len() != 2 {
             return None;
@@ -69,6 +87,7 @@ impl Field {
             floor.y.max(width / WIDE_CAP),
             width * TALL_CAP,
         )
+        .filter(|_| width >= floor.x)
         .map(|first| {
             let total = self.height - 2.0 * self.gap;
             (
@@ -87,6 +106,7 @@ impl Field {
             floor.x.max(height / TALL_CAP),
             height * WIDE_CAP,
         )
+        .filter(|_| height >= floor.y)
         .map(|first| {
             let total = self.width - 2.0 * self.gap;
             (
@@ -142,7 +162,7 @@ impl Field {
         };
         let members =
             f64::from(u32::try_from(selected.len()).expect("bounded repositories"));
-        let compensation = if self.compensate_gutters {
+        let compensation = if self.fit_titles {
             // More rows lose more visible area to gutters. These width corrections
             // sum to zero across the selected columns, preserving the field width.
             let mean = f64::from(u32::try_from(weights.len()).expect("bounded rows"))
@@ -152,16 +172,26 @@ impl Field {
             0.0
         };
         let width = self.width * share + compensation;
-        let minimum = self
-            .minimum_heads
-            .get(start..stop)
-            .unwrap_or_default()
-            .iter()
-            .copied()
-            .fold(
-                glam::DVec2::splat(f64::from(MIN_TILE_SIDE_PX)),
-                glam::DVec2::max,
-            );
+        let width = if self.fit_titles {
+            width.max(self.minimum_width(start, stop))
+        } else {
+            width
+        };
+        self.fitted_band(weights, start, stop, total, width)
+    }
+
+    fn fitted_band(
+        &self,
+        weights: &[f64],
+        start: usize,
+        stop: usize,
+        total: f64,
+        width: f64,
+    ) -> Option<Band> {
+        let selected = &weights[start..stop];
+        let members =
+            f64::from(u32::try_from(selected.len()).expect("bounded repositories"));
+        let minimum = self.minimum(start, stop);
         let low = (minimum.y + self.gap + 0.001)
             .max((width - self.gap) / WIDE_CAP + self.gap);
         let high = TALL_CAP * (width - self.gap) + self.gap;
@@ -208,6 +238,56 @@ impl Field {
         })
     }
 
+    fn fit_columns(&self, weights: &[f64], bands: &[Band]) -> Option<Vec<Band>> {
+        let floors: Vec<_> = bands
+            .iter()
+            .map(|band| self.minimum_width(band.start, band.stop))
+            .collect();
+        if floors.iter().sum::<f64>() > self.width {
+            return None;
+        }
+        let mut low = 0.0;
+        let mut high = 1.0;
+        for _ in 0..WATER_FILL_STEPS {
+            let factor = f64::midpoint(low, high);
+            let width: f64 = bands
+                .iter()
+                .zip(&floors)
+                .map(|(band, &floor)| (band.width * factor).max(floor))
+                .sum();
+            if width < self.width {
+                low = factor;
+            } else {
+                high = factor;
+            }
+        }
+        let total = weights.iter().sum();
+        let fitted: Vec<_> = bands
+            .iter()
+            .zip(floors)
+            .map(|(band, floor)| {
+                self.fitted_band(
+                    weights,
+                    band.start,
+                    band.stop,
+                    total,
+                    (band.width * high).max(floor),
+                )
+            })
+            .collect::<Option<_>>()?;
+        fitted
+            .windows(2)
+            .all(|pair| self.ordered(&pair[0], &pair[1]))
+            .then_some(fitted)
+    }
+
+    fn ordered(&self, before: &Band, after: &Band) -> bool {
+        (before.width - self.gap)
+            * (before.heights.last().expect("nonempty band") - self.gap)
+            + 1e-8
+            >= (after.width - self.gap) * (after.heights[0] - self.gap)
+    }
+
     fn extensions(
         &self,
         band: &Band,
@@ -221,11 +301,7 @@ impl Field {
         for &index in previous {
             let previous = &states[index];
             let last = &bands[previous.band];
-            if (last.width - self.gap)
-                * (last.heights.last().expect("nonempty band") - self.gap)
-                + 1e-8
-                < (band.width - self.gap) * (band.heights[0] - self.gap)
-            {
+            if !self.ordered(last, band) {
                 continue;
             }
             let columns = previous.columns + 1;
@@ -319,23 +395,29 @@ impl Field {
                 ..state.score
             }
         };
-        let best = *ending[weights.len()]
+        ending[weights.len()]
             .iter()
             .filter(|&&index| columns == 0 || states[index].columns == columns)
-            .min_by(|&&a, &&b| score(a).compare(score(b)))?;
-        let best_score = score(best);
-        let mut cursor = Some(best);
-        let mut result = Vec::new();
-        while let Some(index) = cursor {
-            result.push(bands[states[index].band].clone());
-            cursor = states[index].previous;
-        }
-        result.reverse();
-        Some((best_score, result))
+            .filter_map(|&best| {
+                let mut best_score = score(best);
+                let mut cursor = Some(best);
+                let mut result = Vec::new();
+                while let Some(index) = cursor {
+                    result.push(bands[states[index].band].clone());
+                    cursor = states[index].previous;
+                }
+                result.reverse();
+                if self.fit_titles {
+                    result = self.fit_columns(weights, &result)?;
+                    best_score.cost = result.iter().map(|band| band.cost).sum();
+                }
+                Some((best_score, result))
+            })
+            .min_by(|(a, _), (b, _)| a.compare(*b))
     }
 
     fn choose(&self, weights: &[f64], cuts: &[usize], blend: f64) -> Option<Vec<Band>> {
-        if blend == 0.0 && !self.compensate_gutters {
+        if blend == 0.0 && !self.fit_titles {
             return self
                 .partition(weights, cuts, 0, blend)
                 .map(|(_, bands)| bands);
@@ -384,9 +466,9 @@ pub(super) fn select(
                 .total_cmp(&counts[a])
                 .then_with(|| {
                     let widths = previous
-                        .minimum_head(a)
+                        .requested_head(a)
                         .x
-                        .total_cmp(&previous.minimum_head(b).x);
+                        .total_cmp(&previous.requested_head(b).x);
                     if descending { widths.reverse() } else { widths }
                 })
                 .then(a.cmp(&b))
@@ -397,7 +479,26 @@ pub(super) fn select(
             return layout;
         }
     }
-    panic!("field admits a title-aware sorted partition");
+    order.sort_by(|&a, &b| counts[b].total_cmp(&counts[a]).then(a.cmp(&b)));
+    let geometry_only = Layout {
+        minimum_heads: std::sync::Arc::default(),
+        allow_title_gap: false,
+        ..previous.clone()
+    };
+    let mut fallback = select_order(space, counts, &order, &geometry_only, false)
+        .expect("geometry-only baseline fits valid live counts");
+    let gap = order.iter().fold(glam::Vec2::ZERO, |gap, &id| {
+        gap.max(previous.requested_head(id) - fallback.tiles[id].unwrap().pixels())
+    });
+    eprintln!(
+        "tile planning title_floor_gap_px={}x{} repositories={}",
+        gap.x,
+        gap.y,
+        order.len()
+    );
+    fallback.minimum_heads = previous.minimum_heads.clone();
+    fallback.allow_title_gap = true;
+    fallback
 }
 
 fn select_order(
@@ -405,10 +506,11 @@ fn select_order(
     counts: &[f32],
     order: &[usize],
     previous: &Layout,
-    compensate_gutters: bool,
+    fit_titles: bool,
 ) -> Option<Layout> {
     let result = Layout {
         minimum_heads: previous.minimum_heads.clone(),
+        allow_title_gap: false,
         tiles: vec![None; counts.len()],
         gutters: vec![None; counts.len()],
         columns: Vec::new(),
@@ -424,9 +526,9 @@ fn select_order(
         gap: f64::from(space.gap),
         minimum_heads: order
             .iter()
-            .map(|&id| previous.minimum_head(id).as_dvec2())
+            .map(|&id| previous.requested_head(id).as_dvec2())
             .collect(),
-        compensate_gutters,
+        fit_titles,
     };
     let weights: Vec<_> = order
         .iter()
@@ -459,13 +561,12 @@ fn select_order(
                 cut
             })
             .collect();
-        geometry
-            .choose(&weights, &cuts, blend)
-            .expect("membership preference preserves feasibility")
+        geometry.choose(&weights, &cuts, blend).unwrap_or(bands)
     } else {
         bands
     };
-    Some(place(space, order, bands, geometry.height, result))
+    let layout = place(space, order, bands, geometry.height, result);
+    layout.heads_fit().then_some(layout)
 }
 
 fn place(
@@ -533,6 +634,81 @@ fn place(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn a_wide_title_reserves_its_column_before_width_is_redistributed() {
+        let previous = Layout {
+            minimum_heads: [908.0, 26.0, 26.0]
+                .map(|width| glam::Vec2::new(width, 16.0))
+                .into(),
+            ..Layout::default()
+        };
+        let space = Space::new(4.0, 1.0);
+        let layout = select(space, &[10.0; 3], &[true; 3], &previous);
+        assert!(!layout.allow_title_gap);
+        assert!(layout.heads_fit());
+        let total: f32 = layout.tiles.iter().flatten().map(|tile| tile.area()).sum();
+        for tile in layout.tiles.iter().flatten() {
+            assert!((0.8 / 3.0..=1.2 / 3.0).contains(&(tile.area() / total)));
+            assert!((1.0 / 3.5..=3.5).contains(&tile.ground_aspect()));
+        }
+        super::super::sequence::Sequence::new(layout.clone(), layout, Vec::new())
+            .audit(space);
+    }
+
+    #[test]
+    fn an_infeasible_title_floor_keeps_playback_and_can_recover() {
+        let previous = Layout {
+            minimum_heads: vec![glam::Vec2::new(500.0, 16.0); 12].into(),
+            ..Layout::default()
+        };
+        let space = Space::new(4.0, 1.0);
+        let crowded = select(space, &[1.0; 12], &[true; 12], &previous);
+        assert!(crowded.allow_title_gap);
+        assert!(crowded.heads_fit());
+        assert_eq!(crowded.minimum_heads, previous.minimum_heads);
+        let mut active = [false; 12];
+        active[0] = true;
+        let recovered = select(space, &[1.0; 12], &active, &crowded);
+        assert!(!recovered.allow_title_gap);
+        assert!(recovered.heads_fit());
+    }
+
+    #[test]
+    fn a_title_wider_than_the_glass_uses_the_reported_fallback() {
+        let space = Space::new(4.0, 1.0);
+        let width = space.field(super::super::super::GUTTER_MARGIN).pixels().x;
+        let previous = Layout {
+            minimum_heads: [glam::Vec2::new(width, 16.0), glam::Vec2::splat(16.0)]
+                .into(),
+            ..Layout::default()
+        };
+        let layout = select(space, &[1.0; 2], &[true; 2], &previous);
+        assert!(layout.allow_title_gap);
+        assert!(layout.heads_fit());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn arbitrary_title_floors_keep_a_legal_endpoint(
+            entries in prop::collection::vec((1u16..100, 16u16..1500, 16u16..200), 1..9),
+        ) {
+            let counts: Vec<_> = entries.iter().map(|&(count, _, _)| f32::from(count)).collect();
+            let previous = Layout {
+                minimum_heads: entries.iter().map(|&(_, width, height)| {
+                    glam::Vec2::new(f32::from(width), f32::from(height))
+                }).collect(),
+                ..Layout::default()
+            };
+            let space = Space::new(4.0, 1.0);
+            let layout = select(space, &counts, &vec![true; entries.len()], &previous);
+            prop_assert!(layout.heads_fit());
+            super::super::sequence::Sequence::new(layout.clone(), layout, Vec::new())
+                .audit(space);
+        }
+    }
 
     #[test]
     fn equal_rank_tiles_can_group_their_wide_titles() {
@@ -588,7 +764,7 @@ mod tests {
                 height,
                 gap: 4.0,
                 minimum_heads: Vec::new(),
-                compensate_gutters: false,
+                fit_titles: false,
             };
             let bands = field.pair(&[75.0, 25.0], 0).unwrap();
             let areas: Vec<_> = bands
@@ -619,7 +795,7 @@ mod tests {
             height: 636.0,
             gap: 4.0,
             minimum_heads: Vec::new(),
-            compensate_gutters: false,
+            fit_titles: false,
         };
         for count in [1, 2, 4, 8, 16, 32, 64, 128, 256] {
             let weights: Vec<_> = (1..=count).rev().map(f64::from).collect();

@@ -70,6 +70,7 @@ impl Key {
             .collect();
         let count = rectangles.len() / 2;
         Layout {
+            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: rectangles[..count].to_vec(),
             gutters: rectangles[count..].to_vec(),
@@ -371,6 +372,7 @@ mod tests {
                 .collect();
             align_drawn_layout(
                 &Layout {
+                    allow_title_gap: false,
                     minimum_heads: std::sync::Arc::default(),
                     tiles,
                     gutters,
@@ -687,6 +689,7 @@ mod tests {
     fn columns(counts: &[usize]) -> Layout {
         let count = counts.iter().sum();
         let mut layout = Layout {
+            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; count],
             gutters: vec![None; count],
@@ -1015,6 +1018,7 @@ mod tests {
     fn nine_place_walk_is_one_planned_insert() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
+            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 10],
             gutters: vec![None; 10],

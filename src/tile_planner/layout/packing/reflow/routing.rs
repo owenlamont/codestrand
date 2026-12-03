@@ -347,6 +347,7 @@ mod tests {
         }
         let total = if opening { count } else { 2 * count - 1 };
         let mut layout = Layout {
+            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; total],
             gutters: vec![None; total],

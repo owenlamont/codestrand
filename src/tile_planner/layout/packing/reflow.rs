@@ -58,10 +58,18 @@ pub struct Layout {
     pub gutters: Vec<Option<Tile>>,
     pub(crate) columns: Vec<columns::Column>,
     pub(crate) minimum_heads: std::sync::Arc<[glam::Vec2]>,
+    pub(crate) allow_title_gap: bool,
 }
 
 impl Layout {
     fn minimum_head(&self, id: usize) -> glam::Vec2 {
+        if self.allow_title_gap {
+            return glam::Vec2::splat(super::MIN_TILE_SIDE_PX);
+        }
+        self.requested_head(id)
+    }
+
+    fn requested_head(&self, id: usize) -> glam::Vec2 {
         self.minimum_heads
             .get(id)
             .copied()

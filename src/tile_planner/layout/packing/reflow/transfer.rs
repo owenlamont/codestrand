@@ -680,6 +680,7 @@ mod tests {
         use super::super::{Space, construct::Builder, sequence::Sequence, swap::Swap};
         let space = Space::new(0.0, 1.0);
         let mut before = Layout {
+            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 3],
             gutters: vec![None; 3],
@@ -744,6 +745,7 @@ mod tests {
             })
             .collect();
         Layout {
+            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles,
             gutters,
