@@ -106,18 +106,18 @@ thresholds.
 | — | Pre-cap spread, mean and median px, cap cost, floor-bound share | Reported |
 
 In the default overview, background may appear only in tile gutters, or inside an
-archived tile's frozen rectangle while it fades and closes. An archived tile greys, then
-its glass, floor, contents and title fade together for 2.5 s with geometry frozen;
-closure starts when the fade ends. An empty field may remain empty until a repository
-or commit arrives. Births and tile motions leave no uncovered non-gutter area;
-whole-playback checks allow only floating-point rounding tolerance. Cover counts heads
-and tails.
+archived tile's frozen rectangle while it fades and while the gap closes. An archived
+tile greys as its glass, floor, contents and title fade together over 2.5 s with
+geometry frozen; closure starts when the fade ends. An empty field may remain empty
+until a repository or commit arrives. Births and tile motions leave no uncovered
+non-gutter area; whole-playback checks allow only floating-point rounding tolerance.
+Cover counts heads and tails.
 
-Settled tiles sit in columns in descending area, largest at the top left. Shares
-minimise the worst relative deviation from proportional live-file shares within rank 2
-and the title floors; rank 4 is asserted on generated histories and best effort on real
-ones. Coverage is live files × glyph width² ÷ tile area. Layouts never reserve space
-for a lifetime peak.
+Settled tiles sit in columns in descending area, largest at the top left. Shares follow
+live-file counts within rank 2 and the title floors; the two-tile solver minimises the
+worst relative deviation. Ranks 4 and 5 are best effort: the generated density and
+coverage check is ignored. Coverage is live files × glyph width² ÷ tile area. Layouts
+never reserve space for a lifetime peak.
 
 Every valid count timeline produces a playable schedule. Each layout event builds a
 legal route first, then improves it within `--max-planning-time`. Log each limit hit
@@ -126,14 +126,15 @@ retained plan cannot fit the memory limit, and reports that limit. Full cover,
 disjoint finite geometry and the minimum side stay hard. No tile appears before its
 displayed birth begins.
 
-Tiles change place only by swap, transfer or insert; births, archives and share
-changes resize them. A motion's edges hold one speed of 9–12 reference px per tick,
-with a shorter tick allowed at each end. History advances during motion: the first
-commit needing a moving tile waits for it, and outstanding rays land before their tile
-moves. A settled order holds for at least 3 s. During a motion, content and title stay
-in a rectangular head that keeps the title floor and the minimum side; tails are plain
-tile background. Rank 2's aspect caps apply to settled tiles, and its minimum side is
-waived only while a tile enters or leaves.
+Tiles change place only by swap, transfer or insert; births, archives and share changes
+resize them. A motion's edges hold one speed of at most 12 reference px per tick, with a
+shorter tick allowed at each end. A short motion rounded to whole ticks runs slower: a
+13 px resize moves 6.5 px per tick. History advances during motion: the first commit
+needing a moving tile waits for it, and outstanding rays land before their tile moves. A
+settled order holds for at least 3 s. During a motion, content and title stay in a
+rectangular head that keeps the title floor and the minimum side; tails are plain tile
+background. Rank 2's aspect caps apply to settled tiles, and its minimum side is waived
+only while a tile enters or leaves.
 
 A title shows from birth as soon as it fits and keeps at least 4 px of ink. When no
 layout fits every title floor, keep cover and the minimum side, log the shortfall and
@@ -170,5 +171,6 @@ rules 3 and 4 are soft. Apply them in order.
 
 Spend most motion on rays, heat and file changes. Check new motion in an exported
 movie alongside the metrics.
-Export keeps a static overview with no camera tracking or follow modes. Preview
+Export defaults to a static overview; `--camera-path` scripts the camera. There is no
+camera tracking or follow mode. Preview
 camera pitch stays within ±90°, with no roll and the eye above the file plane.

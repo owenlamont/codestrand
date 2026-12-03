@@ -45,15 +45,17 @@ fetching or choose the FFmpeg executable, so treat one from elsewhere like a scr
 
 ## Advanced settings
 
-`--max-planning-time` sets the improvement budget for each layout event in seconds.
-The default is 5; the accepted range is 0.01 through 86,400, inclusive. Target selection
-and a legal baseline always finish, even if they exceed this budget. Remaining time
-improves the route. When the limit binds, the result can vary between machines.
-Codestrand reports each limit hit, the route's move count, its lower bound and the gap.
+`--max-planning-time` sets the time allowed for each layout event in seconds. The
+default is 5; the accepted range is 0.01 through 86,400, both endpoints inclusive. The
+timer starts before target selection. Target selection and a legal baseline always
+finish, even if they exceed the allowance; whatever time remains improves the route.
+When the limit binds, the result can vary between machines. Codestrand reports each
+limit hit, the route's move count, its lower bound and the gap.
 
-`--max-memory` optionally caps planner memory in MiB, including the limit itself.
-Unset, planning uses available physical RAM. The accepted range is 1 through 1,048,576,
-inclusive, further limited by available RAM. Search stops improving when the budget
-is exhausted. If a legal baseline cannot fit, planning stops and reports the limit and
-the memory the plan needs.
+`--max-memory` optionally caps planner memory in MiB. The accepted range is 1 through
+1,048,576, both endpoints inclusive. The effective limit is the smaller of the cap and
+the available physical RAM; unset, it is the available RAM. Search stops improving when
+the limit is reached. Planning stops before it starts when its memory estimate exceeds
+the limit, and later if a legal baseline cannot fit; both report the limit and the
+memory needed.
 Both settings also work as keys in the TOML file.

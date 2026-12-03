@@ -189,12 +189,12 @@ impl ContributorTravel {
     reason = "each bool is an independent clap switch"
 )]
 struct Source {
-    /// Inclusive improvement budget per tile event, in seconds (0.01–86400).
-    /// Baseline construction may exceed it; results can vary between machines when reached.
+    /// Seconds allowed per tile event (0.01–86400, both endpoints inclusive).
+    /// Target selection and the baseline spend it first and may overrun; improvement gets the rest. Results can vary between machines when reached.
     #[arg(long, default_value_t = 5.0, value_parser = positive_seconds, help_heading = "Advanced settings")]
     max_planning_time: f32,
-    /// Optional inclusive planner payload limit in MiB (1–1048576).
-    /// Unset means available physical RAM; an explicit limit cannot exceed available RAM.
+    /// Planner memory limit in MiB (1–1048576, both endpoints inclusive).
+    /// The effective limit is the smaller of this and available physical RAM. Planning stops if its estimate exceeds the limit.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1_048_576), help_heading = "Advanced settings")]
     max_memory: Option<u64>,
     #[arg(skip)]
