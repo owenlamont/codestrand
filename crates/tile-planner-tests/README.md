@@ -1,8 +1,8 @@
-# Count-only tile planner
+# Tile planner test harness
 
-This test crate compiles the application's canonical `src/tile_planner` module.
-Its normal dependencies are `glam`, `anyhow` and `rayon`; it does not load Git, Bevy or
-directory layouts.
+This crate only runs the tile planner's tests without Bevy or Git, and is never
+published. It compiles the application's canonical `src/tile_planner` module; its normal
+dependencies are `glam` and `rayon`.
 
 `plan(Timeline, gutter, memory_limit, planning_time)` accepts live-file counts at each
 60 Hz tick, birth intervals and optional archive intervals. Valid timelines produce a
@@ -21,7 +21,7 @@ and retries the requested title floors at later endpoints.
 Run the small property suite from the repository root:
 
 ```sh
-cargo nextest run --locked --manifest-path crates/tile-planner/Cargo.toml --lib
+cargo nextest run --locked --manifest-path crates/tile-planner-tests/Cargo.toml --lib
 ```
 
 Both modes start with at most four repositories. Set `CODESTRAND_TILE_SOAK=1` for 512

@@ -38,7 +38,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "codestrand-tile-planner"
+name = "codestrand-tile-planner-tests"
 version = "0.3.1"
 dependencies = [
  "anyhow",
