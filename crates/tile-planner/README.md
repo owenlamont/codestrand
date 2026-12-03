@@ -8,12 +8,11 @@ directory layouts.
 60 Hz tick, birth intervals and optional archive intervals. Valid timelines produce a
 playable schedule within the memory limit.
 
-~~Certified search had a 250 ms cooperative budget and a fixed-column fallback.~~
 A legal route finishes before budgeted improvement. The application defaults to five
 seconds per event; a baseline can exceed that budget. Search reports the achieved move
 count, lower bound and unproven gap. Swaps, transfers, inserts and lifecycle changes
-preserve cover and move edges at 12 reference pixels per tick. Outstanding rays drain
-before their tiles move; unaffected services advance with history.
+preserve cover and move edges at up to 12 reference pixels per tick. Outstanding rays
+drain before their tiles move; unaffected services advance with history.
 
 `plan_with_head_sizes` accepts title-sized head floors. If the candidates cannot fit
 them, planning preserves cover and the 16 px geometry floor, logs the title shortfall,

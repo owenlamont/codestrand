@@ -244,12 +244,9 @@ An ending before the selected playback interval is already complete when playbac
 
 The ending tile greys and fades in place over 2.5 playback seconds. Files and
 directories grey, rise and fade over the same interval.
-Neighbours start reclaiming the space as soon as the fade completes. The edges close
-over four seconds. Commits due during reclaim wait in order until the edges settle.
-If two exits start less than four seconds apart before adding any travel waits, both
-take five seconds to keep tile edges moving steadily. Exits that start together count
-as one for this rule. The extra second does not extend the overlap test to later exits.
-Text fades in place.
+The glass and title fade too, so the background shows through the tile's rectangle.
+Nothing moves until the fade completes. Neighbours then close the gap at the tile edge
+speed, so closing takes longer across a larger tile. Text fades in place.
 
 ## Contributor and file lifecycles
 
@@ -301,6 +298,7 @@ local layout and one uniform scale, with a fixed quarter-turn chosen for its his
 Content grows to use the space in roomy tiles and scales down as its tile shrinks.
 Zoom anticipates tree growth and changes gradually in the direction of tile motion.
 Each repository title fills the tile as far as its proportions and padding allow.
+A new tile shows its title as soon as the title fits, before its first commit.
 The visible letters are centered on the tile surface underneath files and directories.
 The title stays aligned with the tile when you tilt or move the camera. Zooming in can
 reveal titles whose letters are too small on screen in the overview. Titles use bundled
@@ -309,19 +307,22 @@ Contributor names use a 12-pixel screen font. Directory and touched-file labels 
 10-pixel screen font and can end in an ellipsis when space runs out.
 
 The opening shows every repository still active from before the selected range.
-These repositories are arranged in bands.
+Tiles sit in columns in descending size, with the largest at the top left.
 If none are active, the first repository has a lead-in tile.
 New tiles use up to 1.5 seconds of lead-in and settle before their first commit.
 Growth can overlap for nearby arrivals. Commits retain their order.
 
-Shared boundaries move to balance area against live file counts. Two neighbours can
-turn or exchange positions when the move improves density beyond the best boundary
-move. During an exchange, gaps can open within the pair's combined rectangle.
-Tiles stay disjoint and the gutters stay connected during the move.
+Shared boundaries move to balance area against live file counts. When counts change
+the size order, tiles swap places, transfer between columns or insert into a new
+position. A moving tile keeps its files and title in a rectangular head, and a tail in
+the tile's background colour covers the ground it is leaving. Tile edges move at up to
+12 reference pixels per tick, 720 per playback second. Apart from an ending tile's
+fade, only gutters show the background. Tiles stay disjoint during every move.
 
-Settled tiles use a ground-aspect range of 1:3.5 to 3.5:1, inclusive. If an archive
-cannot close on schedule within that range, the planner uses the certified closure
-with the smallest maximum aspect ratio and tries to restore the limit later.
+Settled tiles are at most five times as wide as tall and at most twice as tall as wide,
+inclusive, and every side is at least 16 reference pixels. A title keeps at least four
+pixels of letter height, which sets a wider minimum for tiles with long names. If no
+layout fits every title, playback continues and the title returns when it fits.
 `--gutter` sets spacing in 1280×720 reference pixels. The default is `4` and the
 range is `0`–`20`, inclusive. Tiles touch at `0`. The camera fits the whole field.
 Contributor names prefer clear space outside the file and directory layout, with a

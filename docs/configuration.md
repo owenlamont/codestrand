@@ -54,5 +54,6 @@ Codestrand reports each limit hit, the route's move count, its lower bound and t
 `--max-memory` optionally caps planner memory in MiB, including the limit itself.
 Unset, planning uses available physical RAM. The accepted range is 1 through 1,048,576,
 inclusive, further limited by available RAM. Search stops improving when the budget
-is exhausted; a legal baseline that cannot fit reports the cap and estimated memory needed.
+is exhausted. If a legal baseline cannot fit, planning stops and reports the limit and
+the memory the plan needs.
 Both settings also work as keys in the TOML file.
