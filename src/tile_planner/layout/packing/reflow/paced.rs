@@ -251,6 +251,12 @@ fn prepare_birth(
         && settled_layout_is_legal(&collapsed.current, space))
     .then_some(collapsed.current)
 }
+#[cfg(test)]
+thread_local! {
+    /// Events whose reorder was deferred, counted beside the log line.
+    static DEFERRED_REORDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The event's plan and the layout it reaches, or `None` when a deferred
 /// reorder leaves nothing to move.
 fn search_event(
@@ -291,7 +297,8 @@ fn search_event(
             target.tiles.iter().flatten().count(),
             super::order_bound::estimate(current, target).0,
         );
-        // Archives always construct; a birth joins the last column or fails here.
+        #[cfg(test)]
+        DEFERRED_REORDERS.set(DEFERRED_REORDERS.get() + 1);
         let (held, plan) = super::search::constructive::membership_only(
             current,
             target,
@@ -299,7 +306,7 @@ fn search_event(
             limit.saturating_sub(baseline),
         )
         .ok_or(Error::InvalidTimeline(
-            "no room to add a repository while its reorder is deferred",
+            "the field cannot fit another repository column at the minimum tile side",
         ))?;
         return Ok((held != *current).then_some((plan, held)));
     };
@@ -1666,8 +1673,45 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_birth_opens_a_column_when_the_last_one_is_full() {
+        let mut rows = vec![vec![10.0; 6]; 400];
+        for row in &mut rows[..200] {
+            row[5] = 0.0;
+        }
+        let births = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (110, 200)];
+        // Heads 200 px tall leave room for three rows in a column.
+        let heads = [glam::Vec2::new(26.0, 200.0); 6];
+        super::super::search::BACKSTOP_WORK.set(Some(0));
+        let plan = Program::compile_bounded(
+            Timeline {
+                live_files: &rows,
+                births: &births,
+                archives: &[None; 6],
+            },
+            Space::new(4.0, 1.0),
+            MEMBERSHIP_LOOK_AHEAD_TICKS,
+            2 * 1024 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services::default(),
+            &heads,
+        );
+        super::super::search::BACKSTOP_WORK.set(None);
+        let plan = plan.unwrap();
+        let columns = |layout| super::super::topology::Slots::from_layout(layout).0;
+        assert_eq!(columns(&plan.opening), [vec![0, 1], vec![2, 3, 4]]);
+        assert_eq!(
+            columns(&plan.events[0].sequence.after),
+            [vec![0, 1], vec![2, 3, 4], vec![5]]
+        );
+        super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
+            .unwrap();
+    }
+
+    #[test]
     fn a_reorder_with_no_route_in_the_work_bound_keeps_its_order() {
+        DEFERRED_REORDERS.set(0);
         let plan = reversal_through_the_backstop(4, 0);
+        assert_eq!(DEFERRED_REORDERS.get(), 1, "one logged deferral");
         assert!(
             plan.events.is_empty(),
             "the reversal waits for a later event"

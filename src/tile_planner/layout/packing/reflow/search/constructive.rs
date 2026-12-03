@@ -445,7 +445,8 @@ pub(in super::super) fn plan(
 }
 
 /// Only the event's archives and births, with the layout they reach: survivors
-/// keep their current order and each new tile joins the last column.
+/// keep their current order and each new tile joins the last column, or a new
+/// rightmost column when that one is full.
 pub(in super::super) fn membership_only(
     before: &Layout,
     goal: &Layout,
@@ -469,11 +470,19 @@ pub(in super::super) fn membership_only(
         let slots = Slots::from_layout(&route.current);
         let column = slots.0.len() - 1;
         let row = slots.0[column].len();
-        route.apply(Action::Birth {
+        let joined = route.apply(Action::Birth {
             member,
             column,
             row,
-        })?;
+        });
+        if joined.is_none() {
+            route.apply(Action::Open)?;
+            route.apply(Action::Birth {
+                member,
+                column: column + 1,
+                row: 0,
+            })?;
+        }
     }
     let held = route.current.clone();
     Route {
