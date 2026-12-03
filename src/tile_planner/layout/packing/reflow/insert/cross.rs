@@ -352,6 +352,15 @@ impl Cross {
                 .map_or(0, |motion| motion.duration())
     }
 
+    #[cfg(test)]
+    pub(super) fn phase_ticks_in_order(&self) -> Vec<usize> {
+        self.preparation
+            .iter()
+            .map(|motion| motion.duration())
+            .chain(self.spans)
+            .collect()
+    }
+
     pub(super) fn heap_bytes(&self) -> u128 {
         self.source.heap_bytes()
             + self.target.heap_bytes()

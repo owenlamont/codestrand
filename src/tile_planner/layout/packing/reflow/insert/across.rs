@@ -256,7 +256,25 @@ impl Across {
 
     #[cfg(test)]
     pub fn inspect(&self, members: &[usize]) -> serde_json::Value {
-        serde_json::json!({"insert": members, "cross_column": true, "reverse": self.reverse})
+        serde_json::json!({
+            "insert": members,
+            "cross_column": true,
+            "reverse": self.reverse,
+            "phase_ticks": [self.phase_ticks()],
+        })
+    }
+
+    #[cfg(test)]
+    fn phase_ticks(&self) -> Vec<usize> {
+        let mut crossing = self.motion.phase_ticks_in_order();
+        if self.reverse {
+            crossing.reverse();
+        }
+        self.preparation
+            .iter()
+            .map(super::super::construct::Motion::duration)
+            .chain(crossing)
+            .collect()
     }
 
     #[cfg(test)]
@@ -380,6 +398,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Whether each head edge holds one speed of 9 to 12 px per tick inside
+    /// every phase, with a shorter tick only at the phase's start or end.
+    fn holds_phase_speed(motion: &Across, phase_ticks: &[usize]) -> bool {
+        let cap = super::super::super::swap::MAX_EDGE_STEP_PX;
+        let pixels = framing::VIEWPORT * 0.5;
+        let edges = |tick| {
+            let (frame, _) = motion.frame(tick);
+            let heads = motion.members.iter().map(|&id| frame.tiles[id].unwrap());
+            heads
+                .flat_map(|head| [head.low * pixels, head.high * pixels])
+                .flat_map(|corner| corner.to_array())
+                .collect::<Vec<_>>()
+        };
+        let mut start = 0;
+        phase_ticks.iter().all(|&span| {
+            let positions: Vec<_> = (start..=start + span).map(edges).collect();
+            start += span;
+            (0..positions[0].len()).all(|edge| {
+                let steps: Vec<_> = positions
+                    .windows(2)
+                    .map(|pair| (pair[1][edge] - pair[0][edge]).abs())
+                    .collect();
+                let moving = |step: &f32| *step > 0.001;
+                let Some(first) = steps.iter().position(moving) else {
+                    return true;
+                };
+                let run = &steps[first..=steps.iter().rposition(moving).unwrap()];
+                let interior = run.get(1..run.len() - 1).unwrap_or_default();
+                let speed = interior.first().copied().unwrap_or(cap);
+                (0.75 * cap..=cap + 0.001).contains(&speed)
+                    && interior
+                        .iter()
+                        .all(|step| (step - speed).abs() <= 0.01 * speed)
+                    && run.iter().all(|&step| step <= 1.01 * speed)
+            })
+        })
+    }
+
+    #[test]
+    fn cross_insert_declares_each_phase_end() {
+        let motion = Across::plan(&layout(&[3, 4]), 5, &[1, 2, 3, 4], 4.0).unwrap();
+        let declared = motion.phase_ticks();
+        assert_eq!(
+            motion.inspect(&motion.members)["phase_ticks"],
+            serde_json::json!([declared])
+        );
+        assert_eq!(declared.iter().sum::<usize>(), motion.duration());
+        assert!(holds_phase_speed(&motion, &declared));
+        let mut late = declared.clone();
+        late[0] += 1;
+        late[1] -= 1;
+        assert!(!holds_phase_speed(&motion, &late), "late phase end");
+        assert!(
+            !holds_phase_speed(&motion, &[motion.duration()]),
+            "undeclared phase ends"
+        );
+
+        let passed = [0, 1, 2, 3, 4, 5];
+        let forward = Across::plan(&layout(&[3, 4]), 6, &passed, 4.0).unwrap();
+        let reverse = Across::plan(&forward.target, 6, &passed, 4.0).unwrap();
+        assert!(reverse.reverse);
+        assert!(holds_phase_speed(&reverse, &reverse.phase_ticks()));
     }
 
     fn audit_motion(motion: &Across) {
