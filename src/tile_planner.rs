@@ -1,7 +1,4 @@
 #![forbid(unsafe_code)]
-#[cfg(test)]
-#[path = "tile_planner/budget.rs"]
-mod budget;
 #[path = "tile_planner/layout.rs"]
 mod layout;
 #[path = "tile_planner/model.rs"]

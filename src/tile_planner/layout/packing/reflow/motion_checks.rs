@@ -42,9 +42,7 @@ pub(crate) fn audited(
     gutter: f32,
     counts: &[Vec<f32>],
 ) -> anyhow::Result<()> {
-    hard(program, field, gutter, counts.len())?;
-    eprintln!("QUALITY {:?}", quality(program, gutter, counts));
-    Ok(())
+    hard(program, field, gutter, counts.len())
 }
 
 pub(crate) fn hard(
@@ -98,8 +96,6 @@ pub(crate) fn hard(
     }
     Ok(())
 }
-
-pub(crate) use super::motion_quality::quality;
 
 pub(crate) use super::coverage::{gutter_bands, uncovered};
 

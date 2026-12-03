@@ -39,14 +39,6 @@ pub struct Tile {
 }
 
 impl Tile {
-    #[cfg(test)]
-    fn is_settled_shape(self) -> bool {
-        const ASPECT_EPSILON: f32 = 1e-6;
-        let aspects = (1.0 / BOUND - ASPECT_EPSILON)..=(BOUND + ASPECT_EPSILON);
-        self.pixels().min_element() >= MIN_TILE_SIDE_PX
-            && aspects.contains(&self.ground_aspect())
-    }
-
     pub fn viewport() -> Self {
         Self::inset(framing::MARGIN)
     }

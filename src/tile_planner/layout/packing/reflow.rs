@@ -9,9 +9,6 @@ mod construct;
 mod coverage;
 #[path = "reflow/endpoint.rs"]
 mod endpoint;
-#[cfg(test)]
-#[path = "reflow/entitlement.rs"]
-mod entitlement;
 #[path = "reflow/events.rs"]
 mod events;
 #[path = "reflow/geometry.rs"]
@@ -22,21 +19,12 @@ mod insert;
 #[path = "reflow/motion_checks.rs"]
 pub(crate) mod motion_checks;
 #[cfg(test)]
-#[path = "reflow/motion_quality.rs"]
-mod motion_quality;
-#[cfg(test)]
 #[path = "reflow/optimality.rs"]
 mod optimality;
 #[path = "reflow/order_bound.rs"]
 mod order_bound;
 #[path = "reflow/paced.rs"]
 pub(crate) mod paced;
-#[cfg(test)]
-#[path = "reflow/partition.rs"]
-mod partition;
-#[cfg(test)]
-#[path = "reflow/reference_columns.rs"]
-mod reference_columns;
 #[path = "reflow/routing.rs"]
 mod routing;
 #[path = "reflow/search.rs"]

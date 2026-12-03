@@ -244,24 +244,9 @@ fn a_second_repository_is_visible_before_its_first_service() {
     );
 }
 
-fn audit_case(
-    planned: &Planned,
-    timeline: Timeline<'_>,
-    planning: std::time::Duration,
-) -> anyhow::Result<()> {
+fn audit_case(planned: &Planned, timeline: Timeline<'_>) -> anyhow::Result<()> {
     let field = planned.plan.field();
-    checks::hard(&planned.plan, field, 4.0, timeline.live_files.len())?;
-    let quality = checks::quality(&planned.plan, 4.0, timeline.live_files);
-    let timing = checks::history_timing(&planned.plan, timeline).is_err();
-    eprintln!(
-        "CASE aspect={} entitlement={} speed={} survivor_jumps={} timing={timing} plan_us={}",
-        quality.aspect,
-        quality.entitlement,
-        quality.speed,
-        quality.survivor_jumps,
-        planning.as_micros()
-    );
-    Ok(())
+    checks::hard(&planned.plan, field, 4.0, timeline.live_files.len())
 }
 
 #[test]
@@ -599,12 +584,11 @@ proptest! {
         let live = vec![counts.iter().map(|&count| f32::from(count)).collect()];
         let births = vec![(0, 0); counts.len()];
         let archives = vec![None; counts.len()];
-        let started = std::time::Instant::now();
         let planned = match plan(Timeline { live_files: &live, births: &births, archives: &archives }, 4.0) {
             Ok(planned) => planned,
             Err(error) => return Err(TestCaseError::fail(error.to_string())),
         };
-        audit_case(&planned, Timeline { live_files: &live, births: &births, archives: &archives }, started.elapsed()).map_err(|error| TestCaseError::fail(error.to_string()))?;
+        audit_case(&planned, Timeline { live_files: &live, births: &births, archives: &archives }).map_err(|error| TestCaseError::fail(error.to_string()))?;
     }
 
 }
@@ -638,10 +622,9 @@ proptest! {
                 _ => for row in &mut counts[tick..] { row[id] = f32::from(value); },
             }
         }
-        let started = std::time::Instant::now();
         match plan(Timeline { live_files: &counts, births: &births, archives: &archives }, 4.0) {
             Ok(planned) => {
-                audit_case(&planned, Timeline { live_files: &counts, births: &births, archives: &archives }, started.elapsed()).map_err(|error| TestCaseError::fail(error.to_string()))?;
+                audit_case(&planned, Timeline { live_files: &counts, births: &births, archives: &archives }).map_err(|error| TestCaseError::fail(error.to_string()))?;
             },
             Err(error) => return Err(TestCaseError::fail(error.to_string())),
         }
