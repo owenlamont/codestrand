@@ -115,9 +115,9 @@ Cover counts heads and tails.
 
 Settled tiles sit in columns in descending area, largest at the top left. Shares follow
 live-file counts within rank 2 and the title floors; the two-tile solver minimises the
-worst relative deviation. Ranks 4 and 5 are best effort: the generated density and
-coverage check is ignored. Coverage is live files × glyph width² ÷ tile area. Layouts
-never reserve space for a lifetime peak.
+worst relative deviation. Rank 4 is best effort, never a reason to refuse. The generated
+check of ranks 4 and 5 is currently ignored. Coverage is live files × glyph width² ÷
+tile area. Layouts never reserve space for a lifetime peak.
 
 Every valid count timeline produces a playable schedule. Each layout event builds a
 legal route first, then improves it within `--max-planning-time`. Log each limit hit
