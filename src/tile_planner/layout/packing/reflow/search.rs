@@ -163,6 +163,28 @@ pub(super) fn plan(
     source_tick: usize,
 ) -> Result<Plan, Error> {
     plan_with_budget(before, goal, space, limit, source_tick, Budget::default())
+        .map(|route| route.expect("route within the default work"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Skips the constructive baseline and searches with this much work.
+    pub(super) static BACKSTOP_WORK: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The constructive route, or the work allowed to search for one without it.
+fn baseline(
+    before: &Layout,
+    goal: &Layout,
+    space: Space,
+    limit: u128,
+) -> Result<Plan, usize> {
+    #[cfg(test)]
+    if let Some(work) = BACKSTOP_WORK.get() {
+        return Err(work);
+    }
+    constructive::plan(before, goal, space, limit).ok_or(Budget::default().work)
 }
 
 pub(super) fn plan_with_budget(
@@ -172,18 +194,16 @@ pub(super) fn plan_with_budget(
     limit: u128,
     source_tick: usize,
     budget: Budget,
-) -> Result<Plan, Error> {
-    let Some(mut plan) = constructive::plan(before, goal, space, limit) else {
-        eprintln!(
-            "tile planning baseline_search event={source_tick} repositories={}",
-            goal.tiles.iter().flatten().count()
-        );
-        return match depth::first_route(before, goal, space, limit, source_tick) {
-            Err(Error::InvalidTimeline(reason)) => {
-                panic!("legal event layouts are connected by tile motions: {reason}")
-            }
-            shortest => shortest,
-        };
+) -> Result<Option<Plan>, Error> {
+    let mut plan = match baseline(before, goal, space, limit) {
+        Ok(plan) => plan,
+        Err(work) => {
+            eprintln!(
+                "tile planning baseline_search event={source_tick} repositories={}",
+                goal.tiles.iter().flatten().count()
+            );
+            return depth::first_route(before, goal, space, limit, source_tick, work);
+        }
     };
     if budget
         .deadline
@@ -196,12 +216,12 @@ pub(super) fn plan_with_budget(
             plan.primitives - plan.lower_bound
         );
         plan.limit_hit = Some(LimitHit::Time);
-        return Ok(plan);
+        return Ok(Some(plan));
     }
     if plan.primitives == order_bound::estimate(before, goal).0 {
-        return Ok(plan);
+        return Ok(Some(plan));
     }
-    depth::improve(before, goal, space, limit, source_tick, plan, budget)
+    depth::improve(before, goal, space, limit, source_tick, plan, budget).map(Some)
 }
 
 fn compact_bytes(motions: &Vec<Compact>) -> u128 {
@@ -558,6 +578,7 @@ mod tests {
                             deadline: None,
                         },
                     )
+                    .unwrap()
                     .unwrap();
                     assert_eq!(result.limit_hit, Some(LimitHit::Work));
                     assert!(result.lower_bound <= result.primitives);
@@ -583,6 +604,7 @@ mod tests {
                 deadline: Some(std::time::Instant::now()),
             },
         )
+        .unwrap()
         .unwrap();
         assert_eq!(result.limit_hit, Some(LimitHit::Time));
         super::super::sequence::Sequence::from_compact(before, goal, result.motions)

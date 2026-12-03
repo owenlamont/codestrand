@@ -4,7 +4,6 @@ use super::{Layout, Tile, geometry};
 use crate::tile_planner::model::framing;
 
 pub(super) const MAX_EDGE_STEP_PX: f32 = 12.0;
-pub(super) const MIN_SWAP_TICKS: usize = 6;
 
 pub(super) fn moving_glass(
     cell: Tile,
@@ -473,6 +472,20 @@ impl Path {
         Some(swap)
     }
 
+    /// The longest edge travel of a phase, in reference pixels.
+    fn phase_travel(&self, phase: usize) -> f32 {
+        self.quads(phase, 0.0)
+            .iter()
+            .zip(self.quads(phase, 1.0))
+            .map(|(a, b)| {
+                ((a.low - b.low).abs().max((a.high - b.high).abs())
+                    * framing::VIEWPORT
+                    * 0.5)
+                    .max_element()
+            })
+            .fold(0.0_f32, f32::max)
+    }
+
     fn phase_ticks(&self, phase: usize) -> Option<usize> {
         let begin = self.quads(phase, 0.0);
         let end = self.quads(phase, 1.0);
@@ -486,19 +499,8 @@ impl Path {
         }) {
             return None;
         }
-        let travel = begin
-            .iter()
-            .zip(end)
-            .map(|(a, b)| {
-                ((a.low - b.low).abs().max((a.high - b.high).abs())
-                    * framing::VIEWPORT
-                    * 0.5)
-                    .max_element()
-            })
-            .fold(0.0_f32, f32::max);
-        let duration = (travel
-            / (super::super::timing::REFLOW_LINEAR_FRACTION * MAX_EDGE_STEP_PX))
-            .ceil();
+        let step = super::super::timing::REFLOW_LINEAR_FRACTION * MAX_EDGE_STEP_PX;
+        let duration = (self.phase_travel(phase) / (step + 1e-3)).ceil();
         if !duration.is_finite() || f64::from(duration) > f64::from(u32::MAX) {
             return None;
         }
@@ -508,7 +510,7 @@ impl Path {
             reason = "finite nonnegative duration checked against u32 range"
         )]
         let duration = duration as usize;
-        let minimum = duration.max(MIN_SWAP_TICKS / 2);
+        let minimum = duration.max(1);
         let ticks = (minimum..=minimum.saturating_mul(3)).find(|&span| {
             let mut previous = self.quads(phase, 0.0).map(|cell| self.inset(cell));
             (1..=span).all(|tick| {
@@ -879,6 +881,17 @@ mod tests {
             gutters: cells.iter().map(|r| Some(r.tile())).collect(),
             minimum_heads: std::sync::Arc::default(),
         }
+    }
+
+    #[test]
+    fn a_two_tick_phase_is_not_stretched_to_three() {
+        let from = from_cells(&[[0.0, 0.0, 240.0, 48.0], [240.0, 0.0, 480.0, 48.0]]);
+        let swap = Swap::plan(&from, &from.swapped(0, 1), 4.0).unwrap();
+        let path = &swap.paths[0];
+        let travel: Vec<_> = (0..4).map(|phase| path.phase_travel(phase)).collect();
+        assert!((travel[0] - 24.0).abs() < 1e-3, "{travel:?}");
+        assert_eq!(path.spans, [2, 20, 20, 2]);
+        certify(&swap);
     }
 
     #[test]

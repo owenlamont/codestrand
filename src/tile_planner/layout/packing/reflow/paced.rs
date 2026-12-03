@@ -251,6 +251,8 @@ fn prepare_birth(
         && settled_layout_is_legal(&collapsed.current, space))
     .then_some(collapsed.current)
 }
+/// The event's plan and the layout it reaches, or `None` when a deferred
+/// reorder leaves nothing to move.
 fn search_event(
     current: &Layout,
     target: &Layout,
@@ -258,10 +260,10 @@ fn search_event(
     memory: (u128, u128),
     ready: usize,
     budget: super::search::Budget,
-) -> Result<super::search::Plan, crate::tile_planner::Error> {
+) -> Result<Option<(super::search::Plan, Layout)>, crate::tile_planner::Error> {
     use crate::tile_planner::Error;
     let (baseline, limit) = memory;
-    let plan = super::search::plan_with_budget(
+    let route = super::search::plan_with_budget(
         current,
         target,
         space,
@@ -283,6 +285,24 @@ fn search_event(
         #[cfg(test)]
         other @ Error::Captured => other,
     })?;
+    let Some(plan) = route else {
+        eprintln!(
+            "tile planning reorder_deferred event={ready} repositories={} gap={}",
+            target.tiles.iter().flatten().count(),
+            super::order_bound::estimate(current, target).0,
+        );
+        // Archives always construct; a birth joins the last column or fails here.
+        let (held, plan) = super::search::constructive::membership_only(
+            current,
+            target,
+            space,
+            limit.saturating_sub(baseline),
+        )
+        .ok_or(Error::InvalidTimeline(
+            "no room to add a repository while its reorder is deferred",
+        ))?;
+        return Ok((held != *current).then_some((plan, held)));
+    };
     if let Some(limit) = plan.limit_hit {
         eprintln!(
             "tile planning limit={limit:?} event={ready} repositories={} count={} bound={} gap={}",
@@ -292,7 +312,7 @@ fn search_event(
             plan.primitives - plan.lower_bound,
         );
     }
-    Ok(plan)
+    Ok(Some((plan, target.clone())))
 }
 fn check_memory(
     source_tick: usize,
@@ -663,30 +683,29 @@ impl Program {
             current.allow_title_gap |= target.allow_title_gap;
             let baseline =
                 retained + super::buffer_bytes(&events) + clock.retained_bytes();
-            let plan = search_event(
-                &current,
-                &target,
-                space,
-                (baseline, memory_limit),
-                ready,
-                super::search::Budget::event(planning_time, began),
-            )?;
-            let sequence =
-                Sequence::grouped(current, target.clone(), plan.motions, plan.groups);
-            layout = clock.drain(&sequence, layout);
-            layout = after_archive_fade(&sequence, events.last(), layout);
-            worst_planning = worst_planning.max(began.elapsed());
-            retained += sequence.heap_bytes();
-            events.push(Event::scheduled(
-                ready,
-                arrived,
-                layout,
-                sequence,
-                pending_birth,
-                plan.primitives,
-            ));
-            check_memory(ready, retained + super::buffer_bytes(&events), memory_limit)?;
-
+            let memory = (baseline, memory_limit);
+            let budget = super::search::Budget::event(planning_time, began);
+            if let Some((plan, target)) =
+                search_event(&current, &target, space, memory, ready, budget)?
+            {
+                let (motions, groups) = (plan.motions, plan.groups);
+                let sequence = Sequence::grouped(current, target, motions, groups);
+                layout = clock.drain(&sequence, layout);
+                layout = after_archive_fade(&sequence, events.last(), layout);
+                worst_planning = worst_planning.max(began.elapsed());
+                retained += sequence.heap_bytes();
+                let count = plan.primitives;
+                events.push(Event::scheduled(
+                    ready,
+                    arrived,
+                    layout,
+                    sequence,
+                    pending_birth,
+                    count,
+                ));
+                let retained = retained + super::buffer_bytes(&events);
+                check_memory(ready, retained, memory_limit)?;
+            }
             cursor += 1;
         }
         let pacing = clock.finish(source_end, &events);
@@ -1192,6 +1211,7 @@ mod tests {
             1,
             budget,
         )
+        .map(|route| route.expect("route within the profiling budget"))
     }
     fn profile_constructive(opening: Layout, target: Layout, space: Space) {
         let began = Instant::now();
@@ -1595,6 +1615,64 @@ mod tests {
                 "baseline across the emptied middle column"
             );
         }
+    }
+
+    /// Plans a reversal of `tiles` equal columns with the constructive baseline
+    /// skipped and `work` allowed to search for a route.
+    fn reversal_through_the_backstop(tiles: u8, work: usize) -> Program {
+        let descending: Vec<_> = (1..=tiles).rev().map(f32::from).collect();
+        let mut rows = vec![descending.clone(); 91];
+        rows[90].reverse();
+        let births = vec![(0, 0); descending.len()];
+        let archives = vec![None; descending.len()];
+        super::super::search::BACKSTOP_WORK.set(Some(work));
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_files: &rows,
+                births: &births,
+                archives: &archives,
+            },
+            Space::new(4.0, 1.0),
+            2 * 1024 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services::default(),
+        );
+        super::super::search::BACKSTOP_WORK.set(None);
+        let plan = plan.unwrap();
+        super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
+            .unwrap();
+        plan
+    }
+
+    #[test]
+    fn the_search_backstop_finds_a_route_without_a_baseline() {
+        let work = super::super::search::Budget::default().work;
+        assert_eq!(reversal_through_the_backstop(4, work).events.len(), 1);
+        let mut rows = vec![(1..=16_u8).rev().map(f32::from).collect::<Vec<_>>(); 91];
+        rows[90].swap(7, 8);
+        super::super::search::BACKSTOP_WORK.set(Some(work));
+        let plan = Program::compile(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 16],
+                archives: &[None; 16],
+            },
+            Space::new(4.0, 1.0),
+        );
+        super::super::search::BACKSTOP_WORK.set(None);
+        assert_eq!(plan.events.len(), 1);
+        super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
+            .unwrap();
+    }
+
+    #[test]
+    fn a_reorder_with_no_route_in_the_work_bound_keeps_its_order() {
+        let plan = reversal_through_the_backstop(4, 0);
+        assert!(
+            plan.events.is_empty(),
+            "the reversal waits for a later event"
+        );
+        assert_eq!(plan.sample(plan.last_tick()).tiles, plan.opening.tiles);
     }
 
     #[test]

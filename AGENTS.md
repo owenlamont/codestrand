@@ -121,20 +121,22 @@ tile area. Layouts never reserve space for a lifetime peak.
 
 Every valid count timeline produces a playable schedule. Each layout event builds a
 legal route first, then improves it within `--max-planning-time`. Log each limit hit
-with the route's move count, lower bound and gap. Planning stops only when the
-retained plan cannot fit the memory limit, and reports that limit. Full cover,
-disjoint finite geometry and the minimum side stay hard. No tile appears before its
-displayed birth begins.
+with the route's move count, lower bound and gap. If no route to the sorted layout is
+found within the work bound, the event keeps the current order, logged, and the order
+resumes at a later event. Planning stops only when the retained plan cannot fit the
+memory limit, and reports that limit. Full cover, disjoint finite geometry and the
+minimum side stay hard. No tile appears before its displayed birth begins.
 
 Tiles change place only by swap, transfer or insert; births, archives and share changes
 resize them. A motion's edges hold one speed of at most 12 reference px per tick, with a
-shorter tick allowed at each end. A short motion rounded to whole ticks runs slower: a
-13 px resize moves 6.5 px per tick. History advances during motion: the first commit
-needing a moving tile waits for it, and outstanding rays land before their tile moves. A
-settled order holds for at least 3 s. During a motion, content and title stay in a
-rectangular head that keeps the title floor and the minimum side; tails are plain tile
-background. Rank 2's aspect caps apply to settled tiles, and its minimum side is waived
-only while a tile enters or leaves.
+shorter tick allowed at each end. A resize moves 12 px per tick and then the remainder;
+a swap or insert phase splits its travel evenly over whole ticks, so a 25 px phase runs
+8.3 px per tick. History advances during motion: the first commit needing a moving tile
+waits for it, and outstanding rays land before their tile moves. A settled order holds
+for at least 3 s. During a motion, content and title stay in a rectangular head that
+keeps the title floor and the minimum side; tails are plain tile background. Rank 2's
+aspect caps apply to settled tiles, and its minimum side is waived only while a tile
+enters or leaves.
 
 A title shows from birth as soon as it fits and keeps at least 4 px of ink. When no
 layout fits every title floor, keep cover and the minimum side, log the shortfall and

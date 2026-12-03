@@ -71,6 +71,34 @@ impl Route<'_> {
         })
     }
 
+    /// Archives every tile absent from `wanted`; returns the tiles still to be
+    /// born.
+    fn archive_departing(
+        &mut self,
+        before: &Layout,
+        wanted: &Slots,
+    ) -> Option<Vec<usize>> {
+        let departing: Vec<_> = before
+            .columns
+            .iter()
+            .flat_map(super::super::columns::Column::members)
+            .filter(|id| !wanted.0.iter().flatten().any(|other| other == id))
+            .collect();
+        for id in departing {
+            let slots = Slots::from_layout(&self.current);
+            let column = slots.0.iter().position(|members| members.contains(&id))?;
+            let row = slots.0[column].iter().position(|&member| member == id)?;
+            self.apply(Action::Archive { column, row })?;
+        }
+        let survivors = Slots::from_layout(&self.current);
+        let arriving = wanted.0.iter().flatten().copied();
+        Some(
+            arriving
+                .filter(|id| !survivors.0.iter().flatten().any(|other| other == id))
+                .collect(),
+        )
+    }
+
     fn make_room(&mut self) -> Option<()> {
         let builder = Builder::new(self.current.clone(), self.space);
         let count = self.current.tiles.iter().flatten().count();
@@ -416,6 +444,52 @@ pub(in super::super) fn plan(
     None
 }
 
+/// Only the event's archives and births, with the layout they reach: survivors
+/// keep their current order and each new tile joins the last column.
+pub(in super::super) fn membership_only(
+    before: &Layout,
+    goal: &Layout,
+    space: Space,
+    limit: u128,
+) -> Option<(Layout, Plan)> {
+    let mut route = Route {
+        goal,
+        space,
+        current: before.clone(),
+        motions: Vec::new(),
+        actions: Vec::new(),
+        groups: Vec::new(),
+        limit,
+        peak: 0,
+    };
+    for member in route.archive_departing(before, &Slots::from_layout(goal))? {
+        if route.current.columns.is_empty() {
+            route.apply(Action::Open)?;
+        }
+        let slots = Slots::from_layout(&route.current);
+        let column = slots.0.len() - 1;
+        let row = slots.0[column].len();
+        route.apply(Action::Birth {
+            member,
+            column,
+            row,
+        })?;
+    }
+    let held = route.current.clone();
+    Route {
+        goal: &held,
+        space,
+        current: route.current,
+        motions: route.motions,
+        actions: route.actions,
+        groups: route.groups,
+        limit,
+        peak: route.peak,
+    }
+    .finish(before)
+    .map(|plan| (held, plan))
+}
+
 fn membership_plan(
     before: &Layout,
     goal: &Layout,
@@ -433,26 +507,7 @@ fn membership_plan(
         peak: 0,
     };
     let wanted = Slots::from_layout(goal);
-    let departing: Vec<_> = before
-        .columns
-        .iter()
-        .flat_map(super::super::columns::Column::members)
-        .filter(|id| !wanted.0.iter().flatten().any(|other| other == id))
-        .collect();
-    for id in departing {
-        let slots = Slots::from_layout(&route.current);
-        let column = slots.0.iter().position(|members| members.contains(&id))?;
-        let row = slots.0[column].iter().position(|&member| member == id)?;
-        route.apply(Action::Archive { column, row })?;
-    }
-    let survivors = Slots::from_layout(&route.current);
-    let arriving: Vec<_> = wanted
-        .0
-        .iter()
-        .flatten()
-        .copied()
-        .filter(|id| !survivors.0.iter().flatten().any(|other| other == id))
-        .collect();
+    let arriving = route.archive_departing(before, &wanted)?;
     let mut collapsed = goal.clone();
     let mut births = Vec::new();
     for member in arriving {

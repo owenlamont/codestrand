@@ -467,16 +467,24 @@ pub(super) fn improve(
     search(before, goal, space, limit, source_tick, Some(upper), budget)
 }
 
-/// The shortest executable route, searched without a deadline.
+/// The shortest executable route within `work`, searched without a deadline;
+/// `None` when the work runs out first.
 pub(super) fn first_route(
     before: &Layout,
     goal: &Layout,
     space: Space,
     limit: u128,
     source_tick: usize,
-) -> Result<Plan, Error> {
-    let budget = Budget::default();
-    search(before, goal, space, limit, source_tick, None, budget)
+    work: usize,
+) -> Result<Option<Plan>, Error> {
+    let budget = Budget {
+        work,
+        deadline: None,
+    };
+    match search(before, goal, space, limit, source_tick, None, budget) {
+        Err(Error::InvalidTimeline(_)) => Ok(None),
+        route => route.map(Some),
+    }
 }
 
 fn search(
