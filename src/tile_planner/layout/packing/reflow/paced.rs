@@ -616,7 +616,6 @@ impl Program {
         check_memory(0, retained, memory_limit)?;
         let states = changed_states(timeline);
         let source_end = timeline.live_files.len() - 1;
-        let mut current = opening.clone();
         let mut events: Vec<Event> = Vec::new();
         let mut clock = clock::Clock::new(timeline, services);
         let mut cursor = 1;
@@ -627,11 +626,10 @@ impl Program {
                 cursor += 1;
             }
             let arrived = clock.advance(ready, &events);
-            let mut layout = arrived;
-            if let Some(previous) = events.last_mut() {
-                current = previous.sequence.after.clone();
-                layout = layout.max(previous.end);
-            }
+            let (mut current, mut layout) = events.last().map_or_else(
+                || (opening.clone(), arrived),
+                |event| (event.sequence.after.clone(), arrived.max(event.end)),
+            );
             let began = Instant::now();
             let (mut target, mut pending_birth) = event_target(
                 &current,
@@ -662,6 +660,7 @@ impl Program {
                     &landed_counts,
                 );
             }
+            current.allow_title_gap |= target.allow_title_gap;
             let baseline =
                 retained + super::buffer_bytes(&events) + clock.retained_bytes();
             let plan = search_event(
@@ -687,7 +686,6 @@ impl Program {
                 plan.primitives,
             ));
             check_memory(ready, retained + super::buffer_bytes(&events), memory_limit)?;
-            current = target;
 
             cursor += 1;
         }

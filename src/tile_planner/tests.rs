@@ -8,6 +8,39 @@ fn plan(timeline: Timeline<'_>, gutter: f32) -> Result<Planned, super::Error> {
 }
 
 #[test]
+fn title_floor_fallback_preserves_motion_and_recovers() {
+    let mut counts = vec![vec![10.0; 3]; 4000];
+    counts[100..2000].fill(vec![1.0, 10.0, 10.0]);
+    let heads = [908.0, 26.0, 26.0].map(|width| glam::Vec2::new(width, 16.0));
+    for budget in [std::time::Duration::ZERO, std::time::Duration::from_secs(5)] {
+        let plan = super::plan_with_head_sizes(
+            Timeline {
+                live_files: &counts,
+                births: &[(0, 0); 3],
+                archives: &[None; 3],
+            },
+            4.0,
+            128 * 1024 * 1024,
+            Some(budget),
+            super::Services::default(),
+            &heads,
+        )
+        .unwrap()
+        .plan;
+        checks::hard(&plan, plan.field(), 4.0, counts.len()).unwrap();
+        let opening = plan.sample(0);
+        let fallback = plan.sample(plan.layout_tick(1000));
+        let recovered = plan.sample(plan.last_tick());
+        assert!(!opening.allow_title_gap);
+        assert!(fallback.allow_title_gap);
+        assert!(!recovered.allow_title_gap);
+        assert!(fallback.tiles[0].unwrap().pixels().x < heads[0].x);
+        assert!(recovered.tiles[0].unwrap().pixels().x >= heads[0].x);
+        assert_eq!(recovered.minimum_heads.as_ref(), heads);
+    }
+}
+
+#[test]
 fn same_tick_services_keep_their_individual_waits() {
     let mut counts = vec![vec![4.0, 5.0, 6.0, 3.0, 2.0, 1.0]; 400];
     counts[0] = vec![6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
