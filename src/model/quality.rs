@@ -554,8 +554,18 @@ mod tests {
         assert!(violation.is_none(), "file glyph widths: {violation:?}");
     }
 
+    #[test]
+    fn equal_repositories_recover_glyph_sizes_after_a_twofold_deletion() {
+        let counts = [24; 4];
+        for initial in [[24, 48, 24, 24], [24, 24, 48, 24]] {
+            let simulation = glyph_settling_simulation(counts, initial, false);
+            let violation = incomparable_glyphs(simulation, &counts);
+            assert!(violation.is_none(), "file glyph widths: {violation:?}");
+        }
+    }
+
     proptest::proptest! {
-        #![proptest_config(proptest::test_runner::Config::with_cases(16))]
+        #![proptest_config(proptest::test_runner::Config { cases: 16, failure_persistence: None, ..proptest::test_runner::Config::default() })]
 
         #[test]
         fn comparable_repositories_settle_to_comparable_file_glyph_sizes(

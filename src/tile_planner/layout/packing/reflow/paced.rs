@@ -2016,8 +2016,68 @@ mod tests {
         }
     }
 
+    /// Plans the jump from the first row of counts to the second and audits it.
+    fn audited_jump(rows: &[Vec<f32>]) -> Program {
+        let births = vec![(0, 0); rows[0].len()];
+        let archives = vec![None; rows[0].len()];
+        let space = Space::new(4.0, 1.0);
+        let plan = Program::compile(
+            Timeline {
+                live_files: rows,
+                births: &births,
+                archives: &archives,
+            },
+            space,
+        );
+        for event in &plan.events {
+            event.sequence.audit(space);
+        }
+        plan
+    }
+
+    #[test]
+    fn jumps_from_a_run_of_equal_counts_settle_sorted_inside_the_aspect_caps() {
+        let counts: [u8; 32] = [
+            1, 1, 1, 1, 1, 67, 97, 16, 26, 81, 13, 29, 92, 44, 9, 24, 84, 59, 46, 58,
+            93, 36, 66, 7, 23, 52, 67, 68, 33, 8, 19, 5,
+        ];
+        for repositories in [4, 8, 16] {
+            let rows: Vec<Vec<f32>> = counts[..2 * repositories]
+                .chunks(repositories)
+                .map(|row| row.iter().copied().map(f32::from).collect())
+                .collect();
+            let plan = audited_jump(&rows);
+            let settled = plan.sample(plan.layout_tick(plan.source_end));
+            let areas: Vec<_> = settled
+                .columns
+                .iter()
+                .flat_map(super::super::columns::Column::members)
+                .map(|id| settled.gutters[id].unwrap().area())
+                .collect();
+            assert!(areas.is_sorted_by(|a, b| a + 1e-6 >= *b));
+            for tile in settled.tiles.iter().flatten() {
+                assert!((0.5 - 1e-5..=5.0 + 1e-5).contains(&tile.ground_aspect()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_between_unrelated_orders_of_32_tiles_keeps_every_event_legal() {
+        let counts: [u8; 64] = [
+            4, 11, 13, 84, 2, 76, 47, 77, 35, 47, 52, 1, 38, 86, 77, 39, 91, 50, 70,
+            56, 39, 8, 34, 92, 90, 93, 9, 68, 80, 63, 12, 66, 29, 24, 53, 89, 34, 29,
+            16, 69, 33, 78, 78, 63, 31, 16, 33, 44, 9, 22, 41, 94, 70, 67, 87, 57, 26,
+            49, 45, 80, 35, 89, 55, 28,
+        ];
+        let rows: Vec<Vec<f32>> = counts
+            .chunks(32)
+            .map(|row| row.iter().copied().map(f32::from).collect())
+            .collect();
+        audited_jump(&rows);
+    }
+
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 8, timeout: 10_000, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { cases: 8, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
         #[test]
         fn never_refuse_small_ladder(seed in prop::collection::vec(1u16..100, 32)) {
             for repositories in [4, 8, 16] {
@@ -2042,7 +2102,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
         #[test]
         fn never_refuse_32(seed in prop::collection::vec(1u16..100, 64)) {
             let rows: Vec<Vec<f32>> = seed.as_chunks::<32>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
@@ -2053,7 +2113,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
         #[test]
         fn never_refuse_64(seed in prop::collection::vec(1u16..100, 128)) {
             let rows: Vec<Vec<f32>> = seed.as_chunks::<64>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
@@ -2064,7 +2124,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
         #[test]
         #[ignore = "diagnostic above the routine 64-tile scale"]
         fn never_refuse_128(seed in prop::collection::vec(1u16..100, 256)) {
@@ -2076,7 +2136,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
         #[test]
         #[ignore = "diagnostic above the routine 64-tile scale"]
         fn never_refuse_256(seed in prop::collection::vec(1u16..100, 512)) {

@@ -257,17 +257,8 @@ fn replay_count_timeline() {
     super::diagnostics::replay(std::path::Path::new(&directory), false).unwrap();
 }
 
-fn configuration(changing: bool) -> proptest::test_runner::Config {
+fn configuration() -> proptest::test_runner::Config {
     let soak = std::env::var_os("CODESTRAND_TILE_SOAK").is_some();
-    let application = env!("CARGO_PKG_NAME") == "codestrand";
-    let persistence = match (soak, application, changing) {
-        (true, _, false) => "proptest-regressions/soak-static",
-        (true, _, true) => "proptest-regressions/soak-changing",
-        (false, true, false) => "proptest-regressions/app-static",
-        (false, true, true) => "proptest-regressions/app-changing",
-        (false, false, false) => "proptest-regressions/core-static",
-        (false, false, true) => "proptest-regressions/core-changing",
-    };
     proptest::test_runner::Config {
         cases: std::env::var("CODESTRAND_TILE_CASES")
             .map_or(if soak { 512 } else { 8 }, |cases| {
@@ -275,9 +266,7 @@ fn configuration(changing: bool) -> proptest::test_runner::Config {
             }),
         timeout: if soak { 60_000 } else { 10_000 },
         max_shrink_iters: if soak { 256 } else { 16 },
-        failure_persistence: Some(Box::new(
-            proptest::test_runner::FileFailurePersistence::SourceParallel(persistence),
-        )),
+        failure_persistence: None,
         ..Default::default()
     }
 }
@@ -567,7 +556,7 @@ fn populating_a_skeleton_keeps_swap_tails_disjoint() {
 }
 
 proptest! {
-    #![proptest_config(proptest::test_runner::Config { cases: 1, failure_persistence: None, ..configuration(false) })]
+    #![proptest_config(proptest::test_runner::Config { cases: 1, ..configuration() })]
 
     #[test]
     fn hundreds_of_equal_repositories_have_a_certified_cover(repositories in Just(193_usize)) {
@@ -580,7 +569,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(configuration(false))]
+    #![proptest_config(configuration())]
 
     #[test]
     fn static_counts_have_a_certified_cover(counts in prop::collection::vec(1_u16..=400, 1..=repositories())) {
@@ -662,7 +651,7 @@ impl History {
 }
 
 proptest! {
-    #![proptest_config(configuration(true))]
+    #![proptest_config(configuration())]
 
     #[test]
     fn changing_counts_preserve_certified_geometry(
@@ -687,6 +676,45 @@ proptest! {
             .map_err(|error| TestCaseError::fail(error.to_string()))?;
         audit_case(&planned, timeline).map_err(|error| TestCaseError::fail(error.to_string()))?;
     }
+}
+
+fn assert_certified(history: &History) {
+    let planned = plan(history.timeline(), 4.0).unwrap();
+    audit_case(&planned, history.timeline()).unwrap();
+}
+
+#[test]
+fn a_repository_born_with_one_file_is_certified() {
+    assert_certified(&History::changing(&[9, 0], &[(1, 2, 0)]));
+}
+
+#[test]
+fn repositories_emptied_beside_one_never_born_are_certified() {
+    let changes = [(0, 2, 0), (0, 3, 36), (0, 1, 0), (2, 2, 0), (2, 1, 0)];
+    assert_certified(&History::changing(&[0, 0, 36], &changes));
+}
+
+#[test]
+fn an_archive_after_a_repository_empties_and_refills_is_certified() {
+    let changes = [
+        (2, 2, 0),
+        (1, 1, 0),
+        (2, 1, 0),
+        (2, 3, 144),
+        (3, 3, 227),
+        (0, 0, 0),
+    ];
+    assert_certified(&History::changing(&[97, 25, 60, 34], &changes));
+}
+
+#[test]
+fn forty_five_unequal_repositories_have_a_certified_cover() {
+    let counts = [
+        87, 8, 10, 50, 71, 55, 8, 90, 49, 46, 92, 40, 85, 46, 6, 79, 33, 37, 13, 23,
+        69, 45, 60, 23, 89, 33, 24, 28, 12, 76, 72, 70, 89, 42, 10, 51, 36, 26, 77, 7,
+        59, 43, 15, 79, 55,
+    ];
+    assert_certified(&History::changing(&counts, &[]));
 }
 
 #[test]
