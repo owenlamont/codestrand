@@ -87,6 +87,9 @@ def _classify(*, repository: Path, event: str) -> subprocess.CompletedProcess[st
         pytest.param("src/main.rs", "true", id="rust"),
         pytest.param("Cargo.toml", "true", id="manifest"),
         pytest.param("Cargo.lock", "true", id="lockfile"),
+        pytest.param(
+            "crates/tile-planner-tests/Cargo.lock", "true", id="planner test lockfile"
+        ),
         pytest.param("rust-toolchain.toml", "true", id="toolchain"),
         pytest.param("clippy.toml", "true", id="clippy config"),
         pytest.param("rustfmt.toml", "true", id="rustfmt config"),
