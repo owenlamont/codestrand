@@ -462,6 +462,13 @@ mod tests {
         let reverse = Across::plan(&forward.target, 6, &passed, 4.0).unwrap();
         assert!(reverse.reverse);
         assert!(holds_phase_speed(&reverse, &reverse.phase_ticks()));
+
+        let prepared =
+            Across::plan(&layout(&[6, 3]), 8, &[2, 3, 4, 5, 6, 7], 4.0).unwrap();
+        let declared = prepared.phase_ticks();
+        assert_eq!(declared.len(), 6, "preparation span");
+        assert_eq!(declared.iter().sum::<usize>(), prepared.duration());
+        assert!(holds_phase_speed(&prepared, &declared));
     }
 
     fn audit_motion(motion: &Across) {
