@@ -2,6 +2,8 @@
 pub(super) mod constructive;
 #[path = "search/depth.rs"]
 mod depth;
+#[path = "search/hold.rs"]
+mod hold;
 use super::{
     Layout, Space, buffer_bytes,
     construct::{Builder, Motion},

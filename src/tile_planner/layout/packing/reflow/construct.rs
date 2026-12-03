@@ -365,7 +365,9 @@ impl Builder {
         }
     }
 
-    pub fn widen(&mut self, selected: &[usize], floor: f64) {
+    /// Gives every column one pair of sides and the selected columns at least
+    /// `floor` of width; `None` when the columns' title widths cannot all fit.
+    pub fn widen(&mut self, selected: &[usize], floor: f64) -> Option<()> {
         let members = self.members();
         let widths: Vec<_> = members
             .iter()
@@ -389,15 +391,14 @@ impl Builder {
             })
             .collect();
         let required: f64 = floors.iter().sum();
-        assert!(
-            required <= self.width(),
-            "column lanes fit the repository field"
-        );
         let surplus: f64 = widths
             .iter()
             .zip(&floors)
             .map(|(width, floor)| (width - floor).max(0.0))
             .sum();
+        if required > self.width() || surplus <= 0.0 {
+            return None;
+        }
         let mut after = self.current.clone();
         let mut left = self.field.low.x;
         for ((column, width), minimum) in members.iter().zip(widths).zip(floors) {
@@ -415,6 +416,7 @@ impl Builder {
             left += width;
         }
         self.resize(after);
+        Some(())
     }
 
     pub fn roll(&mut self, first: usize, second: usize) {
@@ -440,7 +442,7 @@ impl Builder {
                 if members.iter().any(Vec::is_empty) {
                     return None;
                 }
-                self.widen(&[a], required);
+                self.widen(&[a], required)?;
             }
         } else if members[a].len() != 1 || members[b].len() != 1 {
             assert_eq!(a.abs_diff(b), 1);
@@ -604,6 +606,23 @@ mod tests {
         }
         super::super::sequence::Sequence::new(source, builder.current, builder.moves)
             .audit(space);
+    }
+
+    #[test]
+    fn a_roll_beside_a_title_too_wide_for_two_lanes_is_refused() {
+        let space = Space::new(4.0, 1.0);
+        let mut stacked = Layout {
+            minimum_heads: [Vec2::new(1000.0, 16.0), Vec2::splat(16.0)].into(),
+            tiles: vec![None; 2],
+            gutters: vec![None; 2],
+            ..Layout::default()
+        };
+        let mut builder = Builder::new(stacked.clone(), space);
+        let (left, right) = (builder.field.low.x, builder.field.high.x);
+        builder.column(&mut stacked, &[0, 1], 0, left, right, None);
+        Builder::columns(&mut stacked, &[vec![0, 1]]);
+        builder.current = stacked;
+        assert_eq!(builder.try_roll(0, 1), None);
     }
 
     #[test]

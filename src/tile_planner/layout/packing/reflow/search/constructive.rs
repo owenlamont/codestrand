@@ -444,16 +444,15 @@ pub(in super::super) fn plan(
     None
 }
 
-/// Only the event's archives and births, with the layout they reach: survivors
-/// keep their current order and each new tile joins the last column, or a new
-/// rightmost column when that one is full.
+/// A deferred reorder's route: the event's archives and births only, ending at
+/// the first layout from `hold::layouts` that the approved motions reach.
 pub(in super::super) fn membership_only(
     before: &Layout,
     goal: &Layout,
     space: Space,
     limit: u128,
 ) -> Option<(Layout, Plan)> {
-    let mut route = Route {
+    let mut survivors = Route {
         goal,
         space,
         current: before.clone(),
@@ -463,40 +462,15 @@ pub(in super::super) fn membership_only(
         limit,
         peak: 0,
     };
-    for member in route.archive_departing(before, &Slots::from_layout(goal))? {
-        if route.current.columns.is_empty() {
-            route.apply(Action::Open)?;
-        }
-        let slots = Slots::from_layout(&route.current);
-        let column = slots.0.len() - 1;
-        let row = slots.0[column].len();
-        let joined = route.apply(Action::Birth {
-            member,
-            column,
-            row,
-        });
-        if joined.is_none() {
-            route.apply(Action::Open)?;
-            route.apply(Action::Birth {
-                member,
-                column: column + 1,
-                row: 0,
-            })?;
-        }
+    let arriving = survivors.archive_departing(before, &Slots::from_layout(goal))?;
+    let (held, plan) = super::hold::layouts(&survivors.current, goal, &arriving, space)
+        .into_iter()
+        .find_map(|held| plan(before, &held, space, limit).map(|plan| (held, plan)))?;
+    let excess = super::hold::excess(&held);
+    if excess > 1.0 + 1e-6 {
+        eprintln!("tile planning deferred_aspect_excess={excess:.3}");
     }
-    let held = route.current.clone();
-    Route {
-        goal: &held,
-        space,
-        current: route.current,
-        motions: route.motions,
-        actions: route.actions,
-        groups: route.groups,
-        limit,
-        peak: route.peak,
-    }
-    .finish(before)
-    .map(|plan| (held, plan))
+    Some((held, plan))
 }
 
 fn membership_plan(

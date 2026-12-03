@@ -6,8 +6,8 @@ use crate::tile_planner::{layout::packing::MIN_TILE_SIDE_PX, model::framing};
 
 const FLOOR_STEPS: u32 = 64;
 const WATER_FILL_STEPS: usize = 64;
-const WIDE_CAP: f64 = 5.0;
-const TALL_CAP: f64 = 2.0;
+pub(super) const WIDE_CAP: f64 = 5.0;
+pub(super) const TALL_CAP: f64 = 2.0;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Band {

@@ -72,7 +72,8 @@ impl Builder {
             + 0.01;
         let cell = self.cell(guest);
         if cell.high.x - cell.low.x < required {
-            self.widen(&[index], required);
+            self.widen(&[index], required)
+                .expect("column lanes fit the repository field");
         }
         let cell = self.cell(guest);
         let mut after = self.current.clone();
@@ -172,7 +173,7 @@ impl Builder {
             if number(columns.len() + 2) * self.minimum() > self.width() {
                 return None;
             }
-            self.widen(&[source, destination], 2.0 * self.minimum());
+            self.widen(&[source, destination], 2.0 * self.minimum())?;
             left = self.cell(columns[left_column][0]).low.x;
             right = self.cell(columns[right_column][0]).high.x;
         }

@@ -122,10 +122,13 @@ tile area. Layouts never reserve space for a lifetime peak.
 Every valid count timeline produces a playable schedule. Each layout event builds a
 legal route first, then improves it within `--max-planning-time`. Log each limit hit
 with the route's move count, lower bound and gap. If no route to the sorted layout is
-found within the work bound, the event keeps the current order, logged, and the order
-resumes at a later event. Planning stops only when the retained plan cannot fit the
-memory limit, and reports that limit. Full cover, disjoint finite geometry and the
-minimum side stay hard. No tile appears before its displayed birth begins.
+found within the work bound, the event keeps the current order, logged; its new tiles
+join after the survivors, and a later layout event retries the reorder. Planning stops
+with an error in two cases only. `retained motion plan … exceeds remaining RAM budget`
+reports the memory limit the plan cannot fit. `the field cannot fit another repository
+column at the minimum tile side` means a kept order has no room for a new tile. Full
+cover, disjoint finite geometry and the minimum side stay hard. No tile appears before
+its displayed birth begins.
 
 Tiles change place only by swap, transfer or insert; births, archives and share changes
 resize them. A motion's edges hold one speed of at most 12 reference px per tick, with a

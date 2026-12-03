@@ -6,7 +6,12 @@ use super::{
     topology::{Action, Slots},
 };
 
-fn archive(builder: &mut Builder, guest: usize, expected: &Slots) {
+fn archive(builder: &mut Builder, guest: usize, expected: &Slots) -> Option<()> {
+    if !builder.current.aligned_columns() {
+        // A neighbour closing over the guest would cross a seam a swap left staggered.
+        builder.widen(&[], 0.0)?;
+    }
+    let closure = builder.moves.len();
     let before_columns = builder.current.columns.clone();
     if builder.current.tiles.iter().flatten().count() == 1 {
         let mut after = builder.current.clone();
@@ -20,12 +25,13 @@ fn archive(builder: &mut Builder, guest: usize, expected: &Slots) {
         builder.archive(guest);
     }
     builder.current.columns = expected.columns();
-    for motion in &mut builder.moves {
+    for motion in &mut builder.moves[closure..] {
         if let Motion::Resize { before, after, .. } = motion {
             before.columns.clone_from(&before_columns);
             after.columns = expected.columns();
         }
     }
+    Some(())
 }
 
 fn birth(
@@ -68,7 +74,7 @@ fn birth(
     };
     target.columns = expected.columns();
     let mut reverse = Builder::new(target, builder.space);
-    archive(&mut reverse, guest, &Slots::from_layout(&builder.current));
+    archive(&mut reverse, guest, &Slots::from_layout(&builder.current))?;
     builder.resize(reverse.current);
     for motion in reverse.moves.into_iter().rev() {
         let Motion::Resize { before, after, .. } = motion else {
@@ -122,7 +128,7 @@ fn reserve_transfer_width(
             cell.high.x - cell.low.x < per_column
         })
     {
-        builder.widen(&selected, per_column);
+        builder.widen(&selected, per_column)?;
     }
     Some(())
 }
@@ -154,27 +160,39 @@ fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<
     )?;
     let bounds = Rect::from_tile(bounds);
     let make = |members: &Slots| {
-        let occupied = [source, destination]
-            .into_iter()
-            .filter(|&column| !members.0[column].is_empty())
-            .count();
-        let width = (bounds.high.x - bounds.low.x)
-            / f64::from(u32::try_from(occupied).unwrap());
+        let span = bounds.high.x - bounds.low.x;
+        let pair = [source.min(destination), source.max(destination)]
+            .map(|column| &members.0[column]);
+        let floors = pair.map(|rows| {
+            if rows.is_empty() {
+                0.0
+            } else {
+                builder.minimum_width(rows)
+            }
+        });
+        if floors[0] + floors[1] > span {
+            return None;
+        }
+        // An even split, moved only as far as a title's width needs.
+        let first = match pair.map(Vec::is_empty) {
+            [_, true] => span,
+            [true, _] => 0.0,
+            _ => (span / 2.0).clamp(floors[0], span - floors[1]),
+        };
         let mut layout = builder.current.clone();
         let mut left = bounds.low.x;
-        for (column, rows) in members
+        for ((column, rows), width) in members
             .0
             .iter()
             .enumerate()
-            .take(source.max(destination) + 1)
             .skip(source.min(destination))
+            .zip([first, span - first])
         {
             if rows.is_empty() {
                 continue;
             }
             if f64::from(u32::try_from(rows.len()).ok()?) * builder.minimum()
                 > builder.height()
-                || width < builder.minimum_width(rows)
             {
                 return None;
             }
@@ -350,7 +368,7 @@ pub(super) fn construct(
                     return None;
                 }
                 let floor = 2.0 * builder.minimum();
-                builder.widen(&[column], floor);
+                builder.widen(&[column], floor)?;
             }
             insert(&mut builder, flat[from], passed)?;
         }
@@ -367,7 +385,7 @@ pub(super) fn construct(
         }
         Action::Birth { member, .. } => birth(&mut builder, member, &expected, goal)?,
         Action::Archive { column, row } => {
-            archive(&mut builder, slots.0[column][row], &expected);
+            archive(&mut builder, slots.0[column][row], &expected)?;
         }
     }
     assert_eq!(Slots::from_layout(&builder.current), expected);

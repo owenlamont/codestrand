@@ -79,6 +79,12 @@ impl<'a> Clock<'a> {
                             motion.members.binary_search(&service.repository).is_ok()
                         })
                         .map(|motion| event.start + motion.end)
+                        .chain(
+                            event
+                                .birth_intervals()
+                                .filter(|&(id, ..)| id == service.repository)
+                                .map(|(.., end)| end),
+                        )
                 })
                 .max()
                 .unwrap_or(arrival)

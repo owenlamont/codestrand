@@ -60,7 +60,12 @@ impl Event {
         }
     }
 
-    fn birth_intervals(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    /// Each repository this event adds, with the ticks its tile starts and
+    /// finishes appearing; a tile with no motion of its own appears when the
+    /// event's motion ends.
+    pub(super) fn birth_intervals(
+        &self,
+    ) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
         self.sequence
             .before
             .tiles
@@ -76,7 +81,8 @@ impl Event {
                         motion.motion.target().tiles[local].is_some()
                     })
                 });
-                Some(motion.map_or((id, self.start, self.start), |motion| {
+                let settled = self.start + self.sequence.ticks;
+                Some(motion.map_or((id, settled, settled), |motion| {
                     (id, self.start + motion.start, self.start + motion.end)
                 }))
             })
@@ -299,15 +305,21 @@ fn search_event(
         );
         #[cfg(test)]
         DEFERRED_REORDERS.set(DEFERRED_REORDERS.get() + 1);
-        let (held, plan) = super::search::constructive::membership_only(
-            current,
-            target,
-            space,
-            limit.saturating_sub(baseline),
-        )
-        .ok_or(Error::InvalidTimeline(
-            "the field cannot fit another repository column at the minimum tile side",
-        ))?;
+        let route = |limit| {
+            super::search::constructive::membership_only(current, target, space, limit)
+        };
+        let Some((held, plan)) = route(limit.saturating_sub(baseline)) else {
+            return Err(route(u128::MAX).map_or(
+                Error::InvalidTimeline(
+                    "the field cannot fit another repository column at the minimum tile side",
+                ),
+                |(_, plan)| Error::MemoryLimit {
+                    source_tick: ready,
+                    retained: baseline + plan.peak_bytes,
+                    limit,
+                },
+            ));
+        };
         return Ok((held != *current).then_some((plan, held)));
     };
     if let Some(limit) = plan.limit_hit {
@@ -1705,6 +1717,189 @@ mod tests {
         );
         super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
             .unwrap();
+    }
+
+    /// Three equal repositories, the last born at tick 200 beside a first whose
+    /// title is 1,000 px wide, with every title `title_height` px tall.
+    fn birth_beside_a_wide_title(
+        title_height: f32,
+    ) -> Result<Program, crate::tile_planner::Error> {
+        let mut rows = vec![vec![10.0; 3]; 400];
+        for row in &mut rows[..200] {
+            row[2] = 0.0;
+        }
+        let mut heads = [glam::Vec2::new(26.0, title_height); 3];
+        heads[0].x = 1000.0;
+        Program::compile_bounded(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0), (0, 0), (200, 300)],
+                archives: &[None; 3],
+            },
+            Space::new(4.0, 1.0),
+            MEMBERSHIP_LOOK_AHEAD_TICKS,
+            2 * 1024 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services::default(),
+            &heads,
+        )
+    }
+
+    fn assert_settled_beside_the_wide_title(plan: &Program) {
+        let settled = plan.sample(plan.last_tick());
+        assert_eq!(
+            super::super::topology::Slots::from_layout(&settled).0,
+            [vec![0], vec![1, 2]]
+        );
+        assert!(settled.heads_fit());
+        for tile in settled.tiles.iter().flatten() {
+            assert!((0.5..=5.0).contains(&tile.ground_aspect()), "{tile:?}");
+        }
+        super::super::motion_checks::hard(plan, plan.field(), 4.0, 400).unwrap();
+    }
+
+    #[test]
+    fn a_birth_beside_a_wide_title_reaches_the_sorted_layout() {
+        for title_height in [200.0, 220.0] {
+            DEFERRED_REORDERS.set(0);
+            let plan = birth_beside_a_wide_title(title_height).unwrap();
+            assert_eq!(DEFERRED_REORDERS.get(), 0, "{title_height}");
+            assert_settled_beside_the_wide_title(&plan);
+        }
+    }
+
+    #[test]
+    fn a_deferred_birth_beside_a_wide_title_settles_inside_the_aspect_caps() {
+        for title_height in [200.0, 220.0] {
+            super::super::search::BACKSTOP_WORK.set(Some(0));
+            let plan = birth_beside_a_wide_title(title_height);
+            super::super::search::BACKSTOP_WORK.set(None);
+            assert_settled_beside_the_wide_title(&plan.unwrap());
+        }
+    }
+
+    /// Two columns of two whose top tiles a cross-column swap has exchanged,
+    /// leaving the seam between the columns staggered.
+    fn staggered_columns(space: Space) -> Layout {
+        let mut aligned = Layout {
+            tiles: vec![None; 5],
+            gutters: vec![None; 5],
+            ..Layout::default()
+        };
+        let builder = Builder::new(aligned.clone(), space);
+        let (left, right) = (builder.field.low.x, builder.field.high.x);
+        builder.column(&mut aligned, &[0, 1], 0, left, left + 500.0, None);
+        builder.column(&mut aligned, &[2, 3], 1, left + 500.0, right, None);
+        Builder::columns(&mut aligned, &[vec![0, 1], vec![2, 3]]);
+        let staggered = super::super::successors::construct(
+            &aligned,
+            &aligned,
+            space,
+            super::super::topology::Action::Swap(0, 3),
+        )
+        .unwrap()
+        .current;
+        assert!(!staggered.aligned_columns());
+        staggered
+    }
+
+    #[test]
+    fn a_deferred_archive_and_birth_from_staggered_columns_keep_tiles_apart() {
+        let space = Space::new(4.0, 1.0);
+        let staggered = staggered_columns(space);
+        let target = endpoint::select(
+            space,
+            &[10.0; 5],
+            &[true, true, true, false, true],
+            &staggered,
+        );
+        let (held, route) = super::super::search::constructive::membership_only(
+            &staggered,
+            &target,
+            space,
+            u128::MAX,
+        )
+        .unwrap();
+        assert_eq!(held.tiles[3], None);
+        assert!(held.tiles[4].is_some());
+        Sequence::grouped(staggered, held, route.motions, route.groups).audit(space);
+    }
+
+    #[test]
+    fn a_deferred_route_over_the_memory_limit_reports_the_limit() {
+        let space = Space::new(4.0, 1.0);
+        let staggered = staggered_columns(space);
+        let target = endpoint::select(
+            space,
+            &[10.0; 5],
+            &[true, true, true, false, true],
+            &staggered,
+        );
+        let needed = super::super::search::constructive::membership_only(
+            &staggered,
+            &target,
+            space,
+            u128::MAX,
+        )
+        .unwrap()
+        .1
+        .peak_bytes;
+        super::super::search::BACKSTOP_WORK.set(Some(0));
+        let stopped = search_event(
+            &staggered,
+            &target,
+            space,
+            (0, needed - 1),
+            17,
+            super::super::search::Budget::default(),
+        );
+        super::super::search::BACKSTOP_WORK.set(None);
+        assert!(matches!(
+            stopped,
+            Err(crate::tile_planner::Error::MemoryLimit {
+                source_tick: 17,
+                retained,
+                limit,
+            }) if retained == needed && limit == needed - 1
+        ));
+    }
+
+    #[test]
+    fn a_tile_replacing_the_only_one_is_born_once_the_field_has_closed() {
+        let mut rows = vec![vec![10.0, 0.0]; 400];
+        rows[200..].fill(vec![0.0, 10.0]);
+        let commit = crate::tile_planner::Service {
+            tick: 201,
+            repository: 1,
+        };
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0), (200, 200)],
+                archives: &[
+                    Some(crate::tile_planner::RepositoryExit {
+                        start: 200,
+                        end: 200,
+                    }),
+                    None,
+                ],
+            },
+            Space::new(4.0, 1.0),
+            2 * 1024 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services {
+                commits: &[commit],
+                lifetime: 0,
+            },
+        )
+        .unwrap();
+        let event = &plan.events[0];
+        let closed = event.start + event.sequence.ticks;
+        assert!(event.sequence.ticks > 0, "the old tile closes first");
+        assert_eq!(plan.birth_intervals(), [(1, closed, closed)]);
+        assert_eq!(plan.sample(closed - 1).tiles[1], None);
+        assert!(plan.sample(closed).tiles[1].is_some());
+        assert!(plan.pacing().service_tick(0, commit.tick) >= closed);
     }
 
     #[test]
