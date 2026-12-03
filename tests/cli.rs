@@ -382,3 +382,72 @@ fn planning_trace_lines_follow_the_environment_variable() {
         assert!(traced.contains(line), "{line} missing from {traced}");
     }
 }
+
+#[test]
+fn planning_limits_show_defaults_reject_bad_values_and_report_an_explicit_cap() {
+    let scratch = tempfile::tempdir().unwrap();
+    let run = |arguments: &[&str]| {
+        let output = codestrand_in(scratch.path())
+            .args(arguments)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+
+    let (_, help, _) = run(&["export", "--help"]);
+    let (_, limits) = help.split_once("--max-planning-time").unwrap();
+    let (time, memory) = limits.split_once("--max-memory").unwrap();
+    assert!(time.contains("[default: 5]"), "{time}");
+    assert!(!memory.contains("[default"), "{memory}");
+    for text in [time, memory] {
+        assert!(text.contains("both endpoints inclusive"), "{text}");
+    }
+
+    let seconds = "expected seconds between 0.01 and 86400";
+    for (key, value, reason) in [
+        ("max-planning-time", "0", seconds),
+        ("max-planning-time", "86401", seconds),
+        ("max-memory", "0", "0 is not in 1..=1048576"),
+        ("max-memory", "1048577", "1048577 is not in 1..=1048576"),
+    ] {
+        let flag = format!("--{key}");
+        let (code, _, error) = run(&["export", "frames", &flag, value]);
+        assert_eq!(code, Some(2), "{error}");
+        let expected = format!("invalid value '{value}' for '{flag} <");
+        assert!(
+            error.contains(&expected) && error.contains(reason),
+            "{error}"
+        );
+
+        std::fs::write(
+            scratch.path().join("limits.toml"),
+            format!("{key} = {value}"),
+        )
+        .unwrap();
+        let (code, _, error) = run(&["export", "frames", "--config", "limits.toml"]);
+        assert_eq!(code, Some(1), "{error}");
+        let expected = format!("key `{key}`: invalid value '{value}': {reason}");
+        assert!(error.contains(&expected), "{error}");
+    }
+
+    std::fs::write(scratch.path().join("limits.toml"), "max-memory = 1").unwrap();
+    for limit in [&["--max-memory", "1"], &["--config", "limits.toml"]] {
+        let planning = [
+            "layout-quality",
+            "quality.jsonl",
+            "--test-input",
+            "synthetic",
+        ];
+        let (code, _, error) = run(&[&planning[..], limit].concat());
+        assert_eq!(code, Some(1), "{error}");
+        assert!(
+            error.contains("explicit --max-memory cap is 1 MiB"),
+            "{error}"
+        );
+    }
+    assert!(!scratch.path().join("frames").exists());
+}
