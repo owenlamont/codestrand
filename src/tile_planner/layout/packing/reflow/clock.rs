@@ -76,7 +76,10 @@ impl<'a> Clock<'a> {
                         .motions
                         .iter()
                         .filter(|motion| {
-                            motion.members.binary_search(&service.repository).is_ok()
+                            motion
+                                .members
+                                .binary_search(&service.repository)
+                                .is_ok_and(|local| motion.keeps(local))
                         })
                         .map(|motion| event.start + motion.end)
                         .chain(

@@ -708,6 +708,7 @@ impl Program {
                 search_event(&current, &target, space, memory, ready, budget)?
             {
                 let (motions, groups) = (plan.motions, plan.groups);
+                current.allow_title_gap |= target.allow_title_gap;
                 let sequence = Sequence::grouped(current, target, motions, groups);
                 layout = clock.drain(&sequence, layout);
                 layout = after_archive_fade(&sequence, events.last(), layout);
@@ -1780,8 +1781,9 @@ mod tests {
 
     /// Two columns of two whose top tiles a cross-column swap has exchanged,
     /// leaving the seam between the columns staggered.
-    fn staggered_columns(space: Space) -> Layout {
+    fn staggered_columns(space: Space, titles: &[glam::Vec2]) -> Layout {
         let mut aligned = Layout {
+            minimum_heads: titles.into(),
             tiles: vec![None; 5],
             gutters: vec![None; 5],
             ..Layout::default()
@@ -1806,7 +1808,7 @@ mod tests {
     #[test]
     fn a_deferred_archive_and_birth_from_staggered_columns_keep_tiles_apart() {
         let space = Space::new(4.0, 1.0);
-        let staggered = staggered_columns(space);
+        let staggered = staggered_columns(space, &[]);
         let target = endpoint::select(
             space,
             &[10.0; 5],
@@ -1826,9 +1828,89 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_archive_lets_titles_yield_when_staggered_columns_cannot_align() {
+        let space = Space::new(4.0, 1.0);
+        let (narrow, wide) = (glam::Vec2::splat(16.0), glam::Vec2::new(700.0, 16.0));
+        // Staggering leaves the two 700 px titles in different columns.
+        let staggered = staggered_columns(space, &[narrow, narrow, wide, wide, narrow]);
+        let target = endpoint::select(
+            space,
+            &[10.0; 5],
+            &[true, false, true, true, false],
+            &staggered,
+        );
+        let (held, route) = super::super::search::constructive::membership_only(
+            &staggered,
+            &target,
+            space,
+            u128::MAX,
+        )
+        .unwrap();
+        assert!(held.allow_title_gap);
+        assert_eq!(held.tiles[1], None);
+        let untitled = Layout {
+            allow_title_gap: true,
+            ..staggered
+        };
+        Sequence::grouped(untitled, held, route.motions, route.groups).audit(space);
+    }
+
+    #[test]
+    fn a_count_falling_as_its_repository_leaves_does_not_hold_history() {
+        let mut rows = vec![vec![10.0, 0.0]; 400];
+        rows[200..320].fill(vec![0.0, 0.0]);
+        rows[320..].fill(vec![0.0, 10.0]);
+        let timeline = Timeline {
+            live_files: &rows,
+            births: &[(0, 0), (200, 300)],
+            archives: &[
+                Some(crate::tile_planner::RepositoryExit {
+                    start: 200,
+                    end: 350,
+                }),
+                None,
+            ],
+        };
+        let plan = Program::compile(timeline, Space::new(4.0, 1.0));
+        assert_eq!(plan.layout_tick(201), 201);
+        super::super::motion_checks::history_timing(&plan, timeline).unwrap();
+    }
+
+    #[test]
+    fn a_commit_at_the_start_of_a_birth_holds_history_while_the_only_tile_closes() {
+        let mut rows = vec![vec![10.0, 0.0]; 400];
+        rows[200..].fill(vec![0.0, 10.0]);
+        let timeline = Timeline {
+            live_files: &rows,
+            births: &[(0, 0), (200, 300)],
+            archives: &[
+                Some(crate::tile_planner::RepositoryExit {
+                    start: 200,
+                    end: 350,
+                }),
+                None,
+            ],
+        };
+        let plan = Program::compile(timeline, Space::new(4.0, 1.0));
+        let closed = plan.events[0].start + plan.events[0].sequence.ticks;
+        assert!(plan.sample(closed).tiles[1].is_some());
+        assert_eq!(plan.pacing().service_tick(1, 200), closed);
+        super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
+            .unwrap();
+        // The hold leaves the old tile gone before its exit ends on the source clock.
+        let report = super::super::motion_checks::history_timing(&plan, timeline);
+        assert!(
+            report
+                .unwrap_err()
+                .to_string()
+                .contains("missing live tile")
+        );
+    }
+
+    #[test]
     fn a_deferred_route_over_the_memory_limit_reports_the_limit() {
         let space = Space::new(4.0, 1.0);
-        let staggered = staggered_columns(space);
+        let staggered = staggered_columns(space, &[]);
         let target = endpoint::select(
             space,
             &[10.0; 5],

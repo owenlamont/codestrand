@@ -445,8 +445,29 @@ pub(in super::super) fn plan(
 }
 
 /// A deferred reorder's route: the event's archives and births only, ending at
-/// the first layout from `hold::layouts` that the approved motions reach.
+/// the first layout from `hold::layouts` that the approved motions reach. Titles
+/// give way to the minimum tile side, logged, when no such layout fits them.
 pub(in super::super) fn membership_only(
+    before: &Layout,
+    goal: &Layout,
+    space: Space,
+    limit: u128,
+) -> Option<(Layout, Plan)> {
+    hold(before, goal, space, limit).or_else(|| {
+        let untitled = Layout {
+            allow_title_gap: true,
+            ..before.clone()
+        };
+        let held = hold(&untitled, goal, space, limit)?;
+        eprintln!(
+            "tile planning deferred_title_gap repositories={}",
+            held.0.tiles.iter().flatten().count()
+        );
+        Some(held)
+    })
+}
+
+fn hold(
     before: &Layout,
     goal: &Layout,
     space: Space,

@@ -183,6 +183,12 @@ impl Scheduled {
         self.start <= tick && tick < self.end
     }
 
+    /// Whether the member at `local` still has a tile when this motion ends.
+    pub(super) fn keeps(&self, local: usize) -> bool {
+        self.motion.target().gutters[local]
+            .is_some_and(|cell| cell.high.cmpgt(cell.low).all())
+    }
+
     #[cfg(test)]
     fn lifecycle(&self, local: usize) -> (bool, bool) {
         let absent = |tile: Option<Tile>| {
