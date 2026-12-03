@@ -273,6 +273,7 @@ fn search_event(
     ready: usize,
     budget: super::search::Budget,
 ) -> Result<Option<(super::search::Plan, Layout)>, crate::tile_planner::Error> {
+    use super::search::constructive::{Stuck, membership_only};
     use crate::tile_planner::Error;
     let (baseline, limit) = memory;
     let route = super::search::plan_with_budget(
@@ -305,21 +306,19 @@ fn search_event(
         );
         #[cfg(test)]
         DEFERRED_REORDERS.set(DEFERRED_REORDERS.get() + 1);
-        let route = |limit| {
-            super::search::constructive::membership_only(current, target, space, limit)
-        };
-        let Some((held, plan)) = route(limit.saturating_sub(baseline)) else {
-            return Err(route(u128::MAX).map_or(
-                Error::InvalidTimeline(
+        let within = limit.saturating_sub(baseline);
+        let (held, plan) = membership_only(current, target, space, within).map_err(
+            |stuck| match stuck {
+                Stuck::Field => Error::InvalidTimeline(
                     "the field cannot fit another repository column at the minimum tile side",
                 ),
-                |(_, plan)| Error::MemoryLimit {
+                Stuck::Memory(retained) => Error::MemoryLimit {
                     source_tick: ready,
-                    retained: baseline + plan.peak_bytes,
+                    retained: baseline + retained,
                     limit,
                 },
-            ));
-        };
+            },
+        )?;
         return Ok((held != *current).then_some((plan, held)));
     };
     if let Some(limit) = plan.limit_hit {
@@ -1757,6 +1756,9 @@ mod tests {
             assert!((0.5..=5.0).contains(&tile.ground_aspect()), "{tile:?}");
         }
         super::super::motion_checks::hard(plan, plan.field(), 4.0, 400).unwrap();
+        for event in &plan.events {
+            event.sequence.audit(Space::new(4.0, 1.0));
+        }
     }
 
     #[test]
@@ -1892,7 +1894,18 @@ mod tests {
             ],
         };
         let plan = Program::compile(timeline, Space::new(4.0, 1.0));
-        let closed = plan.events[0].start + plan.events[0].sequence.ticks;
+        let closing = plan.events[0].start;
+        assert_eq!(closing, 200, "closure waits for the exit start");
+        let fading = closing
+            - usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS).unwrap();
+        assert_eq!(plan.archive_fade(fading, 0), Some(0.0));
+        assert_eq!(plan.archive_fade(closing, 0), Some(1.0));
+        for tick in fading..=closing {
+            assert_eq!(plan.sample(tick).tiles[0], plan.opening.tiles[0], "{tick}");
+        }
+        assert_ne!(plan.sample(closing + 1).tiles[0], plan.opening.tiles[0]);
+        let closed = closing + plan.events[0].sequence.ticks;
+        assert_eq!(plan.sample(closed - 1).tiles[1], None);
         assert!(plan.sample(closed).tiles[1].is_some());
         assert_eq!(plan.pacing().service_tick(1, 200), closed);
         super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
@@ -1905,6 +1918,33 @@ mod tests {
                 .to_string()
                 .contains("missing live tile")
         );
+    }
+
+    #[test]
+    fn a_deferred_archive_settles_inside_the_aspect_caps() {
+        let mut rows = vec![vec![100.0, 12.0, 10.0]; 400];
+        rows[200..].fill(vec![100.0, 0.0, 10.0]);
+        let exit = crate::tile_planner::RepositoryExit {
+            start: 200,
+            end: 200,
+        };
+        super::super::search::BACKSTOP_WORK.set(Some(0));
+        let plan = Program::compile(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 3],
+                archives: &[None, Some(exit), None],
+            },
+            Space::new(4.0, 1.0),
+        );
+        super::super::search::BACKSTOP_WORK.set(None);
+        let settled = plan.sample(plan.last_tick());
+        assert_eq!(settled.tiles[1], None);
+        for tile in settled.tiles.iter().flatten() {
+            assert!((0.5..=5.0).contains(&tile.ground_aspect()), "{tile:?}");
+        }
+        super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
+            .unwrap();
     }
 
     #[test]
@@ -1942,7 +1982,7 @@ mod tests {
                 source_tick: 17,
                 retained,
                 limit,
-            }) if retained == needed && limit == needed - 1
+            }) if retained > limit && limit == needed - 1
         ));
     }
 

@@ -138,18 +138,16 @@ fn arrange(
     layout.heads_fit().then_some(layout)
 }
 
-/// The layouts to try in order: `arriving` joining the last column, taking a
-/// new column, or cut into columns the size of the goal's; those inside the
-/// aspect caps first, then the rest from the least excess.
+/// The layouts to try, those inside the aspect caps and then the rest from the
+/// least excess: the survivors untouched when nothing arrives, then `arriving`
+/// joining the last column, taking a new column, or cut into columns the size
+/// of the goal's.
 pub(super) fn layouts(
     survivors: &Layout,
     goal: &Layout,
     arriving: &[usize],
     space: Space,
-) -> Vec<Layout> {
-    if arriving.is_empty() {
-        return vec![survivors.clone()];
-    }
+) -> (Vec<Layout>, Vec<Layout>) {
     let builder = Builder::new(survivors.clone(), space);
     let weights: Vec<_> = survivors
         .gutters
@@ -179,13 +177,18 @@ pub(super) fn layouts(
         })
         .collect();
     let shapes = [joined, opened, cut];
-    let capped = shapes
-        .iter()
-        .filter_map(|columns| arrange(&builder, columns, &weights, true));
-    let mut loose: Vec<_> = shapes
-        .iter()
-        .filter_map(|columns| arrange(&builder, columns, &weights, false))
-        .collect();
+    let (builder, weights) = (&builder, &weights);
+    let arranged = |capped| {
+        shapes
+            .iter()
+            .filter_map(move |columns| arrange(builder, columns, weights, capped))
+    };
+    let untouched = arriving.is_empty().then(|| survivors.clone());
+    let (mut capped, mut loose): (Vec<_>, Vec<_>) = untouched
+        .into_iter()
+        .partition(|layout| excess(layout) <= 1.0 + 1e-6);
+    capped.extend(arranged(true));
+    loose.extend(arranged(false));
     loose.sort_by(|a, b| excess(a).total_cmp(&excess(b)));
-    capped.chain(loose).collect()
+    (capped, loose)
 }

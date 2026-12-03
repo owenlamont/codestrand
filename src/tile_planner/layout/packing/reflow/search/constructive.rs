@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use super::{
     Action, Builder, Compact, Group, Layout, Plan, Slots, Space, buffer_bytes,
     builder_bytes, compact_bytes, groups_bytes, order_bound, successors,
@@ -37,6 +39,8 @@ struct Route<'a> {
     groups: Vec<Group>,
     limit: u128,
     peak: u128,
+    /// The bytes an attempt needed when it stopped at `limit`.
+    over: &'a Cell<Option<u128>>,
 }
 
 impl Route<'_> {
@@ -57,6 +61,7 @@ impl Route<'_> {
                 + groups_bytes(&self.groups),
         );
         if peak > self.limit {
+            self.over.set(Some(peak));
             return None;
         }
         Some(Plan {
@@ -159,6 +164,7 @@ impl Route<'_> {
             + self.goal.heap_bytes();
         self.peak = self.peak.max(retained);
         if retained > self.limit {
+            self.over.set(Some(retained));
             #[cfg(test)]
             if std::env::var("CODESTRAND_CONSTRUCTIVE").as_deref() == Ok("1") {
                 eprintln!(
@@ -381,6 +387,16 @@ pub(in super::super) fn plan(
     space: Space,
     limit: u128,
 ) -> Option<Plan> {
+    reach(before, goal, space, limit, &Cell::new(None))
+}
+
+fn reach(
+    before: &Layout,
+    goal: &Layout,
+    space: Space,
+    limit: u128,
+    over: &Cell<Option<u128>>,
+) -> Option<Plan> {
     let before_slots = Slots::from_layout(before);
     let goal_slots = Slots::from_layout(goal);
     if before_slots
@@ -394,7 +410,7 @@ pub(in super::super) fn plan(
             .flatten()
             .any(|id| !before_slots.0.iter().flatten().any(|other| id == other))
     {
-        return membership_plan(before, goal, space, limit);
+        return membership_plan(before, goal, space, limit, over);
     }
     let present: Vec<_> = before
         .columns
@@ -424,6 +440,7 @@ pub(in super::super) fn plan(
             groups: Vec::new(),
             limit,
             peak: 0,
+            over,
         };
         if crosses_columns && route.make_room().is_none() {
             continue;
@@ -444,54 +461,72 @@ pub(in super::super) fn plan(
     None
 }
 
+/// Why a deferred reorder found no route.
+#[derive(Debug)]
+pub(in super::super) enum Stuck {
+    /// No layout that keeps the order fits the field at the minimum tile side.
+    Field,
+    /// A route needed this many bytes, more than the limit.
+    Memory(u128),
+}
+
 /// A deferred reorder's route: the event's archives and births only, ending at
-/// the first layout from `hold::layouts` that the approved motions reach. Titles
-/// give way to the minimum tile side, logged, when no such layout fits them.
+/// the first layout from `hold::layouts` that the approved motions reach. It
+/// tries layouts inside the aspect caps first, with titles and then without,
+/// and logs a title or aspect shortfall it settles for.
 pub(in super::super) fn membership_only(
     before: &Layout,
     goal: &Layout,
     space: Space,
     limit: u128,
-) -> Option<(Layout, Plan)> {
-    hold(before, goal, space, limit).or_else(|| {
-        let untitled = Layout {
-            allow_title_gap: true,
-            ..before.clone()
-        };
-        let held = hold(&untitled, goal, space, limit)?;
+) -> Result<(Layout, Plan), Stuck> {
+    let over = Cell::new(None);
+    let untitled = Layout {
+        allow_title_gap: true,
+        ..before.clone()
+    };
+    let [(titled, titled_loose), (bare, bare_loose)] =
+        [before, &untitled].map(|start| {
+            let mut survivors = Route {
+                goal,
+                space,
+                current: start.clone(),
+                motions: Vec::new(),
+                actions: Vec::new(),
+                groups: Vec::new(),
+                limit,
+                peak: 0,
+                over: &over,
+            };
+            survivors
+                .archive_departing(start, &Slots::from_layout(goal))
+                .map_or_else(Default::default, |arriving| {
+                    super::hold::layouts(&survivors.current, goal, &arriving, space)
+                })
+        });
+    let (held, plan) = [
+        (before, titled),
+        (&untitled, bare),
+        (before, titled_loose),
+        (&untitled, bare_loose),
+    ]
+    .into_iter()
+    .flat_map(|(start, layouts)| layouts.into_iter().map(move |held| (start, held)))
+    .find_map(|(start, held)| {
+        reach(start, &held, space, limit, &over).map(|plan| (held, plan))
+    })
+    .ok_or_else(|| over.get().map_or(Stuck::Field, Stuck::Memory))?;
+    if held.allow_title_gap && !before.allow_title_gap {
         eprintln!(
             "tile planning deferred_title_gap repositories={}",
-            held.0.tiles.iter().flatten().count()
+            held.tiles.iter().flatten().count()
         );
-        Some(held)
-    })
-}
-
-fn hold(
-    before: &Layout,
-    goal: &Layout,
-    space: Space,
-    limit: u128,
-) -> Option<(Layout, Plan)> {
-    let mut survivors = Route {
-        goal,
-        space,
-        current: before.clone(),
-        motions: Vec::new(),
-        actions: Vec::new(),
-        groups: Vec::new(),
-        limit,
-        peak: 0,
-    };
-    let arriving = survivors.archive_departing(before, &Slots::from_layout(goal))?;
-    let (held, plan) = super::hold::layouts(&survivors.current, goal, &arriving, space)
-        .into_iter()
-        .find_map(|held| plan(before, &held, space, limit).map(|plan| (held, plan)))?;
+    }
     let excess = super::hold::excess(&held);
     if excess > 1.0 + 1e-6 {
         eprintln!("tile planning deferred_aspect_excess={excess:.3}");
     }
-    Some((held, plan))
+    Ok((held, plan))
 }
 
 fn membership_plan(
@@ -499,6 +534,7 @@ fn membership_plan(
     goal: &Layout,
     space: Space,
     limit: u128,
+    over: &Cell<Option<u128>>,
 ) -> Option<Plan> {
     let mut route = Route {
         goal,
@@ -509,6 +545,7 @@ fn membership_plan(
         groups: Vec::new(),
         limit,
         peak: 0,
+        over,
     };
     let wanted = Slots::from_layout(goal);
     let arriving = route.archive_departing(before, &wanted)?;
@@ -538,12 +575,16 @@ fn membership_plan(
         + buffer_bytes(&route.actions)
         + buffer_bytes(&births)
         + groups_bytes(&route.groups);
-    let middle = plan(
-        &route.current,
-        &collapsed,
-        space,
-        limit.checked_sub(prefix_bytes)?,
-    )?;
+    let rest = Cell::new(None);
+    let middle = limit
+        .checked_sub(prefix_bytes)
+        .and_then(|limit| reach(&route.current, &collapsed, space, limit, &rest));
+    let Some(middle) = middle else {
+        if limit < prefix_bytes || rest.get().is_some() {
+            over.set(Some(prefix_bytes + rest.get().unwrap_or(0)));
+        }
+        return None;
+    };
     route.peak = route.peak.max(prefix_bytes + middle.peak_bytes);
     let offset = route.motions.len();
     route
