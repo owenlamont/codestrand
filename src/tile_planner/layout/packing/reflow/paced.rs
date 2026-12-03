@@ -1903,6 +1903,9 @@ mod tests {
         for tick in fading..=closing {
             assert_eq!(plan.sample(tick).tiles[0], plan.opening.tiles[0], "{tick}");
         }
+        for tick in fading..closing {
+            assert!(plan.archive_fade(tick, 0) < plan.archive_fade(tick + 1, 0));
+        }
         assert_ne!(plan.sample(closing + 1).tiles[0], plan.opening.tiles[0]);
         let closed = closing + plan.events[0].sequence.ticks;
         assert_eq!(plan.sample(closed - 1).tiles[1], None);
@@ -1983,6 +1986,25 @@ mod tests {
                 retained,
                 limit,
             }) if retained > limit && limit == needed - 1
+        ));
+        let early_limit = needed / 2;
+        super::super::search::BACKSTOP_WORK.set(Some(0));
+        let stopped = search_event(
+            &staggered,
+            &target,
+            space,
+            (0, early_limit),
+            17,
+            super::super::search::Budget::default(),
+        );
+        super::super::search::BACKSTOP_WORK.set(None);
+        assert!(matches!(
+            stopped,
+            Err(crate::tile_planner::Error::MemoryLimit {
+                source_tick: 17,
+                retained,
+                limit,
+            }) if limit == early_limit && (limit + 1..needed).contains(&retained)
         ));
     }
 

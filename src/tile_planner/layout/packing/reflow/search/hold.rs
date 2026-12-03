@@ -50,6 +50,26 @@ fn fill(total: f64, weights: &[f64], bounds: &[(f64, f64)]) -> Option<Vec<f64>> 
     Some(shares(over).collect())
 }
 
+fn capped_lane(builder: &Builder, members: &[usize], gap: f64) -> Option<(f64, f64)> {
+    let mut floors: Vec<_> = members
+        .iter()
+        .map(|&id| f64::from(builder.current.minimum_head(id).y) + 0.001)
+        .collect();
+    floors.sort_unstable_by(|a, b| b.total_cmp(a));
+    let count = |n| f64::from(u32::try_from(n).unwrap());
+    let available = builder.height() - gap * count(floors.len());
+    let tallest = floors[0].max(available / count(floors.len()));
+    let minimum = builder.minimum_width(members).max(tallest / TALL_CAP + gap);
+    let mut remaining = available;
+    let mut widest = f64::INFINITY;
+    // Each possible set of floor-bound rows leaves a height budget for the other rows.
+    for (index, floor) in floors.iter().enumerate() {
+        widest = widest.min(remaining / count(floors.len() - index) * WIDE_CAP + gap);
+        remaining -= floor;
+    }
+    (remaining >= 0.0).then_some((minimum, widest))
+}
+
 /// `columns` across the field, each tile's area following `weights` above its
 /// title floor, and inside the aspect caps when `capped`.
 fn arrange(
@@ -68,15 +88,13 @@ fn arrange(
     let lanes: Vec<_> = occupied
         .iter()
         .map(|(_, members)| {
-            let floor = builder.minimum_width(members);
-            let row = height / f64::from(u32::try_from(members.len()).unwrap()) - gap;
             if capped {
-                (floor.max(row / TALL_CAP + gap), row * WIDE_CAP + gap)
+                capped_lane(builder, members, gap)
             } else {
-                (floor, f64::INFINITY)
+                Some((builder.minimum_width(members), f64::INFINITY))
             }
         })
-        .collect();
+        .collect::<Option<_>>()?;
     let masses: Vec<f64> = occupied
         .iter()
         .map(|(_, members)| members.iter().map(|&id| weights[id]).sum())
@@ -191,4 +209,36 @@ pub(super) fn layouts(
     loose.extend(arranged(false));
     loose.sort_by(|a, b| excess(a).total_cmp(&excess(b)));
     (capped, loose)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_hold_gives_a_tall_title_enough_width_and_its_neighbour_enough_height() {
+        let builder = Builder::new(
+            Layout {
+                minimum_heads: [
+                    glam::Vec2::splat(16.0),
+                    glam::Vec2::new(16.0, 450.0),
+                    glam::Vec2::splat(16.0),
+                ]
+                .into(),
+                tiles: vec![None; 3],
+                gutters: vec![None; 3],
+                ..Layout::default()
+            },
+            Space::new(4.0, 1.0),
+        );
+        let columns = [vec![0], vec![1, 2]];
+        for weights in [[100.0, 1.0, 1.0], [1.0, 100.0, 100.0]] {
+            let layout =
+                arrange(&builder, &columns, &weights, true).unwrap_or_else(|| {
+                    panic!("capped hold should fit weights {weights:?}")
+                });
+            assert!(layout.heads_fit());
+            assert!(excess(&layout) <= 1.0 + 1e-6);
+        }
+    }
 }
