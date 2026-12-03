@@ -1562,6 +1562,42 @@ mod tests {
         }
     }
     #[test]
+    fn a_full_reversal_plays_within_any_planning_time() {
+        let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 91];
+        rows[90] = vec![1.0, 2.0, 3.0, 4.0];
+        let timeline = Timeline {
+            live_files: &rows,
+            births: &[(0, 0); 4],
+            archives: &[None; 4],
+        };
+        let space = Space::new(4.0, 1.0);
+        for nanoseconds in [1, 1_000_000] {
+            let plan = Program::compile_with_services(
+                timeline,
+                space,
+                2 * 1024 * 1024 * 1024,
+                Some(std::time::Duration::from_nanos(nanoseconds)),
+                crate::tile_planner::Services::default(),
+            )
+            .unwrap();
+            super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
+                .unwrap();
+            assert_eq!(plan.events.len(), 1);
+            let reversed = &plan.events[0].sequence.after;
+            assert!(
+                super::super::search::constructive::plan(
+                    &plan.opening,
+                    reversed,
+                    space,
+                    u128::MAX
+                )
+                .is_some(),
+                "baseline across the emptied middle column"
+            );
+        }
+    }
+
+    #[test]
     fn rays_drain_before_motion_and_unchanged_count_services_survive() {
         let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 91];
         rows[90] = vec![1.0, 2.0, 3.0, 4.0];

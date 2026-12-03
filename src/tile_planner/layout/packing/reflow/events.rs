@@ -28,7 +28,7 @@ impl Builder {
                     high: cell.high.max(departing.high),
                 },
             );
-            if cell.low.y >= departing.high.y - 1e-5 {
+            if cell.low.y + cell.high.y > departing.low.y + departing.high.y {
                 zero.high.y = zero.low.y;
             } else {
                 zero.low.y = zero.high.y;
@@ -39,11 +39,9 @@ impl Builder {
             let scale = self.width() / (self.width() - width);
             for &member in columns.iter().flatten().filter(|&&member| member != id) {
                 let mut cell = self.cell(member);
-                let offset = if cell.low.x >= departing.high.x - 1e-5 {
-                    width
-                } else {
-                    0.0
-                };
+                let right =
+                    cell.low.x + cell.high.x > departing.low.x + departing.high.x;
+                let offset = if right { width } else { 0.0 };
                 cell.low.x =
                     self.field.low.x + (cell.low.x - self.field.low.x - offset) * scale;
                 cell.high.x = self.field.low.x

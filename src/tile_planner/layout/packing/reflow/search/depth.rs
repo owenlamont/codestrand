@@ -454,7 +454,32 @@ impl Progress {
     }
 }
 
-pub(super) fn plan(
+/// Improves `upper` until the budget stops the search, and never loses it.
+pub(super) fn improve(
+    before: &Layout,
+    goal: &Layout,
+    space: Space,
+    limit: u128,
+    source_tick: usize,
+    upper: Plan,
+    budget: Budget,
+) -> Result<Plan, Error> {
+    search(before, goal, space, limit, source_tick, Some(upper), budget)
+}
+
+/// The shortest executable route, searched without a deadline.
+pub(super) fn first_route(
+    before: &Layout,
+    goal: &Layout,
+    space: Space,
+    limit: u128,
+    source_tick: usize,
+) -> Result<Plan, Error> {
+    let budget = Budget::default();
+    search(before, goal, space, limit, source_tick, None, budget)
+}
+
+fn search(
     before: &Layout,
     goal: &Layout,
     space: Space,
@@ -539,7 +564,7 @@ pub(super) fn plan(
         {
             return layer.finish(best, upper, (root_bytes, limit), &progress, stopped);
         }
-        if stopped.is_some()
+        if (stopped.is_some() || next == usize::MAX)
             && let Some(mut plan) = upper.take()
         {
             plan.expanded = progress.expanded;

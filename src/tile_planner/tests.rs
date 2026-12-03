@@ -269,7 +269,10 @@ fn configuration(changing: bool) -> proptest::test_runner::Config {
         (false, false, true) => "proptest-regressions/core-changing",
     };
     proptest::test_runner::Config {
-        cases: if soak { 512 } else { 8 },
+        cases: std::env::var("CODESTRAND_TILE_CASES")
+            .map_or(if soak { 512 } else { 8 }, |cases| {
+                cases.parse().expect("integer case count")
+            }),
         timeout: if soak { 60_000 } else { 10_000 },
         max_shrink_iters: if soak { 256 } else { 16 },
         failure_persistence: Some(Box::new(
@@ -593,6 +596,71 @@ proptest! {
 
 }
 
+struct History {
+    counts: Vec<Vec<f32>>,
+    births: Vec<(usize, usize)>,
+    archives: Vec<Option<RepositoryExit>>,
+}
+
+impl History {
+    /// A generated history; each change is `(repository, kind, count)` and lands
+    /// 120 ticks after the one before.
+    fn changing(initial: &[u16], changes: &[(u8, u8, u16)]) -> Self {
+        let end = 900 + changes.len() * 120;
+        let first: Vec<_> = initial.iter().map(|&value| f32::from(value)).collect();
+        let mut counts = vec![first; end + 1];
+        let mut births: Vec<_> = initial
+            .iter()
+            .map(|&value| {
+                if value == 0 {
+                    (usize::MAX, usize::MAX)
+                } else {
+                    (0, 0)
+                }
+            })
+            .collect();
+        let mut archives = vec![None; initial.len()];
+        for (step, &(repository, kind, value)) in changes.iter().enumerate() {
+            let id = usize::from(repository) % initial.len();
+            let tick = 120 + step * 120;
+            if archives[id].is_some() {
+                continue;
+            }
+            if births[id].0 == usize::MAX {
+                births[id] = (tick, tick + 90);
+            }
+            let (from, count) = match kind {
+                0 => {
+                    archives[id] = Some(RepositoryExit {
+                        start: tick as u64,
+                        end: (tick + 240) as u64,
+                    });
+                    (tick + 240, 0.0)
+                }
+                1 => (tick, 0.0),
+                2 => (tick, 1.0),
+                _ => (tick, f32::from(value)),
+            };
+            for row in &mut counts[from..] {
+                row[id] = count;
+            }
+        }
+        Self {
+            counts,
+            births,
+            archives,
+        }
+    }
+
+    fn timeline(&self) -> Timeline<'_> {
+        Timeline {
+            live_files: &self.counts,
+            births: &self.births,
+            archives: &self.archives,
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(configuration(true))]
 
@@ -601,32 +669,78 @@ proptest! {
         initial in prop::collection::vec(0_u16..=100, 1..=repositories()),
         changes in prop::collection::vec((any::<u8>(), 0_u8..=4, 0_u16..=400), 0..=6),
     ) {
-        let end = 900 + changes.len() * 120;
-        let mut counts = vec![initial.iter().map(|&value| f32::from(value)).collect::<Vec<_>>(); end + 1];
-        let mut births: Vec<_> = initial.iter().map(|&value| if value == 0 { (usize::MAX, usize::MAX) } else { (0, 0) }).collect();
-        let mut archives = vec![None; initial.len()];
-        for (step, &(repository, kind, value)) in changes.iter().enumerate() {
-            let id = usize::from(repository) % initial.len();
-            let tick = 120 + step * 120;
-            if archives[id].is_some() { continue; }
-            if births[id].0 == usize::MAX {
-                births[id] = (tick, tick + 90);
-            }
-            match kind {
-                0 => {
-                    archives[id] = Some(RepositoryExit { start: tick as u64, end: (tick + 240) as u64 });
-                    for row in &mut counts[tick + 240..] { row[id] = 0.0; }
-                }
-                1 => for row in &mut counts[tick..] { row[id] = 0.0; },
-                2 => for row in &mut counts[tick..] { row[id] = 1.0; },
-                _ => for row in &mut counts[tick..] { row[id] = f32::from(value); },
-            }
-        }
-        match plan(Timeline { live_files: &counts, births: &births, archives: &archives }, 4.0) {
-            Ok(planned) => {
-                audit_case(&planned, Timeline { live_files: &counts, births: &births, archives: &archives }).map_err(|error| TestCaseError::fail(error.to_string()))?;
-            },
-            Err(error) => return Err(TestCaseError::fail(error.to_string())),
-        }
+        let history = History::changing(&initial, &changes);
+        let timeline = history.timeline();
+        let planned = plan(timeline, 4.0).map_err(|error| TestCaseError::fail(error.to_string()))?;
+        audit_case(&planned, timeline).map_err(|error| TestCaseError::fail(error.to_string()))?;
     }
+
+    #[test]
+    fn changing_counts_play_within_any_planning_time(
+        initial in prop::collection::vec(0_u16..=100, 1..=repositories()),
+        changes in prop::collection::vec((any::<u8>(), 0_u8..=4, 0_u16..=400), 0..=6),
+    ) {
+        let history = History::changing(&initial, &changes);
+        let timeline = history.timeline();
+        let instant = Some(std::time::Duration::from_nanos(1));
+        let planned = super::plan(timeline, 4.0, 2 * 1024 * 1024 * 1024, instant)
+            .map_err(|error| TestCaseError::fail(error.to_string()))?;
+        audit_case(&planned, timeline).map_err(|error| TestCaseError::fail(error.to_string()))?;
+    }
+}
+
+#[test]
+fn an_archive_arriving_mid_motion_keeps_cover() {
+    let mut counts = vec![vec![13.0, 82.0, 88.0, 13.0, 1.0]; 1141];
+    for row in &mut counts[360..] {
+        row[4] = 0.0;
+    }
+    for row in &mut counts[480..] {
+        row[0] = 0.0;
+    }
+    let exit = |start| {
+        Some(RepositoryExit {
+            start,
+            end: start + 240,
+        })
+    };
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 5],
+            archives: &[exit(240), None, None, None, exit(120)],
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::hard(&planned.plan, planned.plan.field(), 4.0, counts.len()).unwrap();
+}
+
+#[test]
+fn an_archived_tile_collapses_away_from_the_neighbour_above_it() {
+    let first = [
+        50.0, 50.0, 96.0, 93.0, 87.0, 81.0, 2.0, 63.0, 77.0, 3.0, 54.0,
+    ];
+    let mut counts = vec![first.to_vec(); 1141];
+    for row in &mut counts[120..] {
+        row[6] = 51.0;
+    }
+    for row in &mut counts[480..] {
+        row[0] = 0.0;
+    }
+    let mut archives = [None; 11];
+    archives[0] = Some(RepositoryExit {
+        start: 240,
+        end: 480,
+    });
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 11],
+            archives: &archives,
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::hard(&planned.plan, planned.plan.field(), 4.0, counts.len()).unwrap();
 }

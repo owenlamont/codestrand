@@ -232,6 +232,10 @@ impl Route<'_> {
             if chosen.is_none() {
                 let next = if from < to { from + 1 } else { from - 1 };
                 let destination = column_at(next);
+                if source.abs_diff(destination) > 1 {
+                    self.step_into_empty_column(source, destination)?;
+                    continue;
+                }
                 if source != destination
                     && self
                         .prepare_swap(flat[from], flat[next], source, destination)
@@ -247,6 +251,20 @@ impl Route<'_> {
             let (action, edge) = chosen?;
             self.append(action, edge)?;
         }
+    }
+
+    /// Moves the guest one column towards a neighbour that only empty columns
+    /// separate it from, leaving the tile order unchanged.
+    fn step_into_empty_column(&mut self, source: usize, towards: usize) -> Option<()> {
+        let destination = if source < towards {
+            source + 1
+        } else {
+            source - 1
+        };
+        self.apply(Action::Transfer {
+            source,
+            destination,
+        })
     }
 
     fn prepare_swap(

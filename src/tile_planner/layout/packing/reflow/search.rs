@@ -173,11 +173,21 @@ pub(super) fn plan_with_budget(
     source_tick: usize,
     budget: Budget,
 ) -> Result<Plan, Error> {
-    let mut upper = constructive::plan(before, goal, space, limit);
+    let Some(mut plan) = constructive::plan(before, goal, space, limit) else {
+        eprintln!(
+            "tile planning baseline_search event={source_tick} repositories={}",
+            goal.tiles.iter().flatten().count()
+        );
+        return match depth::first_route(before, goal, space, limit, source_tick) {
+            Err(Error::InvalidTimeline(reason)) => {
+                panic!("legal event layouts are connected by tile motions: {reason}")
+            }
+            shortest => shortest,
+        };
+    };
     if budget
         .deadline
         .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-        && let Some(mut plan) = upper.take()
     {
         eprintln!(
             "tile planning baseline_overrun event={source_tick} repositories={} bound={} gap={}",
@@ -188,12 +198,10 @@ pub(super) fn plan_with_budget(
         plan.limit_hit = Some(LimitHit::Time);
         return Ok(plan);
     }
-    if let Some(plan) = upper.as_ref()
-        && plan.primitives == order_bound::estimate(before, goal).0
-    {
-        return Ok(upper.unwrap());
+    if plan.primitives == order_bound::estimate(before, goal).0 {
+        return Ok(plan);
     }
-    depth::plan(before, goal, space, limit, source_tick, upper, budget)
+    depth::improve(before, goal, space, limit, source_tick, plan, budget)
 }
 
 fn compact_bytes(motions: &Vec<Compact>) -> u128 {

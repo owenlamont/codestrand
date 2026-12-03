@@ -488,6 +488,10 @@ impl Sequence {
                 started[index] = at < changed_at;
             }
         }
+        // Each group's column change is recorded against the group before it.
+        if let Some(last) = started.iter().rposition(|&started| started) {
+            started[..last].fill(true);
+        }
         self.motions.retain(|motion| started[motion.group]);
         for track in &mut self.tracks {
             track.clear();

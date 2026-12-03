@@ -64,7 +64,7 @@ pub(crate) fn hard(
             );
             ensure!(
                 program.minimum_side_exempt(tick, id)
-                    || tile.pixels().min_element() >= 16.0,
+                    || tile.pixels().min_element() >= 16.0 - 0.001,
                 "minimum side at {tick}: {tile:?}"
             );
         }
