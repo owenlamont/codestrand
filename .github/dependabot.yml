@@ -27,6 +27,8 @@ updates:
       # The direct fontique only enables fontconfig-dlopen on Bevy's copy, so it follows Bevy.
       - dependency-name: fontique
         versions: ['>=0.12']
+      # Update glam with Bevy so both crates use the same vector types.
+      - dependency-name: glam
       # Parley shares Bevy's font stack, so update both together.
       - dependency-name: parley
         versions: ['>=0.12']
