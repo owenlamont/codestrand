@@ -462,6 +462,7 @@ struct SyncStamp {
     collapse: bool,
     rate: u32,
     detail: Vec<f32>,
+    edge_detail: Vec<f32>,
     glyph: Vec<f32>,
     size: Vec<f32>,
     glyphs: Vec<usize>,
@@ -475,6 +476,7 @@ impl SyncStamp {
             && self.theme == simulation.theme().name
             && self.collapse == simulation.collapse_directories
             && self.rate == simulation.playback_multiplier().to_bits()
+            && self.edge_detail == lod.edge_detail
             && self.detail == lod.detail
             && self.glyph == lod.glyph
             && self.size == lod.size
@@ -490,6 +492,7 @@ impl SyncStamp {
             collapse: simulation.collapse_directories,
             rate: simulation.playback_multiplier().to_bits(),
             detail: lod.detail.clone(),
+            edge_detail: lod.edge_detail.clone(),
             glyph: lod.glyph.clone(),
             size: lod.size.clone(),
             glyphs: lod.glyphs.clone(),
@@ -2018,7 +2021,7 @@ fn sync_directory_edges(
         .dirs()
         .filter_map(|(index, dir)| {
             let parent_index = dir.parent?;
-            let detail = pools.lod.detail[parent_index];
+            let detail = pools.lod.edge_detail()[parent_index];
             if !dir.has_landed_file || detail == 0.0 {
                 return None;
             }
@@ -2147,7 +2150,7 @@ fn sync_structure(
             && dir.has_landed_file
             && dir
                 .parent
-                .is_some_and(|parent| pools.lod.detail[parent] > 0.0);
+                .is_some_and(|parent| pools.lod.edge_detail()[parent] > 0.0);
         set_visible(
             world,
             *entity,
@@ -4380,7 +4383,7 @@ mod tests {
         assert_eq!(full.to_bits(), width(world, branch).to_bits());
         let (_, leaf) = playback.0.layout().files().next().unwrap();
         let parent = playback.0.layout().dir(leaf.dir).parent.unwrap();
-        pools.lod.detail[parent] = 0.5;
+        pools.lod.edge_detail[parent] = 0.5;
         sync_directory_edges(world, &palette, &mut pools, &playback.0);
         assert_eq!(full.to_bits(), width(world, trunk).to_bits());
         assert_eq!((full * 0.5).to_bits(), width(world, branch).to_bits());
