@@ -8,14 +8,20 @@ use bevy::{
     },
     prelude::*,
     render::{
-        Render, RenderApp, RenderSystems,
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
         batching::gpu_preprocessing::BatchedInstanceBuffers, mesh::RenderMesh,
         render_asset::RenderAssets, render_phase::ViewSortedRenderPhases,
-        view::ExtractedView,
+        sync_world::MainEntity, view::ExtractedView,
     },
 };
 
 pub(super) struct StableTransparency;
+
+#[derive(Component)]
+pub(super) struct FadingTileFloor;
+
+#[derive(Resource, Default)]
+struct FloorBehindGlass(Option<MainEntity>);
 
 #[derive(Resource, Default)]
 struct DrawSequence(u32);
@@ -23,13 +29,27 @@ struct DrawSequence(u32);
 impl Plugin for StableTransparency {
     fn build(&self, app: &mut App) {
         tag_meshes(app);
-        app.sub_app_mut(RenderApp).add_systems(
-            Render,
-            sort_transparency
-                .after(RenderSystems::PhaseSort)
-                .before(RenderSystems::Prepare),
-        );
+        app.sub_app_mut(RenderApp)
+            .init_resource::<FloorBehindGlass>()
+            .add_systems(ExtractSchedule, extract_floor)
+            .add_systems(
+                Render,
+                sort_transparency
+                    .after(RenderSystems::PhaseSort)
+                    .before(RenderSystems::Prepare),
+            );
     }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Bevy extraction systems take Extract by value"
+)]
+fn extract_floor(
+    floor: Extract<Query<Entity, With<FadingTileFloor>>>,
+    mut extracted: ResMut<FloorBehindGlass>,
+) {
+    extracted.0 = floor.single().ok().map(Into::into);
 }
 
 fn tag_meshes(app: &mut App) {
@@ -67,10 +87,12 @@ fn sort_transparency(
     mesh_assets: Res<RenderAssets<RenderMesh>>,
     buffers: Option<Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>>,
     views: Query<&ExtractedView>,
+    floor: Res<FloorBehindGlass>,
 ) {
     let meshes = meshes.into_inner();
     let mesh_assets = mesh_assets.into_inner();
     let buffers = buffers.map(Res::into_inner);
+    let floor = floor.into_inner().0;
     for view in &views {
         let Some(phase) = phases.get_mut(&view.retained_view_entity) else {
             continue;
@@ -115,7 +137,8 @@ fn sort_transparency(
             let tag = meshes
                 .render_mesh_queue_data(item.entity.1)
                 .map_or(0, |mesh| mesh.tag());
-            (FloatOrd(item.distance), tag)
+            // Projected floor and glass overlap even when their mesh centres reverse order.
+            (floor != Some(item.entity.1), FloatOrd(item.distance), tag)
         });
     }
 }
@@ -304,6 +327,7 @@ mod tests {
             app.insert_resource(meshes)
                 .insert_resource(RenderMeshInstances::CpuBuilding(instances))
                 .insert_resource(phases)
+                .init_resource::<FloorBehindGlass>()
                 .add_systems(
                     Update,
                     (sort_phase_system::<Transparent3d>, sort_transparency).chain(),
@@ -383,6 +407,18 @@ mod tests {
                 assert_eq!(top.distance, f32::NEG_INFINITY);
             }
         }
+    }
+
+    #[test]
+    fn fading_floor_sorts_behind_glass_when_mesh_depths_reverse() {
+        let mut pair = MovingPair::new();
+        let [floor, glass, top] = pair.entities;
+        pair.app.world_mut().resource_mut::<FloorBehindGlass>().0 = Some(floor.into());
+        pair.app.update();
+        pair.assert_sorted(&[floor, top, glass], Vec3::new(-2.0, 0.0, -8.0));
+        pair.move_first(1.0);
+        pair.app.update();
+        pair.assert_sorted(&[floor, top, glass], Vec3::new(-2.0, 0.0, -2.0));
     }
 
     #[test]

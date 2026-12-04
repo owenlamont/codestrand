@@ -31,7 +31,12 @@ impl Simulation {
 
     fn update_window_clock(&mut self, history: &Schedule, departures: &[Time]) {
         self.clock = schedule::Clock::new(history.clone(), self.schedule.clone());
-        self.departures = departures.iter().map(|&t| self.clock.present(t)).collect();
+        self.clock
+            .set_pacing(self.packing.pacing(), self.packing.rebalances());
+        self.departures = departures
+            .iter()
+            .map(|&t| self.clock.present_layout(t))
+            .collect();
         self.births = self.births_for(&self.schedule);
         self.replan_display_aspects();
     }
@@ -50,7 +55,7 @@ impl Simulation {
         let boundary = if complete {
             self.end_tick()
         } else {
-            self.clock.present(end).ticks(true)
+            self.clock.present_layout(end).ticks(true)
         };
         {
             let _phase = self.trace.phase(Phase::CheckpointReplay);
@@ -169,6 +174,7 @@ impl Simulation {
                     repositories,
                     &complete_schedule,
                     Some(exit_tail),
+                    self.packing.motion_bytes(),
                 )?;
             }
             {
@@ -415,6 +421,34 @@ impl Simulation {
 mod tests {
     use super::super::trace::Report;
     use super::*;
+
+    #[test]
+    fn window_replanning_keeps_content_on_the_held_source_clock() {
+        let (events, labels) = super::super::tests::short_repository_history(2);
+        let sim = Simulation::with_repositories(
+            events,
+            &Options {
+                eager_windows: true,
+                travel_window_seconds: Some(0.5),
+                ..Options::default()
+            },
+            &crate::theme::Theme::neon(),
+            &crate::contributors::Mappings::default(),
+            &labels,
+        );
+        let pacing = sim.packing.pacing();
+        let mut held = 0;
+        for tick in 0..=sim.end_tick() {
+            let (layout, source) = sim.clock.rows(tick);
+            let expected = pacing.source_tick(usize::try_from(layout).unwrap()) as u64;
+            assert!(
+                source <= expected && expected - source <= 1,
+                "presentation {tick}: layout {layout}, source {source}, expected {expected}"
+            );
+            held += usize::from(layout > expected);
+        }
+        assert!(held > 0);
+    }
 
     #[test]
     fn each_window_reports_local_passes_and_checkpoint_progress() {

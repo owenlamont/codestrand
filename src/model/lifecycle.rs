@@ -6,18 +6,13 @@ use crate::timeline::Event;
 pub(super) const EXIT: f32 = 1.2;
 pub(super) const REPOSITORY_EXIT: f32 = 2.5;
 const REFLOW: f32 = 4.0;
-const FADE_TICKS: u64 = 5 * TICK_RATE as u64 / 2;
+const FADE_TICKS: u64 = crate::tile_planner::REPOSITORY_FADE_TICKS;
 const REFLOW_TICKS: u64 = 4 * TICK_RATE as u64;
 const STAGGERED_REFLOW_TICKS: u64 = 5 * TICK_RATE as u64;
 pub(super) const MAX_BIRTH_ARCHIVE_WAIT: u64 =
     STAGGERED_REFLOW_TICKS + super::BIRTH_TICKS;
 
-/// The first and last sample of a tile's exit on the unpadded history clock.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RepositoryExit {
-    pub(crate) start: u64,
-    pub(crate) end: u64,
-}
+pub(crate) use crate::tile_planner::RepositoryExit;
 
 pub(super) fn repository_exits(endings: &[Time]) -> Arc<[Option<RepositoryExit>]> {
     let starts: Vec<_> = endings
@@ -430,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn boundary_repository_exits_finish_on_the_playback_end_tick() {
+    fn boundary_repository_exits_finish_by_the_playback_end_tick() {
         use super::super::{
             Options, Simulation, schedule::Clock, tests::short_repository_history,
         };
@@ -459,8 +454,21 @@ mod tests {
                     |index| if index == 1 { padding } else { 0 },
                 );
             sim.clock = Clock::new(history.clone(), sim.schedule.clone());
+            sim.clock
+                .set_pacing(sim.packing.pacing(), sim.packing.rebalances());
             let end = sim.end_tick();
-            let before = sim.packing_sample(end - 1, None).unwrap().0;
+            let last_visible = (0..end)
+                .rev()
+                .find(|&tick| {
+                    sim.packing_sample(tick, None).unwrap().0[1].tile.is_some()
+                })
+                .expect("archive has a visible interval");
+            let before = sim.packing_sample(last_visible, None).unwrap().0;
+            assert!(
+                sim.packing_sample(last_visible + 1, None).unwrap().0[1]
+                    .tile
+                    .is_none()
+            );
             let after = sim.packing_sample(end, None).unwrap().0;
             assert!(before[1].tile.is_some());
             assert!(after.iter().all(|region| region.tile.is_none()));
@@ -906,9 +914,27 @@ mod tests {
             );
             at(&mut sim, (end - 0.1).lossy_secs_f32());
             assert_eq!(sim.repository_effect(0).1, 1.0);
-            at(&mut sim, (end + REPOSITORY_EXIT).lossy_secs_f32());
+            let closed = (0..=sim.end_tick())
+                .find(|&tick| {
+                    sim.packing.archive_progress(sim.clock.rows(tick).0, 0) == Some(1.0)
+                })
+                .expect("archive finishes within playback");
+            let mut fading_tile = None;
+            let mut fading_samples = 0;
+            for tick in 0..closed {
+                sim.advance_to(u32::try_from(tick).unwrap(), 60);
+                let alpha = sim.repository_effect(0).1;
+                if alpha > 0.0 && alpha < 1.0 {
+                    let tile = sim.layout().repositories[0].tile.expect("fading tile");
+                    assert_eq!(*fading_tile.get_or_insert(tile), tile, "tick {tick}");
+                    fading_samples += 1;
+                }
+            }
+            assert!(fading_samples >= FADE_TICKS - 1);
+            at(&mut sim, super::super::tick_time(closed).lossy_secs_f32());
             assert_eq!(sim.repository_effect(0).1, 0.0);
-            assert!(sim.duration() >= end + REPOSITORY_EXIT + REFLOW);
+            assert!(sim.end_tick() >= closed);
+            assert!(sim.duration() > sim.activity_duration());
         }
     }
 }

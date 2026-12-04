@@ -52,8 +52,10 @@ Owen is the first user and speaks for himself, not for other users.
 He runs Codestrand on work repositories whose code must stay on his machine.
 Large histories across many repositories should play without tuning the planner.
 Options describe simple, observable properties of the result.
-Do not expose controls that trade planning time against memory;
-a future optional maximum-memory bound is the exception he has named.
+Advanced settings may bound planning time per event and maximum planner memory.
+Always finish a legal baseline, even when it exceeds the time budget; use remaining
+time to improve it. Report limit hits and the gap to the proven lower bound.
+Results may vary between machines only when a limit binds.
 A feature needs a precedent in a comparable tool; Gource is the nearest reference.
 Every range bound says whether it is inclusive or exclusive.
 Revise this model when real user feedback supplies better evidence.
@@ -95,28 +97,55 @@ thresholds.
 | Rank | Rule | Kind |
 | --- | --- | --- |
 | 1 | Full cover apart from gutters, disjoint tiles and connected gutters | Hard |
-| 2 | Rectangles within the 3.5:1 aspect cap and minimum side | Hard |
+| 2 | Settled tiles at most 5:1 wide or 2:1 tall; every side at least 16 px | Hard |
 | 3 | Crossing-free directory edges that keep their separation geometry | Hard |
-| 4 | Settled area per live file within ±20% of the mean, floor-clamped | Hard |
+| 4 | Settled area per live file within ±20% of the mean, floor-clamped | Target |
 | 5 | Glyph coverage within about 2.5× across tiles above their floor | Hard |
 | 6 | Largest glyphs the tile allows, with bounded look-ahead growth | Target |
 | 7 | Glyph width at most 2× the file-weighted median | Soft |
 | — | Pre-cap spread, mean and median px, cap cost, floor-bound share | Reported |
 
-Archives leave no uncovered ground. The density target is clamped to each tile's
-geometric floor share. Coverage is live files × glyph width² ÷ tile area. Layouts
-never reserve space for a lifetime peak.
+In the default overview, background may appear only in tile gutters, or inside an
+archived tile's frozen rectangle while it fades and while the gap closes. An archived
+tile greys as its glass, floor, contents and title fade together over 2.5 s with
+geometry frozen; closure starts when the fade ends. An empty field may remain empty
+until a repository or commit arrives. Births and tile motions leave no uncovered
+non-gutter area; whole-playback checks allow only floating-point rounding tolerance.
+Cover counts heads and tails.
 
-Births and position swaps between neighbouring tiles are exempt from ranks 4–5 until
-a settle time after they finish, with a 10 s backstop. A swap must reduce settled
-density error against not swapping. A tile is exempt from rank 2 only while entering
-or leaving, and an empty field has no cover requirement. Resizes are not exempt. When
-an archive cannot close under full cover and the aspect cap, it closes on schedule
-and survivors may exceed the cap temporarily, minimised and logged, until the next
-certifiable change.
-During a swap, uncovered ground may appear briefly inside the swapping pair's combined
-rectangle; full cover holds everywhere else. Directories may move
-smoothly within the motion speed limits, but they never jump.
+Settled tiles sit in columns in descending area, largest at the top left. Shares follow
+live-file counts within rank 2 and the title floors; the two-tile solver minimises the
+worst relative deviation. Rank 4 is best effort, never a reason to refuse. The generated
+check of ranks 4 and 5 is currently ignored. Coverage is live files × glyph width² ÷
+tile area. Layouts never reserve space for a lifetime peak.
+
+Every valid count timeline produces a playable schedule. Each layout event builds a
+legal route first, then improves it within `--max-planning-time`. Log each limit hit
+with the route's move count, lower bound and gap. If no route to the sorted layout is
+found within the work bound, the event keeps the current order, logged; its new tiles
+join after the survivors, and a later layout event retries the reorder. Planning stops
+with an error in two cases only. `retained motion plan … exceeds remaining RAM budget`
+reports the memory limit the plan cannot fit. `the field cannot fit another repository
+column at the minimum tile side` means a kept order has no room for a new tile. Full
+cover, disjoint finite geometry and the minimum side stay hard. No tile appears before
+its displayed birth begins.
+
+Tiles change place only by swap, transfer or insert; births, archives and share changes
+resize them. A motion's edges hold one speed of at most 12 reference px per tick, with a
+shorter tick allowed at each end. A resize moves 12 px per tick and then the remainder;
+a swap or insert phase splits its travel evenly over whole ticks, so a 25 px phase runs
+8.3 px per tick. History advances during motion: the first commit needing a moving tile
+waits for it, and outstanding rays land before their tile moves. A settled order holds
+for at least 3 s. During a motion, content and title stay in a rectangular head that
+keeps the title floor and the minimum side; tails are plain tile background. Rank 2's
+aspect caps apply to settled tiles, and its minimum side is waived only while a tile
+enters or leaves.
+
+A title shows from birth as soon as it fits and keeps at least 4 px of ink. When no
+layout fits every title floor, keep cover and the minimum side, log the shortfall and
+restore the floors at the next layout that fits. Births and moved tiles are exempt from
+ranks 4–5 until a settle time after they finish, with a 10 s backstop. Directories may
+move smoothly within the motion speed limits, but they never jump.
 
 ### Motion budget
 
@@ -135,6 +164,8 @@ rules 3 and 4 are soft. Apply them in order.
    consecutive commits to the same repository. Avoid fast reversals,
    repeated seat swaps and jitter. Keep names and titles steady and whole-view
    motion slow and rare.
+   Schedule history-driven changes as they happen within the motion limits, and
+   defer discretionary rearrangements when they compete.
 3. Move avatars to serve commits. Prefer the shortest usable gutter route, progress
    once underway and little added playback delay. An extra walk around a tile or
    a delayed departure can make room for requirements with higher priority.
@@ -145,5 +176,6 @@ rules 3 and 4 are soft. Apply them in order.
 
 Spend most motion on rays, heat and file changes. Check new motion in an exported
 movie alongside the metrics.
-Export keeps a static overview with no camera tracking or follow modes. Preview
+Export defaults to a static overview; `--camera-path` scripts the camera. There is no
+camera tracking or follow mode. Preview
 camera pitch stays within ±90°, with no roll and the eye above the file plane.

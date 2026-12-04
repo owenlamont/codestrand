@@ -9,7 +9,7 @@ mod density;
 mod gaps;
 
 const EMPTY_RECTANGLE_WORK: usize = 1_000_000;
-const DEFINITIONS: &str = "Tile and content areas use fixed world coordinates expressed in reference-field units. Coverage and empty fractions use the reference viewport. Glass tiles are disjoint world rectangles represented in this field, inside a 24 reference-pixel margin plus the caption reservation below, separated by shared gutters. Largest empty rectangle is the exact maximum axis-aligned rectangle outside their union, including the margin, or null when the work budget is reached. Content is the world-XZ AABB of current directory discs and file positions padded by their model footprint size, converted with the fixed affine field scale; not projected ground-plane area, glyph ink or opaque pixel occupancy. Content fill divides content-envelope area by tile area; overall fill is area weighted. The first repository owns the empty lead-in tile. Weights are live file and directory counts, held until their shares drift and then eased over two seconds; empty active repositories weigh one until archived. Files and directories count live files not leaving and live directories. Density uses live directories including roots and files not leaving, including queued arrivals. Its reference is total live items per total active world-space tile area. Samples include every canonical 1/60 second. Content AABBs are clipped to their own tiles; actual footprints use convex outlines. Content largest-empty rectangles use fully covered cells on a 160x90 grid inside the usable tile viewport, excluding the caption reservation, with one grid cell of boundary uncertainty.";
+const DEFINITIONS: &str = "Tile and content areas use fixed world coordinates expressed in reference-field units. Coverage and empty fractions use the reference viewport. Glass tiles are disjoint world rectangles represented in this field, inside the configured half-gutter field inset, separated by shared gutters. Largest empty rectangle is the exact maximum axis-aligned rectangle outside their union, including the margin, or null when the work budget is reached. Content is the world-XZ AABB of current directory discs and file positions padded by their model footprint size, converted with the fixed affine field scale; not projected ground-plane area, glyph ink or opaque pixel occupancy. Content fill divides content-envelope area by tile area; overall fill is area weighted. The first repository owns the empty lead-in tile. Tile entitlements use live-file counts, with a three-second hold before discretionary changes and constant-speed edge motion; empty active repositories retain a tile until archived. Files and directories count live files not leaving and live directories. Density uses live directories including roots and files not leaving, including queued arrivals. Its reference is total live items per total active world-space tile area. Samples include every canonical 1/60 second. Content AABBs are clipped to their own tiles; actual footprints use convex outlines. Content largest-empty rectangles use fully covered cells on a 160x90 grid inside the usable tile viewport, excluding the caption reservation, with one grid cell of boundary uncertainty.";
 
 fn largest_empty(tiles: &[Tile]) -> Option<f32> {
     let count = tiles.len().max(1);
@@ -366,10 +366,14 @@ mod tests {
             assert!(!tiles.is_empty(), "blank lead-in at frame {frame}");
 
             for (i, a) in tiles.iter().enumerate() {
-                assert!(a.low.cmpge(Tile::viewport().low - Vec2::splat(1e-6)).all());
+                assert!(
+                    a.low
+                        .cmpge(simulation.packing.field().low - Vec2::splat(1e-6))
+                        .all()
+                );
                 assert!(
                     a.high
-                        .cmple(Tile::viewport().high + Vec2::splat(1e-6))
+                        .cmple(simulation.packing.field().high + Vec2::splat(1e-6))
                         .all()
                 );
                 for b in &tiles[i + 1..] {

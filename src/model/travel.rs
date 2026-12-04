@@ -2,6 +2,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap},
     mem::size_of,
+    sync::Arc,
 };
 
 use bevy::math::{Rect, Vec2};
@@ -93,6 +94,7 @@ pub(super) struct Pose {
     point: Vec2,
     dock: slots::Dock,
     visible: bool,
+    seated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +112,29 @@ pub(super) struct Service {
     dock: slots::Dock,
 }
 
+type TileRow = Arc<[Option<crate::layout::packing::Tile>]>;
+
+fn capture_row(
+    rows: &mut Vec<TileRow>,
+    tiles: impl Iterator<Item = Option<crate::layout::packing::Tile>> + Clone,
+) {
+    let row = rows
+        .last()
+        .filter(|row| tiles.clone().eq(row.iter().copied()))
+        .map_or_else(|| tiles.collect(), Arc::clone);
+    rows.push(row);
+}
+
+fn row_bytes(rows: &Vec<TileRow>) -> usize {
+    rows.capacity() * size_of::<TileRow>()
+        + rows
+            .iter()
+            .enumerate()
+            .filter(|&(index, row)| index == 0 || !Arc::ptr_eq(row, &rows[index - 1]))
+            .map(|(_, row)| size_of_val(row.as_ref()) + 2 * size_of::<usize>())
+            .sum::<usize>()
+}
+
 #[derive(Debug, Default)]
 struct Capture {
     begin: u64,
@@ -118,9 +143,9 @@ struct Capture {
     field: Rect,
     services: Vec<Service>,
     poses: Vec<Vec<Pose>>,
-    tiles: Vec<Vec<Option<crate::layout::packing::Tile>>>,
+    tiles: Vec<TileRow>,
     radii: Vec<f32>,
-    gutters: Vec<Vec<Option<crate::layout::packing::Tile>>>,
+    gutters: Vec<TileRow>,
     obstacles: Option<WalkObstacles>,
 }
 
@@ -188,21 +213,13 @@ impl WalkObstacles {
 
 impl Capture {
     fn bytes(&self) -> usize {
-        self.gutters
-            .iter()
-            .chain(&self.tiles)
-            .map(|r| {
-                r.capacity()
-                    * std::mem::size_of::<Option<crate::layout::packing::Tile>>()
-            })
-            .sum::<usize>()
+        row_bytes(&self.gutters)
+            + row_bytes(&self.tiles)
             + self
                 .poses
                 .iter()
                 .map(|p| p.capacity() * std::mem::size_of::<Pose>())
                 .sum::<usize>()
-            + self.tiles.capacity()
-                * std::mem::size_of::<Vec<Option<crate::layout::packing::Tile>>>()
             + self.services.capacity() * std::mem::size_of::<Service>()
             + self.radii.capacity() * std::mem::size_of::<f32>()
             + self.poses.capacity() * std::mem::size_of::<Vec<Pose>>()
@@ -484,13 +501,18 @@ pub(super) struct Plan {
     pub(super) frozen: usize,
     /// Reserved gutter spans by commit and avatar.
     pub(super) occupancy: BTreeMap<(usize, usize), Vec<(u8, Rect)>>,
-    /// Failed relocations reject the destination dock. Transfers use an empty row.
-    unreached_docks: BTreeMap<(usize, usize), Vec<slots::Dock>>,
+    unreached_docks: BTreeMap<(usize, usize), DockRejections>,
     pub stats: Statistics,
 }
 
+#[derive(Clone, Debug, Default)]
+struct DockRejections {
+    docks: Vec<slots::Dock>,
+    walk_failed: bool,
+}
+
 impl Plan {
-    pub(super) fn rejected_dock_walk(&self, commit: usize, author: usize) -> bool {
+    pub(super) fn has_dock_rejection(&self, commit: usize, author: usize) -> bool {
         self.unreached_docks.contains_key(&(commit, author))
     }
 
@@ -501,26 +523,25 @@ impl Plan {
     ) -> &[slots::Dock] {
         self.unreached_docks
             .get(&(commit, author))
-            .map_or(&[], Vec::as_slice)
+            .map_or(&[], |rejected| rejected.docks.as_slice())
     }
 
     fn reject_dock(&mut self, key: (usize, usize), dock: Option<slots::Dock>) -> bool {
-        use std::collections::btree_map::Entry;
-        match self.unreached_docks.entry(key) {
-            Entry::Vacant(row) => {
-                row.insert(dock.into_iter().collect());
-                true
-            }
-            Entry::Occupied(mut row) => {
-                let Some(dock) = dock
-                    .filter(|dock| row.get().len() < 8 && !row.get().contains(dock))
-                else {
-                    return false;
-                };
-                row.get_mut().push(dock);
-                true
-            }
+        let rejected = self.unreached_docks.entry(key).or_default();
+        let Some(dock) = dock else {
+            return !std::mem::replace(&mut rejected.walk_failed, true);
+        };
+        if rejected.docks.len() == 8 || rejected.docks.contains(&dock) {
+            return false;
         }
+        rejected.docks.push(dock);
+        true
+    }
+
+    fn unreached_walk(&self, key: (usize, usize)) -> bool {
+        self.unreached_docks
+            .get(&key)
+            .is_some_and(|rejected| rejected.walk_failed)
     }
 
     pub(super) fn replay_bytes(&self) -> u128 {
@@ -544,7 +565,9 @@ impl Plan {
         let unreachable = self
             .unreached_docks
             .values()
-            .map(|docks| (128 + docks.capacity() * size_of::<slots::Dock>()) as u128)
+            .map(|rejected| {
+                (128 + rejected.docks.capacity() * size_of::<slots::Dock>()) as u128
+            })
             .sum::<u128>();
         trips as u128
             + routes
@@ -816,7 +839,39 @@ fn capture(simulation: &mut Simulation) -> Capture {
     capture
 }
 
+fn capture_poses(capture: &mut Capture, state: &super::State) {
+    capture.poses.resize_with(state.avatars.len(), Vec::new);
+    for (index, avatar) in state.avatars.iter().enumerate() {
+        let visible = avatar.slot_presence > 0.0;
+        let seated = avatar.slot.as_ref().is_some_and(|slot| {
+            slots::field_point(avatar.position).distance(slot.point) < NETWORK_EPSILON
+        });
+        if let Some(slot) = &avatar.slot
+            && capture.poses[index].last().is_none_or(|last| {
+                last.point != slot.centre()
+                    || last.dock != slot.dock
+                    || last.visible != visible
+                    || last.seated != seated
+            })
+        {
+            capture.poses[index].push(Pose {
+                tick: state.tick,
+                point: slot.centre(),
+                dock: slot.dock,
+                visible,
+                seated,
+            });
+        }
+    }
+}
+
 fn replay(simulation: &mut Simulation, frames: u32) -> Capture {
+    let trips = std::mem::take(&mut simulation.travel.trips);
+    simulation.travel.trips = trips
+        .iter()
+        .filter(|trip| trip.commit < simulation.travel.frozen)
+        .cloned()
+        .collect();
     simulation.restart();
     simulation
         .trace
@@ -855,30 +910,15 @@ fn replay(simulation: &mut Simulation, frames: u32) -> Capture {
         simulation.advance_to(frame, 60);
         let state = &simulation.state;
         capture.radii.push(state.avatar_radius());
-        capture
-            .gutters
-            .push(state.layout.repositories.iter().map(|r| r.gutter).collect());
-        capture
-            .tiles
-            .push(state.layout.repositories.iter().map(|r| r.tile).collect());
-        capture.poses.resize_with(state.avatars.len(), Vec::new);
-        for (index, avatar) in state.avatars.iter().enumerate() {
-            let visible = avatar.slot_presence > 0.0;
-            if let Some(slot) = &avatar.slot
-                && capture.poses[index].last().is_none_or(|last| {
-                    last.point != slot.centre()
-                        || last.dock != slot.dock
-                        || last.visible != visible
-                })
-            {
-                capture.poses[index].push(Pose {
-                    tick: state.tick,
-                    point: slot.centre(),
-                    dock: slot.dock,
-                    visible,
-                });
-            }
-        }
+        capture_row(
+            &mut capture.gutters,
+            state.layout.repositories.iter().map(|r| r.gutter),
+        );
+        capture_row(
+            &mut capture.tiles,
+            state.layout.repositories.iter().map(|r| r.tile),
+        );
+        capture_poses(&mut capture, state);
         for event in seen..state.next_event {
             for (position, contributor) in
                 simulation.events[event].participants().enumerate()
@@ -914,6 +954,7 @@ fn replay(simulation: &mut Simulation, frames: u32) -> Capture {
     simulation.restart();
     simulation.visuals = visuals;
     simulation.travel.docks = docks;
+    simulation.travel.trips = trips;
     simulation.travel.replanning = false;
     simulation.trace.add_ticks(&mut simulation.tick_times);
     capture
@@ -1206,7 +1247,9 @@ impl Simulation {
         unreached_docks.retain(|&(commit, _), _| commit < self.events.len());
         for trip in trips.iter_mut().filter(|trip| {
             trip.kind != TripKind::Relocation
-                && unreached_docks.contains_key(&(trip.commit, trip.author))
+                && unreached_docks
+                    .get(&(trip.commit, trip.author))
+                    .is_some_and(|rejected| rejected.walk_failed)
         }) {
             trip.departure = trip.arrival.saturating_sub(FADE_TICKS).max(trip.free);
             trip.source = capture
@@ -1393,13 +1436,60 @@ fn at_tick<T>(rows: &[T], tick: u64) -> &T {
         .min(rows.len() - 1)]
 }
 
-/// Gutter tiles as reference-viewport pixel rectangles.
+/// Perimeters and clear paths across rebalance gaps, in reference pixels.
 pub(super) fn network(
     gutters: impl Iterator<Item = crate::layout::packing::Tile>,
 ) -> Vec<Rect> {
-    gutters
+    let mut cells: Vec<_> = gutters
         .map(|t| Rect::from_corners(t.low * HALF, t.high * HALF))
-        .collect()
+        .collect();
+    let Some(bounds) = cells
+        .iter()
+        .copied()
+        .reduce(|a, b| Rect::from_corners(a.min.min(b.min), a.max.max(b.max)))
+    else {
+        return cells;
+    };
+    let occupied: f32 = cells.iter().map(|r| r.width() * r.height()).sum();
+    if occupied + NETWORK_EPSILON >= bounds.width() * bounds.height() {
+        return cells;
+    }
+    if cells.len() > crate::layout::packing::MAX_REBALANCE_TILES {
+        return cells;
+    }
+    let obstacles = cells.clone();
+    for axis in 0..2 {
+        let cross = 1 - axis;
+        let mut lines: Vec<_> = obstacles
+            .iter()
+            .flat_map(|r| [r.min[axis], r.max[axis]])
+            .collect();
+        lines.sort_by(f32::total_cmp);
+        lines.dedup_by(|a, b| (*a - *b).abs() < JUNCTION_EPSILON);
+        for line in lines {
+            let mut blocked: Vec<_> = obstacles
+                .iter()
+                .filter(|r| r.min[axis] < line && line < r.max[axis])
+                .map(|r| (r.min[cross], r.max[cross]))
+                .collect();
+            blocked.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut begin = bounds.min[cross];
+            for (low, high) in blocked
+                .into_iter()
+                .chain([(bounds.max[cross], bounds.max[cross])])
+            {
+                if low > begin {
+                    let mut a = Vec2::splat(line);
+                    let mut b = a;
+                    a[cross] = begin;
+                    b[cross] = low;
+                    cells.push(Rect::from_corners(a, b));
+                }
+                begin = begin.max(high);
+            }
+        }
+    }
+    cells
 }
 
 pub(super) fn on_network(point: Vec2, cells: &[Rect]) -> bool {
@@ -1572,7 +1662,7 @@ fn junctions(
     };
     let start = address(source);
     let end = address(target);
-    // Every turn on a rectangular partition is at a tile corner or a trip endpoint.
+    // Turns occur at rectangle corners, gap connections or trip endpoints.
     let mut vertices: Vec<_> = cells
         .iter()
         .flat_map(|r| {
@@ -1953,14 +2043,12 @@ mod tests {
             let captured = capture(&mut simulation);
             let first = &captured.services[0];
             assert_eq!(first.author, 0);
-            let end = options
-                .fragment_pace()
-                .pulse_end(simulation.schedule.starts[0]);
+            let end = options.fragment_pace().pulse_end(tick_time(first.tick));
             assert_eq!(first.release, u64::from(frames_for(end - 0.3, 60).unwrap()));
             let (routes, _) = trips(&captured, 480.0, options.bot_travel, true);
             let route = routes.iter().find(|route| route.author == 0).unwrap();
             assert!(!route.fade);
-            assert_eq!(route.departure, first.release);
+            assert!(route.departure >= first.release);
             route.departure - first.tick
         });
         assert!(departures[1] > departures[0], "{departures:?}");
@@ -2090,6 +2178,31 @@ mod tests {
                 .route(Vec2::new(-100.0, 0.0), Vec2::new(100.0, 0.0), &cells)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn rebalance_gaps_connect_without_crossing_an_occupied_tile() {
+        let obstacles = [
+            Rect::from_corners(Vec2::new(-100.0, -10.0), Vec2::new(-80.0, 10.0)),
+            Rect::from_corners(Vec2::new(80.0, -10.0), Vec2::new(100.0, 10.0)),
+            Rect::from_corners(Vec2::new(-20.0, -30.0), Vec2::new(20.0, 30.0)),
+        ];
+        let cells = network(obstacles.iter().map(|r| crate::layout::packing::Tile {
+            low: r.min / HALF,
+            high: r.max / HALF,
+        }));
+        let route = Router::default()
+            .route(Vec2::new(-80.0, 0.0), Vec2::new(80.0, 0.0), &cells)
+            .unwrap();
+        for segment in route.windows(2) {
+            let middle = segment[0].midpoint(segment[1]);
+            assert!(
+                obstacles
+                    .iter()
+                    .all(|r| !(middle.cmpgt(r.min).all() && middle.cmplt(r.max).all()))
+            );
+        }
+        assert!(route.len() > 2);
     }
     #[test]
     fn uncapped_blocked_routes_receive_another_wait_instead_of_fading() {

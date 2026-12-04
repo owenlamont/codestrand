@@ -68,6 +68,7 @@ jobs:
           mkdir -m 700 "$XDG_RUNTIME_DIR"
           vulkaninfo --summary
           cargo test --locked --test render_export -- --ignored
+          cargo test --locked --bin codestrand oblique_camera_keeps_tile_colors -- --ignored
       - name: Export with no network, tracing socket calls
         if: steps.changes.outputs.rust == 'true'
         timeout-minutes: 10
@@ -241,3 +242,6 @@ jobs:
       - name: Run tests
         if: steps.changes.outputs.rust == 'true'
         run: cargo nextest run --locked --all-targets --all-features
+      - name: Run tile planner tests without Bevy or Git
+        if: steps.changes.outputs.rust == 'true' && runner.os == 'Linux'
+        run: cargo nextest run --locked --manifest-path crates/tile-planner-tests/Cargo.toml --lib

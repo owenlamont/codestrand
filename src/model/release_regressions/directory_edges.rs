@@ -125,10 +125,11 @@ impl DirectoryAudit {
         &mut self,
         sim: &Simulation,
         previous_tiles: &[Option<Tile>],
-    ) -> Result<(usize, usize), proptest::test_runner::TestCaseError> {
+        freeze_transport: bool,
+    ) -> Result<(usize, usize, usize), proptest::test_runner::TestCaseError> {
         let layout = sim.layout();
         self.audit_stretch(sim, previous_tiles)?;
-        let current: Vec<_> = (0..layout.dir_count())
+        let mut current: Vec<_> = (0..layout.dir_count())
             .map(|id| {
                 let dir = layout.dir(id);
                 DirectoryFrame {
@@ -142,10 +143,14 @@ impl DirectoryAudit {
                 }
             })
             .collect();
+        if freeze_transport {
+            self.freeze_transport(sim, previous_tiles, &mut current);
+        }
         audit_footprints(sim)?;
         let mut edges = Vec::new();
         let mut retained = 0;
         let mut resizing = 0;
+        let mut carried = 0;
         for (child, after) in current.iter().enumerate() {
             let dir = layout.dir(child);
             let Some(parent) = dir.parent else { continue };
@@ -171,11 +176,15 @@ impl DirectoryAudit {
                 let old_tile = previous_tiles.get(repo).copied().flatten();
                 let local_edge = after.local - current[parent].local;
                 let old_edge = before.local - self.previous[parent].local;
-                if local_edge.distance(old_edge) > 1e-5
-                    && let Some((old, new)) = old_tile.zip(new_tile)
+                if let Some((old, new)) = old_tile.zip(new_tile)
                     && old.high - old.low != new.high - new.low
                 {
-                    resizing += 1;
+                    resizing += usize::from(local_edge.distance(old_edge) > 1e-5);
+                    carried += usize::from(
+                        after.position != before.position
+                            || current[parent].position
+                                != self.previous[parent].position,
+                    );
                 }
             }
             let ids = [parent, child];
@@ -217,8 +226,30 @@ impl DirectoryAudit {
             }
         }
         self.previous = current;
-        Ok((retained, resizing))
+        Ok((retained, resizing, carried))
     }
+    fn freeze_transport(
+        &self,
+        sim: &Simulation,
+        previous_tiles: &[Option<Tile>],
+        current: &mut [DirectoryFrame],
+    ) {
+        let layout = sim.layout();
+        for (id, frame) in current.iter_mut().enumerate() {
+            let repo = layout.dir(id).repository;
+            if previous_tiles
+                .get(repo)
+                .copied()
+                .flatten()
+                .zip(layout.repositories[repo].tile)
+                .is_some_and(|(old, new)| old.high - old.low != new.high - new.low)
+                && let Some(before) = self.previous.get(id)
+            {
+                frame.position = before.position;
+            }
+        }
+    }
+
     fn audit_stretch(
         &mut self,
         sim: &Simulation,

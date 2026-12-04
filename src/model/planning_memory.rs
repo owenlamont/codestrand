@@ -9,7 +9,6 @@ use crate::{
 /// Available physical RAM in bytes at run startup, including memory the OS can
 /// reclaim without swapping. Swap is excluded. The snapshot is reused for every
 /// padded schedule and window; it is not a reservation against other processes.
-#[cfg(not(test))]
 pub(crate) fn available(trace: &super::Trace) -> anyhow::Result<u64> {
     use anyhow::Context;
     let mut system = sysinfo::System::new()
@@ -58,7 +57,8 @@ pub(super) fn check(
     repositories: &[String],
     schedule: &Schedule,
     duration: super::Time,
-) -> anyhow::Result<()> {
+    motion_bytes: u128,
+) -> anyhow::Result<u128> {
     let frames = u128::from(frames_for(duration, 60)?) + 1;
     let selected = &events[options.selected_range(events.len())];
     let poses = pose_count(selected, schedule, frames)?;
@@ -83,10 +83,7 @@ pub(super) fn check(
     let packing_bytes = regions
         * crate::layout::packing::Packing::input_bytes() as u128
         + history_frames * crate::layout::packing::Packing::row_bytes() as u128
-        + crate::layout::packing::Packing::reflow_bytes(
-            history_frames,
-            repositories.len() as u128,
-        );
+        + motion_bytes;
     let conversion =
         history_frames * crate::layout::packing::Packing::conversion_bytes() as u128;
     let row_bytes = repositories.len() as u128
@@ -155,7 +152,8 @@ pub(super) fn check(
             + pose_bytes.max(snapshot_bytes)
             + frames * (8 * size_of::<Vec<()>>()) as u128,
     );
-    check_bytes(bytes, options.available_memory)
+    check_bytes(bytes, options.available_memory, options.memory_cap)?;
+    Ok(u128::from(options.available_memory) - bytes)
 }
 
 fn checkpoint_bytes(events: &[Event], repositories: &[String]) -> u128 {
@@ -230,7 +228,16 @@ fn author_count(events: &[Event]) -> u128 {
     events.iter().flat_map(people).collect::<HashSet<_>>().len() as u128
 }
 
-fn check_bytes(bytes: u128, available: u64) -> anyhow::Result<()> {
+fn check_bytes(bytes: u128, available: u64, cap: Option<u64>) -> anyhow::Result<()> {
+    if let Some(cap) = cap {
+        anyhow::ensure!(
+            bytes <= u128::from(available),
+            "legal baseline needs an estimated {bytes} bytes ({} MiB); explicit --max-memory cap is {} MiB and available planning memory is {} MiB",
+            bytes.div_ceil(1024 * 1024),
+            cap / (1024 * 1024),
+            available / (1024 * 1024)
+        );
+    }
     anyhow::ensure!(
         bytes <= u128::from(available),
         "estimated planning memory {bytes} bytes ({} MiB) exceeds the planning memory limit {available} bytes ({} MiB) taken from RAM at startup; use fewer repositories or a later --start-date",
@@ -321,7 +328,7 @@ fn check_streaming(
     (history, history_duration): (&Schedule, super::Time),
     schedule: &Schedule,
     (retained, global): (u128, u128),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u128> {
     let seconds = options.travel_window_seconds.expect("window option");
     anyhow::ensure!(
         seconds.is_finite() && seconds >= super::tick_seconds(),
@@ -360,7 +367,14 @@ fn check_streaming(
             "streaming_memory global_peak={global} global_retained={retained} window={window} checkpoint={checkpoint} global_states={global_states} window_states={states} total={bytes}"
         );
     }
-    check_bytes(bytes, options.available_memory).map_err(|error| error.context(format!("streaming memory: global peak {global} plus state copies {global_states}, global retained {retained}, three windows {windows}, ten window state copies {states}")))
+    check_bytes(bytes, options.available_memory, options.memory_cap).map_err(|error| error.context(format!("streaming memory: global peak {global} plus state copies {global_states}, global retained {retained}, three windows {windows}, ten window state copies {states}")))?;
+    let remaining = u128::from(options.available_memory) - bytes;
+    let replay = if options.replay.is_some() {
+        remaining.min(u128::from(options.available_memory) / 8)
+    } else {
+        0
+    };
+    Ok(remaining - replay)
 }
 
 #[cfg(test)]
@@ -370,12 +384,24 @@ mod tests {
     #[test]
     fn refusal_reports_estimated_memory_and_limit() {
         let available = 1024 * 1024;
-        assert!(check_bytes(u128::from(available), available).is_ok());
+        assert!(check_bytes(u128::from(available), available, None).is_ok());
         assert_eq!(
-            check_bytes(u128::from(available) + 1, available)
+            check_bytes(u128::from(available) + 1, available, None)
                 .unwrap_err()
                 .to_string(),
             "estimated planning memory 1048577 bytes (2 MiB) exceeds the planning memory limit 1048576 bytes (1 MiB) taken from RAM at startup; use fewer repositories or a later --start-date"
+        );
+    }
+
+    #[test]
+    fn explicit_cap_refusal_names_the_cap_and_baseline_estimate() {
+        let mib = 1024_u64 * 1024;
+        assert!(check_bytes(u128::from(mib), mib, Some(mib)).is_ok());
+        assert_eq!(
+            check_bytes(u128::from(2 * mib), mib, Some(mib))
+                .unwrap_err()
+                .to_string(),
+            "legal baseline needs an estimated 2097152 bytes (2 MiB); explicit --max-memory cap is 1 MiB and available planning memory is 1 MiB"
         );
     }
 
@@ -412,6 +438,7 @@ mod tests {
                 &["r".into()],
                 &schedule,
                 schedule.duration(),
+                0,
             )
         };
         assert!(fits(u64::MAX).is_ok());
@@ -425,10 +452,10 @@ mod tests {
         let options = Options::default();
         let labels = ["r".repeat(4096)];
         let short = Schedule::with_padding(&events, 1.0, 1.0, |_| 0);
-        check(&events, &options, &labels, &short, short.duration()).unwrap();
+        check(&events, &options, &labels, &short, short.duration(), 0).unwrap();
         let padded = Schedule::with_padding(&events, 1.0, 1.0, |_| 60_000_000);
-        let error =
-            check(&events, &options, &labels, &padded, padded.duration()).unwrap_err();
+        let error = check(&events, &options, &labels, &padded, padded.duration(), 0)
+            .unwrap_err();
         assert!(error.to_string().contains("estimated planning memory"));
         assert!(error.to_string().contains(
             "exceeds the planning memory limit 2147483648 bytes (2048 MiB) taken from RAM at startup"

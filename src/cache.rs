@@ -313,6 +313,11 @@ fn read(
         .then_some(snapshot.events)
 }
 
+#[cfg(test)]
+pub(crate) fn read_pinned(path: &Path, tip: &str) -> Option<Vec<timeline::Event>> {
+    read(path, tip, 0, None)
+}
+
 fn store(path: &Path, snapshot: &Snapshot) -> Option<()> {
     ConfinedFile::at(path, true)
         .ok()?

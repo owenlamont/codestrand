@@ -520,8 +520,52 @@ mod tests {
         );
     }
 
+    fn incomparable_glyphs(
+        mut simulation: Simulation,
+        counts: &[usize; 4],
+    ) -> Option<(u32, Vec<f32>)> {
+        let last = simulation.frames(60).unwrap();
+        (last - 120..=last).find_map(|frame| {
+            simulation.advance_to(frame, 60);
+            let widths = representative_glyph_widths(&simulation, counts);
+            let mean = widths.iter().sum::<f32>() / crate::model::count(widths.len());
+            widths
+                .iter()
+                .any(|&width| {
+                    width < 8.0 || !(0.75 * mean..=1.25 * mean).contains(&width)
+                })
+                .then_some((frame, widths))
+        })
+    }
+
+    #[test]
+    fn a_late_exchange_preserves_comparable_file_glyph_sizes() {
+        let counts = [32; 4];
+        let simulation = glyph_settling_simulation(counts, [64, 32, 32, 32], true);
+        let violation = incomparable_glyphs(simulation, &counts);
+        assert!(violation.is_none(), "file glyph widths: {violation:?}");
+    }
+
+    #[test]
+    fn equal_repositories_recover_glyph_sizes_after_a_threefold_deletion() {
+        let counts = [24; 4];
+        let simulation = glyph_settling_simulation(counts, [24, 24, 72, 24], false);
+        let violation = incomparable_glyphs(simulation, &counts);
+        assert!(violation.is_none(), "file glyph widths: {violation:?}");
+    }
+
+    #[test]
+    fn equal_repositories_recover_glyph_sizes_after_a_twofold_deletion() {
+        let counts = [24; 4];
+        for initial in [[24, 48, 24, 24], [24, 24, 48, 24]] {
+            let simulation = glyph_settling_simulation(counts, initial, false);
+            let violation = incomparable_glyphs(simulation, &counts);
+            assert!(violation.is_none(), "file glyph widths: {violation:?}");
+        }
+    }
+
     proptest::proptest! {
-        #![proptest_config(proptest::test_runner::Config::with_cases(16))]
+        #![proptest_config(proptest::test_runner::Config { cases: 16, failure_persistence: None, ..proptest::test_runner::Config::default() })]
 
         #[test]
         fn comparable_repositories_settle_to_comparable_file_glyph_sizes(
@@ -534,16 +578,9 @@ mod tests {
             let counts = [files; 4];
             let mut initial = counts;
             initial[deleted_from] *= multiplier;
-            let mut simulation = glyph_settling_simulation(counts, initial, steady_edits);
-            let last = simulation.frames(60).unwrap();
-            for frame in last - 120..=last {
-                simulation.advance_to(frame, 60);
-                let widths = representative_glyph_widths(&simulation, &counts);
-                let mean = widths.iter().sum::<f32>() / crate::model::count(widths.len());
-                proptest::prop_assert!(widths.iter().all(|&width| {
-                    width >= 8.0 && (0.75 * mean..=1.25 * mean).contains(&width)
-                }), "file glyph widths at frame {}: {:?}", frame, widths);
-            }
+            let simulation = glyph_settling_simulation(counts, initial, steady_edits);
+            let violation = incomparable_glyphs(simulation, &counts);
+            proptest::prop_assert!(violation.is_none(), "file glyph widths: {:?}", violation);
         }
     }
 

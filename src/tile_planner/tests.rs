@@ -1,0 +1,774 @@
+use proptest::prelude::*;
+
+use super::layout::packing::reflow::motion_checks as checks;
+use super::{Planned, RepositoryExit, Timeline};
+
+fn plan(timeline: Timeline<'_>, gutter: f32) -> Result<Planned, super::Error> {
+    super::plan(timeline, gutter, 2 * 1024 * 1024 * 1024, None)
+}
+
+#[test]
+fn title_floor_fallback_preserves_motion_and_recovers() {
+    let mut counts = vec![vec![10.0; 3]; 4000];
+    counts[100..2000].fill(vec![1.0, 10.0, 10.0]);
+    let heads = [908.0, 26.0, 26.0].map(|width| glam::Vec2::new(width, 16.0));
+    for budget in [std::time::Duration::ZERO, std::time::Duration::from_secs(5)] {
+        let plan = super::plan_with_head_sizes(
+            Timeline {
+                live_files: &counts,
+                births: &[(0, 0); 3],
+                archives: &[None; 3],
+            },
+            4.0,
+            128 * 1024 * 1024,
+            Some(budget),
+            super::Services::default(),
+            &heads,
+        )
+        .unwrap()
+        .plan;
+        checks::hard(&plan, plan.field(), 4.0, counts.len()).unwrap();
+        let opening = plan.sample(0);
+        let fallback = plan.sample(plan.layout_tick(1000));
+        let recovered = plan.sample(plan.last_tick());
+        assert!(!opening.allow_title_gap);
+        assert!(fallback.allow_title_gap);
+        assert!(!recovered.allow_title_gap);
+        assert!(fallback.tiles[0].unwrap().pixels().x < heads[0].x);
+        assert!(recovered.tiles[0].unwrap().pixels().x >= heads[0].x);
+        assert_eq!(recovered.minimum_heads.as_ref(), heads);
+    }
+}
+
+#[test]
+fn same_tick_services_keep_their_individual_waits() {
+    let mut counts = vec![vec![4.0, 5.0, 6.0, 3.0, 2.0, 1.0]; 400];
+    counts[0] = vec![6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
+    let commits = [3, 0].map(|repository| super::Service {
+        tick: 62,
+        repository,
+    });
+    let result = super::plan_with_services(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 6],
+            archives: &[None; 6],
+        },
+        4.0,
+        128 * 1024 * 1024,
+        None,
+        super::Services {
+            commits: &commits,
+            lifetime: 0,
+        },
+    )
+    .unwrap();
+    let pacing = result.plan.pacing();
+    assert_eq!(pacing.service_tick(0, 62), 62);
+    assert!(pacing.service_tick(1, 62) > 62);
+    assert_eq!(pacing.service_tick(1, 62), pacing.layout_tick(62));
+    checks::hard(&result.plan, result.plan.field(), 4.0, counts.len()).unwrap();
+}
+
+#[test]
+fn zero_improvement_time_keeps_a_legal_baseline() {
+    let mut counts = vec![vec![212.0, 115.0, 100.0, 189.0, 104.0]; 650];
+    counts[70..240].fill(vec![212.0, 29.0, 100.0, 321.0, 104.0]);
+    counts[240..].fill(vec![212.0, 0.0, 100.0, 321.0, 104.0]);
+    let mut archives = [None; 5];
+    archives[1] = Some(RepositoryExit {
+        start: 100,
+        end: 240,
+    });
+    let result = super::plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 5],
+            archives: &archives,
+        },
+        4.0,
+        1024 * 1024 * 1024,
+        Some(std::time::Duration::ZERO),
+    )
+    .unwrap();
+    checks::hard(&result.plan, result.plan.field(), 4.0, counts.len()).unwrap();
+}
+
+#[test]
+fn a_repository_reopening_an_empty_field_covers_it_immediately() {
+    let mut counts = vec![vec![1.0, 0.0]; 950];
+    for row in &mut counts[120..] {
+        row[0] = 0.0;
+    }
+    for row in &mut counts[791..] {
+        row[1] = 1.0;
+    }
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (700, 790)],
+            archives: &[
+                Some(RepositoryExit {
+                    start: 120,
+                    end: 360,
+                }),
+                None,
+            ],
+        },
+        4.0,
+    )
+    .unwrap();
+    let field = planned.plan.field();
+    assert!(
+        planned
+            .plan
+            .sample_source(700, &[])
+            .tiles
+            .iter()
+            .all(Option::is_none)
+    );
+    for tick in 701..=790 {
+        let frame = planned.plan.sample_source(tick, &[]);
+        assert_eq!(frame.gutters[1], Some(field));
+    }
+}
+
+#[test]
+fn staggered_births_honour_individual_presentation_clocks() {
+    let births = [(0, 0), (120, 210), (121, 211), (122, 212)];
+    let mut counts = vec![vec![1.0, 0.0, 0.0, 0.0]; 301];
+    for (repository, &(_, end)) in births.iter().enumerate().skip(1) {
+        for row in &mut counts[end + 1..] {
+            row[repository] = 1.0;
+        }
+    }
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &births,
+            archives: &[None; 4],
+        },
+        4.0,
+    )
+    .unwrap();
+    for (repository, &(start, _)) in births.iter().enumerate().skip(1) {
+        assert!(planned.plan.sample_source(start, &[]).tiles[repository].is_none());
+        assert!(
+            planned
+                .plan
+                .sample_source(start + 1, &[(repository, 0)])
+                .tiles[repository]
+                .is_none()
+        );
+    }
+    assert!(
+        planned
+            .plan
+            .sample_source(300, &[])
+            .tiles
+            .iter()
+            .all(Option::is_some)
+    );
+}
+
+#[test]
+fn the_first_birth_does_not_open_a_never_born_repository() {
+    let counts = vec![vec![0.0, 1.0]; 121];
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(usize::MAX, usize::MAX), (30, 120)],
+            archives: &[None; 2],
+        },
+        4.0,
+    )
+    .unwrap();
+    assert!(
+        planned
+            .plan
+            .sample_source(30, &[])
+            .tiles
+            .iter()
+            .all(Option::is_none)
+    );
+    let arrived = planned.plan.sample_source(31, &[]);
+    assert!(arrived.tiles[0].is_none());
+    assert!(arrived.tiles[1].is_some());
+}
+
+#[test]
+fn point_lifecycle_intervals_still_arrive_and_depart() {
+    let counts = vec![vec![1.0; 2]; 301];
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (30, 30)],
+            archives: &[
+                None,
+                Some(RepositoryExit {
+                    start: 240,
+                    end: 240,
+                }),
+            ],
+        },
+        4.0,
+    )
+    .unwrap();
+    assert!(planned.plan.sample_source(30, &[]).tiles[1].is_none());
+    assert!(planned.plan.sample_source(210, &[]).tiles[1].is_some());
+    assert!(planned.plan.sample(planned.plan.last_tick()).tiles[1].is_none());
+}
+
+#[test]
+fn a_second_repository_is_visible_before_its_first_service() {
+    let mut counts = vec![vec![0.0, 0.0]; 1276];
+    for row in &mut counts[30..] {
+        row[0] = 8.0;
+    }
+    for row in &mut counts[179..] {
+        row[1] = 1.0;
+    }
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (88, 178)],
+            archives: &[None, None],
+        },
+        0.0,
+    )
+    .unwrap();
+    assert!(
+        planned.plan.sample_source(179, &[]).tiles[1].is_some(),
+        "{:?}",
+        planned.plan
+    );
+}
+
+fn audit_case(planned: &Planned, timeline: Timeline<'_>) -> anyhow::Result<()> {
+    let field = planned.plan.field();
+    checks::hard(&planned.plan, field, 4.0, timeline.live_files.len())
+}
+
+#[test]
+#[ignore = "requires CODESTRAND_COUNT_REPLAY pointing to a captured count timeline"]
+fn replay_count_timeline() {
+    let directory =
+        std::env::var_os("CODESTRAND_COUNT_REPLAY").expect("count timeline directory");
+    super::diagnostics::replay(std::path::Path::new(&directory), false).unwrap();
+}
+
+fn configuration() -> proptest::test_runner::Config {
+    let soak = std::env::var_os("CODESTRAND_TILE_SOAK").is_some();
+    proptest::test_runner::Config {
+        cases: std::env::var("CODESTRAND_TILE_CASES")
+            .map_or(if soak { 512 } else { 8 }, |cases| {
+                cases.parse().expect("integer case count")
+            }),
+        timeout: if soak { 60_000 } else { 10_000 },
+        max_shrink_iters: if soak { 256 } else { 16 },
+        failure_persistence: None,
+        ..Default::default()
+    }
+}
+
+fn repositories() -> usize {
+    let limit = std::env::var("CODESTRAND_TILE_REPOSITORIES")
+        .map_or(4, |value| value.parse().expect("integer repository rung"));
+    assert!(
+        matches!(limit, 4 | 8 | 16 | 32 | 64 | 128 | 256),
+        "unsupported repository rung"
+    );
+    limit
+}
+
+fn assert_produced(timeline: Timeline<'_>) {
+    match plan(timeline, 4.0) {
+        Ok(planned) => {
+            checks::audited(
+                &planned.plan,
+                planned.plan.field(),
+                4.0,
+                timeline.live_files,
+            )
+            .unwrap();
+            eprintln!(
+                "TIMING degraded={}",
+                checks::history_timing(&planned.plan, timeline).is_err()
+            );
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn overlapping_archives_cannot_remove_the_later_repository_early() {
+    let mut counts = vec![vec![66.0, 35.0, 36.0, 21.0]; 1261];
+    counts[120..480].fill(vec![66.0, 35.0, 36.0, 101.0]);
+    counts[480..600].fill(vec![66.0, 0.0, 36.0, 101.0]);
+    counts[600..].fill(vec![66.0, 0.0, 0.0, 101.0]);
+    assert_produced(Timeline {
+        live_files: &counts,
+        births: &[(0, 0); 4],
+        archives: &[
+            None,
+            Some(RepositoryExit {
+                start: 240,
+                end: 480,
+            }),
+            Some(RepositoryExit {
+                start: 360,
+                end: 600,
+            }),
+            None,
+        ],
+    });
+}
+
+#[test]
+fn an_empty_new_tile_cannot_create_a_transfer_without_a_destination() {
+    let mut counts = vec![vec![0.0, 99.0]; 1261];
+    counts[120..240].fill(vec![18.0, 99.0]);
+    counts[240..360].fill(vec![58.0, 99.0]);
+    assert_produced(Timeline {
+        live_files: &counts,
+        births: &[(120, 210), (0, 0)],
+        archives: &[None; 2],
+    });
+}
+
+#[test]
+fn a_pending_archive_does_not_skip_the_settle_deadline() {
+    let mut counts = vec![vec![18.0, 35.0, 7.0]; 901];
+    counts[120..600].fill(vec![18.0, 35.0, 336.0]);
+    counts[600..].fill(vec![18.0, 0.0, 336.0]);
+    assert_produced(Timeline {
+        live_files: &counts,
+        births: &[(0, 0); 3],
+        archives: &[
+            None,
+            Some(RepositoryExit {
+                start: 360,
+                end: 600,
+            }),
+            None,
+        ],
+    });
+}
+
+#[test]
+fn simultaneous_archives_leave_an_empty_field() {
+    let mut counts = vec![vec![1.0; 4]; 901];
+    counts[540..].fill(vec![0.0; 4]);
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 4],
+            archives: &[Some(RepositoryExit {
+                start: 300,
+                end: 540,
+            }); 4],
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
+    assert!(
+        planned
+            .plan
+            .sample(planned.plan.layout_tick(540))
+            .tiles
+            .iter()
+            .all(Option::is_none)
+    );
+}
+
+#[test]
+fn simultaneous_births_keep_the_field_empty_until_they_arrive() {
+    let mut counts = vec![vec![0.0; 4]; 901];
+    counts[120..].fill(vec![1.0; 4]);
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(120, 210); 4],
+            archives: &[None; 4],
+        },
+        4.0,
+    )
+    .unwrap();
+    assert!(
+        planned
+            .plan
+            .sample_source(0, &[])
+            .tiles
+            .iter()
+            .all(Option::is_none)
+    );
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
+    assert!(
+        planned
+            .plan
+            .sample_source(270, &[])
+            .tiles
+            .iter()
+            .all(Option::is_some)
+    );
+}
+
+#[test]
+fn a_populated_birth_reaches_settled_entitlement() {
+    let mut counts = vec![vec![1.0, 0.0, 6.0]; 1021];
+    counts[120..].fill(vec![1.0, 13.0, 6.0]);
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (120, 210), (0, 0)],
+            archives: &[None; 3],
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
+}
+
+#[test]
+fn a_short_birth_can_settle_after_arriving() {
+    let mut counts = vec![vec![1.0, 38.0]; 601];
+    counts[30..].fill(vec![2.0, 39.0]);
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (0, 39)],
+            archives: &[None; 2],
+        },
+        4.0,
+    )
+    .unwrap();
+    assert!(planned.plan.sample_source(39, &[]).tiles[1].is_some());
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
+}
+
+#[test]
+fn a_static_field_uses_geometry_constrained_entitlement() {
+    let counts = vec![vec![68.0, 1.0, 52.0, 93.0, 36.0, 191.0]];
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 6],
+            archives: &[None; 6],
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
+}
+
+#[test]
+fn partition_floors_survive_coordinate_rounding() {
+    let counts = vec![vec![392.0, 241.0, 201.0, 160.0, 9.0, 348.0]];
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 6],
+            archives: &[None; 6],
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
+}
+
+#[test]
+fn density_adjustments_cannot_drift_past_the_settle_backstop() {
+    let mut counts = vec![vec![11.0, 64.0, 1.0, 36.0]; 1381];
+    for (tick, repository, count) in [(240, 3, 282.0), (360, 1, 295.0), (480, 3, 381.0)]
+    {
+        for row in &mut counts[tick..] {
+            row[repository] = count;
+        }
+    }
+    match plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 4],
+            archives: &[None; 4],
+        },
+        4.0,
+    ) {
+        Ok(planned) => {
+            checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn an_archive_following_a_deletion_cannot_delay_the_backstop() {
+    let mut counts = vec![vec![37.0, 6.0, 75.0, 24.0, 97.0]; 1501];
+    for (tick, repository, count) in [
+        (120, 3, 1.0),
+        (240, 2, 155.0),
+        (360, 1, 41.0),
+        (480, 4, 0.0),
+    ] {
+        for row in &mut counts[tick..] {
+            row[repository] = count;
+        }
+    }
+    let archives = [
+        None,
+        None,
+        None,
+        None,
+        Some(RepositoryExit {
+            start: 600,
+            end: 840,
+        }),
+    ];
+    match plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 5],
+            archives: &archives,
+        },
+        4.0,
+    ) {
+        Ok(planned) => {
+            checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn populating_a_skeleton_keeps_swap_tails_disjoint() {
+    let mut counts = vec![vec![5.0, 0.0]; 901];
+    counts[240..].fill(vec![5.0, 25.0]);
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (120, 210)],
+            archives: &[None; 2],
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
+}
+
+proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 1, ..configuration() })]
+
+    #[test]
+    fn hundreds_of_equal_repositories_have_a_certified_cover(repositories in Just(193_usize)) {
+        let counts = vec![vec![1.0; repositories]];
+        let births = vec![(0, 0); repositories];
+        let archives = vec![None; repositories];
+        let planned = plan(Timeline { live_files: &counts, births: &births, archives: &archives }, 4.0)?;
+        checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).map_err(|error| TestCaseError::fail(error.to_string()))?;
+    }
+}
+
+proptest! {
+    #![proptest_config(configuration())]
+
+    #[test]
+    fn static_counts_have_a_certified_cover(counts in prop::collection::vec(1_u16..=400, 1..=repositories())) {
+        let live = vec![counts.iter().map(|&count| f32::from(count)).collect()];
+        let births = vec![(0, 0); counts.len()];
+        let archives = vec![None; counts.len()];
+        let planned = match plan(Timeline { live_files: &live, births: &births, archives: &archives }, 4.0) {
+            Ok(planned) => planned,
+            Err(error) => return Err(TestCaseError::fail(error.to_string())),
+        };
+        audit_case(&planned, Timeline { live_files: &live, births: &births, archives: &archives }).map_err(|error| TestCaseError::fail(error.to_string()))?;
+    }
+
+}
+
+struct History {
+    counts: Vec<Vec<f32>>,
+    births: Vec<(usize, usize)>,
+    archives: Vec<Option<RepositoryExit>>,
+}
+
+impl History {
+    /// A generated history; each change is `(repository, kind, count)` and lands
+    /// 120 ticks after the one before.
+    fn changing(initial: &[u16], changes: &[(u8, u8, u16)]) -> Self {
+        let end = 900 + changes.len() * 120;
+        let first: Vec<_> = initial.iter().map(|&value| f32::from(value)).collect();
+        let mut counts = vec![first; end + 1];
+        let mut births: Vec<_> = initial
+            .iter()
+            .map(|&value| {
+                if value == 0 {
+                    (usize::MAX, usize::MAX)
+                } else {
+                    (0, 0)
+                }
+            })
+            .collect();
+        let mut archives = vec![None; initial.len()];
+        for (step, &(repository, kind, value)) in changes.iter().enumerate() {
+            let id = usize::from(repository) % initial.len();
+            let tick = 120 + step * 120;
+            if archives[id].is_some() {
+                continue;
+            }
+            if births[id].0 == usize::MAX {
+                births[id] = (tick, tick + 90);
+            }
+            let (from, count) = match kind {
+                0 => {
+                    archives[id] = Some(RepositoryExit {
+                        start: tick as u64,
+                        end: (tick + 240) as u64,
+                    });
+                    (tick + 240, 0.0)
+                }
+                1 => (tick, 0.0),
+                2 => (tick, 1.0),
+                _ => (tick, f32::from(value)),
+            };
+            for row in &mut counts[from..] {
+                row[id] = count;
+            }
+        }
+        Self {
+            counts,
+            births,
+            archives,
+        }
+    }
+
+    fn timeline(&self) -> Timeline<'_> {
+        Timeline {
+            live_files: &self.counts,
+            births: &self.births,
+            archives: &self.archives,
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(configuration())]
+
+    #[test]
+    fn changing_counts_preserve_certified_geometry(
+        initial in prop::collection::vec(0_u16..=100, 1..=repositories()),
+        changes in prop::collection::vec((any::<u8>(), 0_u8..=4, 0_u16..=400), 0..=6),
+    ) {
+        let history = History::changing(&initial, &changes);
+        let timeline = history.timeline();
+        let planned = plan(timeline, 4.0).map_err(|error| TestCaseError::fail(error.to_string()))?;
+        audit_case(&planned, timeline).map_err(|error| TestCaseError::fail(error.to_string()))?;
+    }
+
+    #[test]
+    fn changing_counts_play_within_any_planning_time(
+        initial in prop::collection::vec(0_u16..=100, 1..=repositories()),
+        changes in prop::collection::vec((any::<u8>(), 0_u8..=4, 0_u16..=400), 0..=6),
+    ) {
+        let history = History::changing(&initial, &changes);
+        let timeline = history.timeline();
+        let instant = Some(std::time::Duration::from_nanos(1));
+        let planned = super::plan(timeline, 4.0, 2 * 1024 * 1024 * 1024, instant)
+            .map_err(|error| TestCaseError::fail(error.to_string()))?;
+        audit_case(&planned, timeline).map_err(|error| TestCaseError::fail(error.to_string()))?;
+    }
+}
+
+fn assert_certified(history: &History) {
+    let planned = plan(history.timeline(), 4.0).unwrap();
+    audit_case(&planned, history.timeline()).unwrap();
+}
+
+#[test]
+fn a_repository_born_with_one_file_is_certified() {
+    assert_certified(&History::changing(&[9, 0], &[(1, 2, 0)]));
+}
+
+#[test]
+fn repositories_emptied_beside_one_never_born_are_certified() {
+    let changes = [(0, 2, 0), (0, 3, 36), (0, 1, 0), (2, 2, 0), (2, 1, 0)];
+    assert_certified(&History::changing(&[0, 0, 36], &changes));
+}
+
+#[test]
+fn an_archive_after_a_repository_empties_and_refills_is_certified() {
+    let changes = [
+        (2, 2, 0),
+        (1, 1, 0),
+        (2, 1, 0),
+        (2, 3, 144),
+        (3, 3, 227),
+        (0, 0, 0),
+    ];
+    assert_certified(&History::changing(&[97, 25, 60, 34], &changes));
+}
+
+#[test]
+fn forty_five_unequal_repositories_have_a_certified_cover() {
+    let counts = [
+        87, 8, 10, 50, 71, 55, 8, 90, 49, 46, 92, 40, 85, 46, 6, 79, 33, 37, 13, 23,
+        69, 45, 60, 23, 89, 33, 24, 28, 12, 76, 72, 70, 89, 42, 10, 51, 36, 26, 77, 7,
+        59, 43, 15, 79, 55,
+    ];
+    assert_certified(&History::changing(&counts, &[]));
+}
+
+#[test]
+fn an_archive_arriving_mid_motion_keeps_cover() {
+    let mut counts = vec![vec![13.0, 82.0, 88.0, 13.0, 1.0]; 1141];
+    for row in &mut counts[360..] {
+        row[4] = 0.0;
+    }
+    for row in &mut counts[480..] {
+        row[0] = 0.0;
+    }
+    let exit = |start| {
+        Some(RepositoryExit {
+            start,
+            end: start + 240,
+        })
+    };
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 5],
+            archives: &[exit(240), None, None, None, exit(120)],
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::hard(&planned.plan, planned.plan.field(), 4.0, counts.len()).unwrap();
+}
+
+#[test]
+fn an_archived_tile_collapses_away_from_the_neighbour_above_it() {
+    let first = [
+        50.0, 50.0, 96.0, 93.0, 87.0, 81.0, 2.0, 63.0, 77.0, 3.0, 54.0,
+    ];
+    let mut counts = vec![first.to_vec(); 1141];
+    for row in &mut counts[120..] {
+        row[6] = 51.0;
+    }
+    for row in &mut counts[480..] {
+        row[0] = 0.0;
+    }
+    let mut archives = [None; 11];
+    archives[0] = Some(RepositoryExit {
+        start: 240,
+        end: 480,
+    });
+    let planned = plan(
+        Timeline {
+            live_files: &counts,
+            births: &[(0, 0); 11],
+            archives: &archives,
+        },
+        4.0,
+    )
+    .unwrap();
+    checks::hard(&planned.plan, planned.plan.field(), 4.0, counts.len()).unwrap();
+}

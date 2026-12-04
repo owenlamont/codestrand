@@ -3,117 +3,25 @@ use std::{borrow::Cow, sync::Arc};
 use bevy::math::Vec2;
 
 use super::{RepositoryRegion, outline};
-use crate::model::{BIRTH_TICKS, caption, framing};
+#[cfg(test)]
+use crate::model::caption;
+use crate::model::{BIRTH_TICKS, framing};
+#[cfg(test)]
+pub(crate) use crate::tile_planner::{MIN_TILE_SIDE_PX, minimum_tile_span};
 
 mod aspect;
 mod fit;
-mod reflow;
-mod timing;
+use crate::tile_planner::timing;
 
-pub(crate) const BOUND: f32 = 3.5;
-pub(crate) const MIN_TILE_SIDE_PX: f32 = 16.0;
+use crate::tile_planner::{self, Space};
+pub(crate) use crate::tile_planner::{MAX_REBALANCE_TILES, Tile};
 pub(crate) const DENSITY_TOLERANCE: f32 = 0.25;
-const FIELD_GROWTH_STEP: f32 = 1.125;
-const TILE_SPAN_EPSILON_PX: f32 = 0.001;
-
-pub(crate) fn minimum_tile_span(cross_px: f32) -> f32 {
-    (cross_px / BOUND).max(MIN_TILE_SIDE_PX)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Space {
-    gap: f32,
-    growth: f32,
-}
-
-impl Space {
-    fn new(gap: f32, growth: f32) -> Self {
-        Self { gap, growth }
-    }
-
-    fn field(self, margin: f32) -> Tile {
-        let field = Tile::viewport();
-        let center = field.low.midpoint(field.high);
-        let field = Tile::inset(margin);
-        Tile {
-            low: field.low + (field.low - center) * (self.growth - 1.0),
-            high: field.high + (field.high - center) * (self.growth - 1.0),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Tile {
-    pub low: Vec2,
-    pub high: Vec2,
-}
-
-impl Tile {
-    fn is_settled_shape(self) -> bool {
-        const ASPECT_EPSILON: f32 = 1e-6;
-        let aspects = (1.0 / BOUND - ASPECT_EPSILON)..=(BOUND + ASPECT_EPSILON);
-        self.pixels().min_element() >= MIN_TILE_SIDE_PX
-            && aspects.contains(&self.ground_aspect())
-    }
-
-    pub(crate) fn viewport() -> Self {
-        Self::inset(framing::MARGIN)
-    }
-
-    /// The field between the caption bars, `margin` reference pixels inside each edge.
-    pub(crate) fn inset(margin: f32) -> Self {
-        let limit = Vec2::ONE - Vec2::splat(2.0 * margin) / framing::VIEWPORT;
-        Self {
-            low: Vec2::new(
-                -limit.x,
-                (caption::BOTTOM + margin) * 2.0 / framing::VIEWPORT.y,
-            ),
-            high: Vec2::new(
-                limit.x,
-                (caption::TOP - margin) * 2.0 / framing::VIEWPORT.y,
-            ),
-        }
-    }
-
-    pub(crate) fn area(self) -> f32 {
-        (self.high - self.low).element_product() * 0.25
-    }
-
-    pub(crate) fn usable(self) -> Self {
-        let size = self.high - self.low;
-        let padding = (Vec2::splat(8.0) * 2.0 / framing::VIEWPORT).min(size * 0.2);
-        Self {
-            low: self.low + padding,
-            high: self.high - padding,
-        }
-    }
-
-    pub(crate) fn pixels(self) -> Vec2 {
-        (self.high - self.low) * framing::VIEWPORT * 0.5
-    }
-
-    pub(crate) fn ground_aspect(self) -> f32 {
-        let size = self.pixels();
-        size.x / size.y
-    }
-
-    pub(crate) fn corners(self) -> [Vec2; 4] {
-        [
-            self.low,
-            Vec2::new(self.high.x, self.low.y),
-            self.high,
-            Vec2::new(self.low.x, self.high.y),
-        ]
-    }
-
-    pub(crate) fn ground(self) -> [Vec2; 4] {
-        self.corners().map(framing::field_to_world)
-    }
-}
-
 #[cfg(test)]
 /// Width of the gutter avatars travel along, in reference pixels.
 pub(crate) const AVATAR_GUTTER: f32 = 16.0;
+
+#[cfg(test)]
+pub(crate) use crate::tile_planner::diagnostics::{capture, capturing, replay};
 
 fn birth_presence(elapsed: u64) -> f32 {
     timing::birth_ease(
@@ -132,10 +40,6 @@ fn exit_presence(tick: u64, exit: crate::model::RepositoryExit) -> f32 {
     1.0 - timing::progress(elapsed, duration)
 }
 
-fn log_density_error(tile: Tile, files: f32, density: f32) -> f32 {
-    (tile.area() * density / files).ln().abs()
-}
-
 #[derive(Clone, Debug)]
 struct Sample {
     items: Vec<f32>,
@@ -151,14 +55,14 @@ struct Placement {
     center: Vec2,
 }
 
+#[cfg(test)]
 const GUTTER_MARGIN: f32 = 16.0;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Packing {
     gutter_scale: f32,
     growth: f32,
-    opening_ray_end: Option<usize>,
-    lifecycle: Option<Arc<reflow::lifecycle::Program>>,
+    lifecycle: Option<Arc<tile_planner::MotionPlan>>,
     labels: Arc<[String]>,
     inputs: Arc<[Vec<Input>]>,
     samples: Arc<[Sample]>,
@@ -261,13 +165,13 @@ impl Input {
     }
 }
 
-fn rotations(
-    program: &reflow::lifecycle::Program,
-    regions: &[Vec<Input>],
-) -> Vec<bool> {
+fn rotations(program: &tile_planner::MotionPlan, regions: &[Vec<Input>]) -> Vec<bool> {
+    if regions[0].len() != 1 {
+        return vec![false; regions[0].len()];
+    }
     let mut scores = vec![[0.0; 2]; regions[0].len()];
     for tick in (0..regions.len()).step_by((regions.len() / 16).max(1)) {
-        let placement = program.sample(tick, &[]).tiles;
+        let placement = program.sample(program.layout_tick(tick)).tiles;
         for (i, tile) in placement
             .iter()
             .enumerate()
@@ -283,7 +187,71 @@ fn rotations(
     scores.into_iter().map(|s| s[1] > s[0] * 1.1).collect()
 }
 
+fn samples(
+    items: Vec<Vec<f32>>,
+    windows: &[(usize, usize)],
+    births: &[usize],
+    first: usize,
+    exits: &[Option<crate::model::RepositoryExit>],
+) -> Vec<Sample> {
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(tick, items)| {
+            let now = u64::try_from(tick).expect("bounded packing tick");
+            let mut presence: Vec<_> = windows
+                .iter()
+                .enumerate()
+                .map(|(repo, &(start, end))| {
+                    if tick >= end {
+                        f32::from(births[repo] != usize::MAX)
+                    } else if tick <= start {
+                        0.0
+                    } else {
+                        timing::birth_ease(tick - start, end - start)
+                    }
+                })
+                .collect();
+            if presence.iter().all(|&p| p == 0.0) {
+                presence[first] = 1.0;
+            }
+            for (presence, exit) in presence.iter_mut().zip(exits.iter()) {
+                if let Some(exit) = exit {
+                    *presence *= exit_presence(now, *exit);
+                }
+            }
+            Sample { items, presence }
+        })
+        .collect()
+}
+
 impl Packing {
+    pub(crate) fn motion_bytes(&self) -> u128 {
+        self.lifecycle
+            .as_ref()
+            .map_or(0, |program| program.retained_bytes())
+    }
+    #[cfg(test)]
+    pub(crate) fn inspect_motion(&self, tick: u64) -> serde_json::Value {
+        self.lifecycle
+            .as_ref()
+            .map_or(serde_json::Value::Null, |plan| {
+                plan.inspect(usize::try_from(tick).expect("bounded layout tick"))
+            })
+    }
+    pub(crate) fn pacing(&self) -> tile_planner::Pacing {
+        self.lifecycle
+            .as_ref()
+            .map_or_else(tile_planner::Pacing::default, |program| program.pacing())
+    }
+
+    fn source_tick(&self, layout: u64) -> u64 {
+        self.lifecycle.as_ref().map_or(layout, |program| {
+            program.source_tick(usize::try_from(layout).expect("bounded layout tick"))
+                as u64
+        })
+    }
+
     pub(crate) fn for_playback(&self) -> Self {
         Self {
             aspect_checkpoint: None,
@@ -296,7 +264,7 @@ impl Packing {
 
         let (rotated, aspects, display_aspects, aspect_checkpoint) = retained_fields!(self, Packing {
             rotated, aspects, display_aspects, aspect_checkpoint;
-            gutter_scale, growth, opening_ray_end, lifecycle, labels, inputs, samples, exits, content_scales, center_jumps,
+            gutter_scale, growth, lifecycle, labels, inputs, samples, exits, content_scales, center_jumps,
         });
         buffer_bytes::<bool>(rotated.capacity())
             + aspects.replay_bytes()
@@ -323,9 +291,6 @@ impl Packing {
         std::mem::size_of::<Sample>()
     }
 
-    pub(crate) fn reflow_bytes(ticks: u128, repositories: u128) -> u128 {
-        reflow::lifecycle::Program::retained_bytes(repositories, ticks)
-    }
     #[cfg(test)]
     pub(crate) fn before_service(regions: &[Vec<RepositoryRegion>]) -> Self {
         Self::with_gutter(regions, 4.0).unwrap()
@@ -348,42 +313,63 @@ impl Packing {
     pub(crate) fn exact_state(&self) -> String {
         format!(
             "{:?}{:?}{:?}{:?}",
-            self.inputs, self.samples, self.rotated, self.lifecycle
+            self.inputs,
+            self.samples,
+            self.rotated,
+            self.lifecycle.as_ref().map(|program| program.exact_state())
         )
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "birth, exit and weight timing share one pass"
-    )]
+    #[cfg(test)]
     pub(crate) fn from_inputs(
         inputs: Inputs,
         exits: Arc<[Option<crate::model::RepositoryExit>]>,
         gutter_scale: f32,
     ) -> anyhow::Result<Self> {
+        Self::from_services(
+            inputs,
+            exits,
+            gutter_scale,
+            &[],
+            0,
+            2 * 1024 * 1024 * 1024,
+            None,
+        )
+    }
+
+    pub(crate) fn from_services(
+        inputs: Inputs,
+        exits: Arc<[Option<crate::model::RepositoryExit>]>,
+        gutter_scale: f32,
+        services: &[tile_planner::Service],
+        service_lifetime: usize,
+        memory_limit: u128,
+        planning_time: Option<std::time::Duration>,
+    ) -> anyhow::Result<Self> {
         let Inputs {
             labels,
             rows: regions,
             items,
-            live_files,
+            mut live_files,
         } = inputs;
         let Some(first) = regions.first().filter(|r| !r.is_empty()) else {
             return Ok(Self::default());
         };
+        let archives: Vec<_> = (0..first.len())
+            .map(|id| exits.get(id).copied().flatten())
+            .collect();
+        if archives
+            .iter()
+            .flatten()
+            .any(|exit| exit.end == live_files.len() as u64)
+        {
+            live_files.push(live_files.last().expect("nonempty inputs").clone());
+        }
         let births: Vec<_> = (0..first.len())
             .map(|i| regions.iter().position(|r| r[i].live).unwrap_or(usize::MAX))
             .collect();
         let mut order: Vec<_> = (0..first.len()).collect();
         order.sort_by_key(|&i| (births[i], i));
-        let peak = items
-            .iter()
-            .map(|row| row.iter().sum::<f32>())
-            .fold(1.0, f32::max);
-        let area = peak * 100.0 + crate::model::count(first.len()) * 96.0_f32.powi(2);
-        let growth = (area / Tile::viewport().pixels().element_product())
-            .sqrt()
-            .max(1.0);
-        let space = Space::new(gutter_scale, growth);
         let span = usize::try_from(BIRTH_TICKS).expect("bounded birth");
         let windows: Vec<_> = births
             .iter()
@@ -396,62 +382,33 @@ impl Packing {
                 }
             })
             .collect();
-        let (stable, space) = if first.len() > 1
-            && exits.iter().all(Option::is_none)
-            && windows.iter().all(|&(start, end)| start == end)
-            && live_files.windows(2).all(|rows| rows[0] == rows[1])
-        {
-            let (opening, grown) =
-                reflow::opening::bands(space, &live_files[0], &births)?;
-            (Some(reflow::lifecycle::Program::stationary(opening)), grown)
-        } else {
-            (None, space)
-        };
-        let samples: Vec<_> = items
-            .into_iter()
-            .enumerate()
-            .map(|(tick, items)| {
-                let now = u64::try_from(tick).expect("bounded packing tick");
-                let mut presence: Vec<_> = windows
-                    .iter()
-                    .enumerate()
-                    .map(|(repo, &(start, end))| {
-                        if tick >= end {
-                            f32::from(births[repo] != usize::MAX)
-                        } else if tick <= start {
-                            0.0
-                        } else {
-                            timing::birth_ease(tick - start, end - start)
-                        }
-                    })
-                    .collect();
-                if presence.iter().all(|&p| p == 0.0) {
-                    presence[order[0]] = 1.0;
-                }
-                for (presence, exit) in presence.iter_mut().zip(exits.iter()) {
-                    if let Some(exit) = exit {
-                        *presence *= exit_presence(now, *exit);
-                    }
-                }
-                Sample { items, presence }
-            })
-            .collect();
-        let opening_ray_end = order.get(2).and_then(|_| {
-            let end = births[*order.last()?];
-            (births[order[0]] == 0
-                && births[order[1]] > 0
-                && end < samples.len()
-                && exits.iter().flatten().all(|exit| exit.start > end as u64)
-                && order[1..]
-                    .windows(2)
-                    .all(|pair| windows[pair[1]].0 <= births[pair[0]]))
-            .then_some(end)
-        });
+        let minimum_heads = crate::scene::minimum_title_sizes(&labels);
+        let planned = tile_planner::plan_with_head_sizes(
+            tile_planner::Timeline {
+                live_files: &live_files,
+                births: &windows,
+                archives: &archives,
+            },
+            gutter_scale,
+            memory_limit,
+            planning_time,
+            tile_planner::Services {
+                commits: services,
+                lifetime: service_lifetime,
+            },
+            &minimum_heads,
+        )?;
+        let growth = planned.growth;
+        let program = planned.plan;
+        eprintln!(
+            "tile planning worst_event_ms={:.3}",
+            program.worst_planning.as_secs_f64() * 1000.0
+        );
+        let samples = samples(items, &windows, &births, order[0], &exits);
         let rotated = vec![false; first.len()];
         let mut packing = Self {
             gutter_scale,
-            growth: space.growth,
-            opening_ray_end,
+            growth,
             lifecycle: None,
             labels: labels.into(),
             inputs: regions.into(),
@@ -464,55 +421,26 @@ impl Packing {
             aspect_checkpoint: None,
             exits,
         };
-        let program = if let Some(program) = stable {
-            program
-        } else {
-            let first = &packing.samples[0];
-            let active: Vec<_> = first
-                .presence
-                .iter()
-                .map(|&p| if p > 0.0 { 0 } else { usize::MAX })
-                .collect();
-            let (opening, grown) =
-                reflow::opening::bands(packing.space(), &first.items, &active)?;
-            packing.growth = grown.growth;
-            reflow::lifecycle::Program::plan(&packing, opening, &windows, &live_files)
-                .ok_or_else(|| {
-                anyhow::anyhow!("repository lifecycle has no certified flat schedule")
-            })?
-        };
         packing.rotated = rotations(&program, &packing.inputs);
         packing.lifecycle = Some(Arc::new(program));
         if let Some(program) = &packing.lifecycle {
             for (start, end, pair, peak, gap_ticks) in program.swap_gaps() {
-                let [first, second] =
-                    pair.map(|repo| crate::terminal_escape(&packing.labels[repo]));
+                let repositories: Vec<_> = pair
+                    .into_iter()
+                    .map(|repo| crate::terminal_escape(&packing.labels[repo]))
+                    .collect();
                 let ticks = u64::try_from(gap_ticks).expect("bounded swap gap");
                 let seconds = crate::model::tick_time(ticks).lossy_secs_f32();
                 eprintln!(
-                    "tile swap repositories={first:?},{second:?} start_tick={start} end_tick={end} peak_gap={peak:.4} gap_seconds={seconds:.3}"
-                );
-            }
-            let end = program.last_tick().max(packing.samples.len() - 1);
-            for episode in program.aspect_episodes(end) {
-                let repository =
-                    crate::terminal_escape(&packing.labels[episode.repository]);
-                let span = u64::try_from(episode.end - episode.start)
-                    .expect("bounded archive episode");
-                let seconds = crate::model::tick_time(span).lossy_secs_f32();
-                eprintln!(
-                    "archive aspect repository={repository:?} start_tick={} end_tick={} peak={:.4} seconds={seconds:.3}",
-                    episode.start, episode.end, episode.peak
+                    "tile rebalance repositories={repositories:?} start_tick={start} end_tick={end} peak_gap={peak:.4} gap_seconds={seconds:.3}"
                 );
             }
         }
         packing.center_jumps = packing.plan_center_jumps();
         packing.content_scales = packing.plan_content_scales();
-        packing.aspects = packing.build_aspects(
-            u64::try_from(packing.inputs.len() - 1).expect("bounded packing rows"),
-            None,
-            |tick| (tick, tick, Vec::new()),
-        );
+        packing.aspects = packing.build_aspects(packing.motion_end(), None, |tick| {
+            (tick, packing.source_tick(tick), Vec::new())
+        });
         Ok(packing)
     }
 
@@ -520,7 +448,7 @@ impl Packing {
         &self,
         tick: u64,
     ) -> Option<(Vec<RepositoryRegion>, Vec<Vec2>, Vec<f32>)> {
-        self.sample_rows(tick, tick, &[], false, |_| true)
+        self.sample_rows(tick, self.source_tick(tick), &[], false, |_| true)
     }
 
     pub(crate) fn sample_repositories(
@@ -528,7 +456,9 @@ impl Packing {
         tick: u64,
         repositories: &[usize],
     ) -> Option<(Vec<RepositoryRegion>, Vec<Vec2>, Vec<f32>)> {
-        self.sample_rows(tick, tick, &[], false, |repo| repositories.contains(&repo))
+        self.sample_rows(tick, self.source_tick(tick), &[], false, |repo| {
+            repositories.contains(&repo)
+        })
     }
     pub(crate) fn sample_split(
         &self,
@@ -542,12 +472,28 @@ impl Packing {
         })
     }
 
-    pub(crate) fn motion_intervals(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.exits
-            .iter()
-            .flatten()
-            .map(|exit| (exit.start, exit.end))
-            .chain(self.lifecycle.iter().flat_map(|program| program.shifts()))
+    #[cfg(test)]
+    pub(crate) fn exchange_count(&self) -> usize {
+        self.lifecycle
+            .as_deref()
+            .map_or(0, |program| program.swap_gaps().count())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn strip_birth_count(&self) -> usize {
+        self.lifecycle
+            .as_ref()
+            .map_or(0, |program| program.birth_intervals().len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn birth_interval(&self, repository: usize) -> Option<(u64, u64)> {
+        self.lifecycle
+            .as_ref()?
+            .birth_intervals()
+            .into_iter()
+            .find(|&(id, _, _)| id == repository)
+            .map(|(_, start, end)| (start as u64, end as u64))
     }
 
     pub(crate) fn exchanging(&self, tick: u64, repository: usize) -> bool {
@@ -557,22 +503,44 @@ impl Packing {
             .is_some_and(|program| program.exchanges(tick, repository))
     }
 
+    pub(crate) fn archive_fade(&self, tick: u64, repository: usize) -> Option<f32> {
+        self.lifecycle.as_ref()?.archive_fade(
+            usize::try_from(tick).expect("bounded layout tick"),
+            repository,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn archive_progress(&self, tick: u64, repository: usize) -> Option<f32> {
+        self.lifecycle.as_ref()?.archive_progress(
+            usize::try_from(tick).expect("bounded archive tick"),
+            repository,
+        )
+    }
+
+    pub(crate) fn rebalances(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.lifecycle.iter().flat_map(|program| {
+            program
+                .motion_intervals()
+                .map(|(a, b)| (a as u64, b as u64))
+        })
+    }
+
     pub(crate) fn reflowing(&self, tick: u64) -> bool {
         let tick = usize::try_from(tick).expect("bounded shift tick");
         self.lifecycle
             .as_ref()
             .is_some_and(|program| program.shifting(tick))
     }
-    pub(crate) fn opening_end(&self) -> Option<u64> {
-        self.opening_ray_end
-            .map(|end| u64::try_from(end).expect("bounded opening ticks"))
+    pub(crate) fn trails(&self, tick: u64) -> Vec<(usize, Tile)> {
+        self.lifecycle.as_ref().map_or_else(Vec::new, |program| {
+            program.trails(usize::try_from(tick).unwrap_or(usize::MAX))
+        })
     }
-
-    pub(crate) fn expanding_neighbours(&self, repository: usize) -> Vec<bool> {
-        self.lifecycle.as_ref().map_or_else(
-            || vec![false; self.labels.len()],
-            |program| program.expanding_neighbours(repository),
-        )
+    pub(crate) fn motion_end(&self) -> u64 {
+        self.lifecycle.as_ref().map_or(0, |program| {
+            u64::try_from(program.last_tick()).expect("bounded layout ticks")
+        })
     }
 
     fn sample_rows(
@@ -588,8 +556,9 @@ impl Packing {
             .unwrap_or(usize::MAX)
             .min(self.samples.len().checked_sub(1)?);
         let tiles = usize::try_from(tiles).unwrap_or(usize::MAX);
-        let row = tiles.min(self.samples.len() - 1);
-        let sample = &self.samples[row];
+        let row =
+            tiles.min(usize::try_from(self.motion_end()).expect("bounded motion tick"));
+        let sample = &self.samples[tick];
         let placement = self.fit_rows(tiles, tick, births);
         let plan = if presented {
             self.display_aspects.as_ref().unwrap_or(&self.aspects)
@@ -692,12 +661,30 @@ impl Packing {
         )
     }
 
-    /// Samples tiled and samples that reused the previous polygons, since the last call.
-    fn layout_at(&self, tick: usize, births: &[(usize, u64)]) -> reflow::Layout {
-        self.lifecycle
-            .as_ref()
-            .expect("nonempty packing schedule")
-            .sample(tick, births)
+    fn layout_at(&self, tick: usize, births: &[(usize, u64)]) -> tile_planner::Layout {
+        let program = self.lifecycle.as_ref().expect("nonempty packing schedule");
+        if births.is_empty() {
+            return program.sample(tick);
+        }
+        let tick =
+            program
+                .birth_intervals()
+                .iter()
+                .fold(tick, |tick, &(id, start, end)| {
+                    let Some(&(_, elapsed)) =
+                        births.iter().find(|&&(repository, _)| repository == id)
+                    else {
+                        return tick;
+                    };
+                    let elapsed =
+                        usize::try_from(elapsed).expect("bounded birth elapsed");
+                    if tick < end && elapsed < end - start {
+                        tick.min(start + elapsed)
+                    } else {
+                        tick
+                    }
+                });
+        program.sample(tick)
     }
     fn fit_rows(
         &self,
@@ -706,7 +693,8 @@ impl Packing {
         births: &[(usize, u64)],
     ) -> Vec<Placement> {
         let layout = self.layout_at(tile_tick, births);
-        let row = tile_tick.min(self.samples.len() - 1);
+        let row = tile_tick
+            .min(usize::try_from(self.motion_end()).expect("bounded motion tick"));
         let repositories = self.rotated.len();
         self.inputs[tick]
             .iter()
@@ -748,7 +736,9 @@ impl Packing {
         aspect::Plan::build(self.rotated.len(), end, checkpoint, |shown, tracks| {
             let (tiles, content, births) = rows(shown);
             let max = self.inputs.len() - 1;
-            let tiles = usize::try_from(tiles).unwrap_or(usize::MAX).min(max);
+            let tiles = usize::try_from(tiles)
+                .unwrap_or(usize::MAX)
+                .min(usize::try_from(self.motion_end()).expect("bounded motion tick"));
             let content = usize::try_from(content).unwrap_or(usize::MAX).min(max);
             let layout = self.layout_at(tiles, &births);
             let shared_field = layout.tiles.iter().flatten().nth(1).is_some();
@@ -875,10 +865,18 @@ impl Packing {
 
     fn plan_content_scales(&self) -> Arc<[f32]> {
         let width = self.rotated.len();
-        let count = width * self.inputs.len();
+        let count = width
+            * (usize::try_from(self.motion_end()).expect("bounded motion tick") + 1);
         let mut scales = Vec::with_capacity(count);
         let mut areas = Vec::with_capacity(count);
-        for (tick, row) in self.inputs.iter().enumerate() {
+        for tick in 0..=usize::try_from(self.motion_end()).expect("bounded motion tick")
+        {
+            let source = (usize::try_from(
+                self.source_tick(u64::try_from(tick).expect("bounded tick")),
+            )
+            .expect("bounded source tick"))
+            .min(self.inputs.len() - 1);
+            let row = &self.inputs[source];
             let layout = self.layout_at(tick, &[]);
             for (i, (input, tile)) in row.iter().zip(layout.tiles).enumerate() {
                 let live = tile.filter(|_| {
@@ -887,7 +885,7 @@ impl Packing {
                             .exits
                             .get(i)
                             .and_then(|exit| *exit)
-                            .is_none_or(|exit| (tick as u64) < exit.start)
+                            .is_none_or(|exit| (source as u64) < exit.start)
                 });
                 areas.push(live.map_or(0.0, Tile::area));
                 scales.push(tile.map_or(1.0, |tile| {
@@ -896,7 +894,7 @@ impl Packing {
                         tile,
                         &shape,
                         input.height,
-                        self.content_center(tick, &shape),
+                        self.content_center(source, &shape),
                     )
                     .min(32.0)
                 }));
@@ -915,12 +913,12 @@ impl Packing {
             })
         };
         for index in (0..count - width).rev() {
-            if let Some(step) = permitted(index + width, index, scales[index + width]) {
+            if let Some(step) = permitted(index + width, index, scales[index]) {
                 scales[index] = scales[index].min(scales[index + width] + step);
             }
         }
         for index in width..count {
-            if let Some(step) = permitted(index - width, index, scales[index - width]) {
+            if let Some(step) = permitted(index - width, index, scales[index]) {
                 scales[index] = scales[index].min(scales[index - width] + step);
             }
         }
@@ -931,6 +929,25 @@ impl Packing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_planner_coordinates_match_the_renderer() {
+        let tile = Tile::viewport();
+        let horizontal = 1.0 - 2.0 * framing::MARGIN / framing::VIEWPORT.x;
+        assert_eq!(tile.low.x, -horizontal);
+        assert_eq!(tile.high.x, horizontal);
+        assert_eq!(
+            tile.low.y,
+            (caption::BOTTOM + framing::MARGIN) * 2.0 / framing::VIEWPORT.y
+        );
+        assert_eq!(
+            tile.high.y,
+            (caption::TOP - framing::MARGIN) * 2.0 / framing::VIEWPORT.y
+        );
+        for (point, world) in tile.corners().into_iter().zip(tile.ground()) {
+            assert_eq!(world, framing::field_to_world(point));
+        }
+    }
 
     fn capacity_fixture() -> Vec<RepositoryRegion> {
         (0..128)
@@ -953,7 +970,7 @@ mod tests {
     #[test]
     fn the_field_grows_to_pack_every_tile_without_overlap() {
         let packing = Packing::with_gutter(&[capacity_fixture()], 4.0).unwrap();
-        let field = packing.space().field(framing::MARGIN);
+        let field = packing.gutter_field();
         assert!(packing.overview_growth() > 1.0);
         let (regions, _, _) = packing.sample(0).unwrap();
         let tiles: Vec<_> = regions.iter().map(|r| r.tile.unwrap()).collect();
@@ -968,7 +985,7 @@ mod tests {
     }
 
     #[test]
-    fn tile_areas_follow_item_counts() {
+    fn two_tile_areas_minimize_worst_relative_share_error_within_the_caps() {
         let counts = [25.0, 75.0];
         let row: Vec<_> = counts
             .iter()
@@ -984,11 +1001,15 @@ mod tests {
         let (regions, _, _) = packing.sample(59).unwrap();
         let areas: Vec<_> = regions.iter().map(|r| r.tile.unwrap().area()).collect();
         let total: f32 = areas.iter().sum();
-        let total_items: f32 = counts.iter().sum();
-        for (area, items) in areas.iter().zip(counts) {
-            let share = area / total;
-            assert!((share - items / total_items).abs() < 0.001, "{areas:?}");
-        }
+        let expected = tile_planner::diagnostics::nearest_two_tile_share(
+            packing.gutter_field().pixels().as_dvec2(),
+            f64::from(packing.gutter_scale),
+            0.75,
+        );
+        assert!(
+            (f64::from(areas[1] / total) - expected).abs() < 0.001,
+            "{areas:?}"
+        );
     }
 
     #[test]
@@ -1009,11 +1030,11 @@ mod tests {
             let (regions, _, scales) = packing.sample(tick).unwrap();
             let input = &packing.inputs[usize::try_from(tick).unwrap()][1];
             let turn = |point: Vec2| {
-                if packing.rotated[1] {
+                (if packing.rotated[1] {
                     point.perp()
                 } else {
                     point
-                }
+                }) * regions[1].stretch
             };
             let shape: Vec<_> = input.outline.iter().copied().map(turn).collect();
             let tile = regions[1].tile.unwrap();
@@ -1023,7 +1044,13 @@ mod tests {
                 input.height / packing.overview_growth(),
                 Vec2::splat(0.5),
             );
-            assert!((scales[1] - fit.scale).abs() < 1e-6, "tick {tick}");
+            assert!(
+                (scales[1] - fit.scale).abs() < 1e-6,
+                "tick {tick}: scale={} fit={} stretch={:?}",
+                scales[1],
+                fit.scale,
+                regions[1].stretch
+            );
         }
     }
 
@@ -1052,12 +1079,22 @@ mod tests {
     fn births_finish_by_service_including_a_short_lead_in() {
         let regions = fixture();
         let packing = Packing::before_service(&regions);
-        assert_eq!(packing.flat_lifecycle_counts(), (29, 0));
+        let opening = packing
+            .sample(0)
+            .unwrap()
+            .0
+            .iter()
+            .filter(|r| r.tile.is_some())
+            .count();
+        assert_eq!(packing.flat_lifecycle_counts(), (30 - opening, 0));
         for repository in 0..30 {
             let birth = regions.iter().position(|r| r[repository].live).unwrap();
             assert!((packing.samples[birth].presence[repository] - 1.0).abs() < 1e-6);
             assert!(
-                packing.sample(u64::try_from(birth).unwrap()).unwrap().0[repository]
+                packing
+                    .sample(u64::try_from(packing.pacing().layout_tick(birth)).unwrap())
+                    .unwrap()
+                    .0[repository]
                     .tile
                     .is_some()
             );
@@ -1105,10 +1142,7 @@ mod tests {
                 .into_iter()
                 .map(|scale| {
                     let packing = Packing::with_gutter(&rows, scale).unwrap();
-                    let row = packing
-                        .sample(u64::try_from(rows.len() - 1).unwrap())
-                        .unwrap()
-                        .0;
+                    let row = packing.sample(packing.motion_end()).unwrap().0;
                     let area = row
                         .iter()
                         .filter_map(|r| r.tile)
@@ -1121,7 +1155,7 @@ mod tests {
                         - 14.0
                         >= caption::BOTTOM));
 
-                    Tile::viewport().area() - area
+                    packing.gutter_field().area() - area
                 })
                 .collect();
             assert!(shares[0].abs() < 0.00001);
@@ -1163,8 +1197,6 @@ mod tests {
             })
             .collect();
         let packing = Packing::before_service(&rows);
-        let program = packing.lifecycle.as_ref().unwrap();
-        let (start, end) = program.shifts().last().unwrap();
         let share = |tick| {
             let (regions, _, _) = packing.sample_split(tick, tick, &[], None).unwrap();
             let areas: Vec<_> = regions
@@ -1173,8 +1205,8 @@ mod tests {
                 .collect();
             areas[0] / areas.iter().sum::<f32>()
         };
-        let before = share(start);
-        let after = share(end);
+        let before = share(149);
+        let after = share(packing.motion_end());
         assert!(
             after > before,
             "dominant tile share grew from {before:.3} to {after:.3}"
@@ -1218,7 +1250,7 @@ mod tests {
         let packing = Packing::from_inputs(inputs, exits.into(), 0.0).unwrap();
         assert_eq!(packing.flat_lifecycle_counts(), (1, 1));
         let mut previous: Option<(f32, f32)> = None;
-        for tick in 0..520 {
+        for tick in 0..=packing.motion_end() {
             let (regions, _, scales) = packing.sample(tick).unwrap();
             let area = regions[0].tile.unwrap().area();
             let scale = scales[0];
@@ -1232,7 +1264,11 @@ mod tests {
             }
             previous = Some((area, scale));
         }
-        assert!(packing.sample(520).unwrap().0[1].tile.is_none());
+        assert!(
+            packing.sample(packing.motion_end()).unwrap().0[1]
+                .tile
+                .is_none()
+        );
     }
 
     #[test]
@@ -1259,28 +1295,27 @@ mod tests {
             let tile = packing.sample(tick).unwrap().0[0].tile.unwrap();
             [tile.low, tile.high]
         };
-        let begin = 599 - BIRTH_TICKS;
-        let ramp = BIRTH_TICKS.div_ceil(4);
-        let first = begin + ramp;
-        let last = begin + BIRTH_TICKS - ramp;
+        let (_, first, last) = packing.lifecycle.as_ref().unwrap().birth_intervals()[0];
+        let first = u64::try_from(first).unwrap();
+        let last = u64::try_from(last).unwrap();
         let start = edge(first);
         let end = edge(last);
         assert_ne!(start, end);
-        for tick in first + 1..last {
+        for tick in first + 1..=last {
             let actual = edge(tick);
-            let count = |span| crate::model::count(usize::try_from(span).unwrap());
-            let fraction = count(tick - first) / count(last - first);
+            let previous = edge(tick - 1);
+            let step = Vec2::splat(24.0) / framing::VIEWPORT;
             for axis in 0..2 {
-                assert!(
-                    actual[axis]
-                        .abs_diff_eq(start[axis].lerp(end[axis], fraction), 2e-6)
-                );
+                assert!(actual[axis].abs_diff_eq(
+                    previous[axis] + (end[axis] - previous[axis]).clamp(-step, step),
+                    2e-6
+                ));
             }
         }
     }
 
     #[test]
-    fn overlapping_births_keep_shared_edge_acceleration_bounded() {
+    fn overlapping_birth_requests_keep_edges_at_constant_speed() {
         let mut row = capacity_fixture();
         row.truncate(3);
         row[1].live = false;
@@ -1292,24 +1327,62 @@ mod tests {
         rows.extend(std::iter::repeat_n(row, 20));
         let packing = Packing::before_service(&rows);
         assert_eq!(packing.flat_lifecycle_counts(), (2, 0));
-        let samples: Vec<_> = (0..rows.len())
+        let starts: Vec<_> = (1..3)
+            .map(|id| rows.iter().position(|row| row[id].live).unwrap())
+            .collect();
+        assert!(starts[1] - starts[0] < usize::try_from(BIRTH_TICKS).unwrap());
+        let samples: Vec<_> = (0..=usize::try_from(packing.motion_end()).unwrap())
             .map(|tick| packing.layout_at(tick, &[]).tiles)
             .collect();
-        assert!(samples[140].iter().all(Option::is_some));
-        for (tick, frame) in samples.windows(3).enumerate() {
-            for (repository, ((a, b), c)) in
-                frame[0].iter().zip(&frame[1]).zip(&frame[2]).enumerate()
-            {
-                let (Some(a), Some(b), Some(c)) = (a, b, c) else {
+        assert!(samples.last().unwrap().iter().all(Option::is_some));
+        let mut moving = 0;
+        let boundaries: Vec<_> = packing
+            .lifecycle
+            .as_ref()
+            .unwrap()
+            .primitive_intervals()
+            .flat_map(|(start, end)| [start, end])
+            .collect();
+        for (repository, edge) in
+            (0..3).flat_map(|repository| (0..4).map(move |edge| (repository, edge)))
+        {
+            let coordinate = |tile: Tile| {
+                let point = if edge < 2 { tile.low } else { tile.high };
+                point[edge % 2] * framing::VIEWPORT[edge % 2] * 0.5
+            };
+            let steps: Vec<_> = samples
+                .windows(2)
+                .map(|pair| {
+                    pair[0][repository]
+                        .zip(pair[1][repository])
+                        .map_or(0.0, |(a, b)| coordinate(b) - coordinate(a))
+                })
+                .collect();
+            for (tick, &step) in steps.iter().enumerate() {
+                assert!(step.abs() <= 12.001, "{tick}/{repository}/{edge}: {step}");
+                if step.abs() <= 0.001 {
                     continue;
-                };
-                let low = c.low - b.low - (b.low - a.low);
-                let high = c.high - b.high - (b.high - a.high);
-                let peak =
-                    (low.abs().max(high.abs()) * framing::VIEWPORT * 0.5).max_element();
-                assert!(peak <= 1.0, "{tick}/{repository}: {peak}");
+                }
+                moving += 1;
+                let same_direction =
+                    |other: f32| other.abs() > 0.001 && other.signum() == step.signum();
+                if !boundaries.contains(&tick)
+                    && !boundaries.contains(&(tick + 1))
+                    && tick > 0
+                    && tick + 1 < steps.len()
+                    && same_direction(steps[tick - 1])
+                    && same_direction(steps[tick + 1])
+                {
+                    assert!(
+                        (step.abs() - 12.0).abs() <= 0.001,
+                        "interior step {tick}/{repository}/{edge}: {step}; neighbours={:?}; boundaries={boundaries:?}; motion={}",
+                        &steps[tick - 1..=tick + 1],
+                        packing.lifecycle.as_ref().unwrap().inspect(tick)
+                    );
+                }
             }
         }
+        assert!(moving > 0);
     }
 
     fn two_tiles_with_birth_at(birth: usize) -> Packing {
@@ -1329,6 +1402,24 @@ mod tests {
                 assert!((a.high.min(b.high) - a.low.max(b.low)).min_element() <= 1e-5);
             }
         }
+    }
+
+    fn archive_window(packing: &Packing, repository: usize) -> (u64, u64) {
+        let program = packing.lifecycle.as_ref().unwrap();
+        let first = (0..=program.last_tick())
+            .find(|&tick| {
+                program
+                    .archive_progress(tick, repository)
+                    .is_some_and(|progress| progress > 0.0)
+            })
+            .unwrap();
+        let end = (first..=program.last_tick())
+            .find(|&tick| program.archive_progress(tick, repository) == Some(1.0))
+            .unwrap();
+        (
+            u64::try_from(first - 1).unwrap(),
+            u64::try_from(end).unwrap(),
+        )
     }
 
     #[test]
@@ -1366,14 +1457,8 @@ mod tests {
                 .filter_map(|(i, t)| t.map(|t| (i, t)))
             {
                 if !moving && sample.presence.iter().all(|&p| p <= 0.0 || p >= 1.0) {
-                    assert!(
-                        tile.ground_aspect() >= 1.0 / BOUND - 1e-4,
-                        "aspect at {tick}/{i}"
-                    );
-                    assert!(
-                        tile.ground_aspect() <= BOUND + 1e-4,
-                        "aspect at {tick}/{i}"
-                    );
+                    assert!(tile.ground_aspect() >= 0.5 - 1e-4, "aspect at {tick}/{i}");
+                    assert!(tile.ground_aspect() <= 5.0 + 1e-4, "aspect at {tick}/{i}");
                 }
                 if let Some(before) = previous[i] {
                     let before: Tile = before;
@@ -1406,20 +1491,36 @@ mod tests {
         let packing = Packing::from_inputs(inputs, Arc::default(), 4.0).unwrap();
         assert!(packing.lifecycle.is_some());
         let (regions, _, _) = packing.sample(0).unwrap();
+        let cell = packing.gutter_field();
+        let padding = Vec2::splat(packing.gutter_scale) / framing::VIEWPORT;
         assert_eq!(
             regions[0].tile,
-            Some(packing.space().field(framing::MARGIN))
+            Some(Tile {
+                low: cell.low + padding,
+                high: cell.high - padding
+            })
         );
     }
 
     #[test]
-    fn repositories_with_a_shared_ending_all_shrink() {
+    fn shared_archives_close_with_at_most_one_survivor_reversal() {
         let packing = ending_fixture(true);
         assert_eq!(packing.flat_lifecycle_counts(), (0, 3));
         let at = |tick| packing.sample(tick).unwrap().0;
-        let mut previous = at(60);
+        let mut previous = at(0);
         let mut last = [0.0; 3];
-        for tick in 61..=300 {
+        let mut direction = [0.0_f32; 3];
+        let mut reversals = [0; 3];
+        let windows: Vec<_> = (0..3).map(|id| archive_window(&packing, id)).collect();
+        let mut concurrent = 0;
+        for tick in 1..=packing.motion_end() {
+            concurrent += usize::from(
+                windows
+                    .iter()
+                    .filter(|&&(start, end)| start < tick && tick < end)
+                    .count()
+                    > 1,
+            );
             let current = at(tick);
             for (index, (before, after)) in previous.iter().zip(&current).enumerate() {
                 let width = |region: &RepositoryRegion| {
@@ -1427,16 +1528,24 @@ mod tests {
                 };
                 let loss = width(before) - width(after);
                 assert!(
-                    (-0.01..10.0).contains(&loss),
+                    before.tile.is_none()
+                        || after.tile.is_none()
+                        || loss.abs() <= 12.001,
                     "repository {index} moved {loss} px at tick {tick}"
                 );
+                if loss.abs() > 0.001 {
+                    reversals[index] += usize::from(direction[index] * loss < 0.0);
+                    direction[index] = loss.signum();
+                }
                 last[index] += loss;
-            }
-            if tick == 180 {
-                assert!(last.iter().all(|&loss| loss > 20.0));
             }
             previous = current;
         }
+        assert!(last.iter().all(|&loss| loss > 20.0));
+        assert!(reversals.iter().all(|&count| count <= 1), "{reversals:?}");
+        eprintln!(
+            "archive survivor reversals: {reversals:?}; concurrent closure ticks: {concurrent}"
+        );
         assert!(previous.iter().all(|region| region.tile.is_none()));
     }
 
@@ -1460,6 +1569,30 @@ mod tests {
     }
 
     #[test]
+    fn archives_in_separate_columns_close_concurrently() {
+        let mut row = capacity_fixture();
+        row.truncate(4);
+        let mut inputs = Inputs::new(601);
+        for _ in 0..601 {
+            inputs.push(row.clone());
+        }
+        let exits = crate::model::exits_from_starts(&[Some(60), None, Some(60), None]);
+        let packing = Packing::from_inputs(inputs, exits.into(), 4.0).unwrap();
+        let a = archive_window(&packing, 0);
+        let b = archive_window(&packing, 2);
+        assert!(a.0.max(b.0) < a.1.min(b.1), "{a:?} / {b:?}");
+        for tick in 0..=packing.motion_end() {
+            let layout = packing.layout_at(usize::try_from(tick).unwrap(), &[]);
+            assert_disjoint(&layout.gutters);
+            assert_disjoint(&layout.tiles);
+        }
+        let final_layout =
+            packing.layout_at(usize::try_from(packing.motion_end()).unwrap(), &[]);
+        assert!(final_layout.tiles[0].is_none() && final_layout.tiles[2].is_none());
+        assert!(final_layout.tiles[1].is_some() && final_layout.tiles[3].is_some());
+    }
+
+    #[test]
     fn an_expanded_field_reopens_at_full_size_when_growth_cannot_fit() {
         let mut row = capacity_fixture();
         row.truncate(2);
@@ -1473,18 +1606,32 @@ mod tests {
         }
         let exits = crate::model::exits_from_starts(&[Some(60), None]);
         let packing = Packing::from_inputs(inputs, exits.into(), 4.0).unwrap();
-        let field = packing.space().field(framing::MARGIN);
+        let cell = packing.gutter_field();
+        let padding = Vec2::splat(packing.gutter_scale) / framing::VIEWPORT;
+        let field = Tile {
+            low: cell.low + padding,
+            high: cell.high - padding,
+        };
         assert!(field.pixels().x > 2.0 * 630.0);
         let sample = |tick, births: &[_]| {
             packing.sample_split(tick, tick, births, None).unwrap().0
         };
-        assert!(sample(359, &[]).iter().all(|region| region.tile.is_none()));
-        for tick in 360..=450 {
+        let (_, closed) = archive_window(&packing, 0);
+        let birth = (closed..=packing.motion_end())
+            .find(|&tick| sample(tick, &[])[1].tile.is_some())
+            .unwrap();
+        assert!(birth > closed);
+        assert!(
+            sample(birth - 1, &[])
+                .iter()
+                .all(|region| region.tile.is_none())
+        );
+        for tick in birth..=packing.motion_end() {
             let regions = sample(tick, &[]);
             assert!(regions[0].tile.is_none());
             assert_eq!(regions[1].tile, Some(field));
         }
-        assert_eq!(sample(359, &[(1, 1)])[1].tile, Some(field));
+        assert!(sample(birth - 1, &[(1, 1)])[1].tile.is_none());
     }
 
     #[test]
@@ -1507,16 +1654,26 @@ mod tests {
         let packing = Packing::from_inputs(inputs, exits.into(), 4.0).unwrap();
         assert_eq!(packing.flat_lifecycle_counts(), (1, 1));
         let sample = |tick| packing.sample_split(tick, tick, &[], None).unwrap().0;
-        assert!(sample(60)[2].tile.is_none());
-        let opening = sample(160);
+        let (_, start, end) = packing.lifecycle.as_ref().unwrap().birth_intervals()[0];
+        let (start, end) = (u64::try_from(start).unwrap(), u64::try_from(end).unwrap());
+        assert!(sample(start)[2].tile.is_none());
+        let opening = sample(end);
         assert!(opening[2].tile.is_some());
-        let partial = packing.sample_split(68, 68, &[(2, 45)], None).unwrap().0;
+        let midpoint = start + (end - start) / 2;
+        let partial = packing
+            .sample_split(midpoint, midpoint, &[(2, 1)], None)
+            .unwrap()
+            .0;
         assert!(partial[2].tile.unwrap().area() < opening[2].tile.unwrap().area());
-        let archiving = sample(440);
-        let late_birth = packing.sample_split(440, 440, &[(2, 60)], None).unwrap().0;
+        let (archive_start, archive_end) = archive_window(&packing, 2);
+        let archiving = sample(archive_start + 1);
+        let late_birth = packing
+            .sample_split(archive_start + 1, archive_start + 1, &[(2, 1)], None)
+            .unwrap()
+            .0;
         assert_eq!(late_birth[2].tile, archiving[2].tile);
         assert_eq!(late_birth[2].gutter, archiving[2].gutter);
-        let after = sample(600);
+        let after = sample(archive_end);
         assert!(after[2].tile.is_none());
         crate::model::assert_gutter_routes(
             after.into_iter().filter_map(|region| region.gutter),
@@ -1541,15 +1698,23 @@ mod tests {
         assert_eq!(packing.flat_lifecycle_counts(), (2, 0));
         let layout =
             |tick, births| packing.sample_split(tick, tick, births, None).unwrap().0;
-        let first = layout(126, &[]);
-        let early_second = layout(126, &[(2, 10)]);
+        let intervals = packing.lifecycle.as_ref().unwrap().birth_intervals();
+        let first_start =
+            u64::try_from(intervals.iter().find(|&&(id, _, _)| id == 1).unwrap().1)
+                .unwrap();
+        let second_start =
+            u64::try_from(intervals.iter().find(|&&(id, _, _)| id == 2).unwrap().1)
+                .unwrap();
+        assert!(second_start > first_start);
+        let first = layout(second_start, &[]);
+        let early_second = layout(second_start, &[(2, 10)]);
         assert_eq!(first[1].tile, early_second[1].tile);
         assert!(early_second[2].tile.is_none());
-        let second = layout(138, &[]);
-        let late_first = layout(138, &[(1, 40)]);
+        let second = layout(second_start + 1, &[]);
+        let late_first = layout(second_start + 1, &[(1, 1)]);
         assert_eq!(second[2].tile, late_first[2].tile);
         assert!(second[2].tile.is_some());
-        for tick in 69..218 {
+        for tick in 0..packing.motion_end() {
             for (before, after) in
                 layout(tick, &[]).into_iter().zip(layout(tick + 1, &[]))
             {
@@ -1557,7 +1722,7 @@ mod tests {
                     let travel = (before.low - after.low)
                         .abs()
                         .max((before.high - after.high).abs());
-                    assert!((travel * framing::VIEWPORT * 0.5).max_element() <= 8.001);
+                    assert!((travel * framing::VIEWPORT * 0.5).max_element() <= 12.001);
                 }
             }
         }
@@ -1596,12 +1761,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let opening = cells(0);
-        let layout = program.sample(0, &[]);
+        let layout = program.sample(0);
         assert_eq!(program.field(), packing.space().field(GUTTER_MARGIN));
         assert!(packing.settled_glass_error_px() < 0.001);
         assert!(layout.tiles.iter().flatten().all(|tile| {
             tile.pixels().min_element() >= MIN_TILE_SIDE_PX
-                && (1.0 / BOUND..=BOUND).contains(&tile.ground_aspect())
+                && (0.5..=5.0).contains(&tile.ground_aspect())
         }));
         assert_eq!(opening, cells(9));
         crate::model::assert_gutter_routes(opening.into_iter());
@@ -1618,22 +1783,22 @@ mod tests {
             inputs.push(row.clone());
         }
         let exits = crate::model::exits_from_starts(&[Some(100), None]);
-        let exit = exits[0].unwrap();
         let packing = Packing::from_inputs(inputs, exits.into(), 4.0).unwrap();
         assert_eq!(packing.flat_lifecycle_counts(), (0, 1));
+        let (start, end) = archive_window(&packing, 0);
         let at = |tick| packing.sample_split(tick, tick, &[], None).unwrap().0;
-        for tick in exit.start..exit.end {
+        for tick in start..end {
             assert!(at(tick)[0].tile.is_some(), "archive vanished at {tick}");
         }
-        let end = at(exit.end);
-        assert!(end[0].tile.is_none() && end[0].gutter.is_none());
-        assert_eq!(end[1].tile, at(exit.end + 15)[1].tile);
+        let closed = at(end);
+        assert!(closed[0].tile.is_none() && closed[0].gutter.is_none());
+        assert_eq!(closed[1].tile, at(end + 15)[1].tile);
 
         assert!(packing.settled_glass_error_px() <= 0.01);
     }
 
     #[test]
-    fn a_wide_gutter_preserves_the_opening_aspect_limit() {
+    fn a_wide_gutter_preserves_asymmetric_opening_caps() {
         let mut row = capacity_fixture();
         row.truncate(2);
         row[0].items = 1.0;
@@ -1645,11 +1810,10 @@ mod tests {
         let exits = crate::model::exits_from_starts(&[Some(100), None]);
         let packing = Packing::from_inputs(inputs, exits.into(), 20.0).unwrap();
         let opening = packing.sample_split(0, 0, &[], None).unwrap().0;
-        let aspect = opening[0].tile.unwrap().ground_aspect();
-        assert!(
-            (1.0 / BOUND - 1e-4..=BOUND + 1e-4).contains(&aspect),
-            "{aspect}"
-        );
+        for region in opening {
+            let aspect = region.tile.unwrap().ground_aspect();
+            assert!((0.5 - 1e-4..=5.0 + 1e-4).contains(&aspect), "{aspect}");
+        }
     }
 
     #[test]
@@ -1664,10 +1828,11 @@ mod tests {
             let regions = packing.sample(tick).unwrap().0;
             [regions[0].tile, regions[1].tile]
         };
-        let mut previous = tiles(1349);
+        let (start, end) = archive_window(&packing, 0);
+        let mut previous = tiles(start);
         assert!(previous[0].is_some());
         let mut largest = 0.0_f32;
-        for tick in 1350..=1590 {
+        for tick in start + 1..=end {
             let current = tiles(tick);
             for (before, after) in previous.into_iter().zip(current) {
                 if let Some((before, after)) = before.zip(after) {
@@ -1683,11 +1848,19 @@ mod tests {
             }
             previous = current;
         }
-        assert!(largest < 10.0, "tile jumped {largest} reference pixels");
-        assert!(tiles(1450)[0].is_some());
+        assert!(largest <= 12.001, "tile jumped {largest} reference pixels");
+        assert!(tiles(start.midpoint(end))[0].is_some());
+        let cell = packing.gutter_field();
+        let padding = Vec2::splat(packing.gutter_scale) / framing::VIEWPORT;
         assert_eq!(
-            tiles(1590),
-            [None, Some(packing.space().field(framing::MARGIN))]
+            tiles(end),
+            [
+                None,
+                Some(Tile {
+                    low: cell.low + padding,
+                    high: cell.high - padding
+                })
+            ]
         );
     }
 }

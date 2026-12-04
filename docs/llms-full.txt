@@ -283,7 +283,7 @@ during replanning pauses. Export renders the same launch timeline at explicit fr
 times at 1x speed.
 Export uses a static overview that fits the scene by default. Use `--camera-path`
 for a scripted camera.
-New tiles grow over 1.5 seconds before their first commit.
+New tiles grow before their first commit, over a nominal 1.5 seconds.
 
 Preview renders at the window's physical resolution, including on HiDPI displays.
 Resizing or maximising keeps a 720-logical-pixel-high UI: text scales with height,
@@ -518,14 +518,12 @@ Neither field fetches platform metadata. Without either field the repository rem
 visible.
 An ending before the selected playback interval is already complete when playback starts.
 
-The ending tile greys and fades in place over 2.5 playback seconds. Files and
-directories grey, rise and fade over the same interval.
-Neighbours start reclaiming the space as soon as the fade completes. The edges close
-over four seconds. Commits due during reclaim wait in order until the edges settle.
-If two exits start less than four seconds apart before adding any travel waits, both
-take five seconds to keep tile edges moving steadily. Exits that start together count
-as one for this rule. The extra second does not extend the overlap test to later exits.
-Text fades in place.
+The ending tile greys and fades in place, both from the start, over 2.5 playback
+seconds. Files and directories grey, rise and fade over the same interval.
+The glass and title fade too, so the background shows through the tile's rectangle
+during the fade and until the gap has closed.
+Nothing moves until the fade completes. Neighbours then close the gap at the tile edge
+speed, so closing takes longer across a larger tile. Text fades in place.
 
 ## Contributor and file lifecycles
 
@@ -563,19 +561,21 @@ gutters and contributors shrink together. The overview and fixed camera paths ke
 comparable framing across collections. Fly in during preview to see smaller details.
 The top wordmark and bottom caption reserve their own strips in the overview.
 Shared gutters separate neighbouring tiles, with no contributor band. Each tile's weight
-comes from its live file and directory count. A reflow starts when the ratio between a
-tile's held and live shares exceeds 1.5 in either direction, or when more than 5% of the
-total weight would need to shift between tiles. The weights ease over two seconds
-towards the counts at the end of the transition. A commit due during a resize can wait
-for the edges to settle. Successive births can defer a pending weight change for up to
-two seconds, unless archive reclaim takes priority. Empty active repositories weigh
-as one item.
-The split tree and aspect limits also affect each tile's area.
+comes from its live file count; empty active repositories weigh as one file. Columns
+and aspect limits also affect each tile's area.
+
+History advances while tiles move. The first commit needing a moving tile's final
+position or size waits for it to settle; later commits remain in order. Outstanding
+rays land before their repository moves. When the target changes, moves already under
+way finish and unstarted moves are replaced. After a rearrangement settles, its order
+stays for at least three seconds while history continues.
+
 Each repository keeps file identity,
 local layout and one uniform scale, with a fixed quarter-turn chosen for its history.
 Content grows to use the space in roomy tiles and scales down as its tile shrinks.
 Zoom anticipates tree growth and changes gradually in the direction of tile motion.
 Each repository title fills the tile as far as its proportions and padding allow.
+A new tile shows its title as soon as the title fits, before its first commit.
 The visible letters are centered on the tile surface underneath files and directories.
 The title stays aligned with the tile when you tilt or move the camera. Zooming in can
 reveal titles whose letters are too small on screen in the overview. Titles use bundled
@@ -584,19 +584,22 @@ Contributor names use a 12-pixel screen font. Directory and touched-file labels 
 10-pixel screen font and can end in an ellipsis when space runs out.
 
 The opening shows every repository still active from before the selected range.
-These repositories are arranged in bands.
+Tiles sit in columns in descending size, with the largest at the top left.
 If none are active, the first repository has a lead-in tile.
-New tiles use up to 1.5 seconds of lead-in and settle before their first commit.
+New tiles use a nominal 1.5 seconds of lead-in and settle before their first commit.
 Growth can overlap for nearby arrivals. Commits retain their order.
 
-Shared boundaries move to balance area against live file counts. Two neighbours can
-turn or exchange positions when the move improves density beyond the best boundary
-move. During an exchange, gaps can open within the pair's combined rectangle.
-Tiles stay disjoint and the gutters stay connected during the move.
+Shared boundaries move to balance area against live file counts. When counts change
+the size order, tiles swap places, transfer between columns or insert into a new
+position. A moving tile keeps its files and title in a rectangular head, and a tail in
+the tile's background colour covers the ground it is leaving. Tile edges move at up to
+12 reference pixels per tick, 720 per playback second. Apart from an ending tile's
+fade and closure, only gutters show the background. Tiles stay disjoint during every move.
 
-Settled tiles use a ground-aspect range of 1:3.5 to 3.5:1, inclusive. If an archive
-cannot close on schedule within that range, the planner uses the certified closure
-with the smallest maximum aspect ratio and tries to restore the limit later.
+Settled tiles are at most five times as wide as tall and at most twice as tall as wide,
+inclusive, and every side is at least 16 reference pixels. A title keeps at least four
+pixels of letter height, which sets a wider minimum for tiles with long names. If no
+layout fits every title, playback continues and the title returns when it fits.
 `--gutter` sets spacing in 1280×720 reference pixels. The default is `4` and the
 range is `0`–`20`, inclusive. Tiles touch at `0`. The camera fits the whole field.
 Contributor names prefer clear space outside the file and directory layout, with a
@@ -1129,6 +1132,23 @@ codestrand export frames --config codestrand.toml --start-date 2025-06-01
 
 Codestrand reads a config file only when `--config` names it. A file can enable avatar
 fetching or choose the FFmpeg executable, so treat one from elsewhere like a script.
+
+## Advanced settings
+
+`--max-planning-time` sets the time allowed for each layout event in seconds. The
+default is 5; the accepted range is 0.01 through 86,400, both endpoints inclusive. The
+timer starts before target selection. Target selection and a legal baseline always
+finish, even if they exceed the allowance; whatever time remains improves the route.
+When the limit binds, the result can vary between machines. Codestrand reports each
+limit hit, the route's move count, its lower bound and the gap.
+
+`--max-memory` optionally caps planner memory in MiB. The accepted range is 1 through
+1,048,576, both endpoints inclusive. The effective limit is the smaller of the cap and
+the available physical RAM; unset, it is the available RAM. Search stops improving when
+the limit is reached. Planning stops before it starts when its memory estimate exceeds
+the limit, and later if a legal baseline cannot fit; both report the limit and the
+memory needed.
+Both settings also work as keys in the TOML file.
 
 ---
 

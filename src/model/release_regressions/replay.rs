@@ -30,6 +30,8 @@ fn record_maximum(
 pub(super) enum Fault {
     None,
     ForeignRayAtSeam,
+    FrozenDirectoryTransport,
+    FastContributor,
 }
 
 #[derive(Debug, Default)]
@@ -37,6 +39,7 @@ pub(super) struct Replay {
     pub ticks: u32,
     pub directory_intervals: usize,
     pub resizing_directory_intervals: usize,
+    pub carried_directory_intervals: usize,
     pub reparented_files: usize,
     pub windows: u32,
     pub arrivals_at_seam: u32,
@@ -80,6 +83,10 @@ pub(super) struct Replay {
 }
 
 impl Replay {
+    pub(super) fn check_directory_transport(&self) -> TestCaseResult {
+        prop_assert!(self.carried_directory_intervals > 0, "{self:?}");
+        Ok(())
+    }
     pub(super) fn check_glyph_exemptions(&self) -> TestCaseResult {
         let limit = Time::seconds(glyph_scale::GLYPH_RATIO_MAX_EXEMPT).ticks(true);
         prop_assert!(
@@ -106,13 +113,20 @@ impl Replay {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Carry {
+    None,
+    Parked,
+    Ring,
+}
+
 #[derive(Clone, Copy)]
 struct ContributorFrame {
     repository: usize,
     position: Vec3,
     presence: f32,
     dock: Option<(slots::Dock, Vec3)>,
-    can_carry: bool,
+    carry: Carry,
     travelling: bool,
     fading_lifecycle: bool,
 }
@@ -135,14 +149,20 @@ impl ContributorFrame {
             dock: dock
                 .zip(gutter)
                 .map(|(dock, tile)| (dock, slots::world(dock.on_network(tile)))),
-            can_carry: ring_dock.is_some()
-                || (!avatar.travelling
-                    && avatar.dock_walk.is_none()
-                    && avatar.settle.is_none()
-                    && avatar.slot.as_ref().is_some_and(|slot| {
-                        avatar.transmitting
-                            || avatar.position.distance_squared(slot.world()) < 1e-8
-                    })),
+            carry: if ring_dock.is_some() {
+                Carry::Ring
+            } else if !avatar.travelling
+                && avatar.dock_walk.is_none()
+                && avatar.settle.is_none()
+                && avatar.slot.as_ref().is_some_and(|slot| {
+                    avatar.transmitting
+                        || avatar.position.distance_squared(slot.world()) < 1e-8
+                })
+            {
+                Carry::Parked
+            } else {
+                Carry::None
+            },
             travelling: avatar.travelling
                 || sim.travel.travelling(author, sim.state.tick),
             fading_lifecycle: avatar.dismissed || sim.seconds() >= avatar.expires,
@@ -340,9 +360,14 @@ impl Audit {
             self.report.peak_live_directories.max(directories);
         self.report.peak_live_items =
             self.report.peak_live_items.max(files + directories);
-        let (retained, resizing) = self.directory_edges.observe(sim, &self.tiles)?;
+        let (retained, resizing, carried) = self.directory_edges.observe(
+            sim,
+            &self.tiles,
+            matches!(fault, Fault::FrozenDirectoryTransport),
+        )?;
         self.report.directory_intervals += retained;
         self.report.resizing_directory_intervals += resizing;
+        self.report.carried_directory_intervals += carried;
         self.measure_glyphs(sim);
         self.check_tiles(sim)?;
         let visible_files = layout
@@ -364,7 +389,7 @@ impl Audit {
         }
         self.visible_files = visible_files;
         let held = self.check_rays(sim, seam, fault)?;
-        self.check_contributors(sim, &held)?;
+        self.check_contributors(sim, &held, fault)?;
         self.check_circles(sim, seam)?;
         self.measure_contacts(sim);
         Ok(())
@@ -700,12 +725,16 @@ impl Audit {
         &mut self,
         sim: &Simulation,
         held: &BTreeSet<usize>,
+        fault: Fault,
     ) -> TestCaseResult {
         let tick = sim.state.tick;
         let mut next = Vec::with_capacity(sim.state.avatars.len());
         for (author, avatar) in sim.state.avatars.iter().enumerate() {
-            let after = ContributorFrame::capture(sim, author, avatar);
+            let mut after = ContributorFrame::capture(sim, author, avatar);
             next.push(after);
+            if matches!(fault, Fault::FastContributor) && !held.contains(&author) {
+                after.position.x += 100.0;
+            }
             let Some(before) = self.contributors.get(author) else {
                 continue;
             };
@@ -737,17 +766,20 @@ impl Audit {
                 let cap = sim.state.avatar_max_speed
                     * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
                     * tick_seconds();
-                let carried = before
+                let mut carried = before
                     .dock
                     .zip(sim.layout().repositories[before.repository].gutter)
                     .filter(|_| {
                         before.repository == after.repository
-                            && before.can_carry
+                            && before.carry != Carry::None
                             && !sim.travel.travelling(author, tick)
                     })
                     .map_or(Vec3::ZERO, |((dock, anchor), tile)| {
                         slots::world(dock.on_network(tile)) - anchor
                     });
+                if before.carry != Carry::Ring && carried.length() > cap {
+                    carried = Vec3::ZERO;
+                }
                 self.report.max_carried_step =
                     self.report.max_carried_step.max(carried.length());
                 let relative_step =

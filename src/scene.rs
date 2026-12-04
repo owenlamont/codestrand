@@ -28,7 +28,11 @@ const HEIGHT: u32 = 720;
 const LABELS: usize = 72;
 const AVATAR_LAYER: usize = 1;
 
+#[cfg(test)]
+mod acceptance;
 mod caption;
+#[cfg(test)]
+pub(crate) use acceptance::drawn_geometry;
 #[cfg(test)]
 mod collapse_tests;
 mod environment;
@@ -46,6 +50,7 @@ mod settings;
 mod static_tests;
 mod styling;
 mod titles;
+pub(crate) use titles::minimum_sizes as minimum_title_sizes;
 
 pub(super) use loading::{Loading, Selection};
 
@@ -1085,18 +1090,24 @@ fn repository_regions(world: &mut World) {
         return;
     }
     let regions = simulation.layout().repositories.clone();
+    let trails = simulation.repository_trails();
     for (index, region) in regions.iter().enumerate() {
         let material =
             repository_glass_material(world.resource::<Playback>().0.theme(), index);
         let material = world
             .resource_mut::<Assets<StandardMaterial>>()
             .add(material);
+        let mut positions = glass_positions(region.tile);
+        for &(_, tail) in trails.iter().filter(|(repository, _)| *repository == index) {
+            positions.extend(glass_positions(Some(tail)));
+        }
+        let normals = vec![[0.0, 1.0, 0.0]; positions.len()];
         let mesh = Mesh::new(
             bevy::render::render_resource::PrimitiveTopology::TriangleList,
             RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
         )
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, glass_positions(region.tile))
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 6]);
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
         let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
         spawn_in_field(
             world,
@@ -1607,6 +1618,7 @@ fn sync_lod(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
 }
 
 fn sync_repository_regions(world: &mut World, simulation: &Simulation) {
+    let trails = simulation.repository_trails();
     let mut query = world.query::<(&RepositoryGlass, &Mesh3d, &mut Visibility)>();
     let updates: Vec<_> = query
         .iter_mut(world)
@@ -1617,12 +1629,22 @@ fn sync_repository_regions(world: &mut World, simulation: &Simulation) {
             } else {
                 Visibility::Hidden
             };
-            (mesh.0.clone(), glass_positions(tile))
+            let mut positions = glass_positions(tile);
+            for &(_, tail) in
+                trails.iter().filter(|(repository, _)| repository == index)
+            {
+                positions.extend(glass_positions(Some(tail)));
+            }
+            (mesh.0.clone(), positions)
         })
         .collect();
     let mut meshes = world.resource_mut::<Assets<Mesh>>();
     for (handle, positions) in updates {
         if let Some(mut mesh) = meshes.get_mut(&handle) {
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_NORMAL,
+                vec![[0.0, 1.0, 0.0]; positions.len()],
+            );
             mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
         }
     }
@@ -1633,9 +1655,9 @@ fn sync_repository_regions(world: &mut World, simulation: &Simulation) {
         .map(|(entity, glass)| (entity, glass.0))
         .collect();
     for (entity, repository) in entities {
-        let (grey, _, _) = simulation.repository_effect(repository);
+        let (grey, alpha, _) = simulation.repository_effect(repository);
 
-        fade(world, entity, grey, 1.0);
+        fade(world, entity, grey, alpha);
     }
 }
 fn sync_files(
@@ -2508,6 +2530,62 @@ fn place_beam(world: &mut World, entity: Entity, from: Vec3, to: Vec3, width: f3
 
 fn ground(point: Vec2) -> Vec3 {
     Vec3::new(point.x, 0.0, point.y)
+}
+
+#[cfg(test)]
+pub(super) fn assert_birth_visibility_for_test(
+    simulation: Simulation,
+    repository: usize,
+    arrival: u32,
+) {
+    let mut world = World::new();
+    world.insert_resource(Playback(simulation));
+    world.insert_resource(SceneTarget(Handle::<Image>::default().into()));
+    world.insert_resource(Title("birth".into()));
+    world.insert_resource(Frame { index: 0, fps: 60 });
+    world.init_resource::<Pools>();
+    world.init_resource::<Assets<Mesh>>();
+    world.init_resource::<Assets<Image>>();
+    world.init_resource::<Assets<StandardMaterial>>();
+    setup(&mut world);
+    let mut displayed = 0;
+    for index in 0..=arrival + 120 {
+        world.resource_mut::<Frame>().index = index;
+        animate(&mut world);
+        let pools = world.resource::<Pools>();
+        let layout = world.resource::<Playback>().0.layout();
+        let visible = |entity: Entity| {
+            world.get::<Visibility>(entity) != Some(&Visibility::Hidden)
+                && world
+                    .get::<Transform>(entity)
+                    .is_some_and(|transform| transform.scale.abs().min_element() > 0.0)
+        };
+        let files = layout
+            .files()
+            .filter(|(id, file)| {
+                layout.dir(file.dir).repository == repository
+                    && pools.files.get(id).is_some_and(|&entity| visible(entity))
+            })
+            .count();
+        let dirs = pools
+            .directories
+            .iter()
+            .zip(layout.dirs())
+            .filter(|(entity, (_, dir))| {
+                dir.repository == repository && visible(**entity)
+            })
+            .count();
+        if index < arrival {
+            assert_eq!(
+                (files, dirs),
+                (0, 0),
+                "early content: repo={repository} tick={index} service={arrival}"
+            );
+        } else {
+            displayed += files;
+        }
+    }
+    assert!(displayed > 0);
 }
 
 #[cfg(test)]
@@ -3492,7 +3570,7 @@ mod tests {
     }
 
     #[test]
-    fn one_world_camera_frames_small_and_large_repository_fields() {
+    fn one_world_camera_frames_small_and_large_zero_gutter_fields() {
         use bevy::camera::CameraProjection;
 
         let tiles = |count| {
@@ -3512,7 +3590,7 @@ mod tests {
                 &model::Options {
                     start: count,
                     commits: 1,
-                    gutter: 20.0,
+                    gutter: 0.0,
                     ..default()
                 },
                 &Theme::neon(),

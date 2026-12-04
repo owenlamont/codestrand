@@ -48,6 +48,42 @@ struct Title {
     ink: Vec2,
 }
 
+#[cfg(test)]
+pub(super) fn drawn_labels(world: &mut World) -> serde_json::Value {
+    let mut camera = world
+        .query_filtered::<(&Camera, &Transform, &Projection), With<super::SceneCamera>>(
+        );
+    let mut query = world.query::<(
+        &Title,
+        &Visibility,
+        &MeshMaterial3d<StandardMaterial>,
+        &Transform,
+    )>();
+    let simulation = &world.resource::<super::Playback>().0;
+    let view = camera
+        .single(world)
+        .ok()
+        .map(|(camera, transform, projection)| View {
+            clip_from_world: projection.get_clip_from_view()
+                * transform.to_matrix().inverse()
+                * simulation.field_space().transform().to_matrix(),
+            viewport: camera
+                .physical_viewport_size()
+                .map_or(crate::model::framing::VIEWPORT, UVec2::as_vec2),
+        });
+    serde_json::Value::Array(query.iter(world).map(|(title, visibility, material, transform)| {
+        let material = world.resource::<Assets<StandardMaterial>>().get(&material.0).unwrap();
+        let fit = view.as_ref().zip(simulation.visible_repository_tile(title.repository))
+            .and_then(|(view, tile)| screen_fit(view, tile, *transform, title.ink));
+        serde_json::json!({"id": title.repository, "visible": *visibility != Visibility::Hidden,
+            "alpha": material.base_color.alpha(),
+            "full_label_fits": fit.is_some_and(|(height, clearance)| height >= MIN_INK_PIXELS && clearance >= minimum_clearance(height)),
+            "ink_pixels": fit.map(|(height, _)| height),
+            "clearance_pixels": fit.map(|(_, clearance)| clearance),
+        })
+    }).collect())
+}
+
 pub(super) fn placement(tile: Tile, ink: Vec2) -> Transform {
     let [a, _, b, _] = tile.ground();
     let size = (b - a).abs();
@@ -56,6 +92,43 @@ pub(super) fn placement(tile: Tile, ink: Vec2) -> Transform {
         .min_element();
     Transform::from_translation(super::ground(a.midpoint(b)).with_y(PLANE))
         .with_scale(Vec3::new(scale, 1.0, scale))
+}
+
+pub(crate) fn minimum_sizes(labels: &[String]) -> Vec<Vec2> {
+    let mut fonts = title_fonts();
+    let mut shaper = LayoutContext::new();
+    let mut scaler = ScaleContext::new();
+    let mut tessellator = FillTessellator::new();
+    let mut remaining = MESH_BYTES;
+    labels
+        .iter()
+        .map(|label| {
+            let Some((_, ink, bytes)) = title_mesh(
+                label,
+                &mut fonts,
+                &mut shaper,
+                &mut scaler,
+                &mut tessellator,
+                remaining.min(MAX_TITLE_BYTES),
+            ) else {
+                return Vec2::ZERO;
+            };
+            remaining -= bytes;
+            minimum_size(ink)
+                * ((crate::model::framing::DISTANCE - PLANE)
+                    / (crate::model::framing::DISTANCE
+                        - crate::model::framing::FIELD_HEIGHT))
+        })
+        .collect()
+}
+
+fn minimum_size(ink: Vec2) -> Vec2 {
+    let relative = ink / ink.y;
+    let padded = relative + Vec2::splat(2.0 * GLYPH_PADDING);
+    let clearance = (Vec2::splat(GLYPH_PADDING) / padded).max(Vec2::splat(PADDING));
+    (relative * MIN_INK_PIXELS / (1.0 - 2.0 * PADDING))
+        .max(padded * MIN_INK_PIXELS)
+        .max(Vec2::splat(MIN_CLEARANCE_PIXELS) / clearance)
 }
 
 fn screen_line(a: Vec4, b: Vec4, half_viewport: Vec2) -> Vec3 {
@@ -531,6 +604,23 @@ mod tests {
     use crate::scene::{Playback, SceneCamera};
 
     #[test]
+    fn minimum_title_sizes_preserve_ink_and_clearance_as_heads_expand() {
+        for aspect in [0.5, 1.0, 2.0, 5.0, 24.0, 80.0] {
+            let ink = Vec2::new(aspect, 1.0);
+            let minimum = minimum_size(ink);
+            for growth in [Vec2::ONE, Vec2::new(4.0, 1.0), Vec2::new(1.0, 4.0)] {
+                let size = minimum * growth;
+                let scale = (size * (1.0 - 2.0 * PADDING) / ink)
+                    .min(size / (ink + Vec2::splat(2.0 * GLYPH_PADDING)))
+                    .min_element();
+                let clearance = (size - ink * scale).min_element() * 0.5;
+                assert!(scale >= MIN_INK_PIXELS - 0.0001);
+                assert!(clearance >= minimum_clearance(scale) - 0.0001);
+            }
+        }
+    }
+
+    #[test]
     fn thin_title_tiles_keep_a_buffer_on_both_axes() {
         let tile = Tile {
             low: Vec2::ZERO,
@@ -723,6 +813,59 @@ mod tests {
     }
 
     #[test]
+    fn a_fitting_birth_title_appears_before_its_first_commit() {
+        let mut simulation = Simulation::two_synthetic_repositories();
+        let first = simulation
+            .camera_events()
+            .iter()
+            .position(|event| event.repository == 1)
+            .unwrap();
+        let ink = Vec2::new(8.0, 1.0);
+        let mut world = World::new();
+        world.init_resource::<Assets<StandardMaterial>>();
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let entity = world
+            .spawn((
+                Title { repository: 1, ink },
+                MeshMaterial3d(material),
+                Transform::default(),
+                Visibility::Hidden,
+            ))
+            .id();
+        let pose =
+            Transform::from_xyz(0.0, 60.0, 0.0).looking_at(Vec3::ZERO, Vec3::NEG_Z);
+        let projection =
+            Projection::Perspective(bevy::camera::PerspectiveProjection::default());
+        world.spawn((SceneCamera, Camera::default(), pose, projection.clone()));
+        for frame in 0..simulation.frames(60).unwrap() {
+            simulation.advance_to(frame, 60);
+            if simulation.commit() > first {
+                break;
+            }
+            let Some(tile) = simulation.visible_repository_tile(1) else {
+                continue;
+            };
+            let view = View {
+                clip_from_world: projection.get_clip_from_view()
+                    * pose.to_matrix().inverse()
+                    * simulation.field_space().transform().to_matrix(),
+                viewport: crate::model::framing::VIEWPORT,
+            };
+            if legible(&view, tile, placement(tile, ink), ink) {
+                sync(&mut world, &simulation);
+                assert_eq!(
+                    *world.get::<Visibility>(entity).unwrap(),
+                    Visibility::Visible
+                );
+                return;
+            }
+        }
+        panic!("no fitting title before the second repository's first commit");
+    }
+
+    #[test]
     fn a_birth_hides_title_until_the_displayed_ink_fits() {
         let mut simulation = Simulation::two_synthetic_repositories();
         let birth = (0..simulation.frames(60).unwrap())
@@ -779,6 +922,78 @@ mod tests {
             });
             assert_eq!(behind_camera, matches!(angle, "oblique" | "low"), "{angle}");
             assert!(legible(&view, tile, placed, ink), "{angle}");
+        }
+    }
+
+    #[test]
+    fn opening_transfer_keeps_repository_labels_readable() {
+        let growth = 1.667_300_7 / 0.975;
+        let camera = Transform::from_xyz(0.0, crate::model::framing::DISTANCE, 0.0)
+            .looking_to(Vec3::NEG_Y, Vec3::NEG_Z);
+        let projection = Projection::Perspective(bevy::camera::PerspectiveProjection {
+            aspect_ratio: 16.0 / 9.0,
+            ..default()
+        });
+        let view = View {
+            clip_from_world: projection.get_clip_from_view()
+                * camera.to_matrix().inverse()
+                * Mat4::from_scale(Vec3::splat(1.0 / growth)),
+            viewport: Vec2::new(1920.0, 1080.0),
+        };
+        for (label, members, width) in [
+            ("rubicon", 5, 473.332),
+            ("Python-Android-template", 4, 401.653),
+        ] {
+            let (_, ink, _) = mesh_for_test(label, MAX_TITLE_BYTES).unwrap();
+            for tile in crate::tile_planner::MotionPlan::opening_transfer_heads(
+                crate::tile_planner::Space::new(4.0, growth),
+                members,
+                width,
+            ) {
+                let placed = placement(tile, ink);
+                assert!(
+                    legible(&view, tile, placed, ink),
+                    "{label}: head {:?}, fit {:?}",
+                    tile.pixels(),
+                    screen_fit(&view, tile, placed, ink)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn occupied_transfer_keeps_long_repository_labels_readable() {
+        let growth = 1.667_300_7 / 0.975;
+        let labels = [
+            "Python-Apple-support",
+            "Python-Android-template",
+            "Python-iOS-template",
+        ];
+        let inks = labels.map(|label| mesh_for_test(label, MAX_TITLE_BYTES).unwrap().1);
+        let camera = Transform::from_xyz(0.0, crate::model::framing::DISTANCE, 0.0)
+            .looking_to(Vec3::NEG_Y, Vec3::NEG_Z);
+        let projection = Projection::Perspective(bevy::camera::PerspectiveProjection {
+            aspect_ratio: 16.0 / 9.0,
+            ..default()
+        });
+        let view = View {
+            clip_from_world: projection.get_clip_from_view()
+                * camera.to_matrix().inverse()
+                * Mat4::from_scale(Vec3::splat(1.0 / growth)),
+            viewport: Vec2::new(1920.0, 1080.0),
+        };
+        for tiles in crate::tile_planner::MotionPlan::occupied_transfer_heads(
+            crate::tile_planner::Space::new(4.0, growth),
+        ) {
+            for ((tile, ink), label) in tiles.into_iter().zip(inks).zip(labels) {
+                let placed = placement(tile, ink);
+                assert!(
+                    legible(&view, tile, placed, ink),
+                    "{label}: head {:?}, fit {:?}",
+                    tile.pixels(),
+                    screen_fit(&view, tile, placed, ink)
+                );
+            }
         }
     }
 

@@ -1,0 +1,2293 @@
+use std::time::{Duration, Instant};
+
+use super::{Layout, Space, construct::Builder, endpoint, sequence::Sequence};
+use crate::tile_planner::Timeline;
+
+#[path = "clock.rs"]
+mod clock;
+
+const COALESCE_TICKS: usize = 60;
+const ORDER_HOLD_TICKS: usize = 180;
+const MEMBERSHIP_LOOK_AHEAD_TICKS: usize = 600;
+
+#[derive(Debug)]
+pub(super) struct Event {
+    #[cfg(test)]
+    pub source: usize,
+    #[cfg(test)]
+    pub padding_start: usize,
+    pub start: usize,
+    pub end: usize,
+    pub sequence: Sequence,
+    #[cfg(test)]
+    pending_birth: Option<usize>,
+}
+
+impl Event {
+    fn scheduled(
+        source: usize,
+        padding_start: usize,
+        start: usize,
+        sequence: Sequence,
+        pending_birth: Option<usize>,
+        primitives: usize,
+    ) -> Self {
+        #[cfg(not(test))]
+        let _ = (source, padding_start, pending_birth);
+        Self {
+            #[cfg(test)]
+            source,
+            #[cfg(test)]
+            padding_start,
+            start,
+            end: start
+                + sequence.ticks
+                + usize::from(primitives > 0) * ORDER_HOLD_TICKS,
+            sequence,
+            #[cfg(test)]
+            pending_birth,
+        }
+    }
+
+    fn finish_started(&mut self, arrived: usize) {
+        let target = self.sequence.after.clone();
+        let hold = self.end - self.start - self.sequence.ticks;
+        self.sequence
+            .finish_started(arrived.saturating_sub(self.start));
+        self.end = self.start + self.sequence.ticks;
+        if self.sequence.after == target {
+            self.end += hold;
+        }
+    }
+
+    /// Each repository this event adds, with the ticks its tile starts and
+    /// finishes appearing; a tile with no motion of its own appears when the
+    /// event's motion ends.
+    pub(super) fn birth_intervals(
+        &self,
+    ) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        self.sequence
+            .before
+            .tiles
+            .iter()
+            .zip(&self.sequence.after.tiles)
+            .enumerate()
+            .filter_map(|(id, (before, after))| {
+                if before.is_some() || after.is_none() {
+                    return None;
+                }
+                let motion = self.sequence.motions.iter().find(|motion| {
+                    motion.members.binary_search(&id).is_ok_and(|local| {
+                        motion.motion.target().tiles[local].is_some()
+                    })
+                });
+                let settled = self.start + self.sequence.ticks;
+                Some(motion.map_or((id, settled, settled), |motion| {
+                    (id, self.start + motion.start, self.start + motion.end)
+                }))
+            })
+    }
+}
+
+#[derive(Debug)]
+pub struct Program {
+    opening: Layout,
+    pub(super) events: Vec<Event>,
+    pub source_end: usize,
+    pub worst_planning: Duration,
+    pacing: crate::tile_planner::Pacing,
+    #[cfg(test)]
+    space: Space,
+}
+
+fn ready_event(
+    states: &[(usize, Vec<bool>)],
+    cursor: usize,
+    source_end: usize,
+) -> usize {
+    let ready = (states[cursor].0 + COALESCE_TICKS).min(source_end);
+    let membership = &states[cursor - 1].1;
+    states[cursor..]
+        .iter()
+        .take_while(|(tick, _)| *tick <= ready)
+        .find(|(_, next)| next != membership)
+        .map_or(ready, |(barrier, _)| *barrier)
+}
+fn changed_states(timeline: Timeline<'_>) -> Vec<(usize, Vec<bool>)> {
+    let mut states = vec![(0, active(timeline, 0))];
+    for tick in 1..timeline.live_files.len() {
+        let membership = active(timeline, tick);
+        if membership != states.last().expect("initial state").1
+            || timeline.live_files[tick] != timeline.live_files[tick - 1]
+        {
+            states.push((tick, membership));
+        }
+    }
+    states
+}
+
+fn event_target(
+    current: &Layout,
+    states: &[(usize, Vec<bool>)],
+    cursor: usize,
+    space: Space,
+    horizon: usize,
+    landed_counts: &impl Fn(usize) -> Vec<f32>,
+) -> (Layout, Option<usize>) {
+    let (selected, membership) = &states[cursor];
+    let mut target =
+        endpoint::select(space, &landed_counts(*selected), membership, current);
+    let mut pending_birth = None;
+    if let Some((next_tick, next_membership)) = states[cursor + 1..]
+        .iter()
+        .take_while(|(tick, _)| *tick <= horizon)
+        .find(|(_, next)| next != membership)
+        .filter(|(_, next)| {
+            membership
+                .iter()
+                .zip(next)
+                .all(|(&live, &later)| !live || later)
+        })
+    {
+        let future = endpoint::select(
+            space,
+            &landed_counts(*next_tick),
+            next_membership,
+            current,
+        );
+        if let Some(collapsed) =
+            prepare_birth(current, &target, future, membership, space)
+        {
+            target = collapsed;
+            pending_birth.replace(*next_tick);
+        }
+    }
+    (target, pending_birth)
+}
+
+fn active(timeline: Timeline<'_>, tick: usize) -> Vec<bool> {
+    timeline
+        .births
+        .iter()
+        .zip(timeline.archives)
+        .map(|(&(start, _), exit)| {
+            start <= tick
+                && exit.is_none_or(|exit| {
+                    exit.start > u64::try_from(tick).expect("bounded tick")
+                })
+        })
+        .collect()
+}
+
+fn settled_layout_is_legal(layout: &Layout, space: Space) -> bool {
+    let tiles: Vec<_> = layout.tiles.iter().flatten().collect();
+    if tiles.is_empty()
+        || !layout.heads_fit()
+        || tiles.iter().any(|tile| {
+            tile.pixels().min_element() < 16.0 - 0.001
+                || !(0.5 - 1e-6..=5.0 + 1e-6).contains(&tile.ground_aspect())
+        })
+    {
+        return false;
+    }
+    let ordered: Vec<_> = layout
+        .columns
+        .iter()
+        .flat_map(super::columns::Column::members)
+        .filter_map(|id| layout.tiles[id])
+        .collect();
+    if !ordered
+        .windows(2)
+        .all(|pair| pair[0].area() + 1e-6 >= pair[1].area())
+    {
+        return false;
+    }
+    let largest = ordered.first().expect("nonempty settled layout");
+    let field = space.field(super::super::GUTTER_MARGIN);
+    let inset =
+        glam::Vec2::splat(space.gap) / crate::tile_planner::model::framing::VIEWPORT;
+    (largest.low.x - field.low.x - inset.x).abs() < 1e-5
+        && (largest.high.y - field.high.y + inset.y).abs() < 1e-5
+}
+
+fn landed_counts(timeline: Timeline<'_>) -> impl Fn(usize) -> Vec<f32> + '_ {
+    let first_counts: Vec<_> = (0..timeline.births.len())
+        .map(|id| {
+            timeline
+                .live_files
+                .iter()
+                .enumerate()
+                .find_map(|(tick, row)| (row[id] > 0.0).then_some((tick, row[id])))
+        })
+        .collect();
+    move |tick: usize| {
+        timeline.live_files[tick]
+            .iter()
+            .enumerate()
+            .map(|(id, &count)| {
+                first_counts[id]
+                    .filter(|&(first, _)| tick < first)
+                    .map_or(count, |(_, first)| first)
+            })
+            .collect::<Vec<_>>()
+    }
+}
+
+fn prepare_birth(
+    current: &Layout,
+    target: &Layout,
+    future: Layout,
+    membership: &[bool],
+    space: Space,
+) -> Option<Layout> {
+    let mut collapsed = Builder::new(future, space);
+    for (id, &live) in membership.iter().enumerate() {
+        if !live && collapsed.current.tiles[id].is_some() {
+            collapsed.archive(id);
+        }
+    }
+    let mut survivors = Builder::new(current.clone(), space);
+    for (id, &live) in membership.iter().enumerate() {
+        if !live && survivors.current.tiles[id].is_some() {
+            survivors.archive(id);
+        }
+    }
+    (collapsed.members() == survivors.members()
+        && collapsed.current.columns.len() != target.columns.len()
+        && settled_layout_is_legal(&collapsed.current, space))
+    .then_some(collapsed.current)
+}
+#[cfg(test)]
+thread_local! {
+    /// Events whose reorder was deferred, counted beside the log line.
+    static DEFERRED_REORDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The event's plan and the layout it reaches, or `None` when a deferred
+/// reorder leaves nothing to move.
+fn search_event(
+    current: &Layout,
+    target: &Layout,
+    space: Space,
+    memory: (u128, u128),
+    ready: usize,
+    budget: super::search::Budget,
+) -> Result<Option<(super::search::Plan, Layout)>, crate::tile_planner::Error> {
+    use super::search::constructive::{Stuck, membership_only};
+    use crate::tile_planner::Error;
+    let (baseline, limit) = memory;
+    let route = super::search::plan_with_budget(
+        current,
+        target,
+        space,
+        limit.saturating_sub(baseline),
+        ready,
+        budget,
+    )
+    .map_err(|error| match error {
+        Error::MemoryLimit {
+            source_tick,
+            retained,
+            ..
+        } => Error::MemoryLimit {
+            source_tick,
+            retained: baseline + retained,
+            limit,
+        },
+        other @ Error::InvalidTimeline(_) => other,
+        #[cfg(test)]
+        other @ Error::Captured => other,
+    })?;
+    let Some(plan) = route else {
+        eprintln!(
+            "tile planning reorder_deferred event={ready} repositories={} gap={}",
+            target.tiles.iter().flatten().count(),
+            super::order_bound::estimate(current, target).0,
+        );
+        #[cfg(test)]
+        DEFERRED_REORDERS.set(DEFERRED_REORDERS.get() + 1);
+        let within = limit.saturating_sub(baseline);
+        let (held, plan) = membership_only(current, target, space, within).map_err(
+            |stuck| match stuck {
+                Stuck::Field => Error::InvalidTimeline(
+                    "the field cannot fit another repository column at the minimum tile side",
+                ),
+                Stuck::Memory(retained) => Error::MemoryLimit {
+                    source_tick: ready,
+                    retained: baseline + retained,
+                    limit,
+                },
+            },
+        )?;
+        return Ok((held != *current).then_some((plan, held)));
+    };
+    if let Some(limit) = plan.limit_hit {
+        eprintln!(
+            "tile planning limit={limit:?} event={ready} repositories={} count={} bound={} gap={}",
+            target.tiles.iter().flatten().count(),
+            plan.primitives,
+            plan.lower_bound,
+            plan.primitives - plan.lower_bound,
+        );
+    }
+    Ok(Some((plan, target.clone())))
+}
+fn check_memory(
+    source_tick: usize,
+    retained: u128,
+    limit: u128,
+) -> Result<(), crate::tile_planner::Error> {
+    if retained > limit {
+        return Err(crate::tile_planner::Error::MemoryLimit {
+            source_tick,
+            retained,
+            limit,
+        });
+    }
+    Ok(())
+}
+
+fn opening_layout(
+    space: Space,
+    counts: &[f32],
+    active: &[bool],
+    minimum_heads: &[glam::Vec2],
+) -> Layout {
+    endpoint::select(
+        space,
+        counts,
+        active,
+        &Layout {
+            minimum_heads: minimum_heads.into(),
+            ..Layout::default()
+        },
+    )
+}
+
+fn after_archive_fade(
+    sequence: &Sequence,
+    previous: Option<&Event>,
+    earliest: usize,
+) -> usize {
+    if sequence
+        .before
+        .tiles
+        .iter()
+        .zip(&sequence.after.tiles)
+        .any(|(before, after)| before.is_some() && after.is_none())
+    {
+        let stationary = previous.map_or(0, |event| event.start + event.sequence.ticks);
+        earliest.max(
+            stationary
+                + usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
+                    .expect("bounded fade"),
+        )
+    } else {
+        earliest
+    }
+}
+
+impl Program {
+    pub fn retained_bytes(&self) -> u128 {
+        std::mem::size_of::<Self>() as u128
+            + self.opening.heap_bytes()
+            + self.pacing.retained_bytes()
+            + super::buffer_bytes(&self.events)
+            + self
+                .events
+                .iter()
+                .map(|event| event.sequence.heap_bytes())
+                .sum::<u128>()
+    }
+    #[cfg(test)]
+    pub(crate) fn sample_source(
+        &self,
+        source: usize,
+        births: &[(usize, usize)],
+    ) -> Layout {
+        let tick = self.layout_tick(source);
+        let tick =
+            self.birth_intervals()
+                .iter()
+                .fold(tick, |tick, &(id, start, end)| {
+                    let Some(&(_, elapsed)) =
+                        births.iter().find(|&&(member, _)| member == id)
+                    else {
+                        return tick;
+                    };
+                    if elapsed < end - start {
+                        tick.min(start + elapsed)
+                    } else {
+                        tick
+                    }
+                });
+        eprintln!(
+            "SOURCE_BOUNDARY source={source} layout={tick} births={:?} events={:?}",
+            self.birth_intervals(),
+            self.events
+                .iter()
+                .map(|event| (event.source, event.start, event.end))
+                .collect::<Vec<_>>()
+        );
+        self.sample(tick)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn minimum_side_exempt(&self, tick: usize, id: usize) -> bool {
+        self.events.iter().any(|event| {
+            event.start <= tick
+                && tick < event.end
+                && event.sequence.lifecycle_at(tick - event.start, id)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn archiving(&self, tick: usize) -> bool {
+        self.events.iter().any(|event| {
+            event.start <= tick
+                && tick < event.end
+                && event.sequence.closing_at(tick - event.start)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gutter_cells(&self, tick: usize) -> Vec<(super::Tile, glam::Vec2)> {
+        self.events
+            .iter()
+            .filter(|event| event.start <= tick && tick < event.end)
+            .flat_map(|event| event.sequence.gutter_cells(tick - event.start))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn occupied_transfer_heads(space: Space) -> Vec<[super::Tile; 3]> {
+        let mut builder = Builder::new(Layout::default(), space);
+        let mut layout = Layout {
+            allow_title_gap: false,
+            minimum_heads: std::sync::Arc::default(),
+            tiles: vec![None; 4],
+            gutters: vec![None; 4],
+            columns: Vec::new(),
+        };
+        let columns = vec![vec![0, 1], vec![2], vec![3]];
+        let left = builder.field.low.x;
+        builder.column(&mut layout, &columns[0], 0, left, left + 88.0, None);
+        builder.column(&mut layout, &columns[1], 1, left + 88.0, left + 176.0, None);
+        builder.column(
+            &mut layout,
+            &columns[2],
+            2,
+            left + 176.0,
+            builder.field.high.x,
+            None,
+        );
+        Builder::columns(&mut layout, &columns);
+        builder.current = layout;
+        builder.transfer_member(0, 1);
+        builder
+            .moves
+            .iter()
+            .flat_map(|motion| {
+                (0..=motion.duration()).map(|tick| {
+                    let frame = motion.sample(tick);
+                    [0, 1, 2].map(|id| frame.tiles[id].unwrap())
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opening_transfer_heads(
+        space: Space,
+        members: usize,
+        width: f64,
+    ) -> Vec<super::Tile> {
+        let mut builder = Builder::new(Layout::default(), space);
+        let mut layout = Layout {
+            allow_title_gap: false,
+            minimum_heads: std::sync::Arc::default(),
+            tiles: vec![None; members + 1],
+            gutters: vec![None; members + 1],
+            columns: Vec::new(),
+        };
+        let columns = vec![vec![0], (1..=members).collect()];
+        let split = builder.field.high.x - width;
+        builder.column(
+            &mut layout,
+            &columns[0],
+            0,
+            builder.field.low.x,
+            split,
+            None,
+        );
+        builder.column(
+            &mut layout,
+            &columns[1],
+            1,
+            split,
+            builder.field.high.x,
+            None,
+        );
+        Builder::columns(&mut layout, &columns);
+        builder.current = layout;
+        builder.open_column(1);
+        builder
+            .moves
+            .iter()
+            .flat_map(|motion| {
+                (0..=motion.duration())
+                    .map(|tick| motion.sample(tick).tiles[members].unwrap())
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exact_state(&self) -> String {
+        format!(
+            "{:?}{:?}{:?}{:?}",
+            self.opening, self.events, self.source_end, self.space
+        )
+    }
+
+    #[cfg(test)]
+    pub fn compile(timeline: Timeline<'_>, space: Space) -> Self {
+        Self::compile_with_look_ahead(timeline, space, MEMBERSHIP_LOOK_AHEAD_TICKS)
+    }
+
+    #[cfg(test)]
+    fn compile_with_look_ahead(
+        timeline: Timeline<'_>,
+        space: Space,
+        look_ahead: usize,
+    ) -> Self {
+        Self::compile_bounded(
+            timeline,
+            space,
+            look_ahead,
+            2 * 1024 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services::default(),
+            &[],
+        )
+        .expect("test plan fits RAM budget")
+    }
+
+    #[cfg(test)]
+    pub fn compile_with_memory_limit(
+        timeline: Timeline<'_>,
+        space: Space,
+        memory_limit: u128,
+    ) -> Result<Self, crate::tile_planner::Error> {
+        Self::compile_with_limits(timeline, space, memory_limit, None)
+    }
+
+    #[cfg(test)]
+    pub fn compile_with_limits(
+        timeline: Timeline<'_>,
+        space: Space,
+        memory_limit: u128,
+        planning_time: Option<Duration>,
+    ) -> Result<Self, crate::tile_planner::Error> {
+        Self::compile_with_services(
+            timeline,
+            space,
+            memory_limit,
+            planning_time,
+            crate::tile_planner::Services::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn compile_with_services(
+        timeline: Timeline<'_>,
+        space: Space,
+        memory_limit: u128,
+        planning_time: Option<Duration>,
+        services: crate::tile_planner::Services<'_>,
+    ) -> Result<Self, crate::tile_planner::Error> {
+        Self::compile_with_head_sizes(
+            timeline,
+            space,
+            memory_limit,
+            planning_time,
+            services,
+            &[],
+        )
+    }
+
+    pub fn compile_with_head_sizes(
+        timeline: Timeline<'_>,
+        space: Space,
+        memory_limit: u128,
+        planning_time: Option<Duration>,
+        services: crate::tile_planner::Services<'_>,
+        minimum_heads: &[glam::Vec2],
+    ) -> Result<Self, crate::tile_planner::Error> {
+        Self::compile_bounded(
+            timeline,
+            space,
+            MEMBERSHIP_LOOK_AHEAD_TICKS,
+            memory_limit,
+            planning_time,
+            services,
+            minimum_heads,
+        )
+    }
+
+    fn compile_bounded(
+        timeline: Timeline<'_>,
+        space: Space,
+        look_ahead: usize,
+        memory_limit: u128,
+        planning_time: Option<Duration>,
+        services: crate::tile_planner::Services<'_>,
+        minimum_heads: &[glam::Vec2],
+    ) -> Result<Self, crate::tile_planner::Error> {
+        let landed_counts = landed_counts(timeline);
+        let opening = opening_layout(
+            space,
+            &landed_counts(0),
+            &active(timeline, 0),
+            minimum_heads,
+        );
+        let mut retained = std::mem::size_of::<Self>() as u128 + opening.heap_bytes();
+        check_memory(0, retained, memory_limit)?;
+        let states = changed_states(timeline);
+        let source_end = timeline.live_files.len() - 1;
+        let mut events: Vec<Event> = Vec::new();
+        let mut clock = clock::Clock::new(timeline, services);
+        let mut cursor = 1;
+        let mut worst_planning = Duration::ZERO;
+        while cursor < states.len() {
+            let ready = ready_event(&states, cursor, source_end);
+            while cursor + 1 < states.len() && states[cursor + 1].0 <= ready {
+                cursor += 1;
+            }
+            let arrived = clock.advance(ready, &events);
+            let (mut current, mut layout) = events.last().map_or_else(
+                || (opening.clone(), arrived),
+                |event| (event.sequence.after.clone(), arrived.max(event.end)),
+            );
+            let began = Instant::now();
+            let (mut target, mut pending_birth) = event_target(
+                &current,
+                &states,
+                cursor,
+                space,
+                ready.saturating_add(look_ahead),
+                &landed_counts,
+            );
+            if target == current {
+                cursor += 1;
+                continue;
+            }
+            if let Some(previous) = events.last_mut()
+                && arrived < previous.start + previous.sequence.ticks
+            {
+                retained -= previous.sequence.heap_bytes();
+                previous.finish_started(arrived);
+                retained += previous.sequence.heap_bytes();
+                current = previous.sequence.after.clone();
+                layout = arrived.max(previous.end);
+                (target, pending_birth) = event_target(
+                    &current,
+                    &states,
+                    cursor,
+                    space,
+                    ready.saturating_add(look_ahead),
+                    &landed_counts,
+                );
+            }
+            current.allow_title_gap |= target.allow_title_gap;
+            let baseline =
+                retained + super::buffer_bytes(&events) + clock.retained_bytes();
+            let memory = (baseline, memory_limit);
+            let budget = super::search::Budget::event(planning_time, began);
+            if let Some((plan, target)) =
+                search_event(&current, &target, space, memory, ready, budget)?
+            {
+                let (motions, groups) = (plan.motions, plan.groups);
+                current.allow_title_gap |= target.allow_title_gap;
+                let sequence = Sequence::grouped(current, target, motions, groups);
+                layout = clock.drain(&sequence, layout);
+                layout = after_archive_fade(&sequence, events.last(), layout);
+                worst_planning = worst_planning.max(began.elapsed());
+                retained += sequence.heap_bytes();
+                let count = plan.primitives;
+                events.push(Event::scheduled(
+                    ready,
+                    arrived,
+                    layout,
+                    sequence,
+                    pending_birth,
+                    count,
+                ));
+                let retained = retained + super::buffer_bytes(&events);
+                check_memory(ready, retained, memory_limit)?;
+            }
+            cursor += 1;
+        }
+        let pacing = clock.finish(source_end, &events);
+        check_memory(
+            source_end,
+            retained + super::buffer_bytes(&events) + pacing.retained_bytes(),
+            memory_limit,
+        )?;
+        Ok(Self {
+            opening,
+            events,
+            source_end,
+            worst_planning,
+            pacing,
+            #[cfg(test)]
+            space,
+        })
+    }
+
+    pub fn layout_tick(&self, source: usize) -> usize {
+        self.pacing.layout_tick(source)
+    }
+
+    pub fn source_tick(&self, layout: usize) -> usize {
+        self.pacing.source_tick(layout)
+    }
+
+    pub fn sample(&self, tick: usize) -> Layout {
+        let index = self.events.partition_point(|event| event.start <= tick);
+        index.checked_sub(1).map_or_else(
+            || self.opening.clone(),
+            |index| {
+                let event = &self.events[index];
+                event.sequence.sample(tick - event.start)
+            },
+        )
+    }
+
+    pub fn last_tick(&self) -> usize {
+        self.layout_tick(self.source_end)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inspect(&self, tick: usize) -> serde_json::Value {
+        let index = self.events.partition_point(|event| event.start <= tick);
+        let event = index.checked_sub(1).map(|index| &self.events[index]);
+        let bounds = |layout: &Layout| {
+            layout
+                .tiles
+                .iter()
+                .map(|tile| {
+                    tile.map(|tile| [tile.low.x, tile.low.y, tile.high.x, tile.high.y])
+                })
+                .collect::<Vec<_>>()
+        };
+        serde_json::json!({
+            "source": self.source_tick(tick),
+            "field": [self.field().low.x, self.field().low.y, self.field().high.x, self.field().high.y],
+            "heads": bounds(&self.sample(tick)),
+            "archive_fades": (0..self.opening.tiles.len()).filter_map(|repository| {
+                self.archive_fade_interval(repository).map(|(start, end)| [repository, start, end])
+            }).collect::<Vec<_>>(),
+            "archive_regions": self.events.iter().filter(|event| {
+                event.start.saturating_sub(usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS).expect("bounded fade")) <= tick
+                    && tick < event.start + event.sequence.ticks
+            }).flat_map(|event| event.sequence.before.tiles.iter().enumerate().filter_map(|(id, tile)| {
+                tile.filter(|_| event.sequence.after.tiles[id].is_none()).map(|tile| {
+                    serde_json::json!({"id": id, "rect": [tile.low.x, tile.low.y, tile.high.x, tile.high.y]})
+                })
+            })).collect::<Vec<_>>(),
+            "target": bounds(event.map_or(&self.opening, |event| &event.sequence.after)),
+            "event": event.map(|event| [event.source, event.padding_start, event.start, event.start + event.sequence.ticks, event.end]),
+            "pending_birth": event.and_then(|event| event.pending_birth),
+            "active": event.map(|event| event.sequence.motions.iter().filter(|motion| {
+                event.start + motion.start <= tick && tick < event.start + motion.end
+            }).map(|motion| serde_json::json!({
+                "members": motion.members, "start": event.start + motion.start,
+                "end": event.start + motion.end,
+                "primitive": match &motion.motion {
+                    super::construct::Motion::Exchange(swap) => swap.inspect(&motion.members),
+                    super::construct::Motion::Insert(insert) => insert.inspect(&motion.members, tick - event.start - motion.start),
+                    super::construct::Motion::Across(insert) => insert.inspect(&motion.members),
+                    super::construct::Motion::Resize { before, after, .. } => serde_json::json!({
+                        "births": motion.members.iter().enumerate().filter_map(|(local, &id)| {
+                            let absent = |cell: Option<super::Tile>| cell.is_none_or(|cell| !cell.high.cmpgt(cell.low).all());
+                            (absent(before.gutters[local]) && !absent(after.gutters[local])).then_some(id)
+                        }).collect::<Vec<_>>(),
+                        "archives": motion.members.iter().enumerate().filter_map(|(local, &id)| {
+                            after.gutters[local].is_none_or(|cell| !cell.high.cmpgt(cell.low).all()).then_some(id)
+                        }).collect::<Vec<_>>(),
+                    }),
+                },
+                "target": bounds(motion.motion.target()),
+            })).collect::<Vec<_>>()),
+            "trails": self.trails(tick).iter().map(|(id, tile)| serde_json::json!({"id": id, "bounds": [tile.low.x, tile.low.y, tile.high.x, tile.high.y]})).collect::<Vec<_>>()
+        })
+    }
+
+    pub fn trails(&self, tick: usize) -> Vec<(usize, super::Tile)> {
+        let index = self.events.partition_point(|event| event.start <= tick);
+        index.checked_sub(1).map_or_else(Vec::new, |index| {
+            let event = &self.events[index];
+            event.sequence.trails(tick - event.start)
+        })
+    }
+
+    pub fn shifting(&self, tick: usize) -> bool {
+        self.events.iter().any(|event| {
+            event.start <= tick && tick < event.start + event.sequence.ticks
+        })
+    }
+
+    pub fn exchanges(&self, tick: usize, repository: usize) -> bool {
+        self.events.iter().any(|event| {
+            event.start <= tick
+                && tick < event.end
+                && event.sequence.motions.iter().any(|motion| {
+                    motion.start <= tick - event.start
+                        && tick - event.start < motion.end
+                        && motion.members.contains(&repository)
+                        && matches!(
+                            motion.motion,
+                            super::construct::Motion::Exchange(_)
+                        )
+                })
+        })
+    }
+
+    pub fn motion_intervals(&self) -> impl Iterator<Item = (usize, usize)> {
+        self.events
+            .iter()
+            .filter(|event| event.sequence.ticks > 0)
+            .map(|event| (event.start, event.start + event.sequence.ticks))
+    }
+
+    #[cfg(test)]
+    pub fn primitive_intervals(&self) -> impl Iterator<Item = (usize, usize)> {
+        self.events.iter().flat_map(|event| {
+            event
+                .sequence
+                .motions
+                .iter()
+                .map(|motion| (event.start + motion.start, event.start + motion.end))
+        })
+    }
+
+    #[cfg(test)]
+    pub fn field(&self) -> super::Tile {
+        self.space.field(super::super::GUTTER_MARGIN)
+    }
+
+    pub fn pacing(&self) -> crate::tile_planner::Pacing {
+        self.pacing.clone()
+    }
+
+    pub fn birth_intervals(&self) -> Vec<(usize, usize, usize)> {
+        self.events
+            .iter()
+            .flat_map(Event::birth_intervals)
+            .collect()
+    }
+    pub fn archive_fade(&self, tick: usize, repository: usize) -> Option<f32> {
+        let (start, end) = self.archive_fade_interval(repository)?;
+        Some(super::timing::progress(
+            tick.saturating_sub(start),
+            end - start,
+        ))
+    }
+
+    fn archive_fade_interval(&self, repository: usize) -> Option<(usize, usize)> {
+        let event = self.events.iter().find(|event| {
+            event.sequence.before.tiles[repository].is_some()
+                && event.sequence.after.tiles[repository].is_none()
+        })?;
+        let duration = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
+            .expect("bounded fade");
+        let end = event.start;
+        let start = end.saturating_sub(duration);
+        Some((start, end))
+    }
+
+    #[cfg(test)]
+    pub fn archive_progress(&self, tick: usize, repository: usize) -> Option<f32> {
+        let event = self.events.iter().find(|event| {
+            event.sequence.before.tiles[repository].is_some()
+                && event.sequence.after.tiles[repository].is_none()
+        })?;
+        let motion = event
+            .sequence
+            .motions
+            .iter()
+            .find(|motion| {
+                motion
+                    .members
+                    .binary_search(&repository)
+                    .is_ok_and(|local| {
+                        motion.motion.target().gutters[local]
+                            .is_none_or(|cell| !cell.high.cmpgt(cell.low).all())
+                    })
+            })
+            .expect("archive has a closing motion");
+        let start = event.start + motion.start;
+        let end = event.start + motion.end;
+        Some(super::timing::progress(
+            tick.saturating_sub(start),
+            end - start,
+        ))
+    }
+
+    pub fn swap_gaps(
+        &self,
+    ) -> impl Iterator<Item = (usize, usize, Vec<usize>, f32, usize)> {
+        self.events.iter().flat_map(|event| {
+            event
+                .sequence
+                .motions
+                .iter()
+                .filter(|&motion| {
+                    matches!(motion.motion, super::construct::Motion::Exchange(_))
+                })
+                .map(|motion| {
+                    (
+                        event.start + motion.start,
+                        event.start + motion.end,
+                        motion.members.clone(),
+                        0.0,
+                        0,
+                    )
+                })
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let archives = self
+            .events
+            .iter()
+            .map(|event| {
+                event
+                    .sequence
+                    .before
+                    .tiles
+                    .iter()
+                    .zip(&event.sequence.after.tiles)
+                    .filter(|(before, after)| before.is_some() && after.is_none())
+                    .count()
+            })
+            .sum();
+        (self.birth_intervals().len(), archives)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settled_glass_error_px(&self, space: Space) -> f32 {
+        std::iter::once(&self.opening)
+            .chain(self.events.iter().map(|event| &event.sequence.after))
+            .map(|layout| super::geometry::settled_glass_error_px(layout, space))
+            .fold(0.0, f32::max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ranking_eight_tiles_preserves_cover_during_alignment() {
+        let rows = [
+            vec![17.0, 34.0, 30.0, 77.0, 96.0, 29.0, 82.0, 20.0],
+            vec![39.0, 42.0, 82.0, 2.0, 71.0, 47.0, 10.0, 3.0],
+        ];
+        let space = super::Space::new(4.0, 1.0);
+        let plan = super::Program::compile(
+            super::Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 8],
+                archives: &[None; 8],
+            },
+            space,
+        );
+        for event in &plan.events {
+            event.sequence.audit(space);
+        }
+    }
+    #[test]
+    fn retained_motion_memory_reports_the_event_that_exceeds_the_limit() {
+        let mut counts = vec![vec![1.0, 0.0]; 11];
+        counts[10][1] = 1.0;
+        let timeline = crate::tile_planner::Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (10, 10)],
+            archives: &[None; 2],
+        };
+        let space = crate::tile_planner::Space::new(4.0, 1.0);
+        let full = super::Program::compile(timeline, space);
+        let limit =
+            std::mem::size_of::<super::Program>() as u128 + full.opening.heap_bytes();
+        let error = super::Program::compile_with_memory_limit(timeline, space, limit)
+            .expect_err("the opening fits, but the birth must exceed the tiny budget");
+        assert!(matches!(error, crate::tile_planner::Error::MemoryLimit {
+            source_tick: 10, retained, limit: reported,
+        } if retained > limit && reported == limit));
+    }
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn nearby_archive_and_birth_do_not_move_survivors_out_and_back() {
+        let mut rows = vec![vec![8.0, 4.0, 2.0, 0.0]; 101];
+        for row in &mut rows[10..] {
+            row[2] = 0.0;
+        }
+        rows[100][3] = 2.0;
+        let plan = Program::compile(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0), (0, 0), (0, 0), (100, 100)],
+                archives: &[
+                    None,
+                    None,
+                    Some(crate::tile_planner::RepositoryExit { start: 9, end: 10 }),
+                    None,
+                ],
+            },
+            Space::new(4.0, 1.0),
+        );
+        assert!(
+            plan.events
+                .iter()
+                .all(
+                    |event| event.sequence.motions.iter().all(|motion| !matches!(
+                        motion.motion,
+                        super::super::construct::Motion::Exchange(_)
+                    ))
+                )
+        );
+        assert!(settled_layout_is_legal(
+            &plan.events[0].sequence.after,
+            Space::new(4.0, 1.0)
+        ));
+        assert!(settled_layout_is_legal(
+            &plan.events.last().unwrap().sequence.after,
+            Space::new(4.0, 1.0)
+        ));
+        for event in &plan.events {
+            event.sequence.audit(Space::new(4.0, 1.0));
+        }
+        let bounded = Program::compile_with_look_ahead(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0), (0, 0), (0, 0), (100, 100)],
+                archives: &[
+                    None,
+                    None,
+                    Some(crate::tile_planner::RepositoryExit { start: 9, end: 10 }),
+                    None,
+                ],
+            },
+            Space::new(4.0, 1.0),
+            89,
+        );
+        assert!(
+            bounded
+                .events
+                .iter()
+                .all(|event| event.pending_birth.is_none())
+        );
+        for tick in 0..plan.last_tick() {
+            if plan.source_tick(tick) < 100 {
+                assert!(plan.sample(tick).tiles[3].is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn settled_layout_accepts_a_smallest_tile_at_the_top_right() {
+        let space = Space::new(4.0, 1.0);
+        let layout =
+            endpoint::select(space, &[8.0, 4.0, 2.0], &[true; 3], &Layout::default());
+        assert_eq!(layout.columns.len(), 2);
+        assert!(settled_layout_is_legal(&layout, space));
+    }
+
+    #[test]
+    fn settled_layout_rejects_oversized_aspect_and_short_sides() {
+        let space = Space::new(4.0, 1.0);
+        let layout =
+            endpoint::select(space, &[8.0, 4.0, 2.0], &[true; 3], &Layout::default());
+        let mut builder = Builder::new(layout, space);
+        builder.archive(2);
+        let legal = builder.current.clone();
+        let right = builder.current.tiles[1].as_mut().unwrap();
+        right.low.x = right.high.x - 0.1;
+        assert!(!settled_layout_is_legal(&builder.current, space));
+        builder.current = legal;
+        let right = builder.current.tiles[1].as_mut().unwrap();
+        right.low.x = right.high.x - 0.001;
+        assert!(!settled_layout_is_legal(&builder.current, space));
+    }
+
+    #[test]
+    fn settled_layout_rejects_a_largest_tile_on_the_right() {
+        let space = Space::new(4.0, 1.0);
+        let layout =
+            endpoint::select(space, &[8.0, 4.0, 2.0], &[true; 3], &Layout::default());
+        let mut builder = Builder::new(layout, space);
+        builder.archive(2);
+        for tile in builder.current.tiles.iter_mut().flatten() {
+            let low = tile.low.x;
+            tile.low.x = -tile.high.x;
+            tile.high.x = -low;
+        }
+        assert!(!settled_layout_is_legal(&builder.current, space));
+    }
+
+    #[test]
+    #[ignore = "bounded external count-history membership sweep"]
+    fn membership_look_ahead_history_probe() {
+        #[derive(serde::Deserialize)]
+        struct Counts {
+            live_files: Vec<Vec<f32>>,
+            births: Vec<(usize, usize)>,
+            archives: Vec<Option<crate::tile_planner::RepositoryExit>>,
+            gutter: f32,
+        }
+        let input = std::env::var_os("CODESTRAND_COUNT_WITNESS").unwrap();
+        let output = std::env::var_os("CODESTRAND_LOOK_AHEAD_OUTPUT").unwrap();
+        let window: usize = std::env::var("CODESTRAND_LOOK_AHEAD")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let data: Counts = serde_json::from_reader(std::io::BufReader::new(
+            std::fs::File::open(input).unwrap(),
+        ))
+        .unwrap();
+        let peak = data
+            .live_files
+            .iter()
+            .map(|row| row.iter().sum::<f32>())
+            .fold(1.0, f32::max);
+        let area = peak * 100.0
+            + crate::tile_planner::model::count(data.births.len()) * 96.0_f32.powi(2);
+        let growth = (area / super::super::Tile::viewport().pixels().element_product())
+            .sqrt()
+            .max(1.0);
+        let began = Instant::now();
+        let plan = Program::compile_with_look_ahead(
+            Timeline {
+                live_files: &data.live_files,
+                births: &data.births,
+                archives: &data.archives,
+            },
+            Space::new(data.gutter, growth),
+            window,
+        );
+        let elapsed = began.elapsed();
+        let events: Vec<_> = plan.events.iter().map(|event| {
+            let motions: Vec<_> = event.sequence.motions.iter().map(|motion| {
+                let primitive = match &motion.motion {
+                    super::super::construct::Motion::Exchange(swap) => swap.inspect(&motion.members),
+                    super::super::construct::Motion::Insert(insert) => insert.inspect(&motion.members, 0),
+                    super::super::construct::Motion::Across(insert) => insert.inspect(&motion.members),
+
+                    super::super::construct::Motion::Resize { .. } => serde_json::json!({"resize": true}),
+                };
+                serde_json::json!({"start": event.start + motion.start, "end": event.start + motion.end,
+                    "members": motion.members, "primitive": primitive,
+                    "target": motion.motion.target().tiles.iter().map(|tile| tile.map(|tile| [tile.low.x, tile.low.y, tile.high.x, tile.high.y])).collect::<Vec<_>>()})
+            }).collect();
+            serde_json::json!({"source": event.source, "start": event.start, "end": event.end,
+                "pending_birth": event.pending_birth, "motions": motions,
+                "live": event.sequence.after.tiles.iter().filter(|tile| tile.is_some()).count()})
+        }).collect();
+        let report = serde_json::json!({"window": window, "source_ticks": plan.source_end,
+            "layout_ticks": plan.last_tick(), "seconds": elapsed.as_secs_f64(),
+            "worst_event_seconds": plan.worst_planning.as_secs_f64(), "growth": growth,
+            "pending_intervals": plan.events.iter().filter(|event| event.pending_birth.is_some()).count(), "events": events});
+        serde_json::to_writer(
+            std::io::BufWriter::new(std::fs::File::create(output).unwrap()),
+            &report,
+        )
+        .unwrap();
+        eprintln!(
+            "membership window={window}, elapsed={elapsed:?}, worst={:?}",
+            plan.worst_planning
+        );
+    }
+
+    fn profile_search(
+        opening: &Layout,
+        target: &Layout,
+        space: Space,
+    ) -> Result<super::super::search::Plan, crate::tile_planner::Error> {
+        let mut budget = super::super::search::Budget::default();
+        if let Ok(seconds) = std::env::var("CODESTRAND_BUDGET_SECONDS") {
+            budget.work = usize::MAX;
+            budget.deadline = Some(
+                Instant::now() + Duration::from_secs_f64(seconds.parse().unwrap()),
+            );
+        }
+        super::super::search::plan_with_budget(
+            opening,
+            target,
+            space,
+            128 * 1024 * 1024,
+            1,
+            budget,
+        )
+        .map(|route| route.expect("route within the profiling budget"))
+    }
+    fn profile_constructive(opening: Layout, target: Layout, space: Space) {
+        let began = Instant::now();
+        let plan = super::super::search::constructive::plan(
+            &opening,
+            &target,
+            space,
+            128 * 1024 * 1024,
+        );
+        if let Some(plan) = plan {
+            eprintln!(
+                "CONSTRUCTIVE time={:?} bound={} count={} peak_bytes={} actions={:?}",
+                began.elapsed(),
+                super::super::order_bound::estimate(&opening, &target).0,
+                plan.primitives,
+                plan.peak_bytes,
+                plan.actions
+            );
+            let serial_ticks: usize = plan
+                .motions
+                .iter()
+                .map(super::super::sequence::Compact::duration)
+                .sum();
+            let sequence = Sequence::from_compact(opening, target, plan.motions);
+            eprintln!(
+                "CONSTRUCTIVE serial_ticks={serial_ticks} scheduled_ticks={}",
+                sequence.ticks
+            );
+            sequence.audit(space);
+            eprintln!("CONSTRUCTIVE audit=passed");
+        } else {
+            eprintln!("CONSTRUCTIVE time={:?} no_route", began.elapsed());
+        }
+    }
+
+    fn profile_incremental_counts(rows: &[Vec<f32>], space: Space) {
+        let mut history = vec![rows[0].clone()];
+        for (id, &value) in rows[1].iter().enumerate() {
+            if history.last().unwrap()[id].to_bits() != value.to_bits() {
+                let mut next = history.last().unwrap().clone();
+                next[id] = value;
+                history.push(next);
+            }
+        }
+        let births = vec![(0, 0); rows[0].len()];
+        let archives = vec![None; rows[0].len()];
+        eprintln!("PROFILE incremental_commits={}", history.len() - 1);
+        let result = Program::compile_with_memory_limit(
+            Timeline {
+                live_files: &history,
+                births: &births,
+                archives: &archives,
+            },
+            space,
+            128 * 1024 * 1024,
+        );
+        eprintln!(
+            "PROFILE incremental_result={:?}",
+            result.as_ref().map(|program| program.events.len())
+        );
+    }
+
+    fn audit_reference_route(opening: &Layout, target: &Layout, space: Space) {
+        let mut witness = Builder::new(opening.clone(), space);
+        witness.construct(target);
+        let mut primitive_count = 0;
+        for motion in &witness.moves {
+            let from = super::super::topology::Slots::from_layout(motion.source());
+            let to = super::super::topology::Slots::from_layout(motion.target());
+            match motion {
+                super::super::construct::Motion::Resize { .. } => assert_eq!(from, to),
+                super::super::construct::Motion::Exchange(swap) => {
+                    let info =
+                        swap.inspect(&(0..opening.tiles.len()).collect::<Vec<_>>());
+                    let mut expected = from.clone();
+                    for pair in info["swaps"].as_array().unwrap() {
+                        let a = usize::try_from(pair[0].as_u64().unwrap()).unwrap();
+                        let b = usize::try_from(pair[1].as_u64().unwrap()).unwrap();
+                        let flat: Vec<_> =
+                            expected.0.iter().flatten().copied().collect();
+                        assert_eq!(
+                            flat.iter()
+                                .position(|&id| id == a)
+                                .unwrap()
+                                .abs_diff(flat.iter().position(|&id| id == b).unwrap()),
+                            1
+                        );
+                        expected =
+                            expected.apply(super::super::topology::Action::Swap(a, b));
+                        primitive_count += 1;
+                    }
+                    if let Some(guest) = info["transfer"].as_u64() {
+                        let guest = usize::try_from(guest).unwrap();
+                        let source = expected
+                            .0
+                            .iter()
+                            .position(|column| column.contains(&guest))
+                            .unwrap();
+                        let destination =
+                            to.0.iter()
+                                .position(|column| column.contains(&guest))
+                                .unwrap();
+                        assert_eq!(source.abs_diff(destination), 1);
+                        expected =
+                            expected.apply(super::super::topology::Action::Transfer {
+                                source,
+                                destination,
+                            });
+                        primitive_count += 1;
+                    }
+                    assert_eq!(expected, to);
+                }
+                _ => unreachable!("reference constructor uses exchanges and resizes"),
+            }
+        }
+        let serial_duration: usize = witness
+            .moves
+            .iter()
+            .map(super::super::construct::Motion::duration)
+            .sum();
+        Sequence::new(opening.clone(), target.clone(), witness.moves).audit(space);
+        eprintln!(
+            "PROFILE legal_upper_count={primitive_count} legal_upper_duration={serial_duration}"
+        );
+    }
+
+    #[test]
+    #[ignore = "profiles an external two-row count witness"]
+    fn profile_count_witness() {
+        let path =
+            std::env::var_os("CODESTRAND_COUNT_WITNESS").expect("count witness path");
+        let rows: Vec<Vec<f32>> =
+            serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        assert_eq!(rows.len(), 2);
+        let active = vec![true; rows[0].len()];
+        let space = Space::new(4.0, 1.0);
+        let opening = endpoint::select(space, &rows[0], &active, &Layout::default());
+        if std::env::var("CODESTRAND_PROVENANCE").is_ok_and(|value| value == "1") {
+            profile_incremental_counts(&rows, space);
+            return;
+        }
+        let began = Instant::now();
+        let target = endpoint::select(space, &rows[1], &active, &opening);
+        eprintln!("PROFILE endpoint={:?}", began.elapsed());
+        if std::env::var("CODESTRAND_CONSTRUCTIVE").as_deref() == Ok("1") {
+            profile_constructive(opening, target, space);
+            return;
+        }
+        if std::env::var_os("CODESTRAND_BOUNDED").is_none() {
+            audit_reference_route(&opening, &target, space);
+        }
+        let began = Instant::now();
+        let plan = profile_search(&opening, &target, space);
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                eprintln!("PROFILE search={:?} error={error:?}", began.elapsed());
+                return;
+            }
+        };
+        eprintln!(
+            "PROFILE search={:?} primitives={} bound={} gap={} limit={:?} serial_ticks={} expanded={} peak_bytes={}",
+            began.elapsed(),
+            plan.primitives,
+            plan.lower_bound,
+            plan.primitives - plan.lower_bound,
+            plan.limit_hit,
+            plan.motions
+                .iter()
+                .map(super::super::sequence::Compact::duration)
+                .sum::<usize>(),
+            plan.expanded,
+            plan.peak_bytes
+        );
+        let began = Instant::now();
+        if std::env::var_os("CODESTRAND_AUDIT_ACTIONS").is_some() {
+            let mut current = opening.clone();
+            for action in &plan.actions {
+                eprintln!("AUDIT_ACTION {action:?}");
+                let edge = super::super::successors::construct(
+                    &current, &target, space, *action,
+                )
+                .unwrap();
+                Sequence::new(current, edge.current.clone(), edge.moves).audit(space);
+                current = edge.current;
+            }
+        }
+        let sequence = Sequence::from_compact(opening, target, plan.motions);
+        eprintln!(
+            "PROFILE schedule={:?} ticks={} retained_cells={}",
+            began.elapsed(),
+            sequence.ticks,
+            sequence
+                .motions
+                .iter()
+                .map(|motion| motion.motion.target().tiles.len())
+                .sum::<usize>()
+        );
+        let began = Instant::now();
+        sequence.audit(space);
+        eprintln!("PROFILE audit={:?}", began.elapsed());
+    }
+
+    #[test]
+    fn birth_targets_first_landed_counts_before_the_content_arrives() {
+        let mut rows = vec![vec![8.0, 4.0, 0.0]; 101];
+        rows[100][2] = 20.0;
+        let space = Space::new(4.0, 1.0);
+        let plan = Program::compile(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0), (0, 0), (10, 99)],
+                archives: &[None; 3],
+            },
+            space,
+        );
+        let birth = &plan.events[0].sequence;
+        let order: Vec<_> = birth
+            .after
+            .columns
+            .iter()
+            .flat_map(super::super::columns::Column::members)
+            .collect();
+        assert_eq!(order, [2, 0, 1]);
+        assert!(birth.preserves_slot(2));
+        birth.audit(space);
+        assert_eq!(plan.events.len(), 1);
+    }
+
+    #[test]
+    fn padding_holds_source_without_skipping_layout_ticks() {
+        let rows = vec![vec![4.0, 3.0, 2.0, 1.0], vec![1.0, 2.0, 3.0, 4.0]];
+        let plan = Program::compile(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 4],
+                archives: &[None; 4],
+            },
+            Space::new(4.0, 1.0),
+        );
+        assert_eq!(plan.events.len(), 1);
+        let event = &plan.events[0];
+        assert!(event.end > event.start);
+        for tick in event.start..event.end {
+            assert_eq!(plan.source_tick(tick), 1);
+        }
+        assert_eq!(plan.layout_tick(1), event.end);
+        assert_eq!(plan.source_tick(event.end + 1), 2);
+    }
+
+    #[test]
+    fn a_target_change_during_the_last_primitive_keeps_the_settled_hold() {
+        let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 501];
+        for row in &mut rows[1..62] {
+            *row = vec![3.0, 4.0, 2.0, 1.0];
+        }
+        for row in &mut rows[62..] {
+            *row = vec![3.0, 4.0, 1.0, 2.0];
+        }
+        let services = [(1, 0), (62, 2)].map(|(tick, repository)| {
+            crate::tile_planner::Service { tick, repository }
+        });
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 4],
+                archives: &[None; 4],
+            },
+            Space::new(4.0, 1.0),
+            128 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services {
+                commits: &services,
+                lifetime: 0,
+            },
+        )
+        .unwrap();
+        let first = &plan.events[0];
+        let moving_end = first.start + first.sequence.ticks;
+        assert!(first.start < 122 && 122 < moving_end);
+        assert_eq!(first.end, moving_end + ORDER_HOLD_TICKS);
+        assert!(plan.events[1].start >= first.end);
+        assert_eq!(plan.source_tick(moving_end + 30), moving_end + 30);
+    }
+    #[test]
+    fn an_unaffected_service_advances_and_a_new_target_replans_in_flight() {
+        let space = Space::new(4.0, 1.0);
+        let mut rows = vec![vec![6.0, 5.0, 4.0, 3.0, 2.0, 0.0]; 501];
+        for row in &mut rows[1..62] {
+            *row = vec![4.0, 5.0, 6.0, 3.0, 2.0, 0.0];
+        }
+        for row in &mut rows[62..123] {
+            *row = vec![4.0, 5.0, 6.0, 3.0, 2.0, 1.0];
+        }
+        for row in &mut rows[123..] {
+            *row = vec![4.0, 5.0, 6.0, 3.0, 1.0, 2.0];
+        }
+        let services = [(1, 0), (62, 5), (123, 5), (184, 0), (185, 5)].map(
+            |(tick, repository)| crate::tile_planner::Service { tick, repository },
+        );
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 6],
+                archives: &[None; 6],
+            },
+            space,
+            128 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services {
+                commits: &services,
+                lifetime: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.events.len(), 2);
+        let first = &plan.events[0];
+        let second = &plan.events[1];
+        let original_goal =
+            endpoint::select(space, &rows[61], &[true; 6], &plan.opening);
+        let original = super::super::search::plan(
+            &plan.opening,
+            &original_goal,
+            space,
+            128 * 1024 * 1024,
+            61,
+        )
+        .unwrap();
+        eprintln!(
+            "CLOCK first={}..{} second={}..{} original={} retained={} source62={}",
+            first.start,
+            first.end,
+            second.start,
+            second.end,
+            original.motions.len(),
+            first.sequence.motions.len(),
+            plan.layout_tick(62)
+        );
+        assert_eq!(plan.layout_tick(62), 62);
+        assert!(first.start < 183 && 183 < first.start + first.sequence.ticks);
+        assert!(first.sequence.motions.len() < original.motions.len());
+        assert_eq!(first.sequence.after.tiles, second.sequence.before.tiles);
+        assert_eq!(first.sequence.after.columns, second.sequence.before.columns);
+        let remaining = super::super::search::plan(
+            &second.sequence.before,
+            &second.sequence.after,
+            space,
+            128 * 1024 * 1024,
+            183,
+        )
+        .unwrap();
+        assert_eq!(
+            remaining.primitives,
+            super::super::search::breadth_first(
+                &second.sequence.before,
+                &second.sequence.after,
+                space
+            )
+            .0
+        );
+        assert!(plan.layout_tick(184) > 184);
+        assert!(plan.layout_tick(185) >= plan.layout_tick(184));
+        for event in &plan.events {
+            event.sequence.audit(space);
+        }
+        for tick in 0..plan.last_tick() {
+            assert!(plan.source_tick(tick + 1) - plan.source_tick(tick) <= 1);
+        }
+    }
+    #[test]
+    fn a_full_reversal_plays_within_any_planning_time() {
+        let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 91];
+        rows[90] = vec![1.0, 2.0, 3.0, 4.0];
+        let timeline = Timeline {
+            live_files: &rows,
+            births: &[(0, 0); 4],
+            archives: &[None; 4],
+        };
+        let space = Space::new(4.0, 1.0);
+        for nanoseconds in [1, 1_000_000] {
+            let plan = Program::compile_with_services(
+                timeline,
+                space,
+                2 * 1024 * 1024 * 1024,
+                Some(std::time::Duration::from_nanos(nanoseconds)),
+                crate::tile_planner::Services::default(),
+            )
+            .unwrap();
+            super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
+                .unwrap();
+            assert_eq!(plan.events.len(), 1);
+            let reversed = &plan.events[0].sequence.after;
+            assert!(
+                super::super::search::constructive::plan(
+                    &plan.opening,
+                    reversed,
+                    space,
+                    u128::MAX
+                )
+                .is_some(),
+                "baseline across the emptied middle column"
+            );
+        }
+    }
+
+    /// Plans a reversal of `tiles` equal columns with the constructive baseline
+    /// skipped and `work` allowed to search for a route.
+    fn reversal_through_the_backstop(tiles: u8, work: usize) -> Program {
+        let descending: Vec<_> = (1..=tiles).rev().map(f32::from).collect();
+        let mut rows = vec![descending.clone(); 91];
+        rows[90].reverse();
+        let births = vec![(0, 0); descending.len()];
+        let archives = vec![None; descending.len()];
+        super::super::search::BACKSTOP_WORK.set(Some(work));
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_files: &rows,
+                births: &births,
+                archives: &archives,
+            },
+            Space::new(4.0, 1.0),
+            2 * 1024 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services::default(),
+        );
+        super::super::search::BACKSTOP_WORK.set(None);
+        let plan = plan.unwrap();
+        super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
+            .unwrap();
+        plan
+    }
+
+    #[test]
+    fn the_search_backstop_finds_a_route_without_a_baseline() {
+        let work = super::super::search::Budget::default().work;
+        assert_eq!(reversal_through_the_backstop(4, work).events.len(), 1);
+        let mut rows = vec![(1..=16_u8).rev().map(f32::from).collect::<Vec<_>>(); 91];
+        rows[90].swap(7, 8);
+        super::super::search::BACKSTOP_WORK.set(Some(work));
+        let plan = Program::compile(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 16],
+                archives: &[None; 16],
+            },
+            Space::new(4.0, 1.0),
+        );
+        super::super::search::BACKSTOP_WORK.set(None);
+        assert_eq!(plan.events.len(), 1);
+        super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
+            .unwrap();
+    }
+
+    #[test]
+    fn a_deferred_birth_opens_a_column_when_the_last_one_is_full() {
+        let mut rows = vec![vec![10.0; 6]; 400];
+        for row in &mut rows[..200] {
+            row[5] = 0.0;
+        }
+        let births = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (110, 200)];
+        // Heads 200 px tall leave room for three rows in a column.
+        let heads = [glam::Vec2::new(26.0, 200.0); 6];
+        super::super::search::BACKSTOP_WORK.set(Some(0));
+        let plan = Program::compile_bounded(
+            Timeline {
+                live_files: &rows,
+                births: &births,
+                archives: &[None; 6],
+            },
+            Space::new(4.0, 1.0),
+            MEMBERSHIP_LOOK_AHEAD_TICKS,
+            2 * 1024 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services::default(),
+            &heads,
+        );
+        super::super::search::BACKSTOP_WORK.set(None);
+        let plan = plan.unwrap();
+        let columns = |layout| super::super::topology::Slots::from_layout(layout).0;
+        assert_eq!(columns(&plan.opening), [vec![0, 1], vec![2, 3, 4]]);
+        assert_eq!(
+            columns(&plan.events[0].sequence.after),
+            [vec![0, 1], vec![2, 3, 4], vec![5]]
+        );
+        super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
+            .unwrap();
+    }
+
+    /// Three equal repositories, the last born at tick 200 beside a first whose
+    /// title is 1,000 px wide, with every title `title_height` px tall.
+    fn birth_beside_a_wide_title(
+        title_height: f32,
+    ) -> Result<Program, crate::tile_planner::Error> {
+        let mut rows = vec![vec![10.0; 3]; 400];
+        for row in &mut rows[..200] {
+            row[2] = 0.0;
+        }
+        let mut heads = [glam::Vec2::new(26.0, title_height); 3];
+        heads[0].x = 1000.0;
+        Program::compile_bounded(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0), (0, 0), (200, 300)],
+                archives: &[None; 3],
+            },
+            Space::new(4.0, 1.0),
+            MEMBERSHIP_LOOK_AHEAD_TICKS,
+            2 * 1024 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services::default(),
+            &heads,
+        )
+    }
+
+    fn assert_settled_beside_the_wide_title(plan: &Program) {
+        let settled = plan.sample(plan.last_tick());
+        assert_eq!(
+            super::super::topology::Slots::from_layout(&settled).0,
+            [vec![0], vec![1, 2]]
+        );
+        assert!(settled.heads_fit());
+        for tile in settled.tiles.iter().flatten() {
+            assert!((0.5..=5.0).contains(&tile.ground_aspect()), "{tile:?}");
+        }
+        super::super::motion_checks::hard(plan, plan.field(), 4.0, 400).unwrap();
+        for event in &plan.events {
+            event.sequence.audit(Space::new(4.0, 1.0));
+        }
+    }
+
+    #[test]
+    fn a_birth_beside_a_wide_title_reaches_the_sorted_layout() {
+        for title_height in [200.0, 220.0] {
+            DEFERRED_REORDERS.set(0);
+            let plan = birth_beside_a_wide_title(title_height).unwrap();
+            assert_eq!(DEFERRED_REORDERS.get(), 0, "{title_height}");
+            assert_settled_beside_the_wide_title(&plan);
+        }
+    }
+
+    #[test]
+    fn a_deferred_birth_beside_a_wide_title_settles_inside_the_aspect_caps() {
+        for title_height in [200.0, 220.0] {
+            super::super::search::BACKSTOP_WORK.set(Some(0));
+            let plan = birth_beside_a_wide_title(title_height);
+            super::super::search::BACKSTOP_WORK.set(None);
+            assert_settled_beside_the_wide_title(&plan.unwrap());
+        }
+    }
+
+    /// Two columns of two whose top tiles a cross-column swap has exchanged,
+    /// leaving the seam between the columns staggered.
+    fn staggered_columns(space: Space, titles: &[glam::Vec2]) -> Layout {
+        let mut aligned = Layout {
+            minimum_heads: titles.into(),
+            tiles: vec![None; 5],
+            gutters: vec![None; 5],
+            ..Layout::default()
+        };
+        let builder = Builder::new(aligned.clone(), space);
+        let (left, right) = (builder.field.low.x, builder.field.high.x);
+        builder.column(&mut aligned, &[0, 1], 0, left, left + 500.0, None);
+        builder.column(&mut aligned, &[2, 3], 1, left + 500.0, right, None);
+        Builder::columns(&mut aligned, &[vec![0, 1], vec![2, 3]]);
+        let staggered = super::super::successors::construct(
+            &aligned,
+            &aligned,
+            space,
+            super::super::topology::Action::Swap(0, 3),
+        )
+        .unwrap()
+        .current;
+        assert!(!staggered.aligned_columns());
+        staggered
+    }
+
+    #[test]
+    fn a_deferred_archive_and_birth_from_staggered_columns_keep_tiles_apart() {
+        let space = Space::new(4.0, 1.0);
+        let staggered = staggered_columns(space, &[]);
+        let target = endpoint::select(
+            space,
+            &[10.0; 5],
+            &[true, true, true, false, true],
+            &staggered,
+        );
+        let (held, route) = super::super::search::constructive::membership_only(
+            &staggered,
+            &target,
+            space,
+            u128::MAX,
+        )
+        .unwrap();
+        assert_eq!(held.tiles[3], None);
+        assert!(held.tiles[4].is_some());
+        Sequence::grouped(staggered, held, route.motions, route.groups).audit(space);
+    }
+
+    #[test]
+    fn a_deferred_archive_lets_titles_yield_when_staggered_columns_cannot_align() {
+        let space = Space::new(4.0, 1.0);
+        let (narrow, wide) = (glam::Vec2::splat(16.0), glam::Vec2::new(700.0, 16.0));
+        // Staggering leaves the two 700 px titles in different columns.
+        let staggered = staggered_columns(space, &[narrow, narrow, wide, wide, narrow]);
+        let target = endpoint::select(
+            space,
+            &[10.0; 5],
+            &[true, false, true, true, false],
+            &staggered,
+        );
+        let (held, route) = super::super::search::constructive::membership_only(
+            &staggered,
+            &target,
+            space,
+            u128::MAX,
+        )
+        .unwrap();
+        assert!(held.allow_title_gap);
+        assert_eq!(held.tiles[1], None);
+        let untitled = Layout {
+            allow_title_gap: true,
+            ..staggered
+        };
+        Sequence::grouped(untitled, held, route.motions, route.groups).audit(space);
+    }
+
+    #[test]
+    fn a_count_falling_as_its_repository_leaves_does_not_hold_history() {
+        let mut rows = vec![vec![10.0, 0.0]; 400];
+        rows[200..320].fill(vec![0.0, 0.0]);
+        rows[320..].fill(vec![0.0, 10.0]);
+        let timeline = Timeline {
+            live_files: &rows,
+            births: &[(0, 0), (200, 300)],
+            archives: &[
+                Some(crate::tile_planner::RepositoryExit {
+                    start: 200,
+                    end: 350,
+                }),
+                None,
+            ],
+        };
+        let plan = Program::compile(timeline, Space::new(4.0, 1.0));
+        assert_eq!(plan.layout_tick(201), 201);
+        super::super::motion_checks::history_timing(&plan, timeline).unwrap();
+    }
+
+    #[test]
+    fn a_commit_at_the_start_of_a_birth_holds_history_while_the_only_tile_closes() {
+        let mut rows = vec![vec![10.0, 0.0]; 400];
+        rows[200..].fill(vec![0.0, 10.0]);
+        let timeline = Timeline {
+            live_files: &rows,
+            births: &[(0, 0), (200, 300)],
+            archives: &[
+                Some(crate::tile_planner::RepositoryExit {
+                    start: 200,
+                    end: 350,
+                }),
+                None,
+            ],
+        };
+        let plan = Program::compile(timeline, Space::new(4.0, 1.0));
+        let closing = plan.events[0].start;
+        assert_eq!(closing, 200, "closure waits for the exit start");
+        let fading = closing
+            - usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS).unwrap();
+        assert_eq!(plan.archive_fade(fading, 0), Some(0.0));
+        assert_eq!(plan.archive_fade(closing, 0), Some(1.0));
+        for tick in fading..=closing {
+            assert_eq!(plan.sample(tick).tiles[0], plan.opening.tiles[0], "{tick}");
+        }
+        for tick in fading..closing {
+            assert!(plan.archive_fade(tick, 0) < plan.archive_fade(tick + 1, 0));
+        }
+        assert_ne!(plan.sample(closing + 1).tiles[0], plan.opening.tiles[0]);
+        let closed = closing + plan.events[0].sequence.ticks;
+        assert_eq!(plan.sample(closed - 1).tiles[1], None);
+        assert!(plan.sample(closed).tiles[1].is_some());
+        assert_eq!(plan.pacing().service_tick(1, 200), closed);
+        super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
+            .unwrap();
+        // The hold leaves the old tile gone before its exit ends on the source clock.
+        let report = super::super::motion_checks::history_timing(&plan, timeline);
+        assert!(
+            report
+                .unwrap_err()
+                .to_string()
+                .contains("missing live tile")
+        );
+    }
+
+    #[test]
+    fn a_deferred_archive_settles_inside_the_aspect_caps() {
+        let mut rows = vec![vec![100.0, 12.0, 10.0]; 400];
+        rows[200..].fill(vec![100.0, 0.0, 10.0]);
+        let exit = crate::tile_planner::RepositoryExit {
+            start: 200,
+            end: 200,
+        };
+        super::super::search::BACKSTOP_WORK.set(Some(0));
+        let plan = Program::compile(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 3],
+                archives: &[None, Some(exit), None],
+            },
+            Space::new(4.0, 1.0),
+        );
+        super::super::search::BACKSTOP_WORK.set(None);
+        let settled = plan.sample(plan.last_tick());
+        assert_eq!(settled.tiles[1], None);
+        for tile in settled.tiles.iter().flatten() {
+            assert!((0.5..=5.0).contains(&tile.ground_aspect()), "{tile:?}");
+        }
+        super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
+            .unwrap();
+    }
+
+    #[test]
+    fn a_deferred_route_over_the_memory_limit_reports_the_limit() {
+        let space = Space::new(4.0, 1.0);
+        let staggered = staggered_columns(space, &[]);
+        let target = endpoint::select(
+            space,
+            &[10.0; 5],
+            &[true, true, true, false, true],
+            &staggered,
+        );
+        let needed = super::super::search::constructive::membership_only(
+            &staggered,
+            &target,
+            space,
+            u128::MAX,
+        )
+        .unwrap()
+        .1
+        .peak_bytes;
+        super::super::search::BACKSTOP_WORK.set(Some(0));
+        let stopped = search_event(
+            &staggered,
+            &target,
+            space,
+            (0, needed - 1),
+            17,
+            super::super::search::Budget::default(),
+        );
+        super::super::search::BACKSTOP_WORK.set(None);
+        assert!(matches!(
+            stopped,
+            Err(crate::tile_planner::Error::MemoryLimit {
+                source_tick: 17,
+                retained,
+                limit,
+            }) if retained > limit && limit == needed - 1
+        ));
+        let early_limit = needed / 2;
+        super::super::search::BACKSTOP_WORK.set(Some(0));
+        let stopped = search_event(
+            &staggered,
+            &target,
+            space,
+            (0, early_limit),
+            17,
+            super::super::search::Budget::default(),
+        );
+        super::super::search::BACKSTOP_WORK.set(None);
+        assert!(matches!(
+            stopped,
+            Err(crate::tile_planner::Error::MemoryLimit {
+                source_tick: 17,
+                retained,
+                limit,
+            }) if limit == early_limit && (limit + 1..needed).contains(&retained)
+        ));
+    }
+
+    #[test]
+    fn a_tile_replacing_the_only_one_is_born_once_the_field_has_closed() {
+        let mut rows = vec![vec![10.0, 0.0]; 400];
+        rows[200..].fill(vec![0.0, 10.0]);
+        let commit = crate::tile_planner::Service {
+            tick: 201,
+            repository: 1,
+        };
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0), (200, 200)],
+                archives: &[
+                    Some(crate::tile_planner::RepositoryExit {
+                        start: 200,
+                        end: 200,
+                    }),
+                    None,
+                ],
+            },
+            Space::new(4.0, 1.0),
+            2 * 1024 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services {
+                commits: &[commit],
+                lifetime: 0,
+            },
+        )
+        .unwrap();
+        let event = &plan.events[0];
+        let closed = event.start + event.sequence.ticks;
+        assert!(event.sequence.ticks > 0, "the old tile closes first");
+        assert_eq!(plan.birth_intervals(), [(1, closed, closed)]);
+        assert_eq!(plan.sample(closed - 1).tiles[1], None);
+        assert!(plan.sample(closed).tiles[1].is_some());
+        assert!(plan.pacing().service_tick(0, commit.tick) >= closed);
+    }
+
+    #[test]
+    fn a_reorder_with_no_route_in_the_work_bound_keeps_its_order() {
+        DEFERRED_REORDERS.set(0);
+        let plan = reversal_through_the_backstop(4, 0);
+        assert_eq!(DEFERRED_REORDERS.get(), 1, "one logged deferral");
+        assert!(
+            plan.events.is_empty(),
+            "the reversal waits for a later event"
+        );
+        assert_eq!(plan.sample(plan.last_tick()).tiles, plan.opening.tiles);
+    }
+
+    #[test]
+    fn rays_drain_before_motion_and_unchanged_count_services_survive() {
+        let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 91];
+        rows[90] = vec![1.0, 2.0, 3.0, 4.0];
+        let services = [0, 30, 60, 90].map(|tick| crate::tile_planner::Service {
+            tick,
+            repository: 0,
+        });
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 4],
+                archives: &[None; 4],
+            },
+            Space::new(4.0, 1.0),
+            2 * 1024 * 1024 * 1024,
+            None,
+            crate::tile_planner::Services {
+                commits: &services,
+                lifetime: 158,
+            },
+        )
+        .unwrap();
+
+        let event = &plan.events[0];
+        assert_eq!(event.start, 60 + 158);
+        for tick in event.padding_start..event.start {
+            assert_eq!(plan.sample(tick).tiles, plan.opening.tiles);
+            assert_eq!(plan.source_tick(tick), 90);
+        }
+        assert_eq!(
+            services.map(|service| plan.layout_tick(service.tick)),
+            [0, 30, 60, event.end]
+        );
+        for tick in 0..plan.layout_tick(91) {
+            assert!(plan.source_tick(tick + 1) - plan.source_tick(tick) <= 1);
+        }
+    }
+
+    #[test]
+    fn archive_fades_at_full_size_before_closure() {
+        let rows = vec![vec![4.0, 1.0]; 301];
+        let plan = Program::compile(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 2],
+                archives: &[
+                    Some(crate::tile_planner::RepositoryExit { start: 29, end: 30 }),
+                    None,
+                ],
+            },
+            Space::new(4.0, 1.0),
+        );
+        let event = &plan.events[0];
+        let fade_start = event.start
+            - usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS).unwrap();
+        assert_eq!(plan.archive_fade(fade_start, 0), Some(0.0));
+        let original = plan.sample(fade_start).tiles[0];
+        for tick in fade_start..=event.start {
+            assert_eq!(plan.sample(tick).tiles[0], original, "tick {tick}");
+        }
+        let middle = usize::midpoint(fade_start, event.start);
+        assert_eq!(plan.source_tick(middle), middle);
+        let progress = plan.archive_fade(middle, 0).unwrap();
+        assert!((0.0..1.0).contains(&progress));
+        assert!(plan.sample(middle).tiles[0].is_some());
+        assert_eq!(plan.archive_fade(event.start, 0), Some(1.0));
+        assert_eq!(plan.archive_fade(event.end, 0), Some(1.0));
+        assert!(plan.sample(event.end).tiles[0].is_none());
+    }
+
+    #[test]
+    #[ignore = "exports the deterministic profiling ladder"]
+    fn export_seed34_ladder() {
+        use proptest::test_runner::{Config, RngSeed, TestRunner};
+        let directory = std::path::PathBuf::from(
+            std::env::var_os("CODESTRAND_LADDER_OUT").unwrap(),
+        );
+        for count in [4, 8, 16, 32, 64, 128, 256] {
+            let mut runner = TestRunner::new(Config {
+                rng_seed: RngSeed::Fixed(34),
+                cases: 1,
+                failure_persistence: None,
+                ..Config::default()
+            });
+            let fork_rng = runner.new_rng();
+            let mut runner =
+                TestRunner::new_with_rng(runner.config().clone(), fork_rng);
+            runner
+                .run(&prop::collection::vec(1u16..100, 2 * count), |values| {
+                    let rows: Vec<_> = values.chunks(count).collect();
+                    std::fs::write(
+                        directory.join(format!("seed34-{count}.json")),
+                        serde_json::to_vec(&rows).unwrap(),
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    /// Plans the jump from the first row of counts to the second and audits it.
+    fn audited_jump(rows: &[Vec<f32>]) -> Program {
+        let births = vec![(0, 0); rows[0].len()];
+        let archives = vec![None; rows[0].len()];
+        let space = Space::new(4.0, 1.0);
+        let plan = Program::compile(
+            Timeline {
+                live_files: rows,
+                births: &births,
+                archives: &archives,
+            },
+            space,
+        );
+        for event in &plan.events {
+            event.sequence.audit(space);
+        }
+        plan
+    }
+
+    #[test]
+    fn jumps_from_a_run_of_equal_counts_settle_sorted_inside_the_aspect_caps() {
+        let counts: [u8; 32] = [
+            1, 1, 1, 1, 1, 67, 97, 16, 26, 81, 13, 29, 92, 44, 9, 24, 84, 59, 46, 58,
+            93, 36, 66, 7, 23, 52, 67, 68, 33, 8, 19, 5,
+        ];
+        for repositories in [4, 8, 16] {
+            let rows: Vec<Vec<f32>> = counts[..2 * repositories]
+                .chunks(repositories)
+                .map(|row| row.iter().copied().map(f32::from).collect())
+                .collect();
+            let plan = audited_jump(&rows);
+            let settled = plan.sample(plan.layout_tick(plan.source_end));
+            let areas: Vec<_> = settled
+                .columns
+                .iter()
+                .flat_map(super::super::columns::Column::members)
+                .map(|id| settled.gutters[id].unwrap().area())
+                .collect();
+            assert!(areas.is_sorted_by(|a, b| a + 1e-6 >= *b));
+            for tile in settled.tiles.iter().flatten() {
+                assert!((0.5 - 1e-5..=5.0 + 1e-5).contains(&tile.ground_aspect()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_between_unrelated_orders_of_32_tiles_keeps_every_event_legal() {
+        let counts: [u8; 64] = [
+            4, 11, 13, 84, 2, 76, 47, 77, 35, 47, 52, 1, 38, 86, 77, 39, 91, 50, 70,
+            56, 39, 8, 34, 92, 90, 93, 9, 68, 80, 63, 12, 66, 29, 24, 53, 89, 34, 29,
+            16, 69, 33, 78, 78, 63, 31, 16, 33, 44, 9, 22, 41, 94, 70, 67, 87, 57, 26,
+            49, 45, 80, 35, 89, 55, 28,
+        ];
+        let rows: Vec<Vec<f32>> = counts
+            .chunks(32)
+            .map(|row| row.iter().copied().map(f32::from).collect())
+            .collect();
+        audited_jump(&rows);
+    }
+
+    proptest! {
+        #![proptest_config(proptest::test_runner::Config { cases: 8, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #[test]
+        fn never_refuse_small_ladder(seed in prop::collection::vec(1u16..100, 32)) {
+            for repositories in [4, 8, 16] {
+                let first: Vec<_> = seed[..repositories].iter().map(|&count| f32::from(count)).collect();
+                let second: Vec<_> = seed[repositories..2 * repositories].iter().map(|&count| f32::from(count)).collect();
+                let rows = vec![first, second];
+                let births = vec![(0, 0); repositories];
+                let exits = vec![None; repositories];
+                eprintln!("LADDER_START repositories={repositories} rows={rows:?}");
+                let plan = Program::compile(Timeline { live_files: &rows, births: &births, archives: &exits }, Space::new(4.0, 1.0));
+                eprintln!("LADDER_PLANNED repositories={repositories}");
+                for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
+                let last = plan.sample(plan.layout_tick(plan.source_end));
+                prop_assert_eq!(last.tiles.iter().flatten().count(), repositories);
+                for tile in last.tiles.iter().flatten() {
+                    prop_assert!((0.5 - 1e-5..=5.0 + 1e-5).contains(&tile.ground_aspect()));
+                }
+                let order: Vec<_> = last.columns.iter().flat_map(super::super::columns::Column::members).map(|id| last.gutters[id].unwrap().area()).collect();
+                prop_assert!(order.windows(2).all(|pair| pair[0] + 1e-6 >= pair[1]));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #[test]
+        fn never_refuse_32(seed in prop::collection::vec(1u16..100, 64)) {
+            let rows: Vec<Vec<f32>> = seed.as_chunks::<32>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
+            let plan = Program::compile(Timeline { live_files: &rows, births: &[(0, 0); 32], archives: &[None; 32] }, Space::new(4.0, 1.0));
+            eprintln!("32 repositories worst construction {:?}", plan.worst_planning);
+            for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #[test]
+        fn never_refuse_64(seed in prop::collection::vec(1u16..100, 128)) {
+            let rows: Vec<Vec<f32>> = seed.as_chunks::<64>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
+            let plan = Program::compile(Timeline { live_files: &rows, births: &[(0, 0); 64], archives: &[None; 64] }, Space::new(4.0, 1.0));
+            eprintln!("64 repositories worst construction {:?}", plan.worst_planning);
+            for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #[test]
+        #[ignore = "diagnostic above the routine 64-tile scale"]
+        fn never_refuse_128(seed in prop::collection::vec(1u16..100, 256)) {
+            let rows: Vec<Vec<f32>> = seed.as_chunks::<128>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
+            let plan = Program::compile(Timeline { live_files: &rows, births: &[(0, 0); 128], archives: &[None; 128] }, Space::new(4.0, 1.0));
+            eprintln!("128 repositories worst construction {:?}", plan.worst_planning);
+            for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #[test]
+        #[ignore = "diagnostic above the routine 64-tile scale"]
+        fn never_refuse_256(seed in prop::collection::vec(1u16..100, 512)) {
+            let rows: Vec<Vec<f32>> = seed.as_chunks::<256>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
+            let plan = Program::compile(Timeline { live_files: &rows, births: &[(0, 0); 256], archives: &[None; 256] }, Space::new(4.0, 1.0));
+            eprintln!("256 repositories worst construction {:?}", plan.worst_planning);
+            for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
+        }
+    }
+}

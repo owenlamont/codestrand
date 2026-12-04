@@ -17,8 +17,7 @@ use crate::{
 
 pub(crate) mod caption;
 pub(crate) mod framing;
-#[cfg(test)]
-mod geometric_floor;
+pub(crate) mod geometric_floor;
 pub(crate) mod glyph_scale;
 mod lifecycle;
 pub(crate) use lifecycle::RepositoryExit;
@@ -53,7 +52,6 @@ mod travel;
 pub(crate) use travel::assert_gutter_routes;
 mod windows;
 pub(super) use names::rect as label_rect;
-#[cfg(not(test))]
 pub(super) use planning_memory::available as available_memory;
 use schedule::Schedule;
 pub(crate) use time::Time;
@@ -139,6 +137,8 @@ impl FragmentPace {
 #[derive(Clone)]
 pub(super) struct Options {
     pub available_memory: u64,
+    pub memory_cap: Option<u64>,
+    pub planning_time: Option<std::time::Duration>,
     pub contributor_inactivity_days: u32,
     pub repository_ends: Vec<Option<i64>>,
     pub repository_archived: Vec<bool>,
@@ -252,6 +252,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             available_memory: 2 * 1024 * 1024 * 1024,
+            memory_cap: None,
+            planning_time: None,
             contributor_inactivity_days: 60,
             repository_ends: Vec::new(),
             repository_archived: Vec::new(),
@@ -879,7 +881,7 @@ impl Simulation {
     ) -> anyhow::Result<()> {
         Self::check_repository_endings(events, options, repositories)?;
         let schedule = Schedule::for_replay(events, options);
-        Self::check_schedule(events, options, repositories, &schedule, None)
+        Self::check_schedule(events, options, repositories, &schedule, None, 0)
     }
 
     fn check_repository_endings(
@@ -922,6 +924,7 @@ impl Simulation {
         repositories: &[String],
         schedule: &Schedule,
         exit_tail: Option<u64>,
+        motion_bytes: u128,
     ) -> anyhow::Result<()> {
         let pace = options.fragment_pace();
         let duration = if let Some(exit_tail) = exit_tail {
@@ -935,7 +938,14 @@ impl Simulation {
             );
             lifecycle::duration(schedule, &endings, pace)
         };
-        planning_memory::check(events, options, repositories, schedule, duration)?;
+        planning_memory::check(
+            events,
+            options,
+            repositories,
+            schedule,
+            duration,
+            motion_bytes,
+        )?;
         Ok(())
     }
 
@@ -1135,15 +1145,19 @@ impl Simulation {
                 repositories,
                 &schedule,
                 Some(exit_tail),
+                self.packing.motion_bytes(),
             )?;
         }
         let preferences = std::mem::take(&mut self.travel).preferences();
         {
             let _phase = trace.phase(Phase::WindowClock);
-            let clock = schedule::Clock::new(history.clone(), schedule.clone());
+            let mut clock = schedule::Clock::new(history.clone(), schedule.clone());
+            clock.set_pacing(self.packing.pacing(), self.packing.rebalances());
             self.births = self.births_for(&schedule);
-            self.departures =
-                departures.iter().map(|&time| clock.present(time)).collect();
+            self.departures = departures
+                .iter()
+                .map(|&time| clock.present_layout(time))
+                .collect();
             self.clock = clock;
         }
         self.schedule = schedule;
@@ -1334,40 +1348,11 @@ impl Simulation {
         };
         simulation.births = simulation.births_for(&simulation.schedule);
         let snapshots = simulation.plan_repositories(prior_active, options)?;
-        simulation.schedule.birth_protections = simulation.birth_protections();
-        if let Some(end) = simulation.packing.opening_end() {
-            simulation
-                .schedule
-                .protect_opening_rays(&simulation.events, end);
-        }
-        simulation.schedule.protect_tile_motion(
-            simulation.packing.motion_intervals(),
-            &simulation.events,
-            &simulation.repository_ends,
-        );
+        simulation.births = simulation.births_for(&simulation.schedule);
         if options.travel_window_seconds.is_none() {
             simulation.plan_avatar_envelopes(snapshots);
         }
         Ok(simulation)
-    }
-
-    fn birth_protections(&self) -> Vec<(usize, usize)> {
-        self.schedule
-            .births()
-            .filter_map(|(birth, write)| {
-                let begin = write - BIRTH_TICKS - 1;
-                let first = self.schedule.applied(begin);
-                if first >= birth {
-                    return None;
-                }
-                let repository = self.events[birth].repository;
-                let growing = self.packing.expanding_neighbours(repository);
-                (first..birth)
-                    .rev()
-                    .find(|&i| growing[self.events[i].repository])
-                    .map(|earlier| (birth, earlier))
-            })
-            .collect()
     }
 
     /// Turns a batch of sampled ticks into packing inputs, in tick order, on scoped threads.
@@ -1390,6 +1375,55 @@ impl Simulation {
             samples.push_with_files(regions, files);
         }
         pending.clear();
+    }
+
+    fn service_lifetime_ticks(&self) -> usize {
+        let lifetime = (DISBAND
+            + tick_seconds()
+            + PULSE_SECONDS
+            + self.state.fragment_pace.flight())
+            / tick_seconds();
+        let lifetime = lifetime.ceil();
+        assert!(
+            lifetime.is_finite()
+                && lifetime >= 0.0
+                && f64::from(lifetime) <= f64::from(u32::MAX)
+        );
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "finite nonnegative tick count is checked against u32 range"
+        )]
+        let lifetime = lifetime as usize;
+        lifetime
+    }
+
+    fn compile_packing(
+        &self,
+        samples: crate::layout::packing::Inputs,
+        motion_memory: u128,
+        planning_time: Option<std::time::Duration>,
+    ) -> anyhow::Result<crate::layout::packing::Packing> {
+        let _phase = self.trace.phase(Phase::PlanTiles);
+        let services: Vec<_> = self
+            .schedule
+            .commit_ticks()
+            .zip(self.events.iter())
+            .map(|(tick, event)| crate::tile_planner::Service {
+                tick: usize::try_from(tick).expect("bounded service tick"),
+                repository: event.repository,
+            })
+            .collect();
+        let lifetime = self.service_lifetime_ticks();
+        crate::layout::packing::Packing::from_services(
+            samples,
+            self.repository_exits.clone(),
+            self.state.gutter,
+            &services,
+            lifetime,
+            motion_memory,
+            planning_time,
+        )
     }
 
     fn plan_repositories(
@@ -1420,6 +1454,14 @@ impl Simulation {
             usize::try_from(ticks).expect("bounded packing ticks") + 1,
         );
         let labels = self.layout().region_labels();
+        let motion_memory = planning_memory::check(
+            &self.events,
+            options,
+            &labels,
+            &self.schedule,
+            tick_time(self.end_tick()),
+            0,
+        )?;
         let mut pending = vec![self.layout().region_sample(&active)];
         let files = self.file_motion(FileMotion::Glide);
         for tick in 0..ticks {
@@ -1440,11 +1482,32 @@ impl Simulation {
         }
         self.push_regions(&mut samples, &mut pending, &labels, threads);
         self.trace.add_ticks(&mut self.tick_times);
-        self.packing = crate::layout::packing::Packing::from_inputs(
-            samples,
-            self.repository_exits.clone(),
-            self.state.gutter,
+        self.progress.report(Stage::Tiles, 0, 1);
+        self.packing =
+            self.compile_packing(samples, motion_memory, options.planning_time)?;
+        let pacing = self.packing.pacing();
+        self.schedule = self.schedule.paced(&pacing);
+        planning_memory::check(
+            &self.events,
+            options,
+            &labels,
+            &self.schedule,
+            tick_time(self.packing.motion_end()).max(lifecycle::activity_duration(
+                &self.schedule,
+                options.fragment_pace(),
+            )),
+            self.packing.motion_bytes(),
         )?;
+        self.clock = schedule::Clock::new(self.schedule.clone(), self.schedule.clone());
+        self.clock.set_pacing(pacing, self.packing.rebalances());
+        self.departures = self
+            .departures
+            .iter()
+            .map(|&time| self.clock.present(time))
+            .collect();
+        self.finals =
+            lifecycle::finals(&self.events, &self.schedule.starts, &self.departures);
+        self.progress.report(Stage::Tiles, 1, 1);
         self.state = SharedState(self.initial.clone());
         self.state.field_growth = self.packing.overview_growth();
         self.state.avatar_max_speed =
@@ -1466,10 +1529,15 @@ impl Simulation {
             return tick_time(self.end_tick());
         }
         if let Some(window) = &self.window {
-            return self.clock.present(window.end);
+            return self.clock.present_layout(window.end);
         }
-        self.activity_duration()
-            .max(tick_time(self.exit_tail_tick()))
+        let activity = self.activity_duration();
+        let tail = self.exit_tail_tick();
+        if tail <= activity.ticks(true) {
+            activity
+        } else {
+            tick_time(tail)
+        }
     }
 
     fn activity_duration(&self) -> Time {
@@ -1479,6 +1547,10 @@ impl Simulation {
     fn exit_tail_tick(&self) -> u64 {
         self.clock
             .present_tail_tick(lifecycle::exit_end(&self.repository_exits))
+            .max(
+                self.clock
+                    .present_layout_tail_tick(self.packing.motion_end()),
+            )
     }
 
     /// The tick playback ends on, from the same padded schedule eager and streamed
@@ -1504,8 +1576,13 @@ impl Simulation {
             .get(repository)
             .copied()
             .unwrap_or(Time::INFINITY);
-        let tiles = tick_time(self.clock.rows(self.state.tick).0);
-        let u = lifecycle::progress(tiles, end, lifecycle::REPOSITORY_EXIT);
+        let (layout, source) = self.clock.rows(self.state.tick);
+        let u = self
+            .packing
+            .archive_fade(layout, repository)
+            .unwrap_or_else(|| {
+                lifecycle::progress(tick_time(source), end, lifecycle::REPOSITORY_EXIT)
+            });
         (u.min(0.2) * 5.0, 1.0 - u, u * self.scale() * 1.5)
     }
 
@@ -1709,12 +1786,51 @@ impl Simulation {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn inspect_clock(&self, previous_layout: u64) -> serde_json::Value {
+        let (layout, source) = self.clock.rows(self.state.tick);
+        let tick_heads: Vec<_> = (previous_layout..=layout).map(|tick| {
+            serde_json::json!({"tick": tick, "heads": self.packing.inspect_motion(tick)["heads"]})
+        }).collect();
+        serde_json::json!({
+            "presentation": self.state.tick, "layout": layout, "source": source,
+            "planner": self.packing.inspect_motion(layout),
+            "tick_heads": tick_heads,
+            "mapping": self.clock.inspect_mapping(self.state.tick),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_order(&self, frame: u32) {
+        let layout = self.layout();
+        let mut files = vec![0_u32; layout.repositories.len()];
+        for (_, file) in layout.files() {
+            if file.state != crate::layout::Presence::Leaving {
+                files[layout.dir(file.dir).repository] += 1;
+            }
+        }
+        let (tile_tick, content_tick) = self.clock.rows(self.state.tick);
+        let tiles: Vec<_> = layout.repositories.iter().enumerate().filter_map(|(id, region)| {
+            let tile = region.tile.filter(|cell| cell.area() > 0.0)?;
+            let size = tile.pixels();
+            Some(serde_json::json!({"id":id,"label":region.label,"bounds":[tile.low.x,tile.low.y,tile.high.x,tile.high.y],"pixels":[size.x,size.y],"files":files[id],"swap":self.packing.exchanging(tile_tick,id)}))
+        }).collect();
+        let detail = [1200, 3300, 4350, 5250]
+            .contains(&frame)
+            .then(|| self.packing.inspect_motion(tile_tick));
+        let record = serde_json::json!({"frame":frame,"presentation_tick":self.state.tick,"tile_tick":tile_tick,"content_tick":content_tick,"tiles":tiles,"detail":detail});
+        eprintln!("ORDER_JSON {record}");
+    }
+
     fn packing_rows(
         clock: &schedule::Clock,
         births: &[(usize, u64, u64)],
         tick: u64,
     ) -> (u64, u64, Vec<(usize, u64)>) {
         let (tiles, content) = clock.rows(tick);
+        if clock.paced() {
+            return (tiles, content, Vec::new());
+        }
         let span = BIRTH_TICKS + 1;
         let births: Vec<_> = births
             .iter()
@@ -1732,7 +1848,7 @@ impl Simulation {
     fn replan_display_aspects(&mut self) {
         let end = self.window.as_ref().map_or_else(
             || self.end_tick(),
-            |window| self.clock.present(window.end).ticks(true),
+            |window| self.clock.present_layout(window.end).ticks(true),
         );
         let clock = &self.clock;
         let births = &self.births;
@@ -1766,6 +1882,12 @@ impl Simulation {
         repository: usize,
     ) -> Option<crate::layout::packing::Tile> {
         self.layout().repositories[repository].tile
+    }
+
+    pub(super) fn repository_trails(
+        &self,
+    ) -> Vec<(usize, crate::layout::packing::Tile)> {
+        self.packing.trails(self.clock.rows(self.state.tick).0)
     }
 
     #[cfg_attr(
@@ -2654,18 +2776,26 @@ impl State {
             let Some(slot) = avatar.slot.as_mut() else {
                 continue;
             };
+            let from = slot.dock.on_network(before);
+            let to = slot.dock.on_network(after);
             if avatar.transmitting
                 || carried_seat.is_some()
                 || avatar.position.distance_squared(slot.world()) < 1e-8
             {
-                let from = slot.dock.on_network(before);
-                let to = slot.dock.on_network(after);
-                let delta = to - from;
-                avatar.position = carried_seat.unwrap_or_else(|| {
+                let position = carried_seat.unwrap_or_else(|| {
                     avatar.position + (slots::world(to) - slots::world(from))
                 });
-                slot.point += delta;
+                let maximum = self.avatar_max_speed
+                    * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
+                    * tick_seconds();
+                if avatar.transmitting
+                    || carried_seat.is_some()
+                    || avatar.position.distance(position) <= maximum
+                {
+                    avatar.position = position;
+                }
             }
+            slot.point += to - from;
         }
     }
 
@@ -2841,6 +2971,7 @@ impl State {
         }
         self.update_rings(dt);
         if visuals {
+            self.hold_transmitters(now, plan);
             self.update_ray_sources(now);
         }
     }
@@ -4403,10 +4534,16 @@ mod tests {
     }
 
     #[test]
-    fn parked_avatars_follow_their_berth_while_the_tile_resizes() {
+    fn parked_avatars_follow_berths_without_exceeding_their_speed() {
         let mut simulation = Simulation::two_synthetic_repositories();
         simulation.advance_to(75, 60);
-        for (translation, length_scale) in [(0.2, 1.0), (0.0, 0.5), (0.0, 1.5)] {
+        for (translation, length_scale) in [
+            (0.001, 1.0),
+            (0.0, 1.005),
+            (0.2, 1.0),
+            (0.0, 0.5),
+            (0.0, 1.5),
+        ] {
             let mut state = (*simulation.state).clone();
             let mut regions = state.layout.repositories.clone();
             let author = state.pulses.front().unwrap().author;
@@ -4427,6 +4564,11 @@ mod tests {
             walking.travelling = true;
             let mut parked = avatar.clone();
             parked.transmitting = false;
+            parked.pending_arrivals.clear();
+            parked.ring_arrivals.clear();
+            parked.arrivals_land = Time::ZERO;
+            parked.body_arrivals_land = Time::ZERO;
+            parked.casting_ring = None;
             let original_length = gutter.high.y - gutter.low.y;
             gutter.low += Vec2::splat(translation);
             gutter.high += Vec2::new(
@@ -4441,8 +4583,33 @@ mod tests {
 
             assert_ne!(expected, previous);
             assert!(state.avatars[author].position.distance(expected) < 1e-5);
-            assert!(state.avatars[parked_id].position.distance(expected) < 1e-5);
+            let maximum = state.avatar_max_speed
+                * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
+                * tick_seconds();
+            let parked = &state.avatars[parked_id];
+            assert!(parked.slot.as_ref().unwrap().world().distance(expected) < 1e-5);
+            if previous.distance(expected) <= maximum {
+                assert!(parked.position.distance(expected) < 1e-5);
+            } else {
+                assert_eq!(parked.position, previous);
+            }
             assert_eq!(state.avatars[parked_id + 1].position, previous);
+            state.layout.repositories.clone_from(&regions);
+            let repository = state.avatars[parked_id].repository;
+            let gutter = regions[repository].gutter.as_mut().unwrap();
+            gutter.low += Vec2::splat(0.2);
+            gutter.high += Vec2::splat(0.2);
+            let expected = slots::world(dock.on_network(*gutter) + offset);
+            state.carry_docked_avatars(&regions, &travel::Plan::default());
+            assert!(
+                state.avatars[parked_id]
+                    .slot
+                    .as_ref()
+                    .unwrap()
+                    .world()
+                    .distance(expected)
+                    < 1e-5
+            );
         }
     }
 
@@ -4519,8 +4686,10 @@ mod tests {
                     flights += 1;
                     assert!(
                         beam.is_some(),
-                        "{} lost its ray at frame {frame}",
-                        file.name()
+                        "{} lost its ray at frame {frame}; repository={} author={}",
+                        file.name(),
+                        dir.repository,
+                        file.arrival_author
                     );
                 }
             }
@@ -4598,7 +4767,8 @@ mod tests {
             saw_empty |= first.is_none() && second.is_none();
             if let Some(tile) = second {
                 assert!(saw_empty && first.is_none());
-                saw_opening |= tile.area() < opening.area();
+                assert_eq!(tile, opening);
+                saw_opening = true;
             }
         }
         assert!(saw_opening);
@@ -4801,21 +4971,42 @@ mod tests {
                 .count(),
             1
         );
-        for (index, &(repository, ready, _)) in simulation.births.iter().enumerate() {
-            let arrival = simulation.schedule.commit_ticks().nth(index + 1).unwrap();
-            let begin = ready - BIRTH_TICKS - 1;
+        for &(repository, ready, _) in &simulation.births {
+            let arrival = events
+                .iter()
+                .zip(simulation.schedule.commit_ticks())
+                .filter(|(event, _)| event.repository == repository)
+                .map(|(_, tick)| tick)
+                .min()
+                .unwrap();
             let region = |tick| {
                 simulation.packing_sample(tick, None).unwrap().0[repository].clone()
             };
-            assert!(region(begin).tile.is_none());
-            assert!(region(begin + 1).tile.is_some());
+            let begin = (1..arrival)
+                .find(|&tick| region(tick).tile.is_some())
+                .expect("birth opens before its first service");
+            let (start, end) = simulation.packing.birth_interval(repository).unwrap();
+            assert!(simulation.clock.rows(begin).0 >= start);
+            assert!(simulation.clock.rows(arrival).0 >= end);
+            for tick in 0..begin {
+                assert!(region(tick).tile.is_none());
+            }
             assert!(
-                region(ready - 2).tile.unwrap().area()
-                    < region(ready - 1).tile.unwrap().area()
+                region(begin - 1).tile.is_none(),
+                "repo={repository} begin={begin} ready={ready} rows={:?} births={:?}",
+                simulation.clock.rows(begin),
+                Simulation::packing_rows(&simulation.clock, &simulation.births, begin)
             );
-            assert!(!region(ready).live);
-            assert!(!region(arrival - 1).live);
-            assert!(region(arrival).live);
+            assert!(region(begin).tile.is_some());
+            assert!(
+                region(begin).tile.unwrap().area()
+                    < region(arrival - 1).tile.unwrap().area()
+            );
+            crate::scene::assert_birth_visibility_for_test(
+                simulation.clone(),
+                repository,
+                u32::try_from(arrival).unwrap(),
+            );
             assert!(
                 region(arrival - 1).tile.unwrap().area() + 1e-6
                     >= region(arrival).tile.unwrap().area()
@@ -4824,7 +5015,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shrinking_neighbour_can_show_a_commit_during_birth() {
+    fn a_neighbour_write_stays_outside_the_birth_motion() {
         let (events, labels) = short_repository_history(2);
         let mut opening = vec![events[0].clone(), events[2].clone(), events[1].clone()];
         for (index, event) in opening.iter_mut().enumerate() {
@@ -4848,11 +5039,9 @@ mod tests {
         let before = regions(write - 1);
         let now = regions(write);
         let after = regions(write + 1);
-        let area = |row: &[crate::layout::RepositoryRegion], repo: usize| {
-            row[repo].tile.unwrap().area()
-        };
-        assert!(area(&before, 0) > area(&now, 0) && area(&now, 0) > area(&after, 0));
-        assert!(area(&before, 1) < area(&now, 1) && area(&now, 1) < area(&after, 1));
+        assert!(simulation.packing.strip_birth_count() > 0);
+        assert_eq!(before[0].gutter, now[0].gutter);
+        assert_eq!(now[0].gutter, after[0].gutter);
         assert!(!now[1].live);
     }
 
@@ -5683,6 +5872,7 @@ mod tests {
                 &vec![String::new(); 5],
                 &schedule,
                 None,
+                0,
             )
             .is_err()
         );
@@ -5732,18 +5922,12 @@ mod tests {
                     assert!(tile.high.cmpge(tile.low).all());
                     assert!(
                         tile.low
-                            .cmpge(
-                                crate::layout::packing::Tile::viewport().low
-                                    - Vec2::splat(1e-6)
-                            )
+                            .cmpge(simulation.packing.field().low - Vec2::splat(1e-6))
                             .all()
                     );
                     assert!(
                         tile.high
-                            .cmple(
-                                crate::layout::packing::Tile::viewport().high
-                                    + Vec2::splat(1e-6)
-                            )
+                            .cmple(simulation.packing.field().high + Vec2::splat(1e-6))
                             .all()
                     );
                 }

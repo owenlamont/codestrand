@@ -110,8 +110,14 @@ fn consecutive_static_lifecycle_frames_keep_the_tint() {
         .unwrap()
         .0
         .clone();
-    world.resource_mut::<Frame>().index = 100;
-    animate(&mut world);
+    let end = world.resource::<Playback>().0.frames(30).unwrap();
+    for index in 30..=end {
+        world.resource_mut::<Frame>().index = index;
+        animate(&mut world);
+        if world.get::<LifecycleMaterial>(glyph).is_some() {
+            break;
+        }
+    }
     let frame = world.resource::<Frame>().index;
     let tinted = world
         .get::<MeshMaterial3d<StandardMaterial>>(glyph)

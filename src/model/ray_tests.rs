@@ -135,8 +135,10 @@ fn a_visible_contributor_never_steps_above_travel_speed() {
             if presence > 0.001 && avatar.presence > 0.001 {
                 assert!(
                     position.distance(avatar.position) <= maximum + 0.0005,
-                    "{} exceeded the travel speed at frame {frame}",
+                    "{} exceeded the travel speed at frame {frame}: step={} maximum={maximum} from={position:?} to={:?}",
                     avatar.name,
+                    position.distance(avatar.position),
+                    avatar.position,
                 );
             }
         }
@@ -328,103 +330,131 @@ fn commit_pulse_waits_for_the_displayed_contributor_to_reach_the_gutter() {
 #[test]
 fn visible_rays_stay_local_over_whole_playback() {
     let mut simulation = rapid_repositories(48);
-    let mut observed = 0;
-    let mut crossing = None;
-    let mut detached = None;
-    for frame in 0..=simulation.frames(60).unwrap() {
-        simulation.advance_to(frame, 60);
-        let arrivals = simulation.file_arrival_beams().map(|(_, beam)| beam);
-        let directories = crate::scene::directory_rays_for_test(&simulation);
-        for beam in simulation
-            .beams()
-            .into_iter()
-            .chain(arrivals)
-            .chain(directories)
-        {
-            observed += 1;
-            let repository = target_repository(&simulation, beam);
-            let avatar = &simulation.avatars()[beam.author];
-            let from = super::slots::field_point(beam.from);
-            let to = super::slots::field_point(beam.to);
-            let crossed = simulation
-                .layout()
-                .repositories
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != repository)
-                .find_map(|(other, region)| {
-                    let interior =
-                        super::travel::field_rect(region.tile?).inflate(-0.01);
-                    (interior.size().cmpgt(Vec2::ZERO).all()
-                        && super::slots::segment(from, to, interior))
-                    .then_some(other)
-                });
-            if let Some(other) = crossed {
-                crossing.get_or_insert((frame, beam.author, repository, other));
-            }
-            let gutter = simulation.layout().repositories[repository].gutter.unwrap();
-            if avatar.repository != repository
-                || avatar.presence <= 0.0
-                || !super::travel::field_rect(gutter)
-                    .inflate(simulation.state.avatar_radius())
-                    .contains(super::slots::field_point(avatar.position))
+    let last_frame = simulation.frames(60).unwrap();
+    simulation.audit_visible_rays(last_frame).unwrap();
+}
+
+impl Simulation {
+    pub(crate) fn audit_visible_rays(
+        &mut self,
+        last_frame: u32,
+    ) -> anyhow::Result<usize> {
+        let simulation = self;
+        let mut observed = 0;
+        let mut crossing = None;
+        let mut detached = None;
+        for frame in 0..=last_frame {
+            simulation.prepare_frame(frame, 60, true)?;
+            simulation.advance_to(frame, 60);
+            let arrivals = simulation.file_arrival_beams().map(|(_, beam)| beam);
+            let directories = crate::scene::directory_rays_for_test(simulation);
+            for beam in simulation
+                .beams()
+                .into_iter()
+                .chain(arrivals)
+                .chain(directories)
             {
-                detached.get_or_insert((frame, beam.author, repository));
-            }
-            let radius = simulation.state.geometry.avatar_radius
-                * simulation.scale()
-                * simulation.avatar_disc_scale()
-                * avatar.projection_scale
-                * avatar.lifecycle_scale
-                * avatar.presence;
-            let sources = simulation
-                .state
-                .pulses
-                .iter()
-                .filter(|pulse| pulse.author == beam.author)
-                .filter_map(|pulse| pulse.source)
-                .chain(
-                    avatar
-                        .ring_arrivals
-                        .iter()
-                        .map(|flight| super::RaySource::Ring(flight.lead)),
+                observed += 1;
+                let repository = target_repository(simulation, beam);
+                let avatar = &simulation.avatars()[beam.author];
+                let from = super::slots::field_point(beam.from);
+                let to = super::slots::field_point(beam.to);
+                let crossed = simulation
+                    .layout()
+                    .repositories
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != repository)
+                    .find_map(|(other, region)| {
+                        let interior =
+                            super::travel::field_rect(region.tile?).inflate(-0.01);
+                        (interior.size().cmpgt(Vec2::ZERO).all()
+                            && super::slots::segment(from, to, interior))
+                        .then_some(other)
+                    });
+                if let Some(other) = crossed {
+                    crossing.get_or_insert((frame, beam.author, repository, other));
+                }
+                let gutter =
+                    simulation.layout().repositories[repository].gutter.unwrap();
+                if avatar.repository != repository
+                    || avatar.presence <= 0.0
+                    || !super::travel::field_rect(gutter)
+                        .inflate(simulation.state.avatar_radius())
+                        .contains(super::slots::field_point(avatar.position))
+                {
+                    detached.get_or_insert((frame, beam.author, repository));
+                }
+                let radius = simulation.state.geometry.avatar_radius
+                    * simulation.scale()
+                    * simulation.avatar_disc_scale()
+                    * avatar.projection_scale
+                    * avatar.lifecycle_scale
+                    * avatar.presence;
+                let sources = simulation
+                    .state
+                    .pulses
+                    .iter()
+                    .filter(|pulse| pulse.author == beam.author)
+                    .filter_map(|pulse| pulse.source)
+                    .chain(
+                        avatar
+                            .ring_arrivals
+                            .iter()
+                            .map(|flight| super::RaySource::Ring(flight.lead)),
+                    );
+                assert!(
+                    beam.from == avatar.position
+                        || (beam.from.distance(avatar.position) - radius).abs() < 0.001
+                        || sources
+                            .filter_map(|source| simulation
+                                .state
+                                .ray_source_ring(source))
+                            .any(|(centre, rim)| (beam.from.distance(centre) - rim)
+                                .abs()
+                                < 0.001)
                 );
-            assert!(
-                beam.from == avatar.position
-                    || (beam.from.distance(avatar.position) - radius).abs() < 0.001
-                    || sources
-                        .filter_map(|source| simulation.state.ray_source_ring(source))
-                        .any(|(centre, rim)| (beam.from.distance(centre) - rim).abs()
-                            < 0.001)
-            );
+            }
         }
+        assert!(observed > 0);
+        assert_eq!(
+            crossing, None,
+            "(frame, author, target repository, crossed tile)"
+        );
+        assert_eq!(detached, None, "(frame, author, target repository)");
+        Ok(observed)
     }
-    assert!(observed > 0);
-    assert_eq!(
-        crossing, None,
-        "(frame, author, target repository, crossed tile)"
-    );
-    assert_eq!(detached, None, "(frame, author, target repository)");
 }
 
 #[test]
-fn contributors_hold_their_berth_and_presence_while_transmitting() {
+fn transmitting_tiles_wait_for_their_last_arrival() {
     type Berth = (super::Vec3, super::slots::Dock);
     let mut simulation = rapid_repositories(4);
     let mut previous: Vec<(super::Vec3, f32, usize, Option<Berth>)> = Vec::new();
     let mut observed = 0;
     let mut carried = 0;
+    let mut previous_tiles = Vec::new();
+    let mut rejected_early_motion = 0;
+    let mut previous_flights = std::collections::BTreeSet::new();
     for frame in 0..=simulation.frames(60).unwrap() {
         simulation.advance_to(frame, 60);
         let files = simulation.file_arrival_beams().map(|(_, beam)| beam);
         let directories = crate::scene::directory_rays_for_test(&simulation);
-        for beam in simulation
-            .beams()
-            .into_iter()
-            .chain(files)
-            .chain(directories)
-        {
+        let flights: Vec<_> = files.chain(directories).collect();
+        for beam in &flights {
+            if !previous_flights.contains(&(beam.author, beam.target)) {
+                continue;
+            }
             let avatar = &simulation.avatars()[beam.author];
+            let tile = simulation.layout().repositories[avatar.repository].tile;
+            if let Some(&before) = previous_tiles.get(avatar.repository) {
+                assert_eq!(before, tile, "transmitting tile moved at frame {frame}");
+                if let Some(mut moved) = tile {
+                    moved.low.x += 1.0 / 640.0;
+                    assert_ne!(before, Some(moved), "early-motion negative control");
+                    rejected_early_motion += 1;
+                }
+            }
             let Some(&(position, presence, repository, anchor)) =
                 previous.get(beam.author)
             else {
@@ -452,7 +482,17 @@ fn contributors_hold_their_berth_and_presence_while_transmitting() {
             );
             observed += 1;
         }
+        previous_flights = flights
+            .iter()
+            .map(|beam| (beam.author, beam.target))
+            .collect();
         previous.clear();
+        previous_tiles = simulation
+            .layout()
+            .repositories
+            .iter()
+            .map(|region| region.tile)
+            .collect();
         previous.extend(simulation.avatars().iter().map(|avatar| {
             let region = &simulation.layout().repositories[avatar.repository];
             let anchor =
@@ -467,5 +507,192 @@ fn contributors_hold_their_berth_and_presence_while_transmitting() {
         }));
     }
     assert!(observed > 0);
-    assert!(carried > 0);
+    assert_eq!(carried, 0);
+    assert!(rejected_early_motion > 0);
+}
+
+fn isolated_swap_history() -> Simulation {
+    use crate::timeline::Kind;
+    let event = |repository, day: i64, changes| {
+        let mut event = synthetic().remove(0);
+        event.seconds = day * 86_400;
+        event.author = Identity::new(
+            &format!("Author {repository}"),
+            &format!("a{repository}@test.invalid"),
+        );
+        event.changes = changes;
+        crate::repositories::namespace(std::slice::from_mut(&mut event), repository);
+        event
+    };
+    let seed = |count| {
+        (0..count)
+            .map(|id| FileChange {
+                path: format!("old/{id}.rs"),
+                ..FileChange::default()
+            })
+            .collect()
+    };
+    let mut events = vec![
+        event(0, 0, seed(50)),
+        event(1, 0, seed(30)),
+        event(2, 0, seed(20)),
+        event(
+            0,
+            20,
+            (0..50)
+                .flat_map(|id| {
+                    [
+                        FileChange {
+                            path: format!("old/{id}.rs"),
+                            kind: Kind::Deleted,
+                            ..FileChange::default()
+                        },
+                        FileChange {
+                            path: format!("new/{id}.rs"),
+                            ..FileChange::default()
+                        },
+                    ]
+                })
+                .collect(),
+        ),
+        event(
+            2,
+            20,
+            (20..40)
+                .map(|id| FileChange {
+                    path: format!("old/{id}.rs"),
+                    ..FileChange::default()
+                })
+                .collect(),
+        ),
+    ];
+    let build = |events| {
+        Simulation::with_repositories(
+            events,
+            &Options {
+                seconds_per_day: 1.0,
+                max_idle_seconds: 30.0,
+                ..Options::default()
+            },
+            &Theme::neon(),
+            &Mappings::default(),
+            &["A".into(), "B".into(), "C".into()],
+        )
+    };
+    let mut arrival = events.remove(3);
+    events.push(event(
+        1,
+        20,
+        (10..30)
+            .map(|id| FileChange {
+                path: format!("old/{id}.rs"),
+                kind: Kind::Deleted,
+                ..FileChange::default()
+            })
+            .collect(),
+    ));
+    let baseline = build(events.clone());
+    let swap = (0..baseline.end_tick())
+        .find(|&tick| baseline.packing.exchanging(baseline.clock.rows(tick).0, 1))
+        .expect("B and C swap in their column");
+    let growth = baseline.schedule.commit_ticks().last().unwrap();
+    let source_delay = baseline.clock.rows(swap).1 - baseline.clock.rows(growth).1;
+    assert_eq!(
+        baseline.packing_sample(swap, None).unwrap().0[0].tile,
+        baseline
+            .packing_sample(baseline.end_tick(), None)
+            .unwrap()
+            .0[0]
+            .tile,
+        "A's column must stay fixed through B/C's swap"
+    );
+    arrival.seconds = events.last().unwrap().seconds
+        + i64::try_from(source_delay).unwrap() * (86_400 / 60);
+    events.push(arrival);
+    build(events)
+}
+
+#[test]
+fn arrivals_land_while_another_repository_moves() {
+    let mut simulation = isolated_swap_history();
+    let mut previous_tiles = Vec::new();
+    let mut previous_flights = std::collections::BTreeSet::new();
+    let mut landings = 0;
+    let mut landing_ticks = std::collections::BTreeSet::new();
+    let mut swap_ticks = std::collections::BTreeSet::new();
+    let end = simulation.frames(60).unwrap();
+    for frame in 0..=end {
+        simulation.advance_to(frame, 60);
+        let layout = simulation.layout();
+        let swapping = simulation
+            .packing
+            .exchanging(simulation.clock.rows(u64::from(frame)).0, 1);
+        if swapping {
+            swap_ticks.insert(frame);
+        }
+        let mut flights = std::collections::BTreeSet::new();
+        for (id, file) in layout.files() {
+            let repository = layout.dir(file.dir).repository;
+            if repository != 0 {
+                continue;
+            }
+            let (_, progress) = simulation.arrival_beam(
+                Target::File(id),
+                file.arrival_author,
+                super::ground(file.position),
+                file.presence,
+                file.flight,
+                file.arrival_revision,
+            );
+            let finish = if file.flight.is_some() {
+                super::ARRIVAL_FLIGHT
+            } else {
+                1.0
+            };
+            let key = (id, file.arrival_revision);
+            if progress > 0.0 && progress < finish {
+                flights.insert(key);
+            } else if progress >= finish && previous_flights.contains(&key) {
+                landing_ticks.insert(frame);
+                let other_moves = layout
+                    .repositories
+                    .iter()
+                    .zip(&previous_tiles)
+                    .enumerate()
+                    .any(|(other, (region, before))| {
+                        other != repository && region.tile != *before
+                    });
+                if other_moves && swapping {
+                    assert_eq!(
+                        layout.repositories[repository].tile,
+                        previous_tiles[repository]
+                    );
+                    landings += 1;
+                }
+            }
+        }
+        previous_flights = flights;
+        previous_tiles = layout
+            .repositories
+            .iter()
+            .map(|region| region.tile)
+            .collect();
+    }
+    let service =
+        u32::try_from(simulation.schedule.commit_ticks().last().unwrap()).unwrap();
+    let flight_end = service + u32::try_from(super::schedule::arrival_ticks()).unwrap();
+    assert!(
+        swap_ticks.range(service..flight_end).next().is_some(),
+        "A flight window {service}..{flight_end} missed B/C swap {:?}..{:?}",
+        swap_ticks.first(),
+        swap_ticks.last()
+    );
+    assert!(
+        landings > 0,
+        "no arrival during swap: landings={landing_ticks:?}, swap={:?}..{:?}, services={:?}",
+        swap_ticks.first(),
+        swap_ticks.last(),
+        simulation.schedule.commit_ticks().collect::<Vec<_>>()
+    );
+    simulation.audit_visible_rays(end).unwrap();
 }

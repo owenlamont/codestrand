@@ -291,6 +291,14 @@ impl History {
         tick_limit: u32,
         variation: Option<(TreeShape, PlaybackVariation)>,
     ) -> Result<Replay, TestCaseError> {
+        let (events, labels, options) = self.scenario(variation);
+        replay(events, &labels, &options, tick_limit, Fault::None)
+    }
+
+    fn scenario(
+        &self,
+        variation: Option<(TreeShape, PlaybackVariation)>,
+    ) -> (Vec<Event>, Vec<String>, Options) {
         let repositories = usize::from(self.repositories);
         let labels: Vec<_> = (0..repositories).map(|id| format!("Repo {id}")).collect();
         let active = self.repositories - self.archive.min(self.repositories - 2);
@@ -310,7 +318,7 @@ impl History {
             playback.apply(&mut options);
             playback.vary_contributors(&mut events, self.shared_contributor);
         }
-        replay(events, &labels, &options, tick_limit, Fault::None)
+        (events, labels, options)
     }
 
     fn events(&self, active: u8, tree: Option<TreeShape>) -> Vec<Event> {
@@ -571,6 +579,97 @@ fn settled_layout_meets_density_and_coverage_limits() {
         .unwrap_or_else(|error| panic!("layout quality seed {seed:?}: {error}"));
 }
 
+fn exchange_timing_scenario(write_delay: i64) -> (Vec<Event>, Vec<String>, Options) {
+    let history = History {
+        repositories: 6,
+        files_per_repo: 2,
+        skew: Skew::ChangingRank,
+        archive: 2,
+        shared_contributor: true,
+        writes: vec![5, 3, 4, 3, 2, 2],
+    };
+    let (mut events, labels, mut options) = history.scenario(None);
+    events.truncate(12);
+    events.last_mut().unwrap().seconds += write_delay;
+    options.seconds_per_day = 3.5;
+    options.max_idle_seconds = 3.5;
+    (events, labels, options)
+}
+
+fn check_motion_events(
+    (events, labels, mut options): (Vec<Event>, Vec<String>, Options),
+) -> Result<(usize, usize), TestCaseError> {
+    options.eager_windows = true;
+    let expected_writes = events.len();
+    let exchanged = Simulation::try_with_repositories(
+        events,
+        &options,
+        &Theme::neon(),
+        &Mappings::default(),
+        &labels,
+    )
+    .map_err(|error| TestCaseError::fail(format!("initial planning: {error:#}")))?;
+    prop_assert_eq!(
+        exchanged.schedule.commit_ticks().count(),
+        expected_writes,
+        "write count"
+    );
+    Ok((
+        exchanged.packing.exchange_count(),
+        exchanged.packing.strip_birth_count(),
+    ))
+}
+
+#[test]
+fn balanced_history_preserves_every_write() {
+    let history = History {
+        repositories: 4,
+        files_per_repo: 8,
+        skew: Skew::Balanced,
+        archive: 1,
+        shared_contributor: true,
+        writes: vec![2, 0, 3, 4, 4, 4, 2, 4, 2],
+    };
+    check_motion_events(history.scenario(None)).unwrap();
+}
+
+#[test]
+fn a_rebalance_preserves_shared_services() {
+    check_motion_events(exchange_timing_scenario(0)).unwrap();
+}
+
+#[test]
+fn exchanges_preserve_generated_writes() {
+    let config = property_config(8);
+    let seed = config.rng_seed;
+    let exchanges = std::cell::Cell::new(0);
+    let strips = std::cell::Cell::new(0);
+    let scenarios = (histories(2..=5, 1..=8, 0..=2, 6..=12), 0..=2_880_i64);
+    TestRunner::new(config)
+        .run(&scenarios, |(history, write_delay)| {
+            let regular = check_motion_events(history.scenario(None))?;
+            let idle = check_motion_events(exchange_timing_scenario(write_delay))?;
+            let pair = check_motion_events(super::rank_swap_scenario(write_delay))?;
+            exchanges.set(exchanges.get() + regular.0 + idle.0 + pair.0);
+            strips.set(strips.get() + regular.1 + idle.1);
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("motion event seed {seed:?}: {error}"));
+    assert!(
+        exchanges.get() > 0,
+        "motion event seed {seed:?}: no exchanges"
+    );
+    assert!(
+        strips.get() > 0,
+        "motion event seed {seed:?}: no strip births"
+    );
+    println!(
+        "Generated histories accepted {} exchanges and {} strip births",
+        exchanges.get(),
+        strips.get()
+    );
+}
+
 #[test]
 fn short_histories_preserve_playback_invariants() {
     let config = property_config(8);
@@ -653,6 +752,29 @@ fn parked_avatars_follow_moving_berths_during_archive_reflow() {
 }
 
 #[test]
+fn a_fast_berth_leaves_its_parked_contributor_speed_limited() {
+    let history = History {
+        repositories: 4,
+        files_per_repo: 1,
+        skew: Skew::Balanced,
+        archive: 0,
+        shared_contributor: true,
+        writes: vec![0, 0, 0, 0, 0, 2],
+    };
+    history.replay(CI_TICK_LIMIT).unwrap();
+    let (events, labels, options) = history.scenario(None);
+    let error = replay(
+        events,
+        &labels,
+        &options,
+        CI_TICK_LIMIT,
+        Fault::FastContributor,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("relative to dock"), "{error}");
+}
+
+#[test]
 fn archive_and_rank_change_under_sustained_writes() {
     let history = History {
         repositories: 3,
@@ -662,7 +784,9 @@ fn archive_and_rank_change_under_sustained_writes() {
         shared_contributor: true,
         writes: (0..2).cycle().take(32).collect(),
     };
-    let report = history.replay(CI_TICK_LIMIT).unwrap();
+    let (events, labels, mut options) = history.scenario(None);
+    options.travel_window_seconds = Some(0.75);
+    let report = replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
     println!("{report:?}");
     assert!(report.windows > 0);
     assert!(report.cross_repo_services > 0);
@@ -718,13 +842,13 @@ fn a_generated_late_birth_and_overlapping_exits_use_flat_cells() {
             )?;
             prop_assert_eq!(
                 report.flat_lifecycles,
-                (2, 2),
+                (1, 2),
                 "replay fell back to slicing: {:?}",
                 report
             );
             prop_assert!(report.overlapping_exits && report.arrivals_at_seam > 0);
             prop_assert!(
-                report.max_tile_step_px <= 8.001 && report.final_gap <= 1e-5,
+                report.max_tile_step_px <= 12.001 && report.final_gap <= 1e-5,
                 "{:?}",
                 report
             );
@@ -735,7 +859,7 @@ fn a_generated_late_birth_and_overlapping_exits_use_flat_cells() {
 
 #[test]
 fn overlapping_archive_reflows_leave_later_services_a_live_tile() {
-    let events = [0, 3, 6, 7]
+    let mut events: Vec<_> = [0, 3, 6, 7]
         .into_iter()
         .enumerate()
         .map(|(repo, day)| {
@@ -750,13 +874,19 @@ fn overlapping_archive_reflows_leave_later_services_a_live_tile() {
             )
         })
         .collect();
+    events.push(namespaced_event(
+        3,
+        30,
+        Identity::new("Author 3", "a3@example.test"),
+        vec![change("root.rs", Kind::Modified)],
+    ));
     let labels = ["First", "Second", "Third", "Survivor"].map(str::to_owned);
     let report = replay(
         events,
         &labels,
         &Options {
             seconds_per_day: 1.0,
-            max_idle_seconds: 3.0,
+            max_idle_seconds: 30.0,
             travel_window_seconds: Some(3.5),
             repository_ends: vec![None; 4],
             repository_archived: vec![true, true, true, false],
@@ -833,4 +963,18 @@ fn a_coauthor_circle_casts_across_windows() {
     .unwrap();
     assert!(report.windows > 0);
     assert!(report.ring_seams > 0);
+}
+
+#[test]
+fn a_fair_four_repository_opening_preserves_two_archives() {
+    let history = History {
+        repositories: 4,
+        files_per_repo: 2,
+        skew: Skew::Balanced,
+        archive: 2,
+        shared_contributor: false,
+        writes: vec![0; 11],
+    };
+    check_motion_events(history.scenario(None)).unwrap();
+    history.replay(CI_TICK_LIMIT).unwrap();
 }

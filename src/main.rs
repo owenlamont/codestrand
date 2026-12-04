@@ -34,6 +34,7 @@ mod resolution;
 mod scene;
 mod small_file;
 mod theme;
+mod tile_planner;
 mod timeline;
 
 use std::{sync::mpsc, time::Instant};
@@ -90,6 +91,8 @@ mod terminal_tests {
     }
 }
 
+#[cfg(test)]
+use std::path::Path;
 use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -186,6 +189,14 @@ impl ContributorTravel {
     reason = "each bool is an independent clap switch"
 )]
 struct Source {
+    /// Seconds allowed per tile event (0.01–86400, both endpoints inclusive).
+    /// Target selection and the baseline spend it first and may overrun; improvement gets the rest. Results can vary between machines when reached.
+    #[arg(long, default_value_t = 5.0, value_parser = positive_seconds, help_heading = "Advanced settings")]
+    max_planning_time: f32,
+    /// Planner memory limit in MiB (1–1048576, both endpoints inclusive).
+    /// The effective limit is the smaller of this and available physical RAM. Planning stops if its estimate exceeds the limit.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1_048_576), help_heading = "Advanced settings")]
+    max_memory: Option<u64>,
     #[arg(skip)]
     #[serde(skip)]
     preview_selection: Option<mpsc::Sender<scene::Selection>>,
@@ -463,7 +474,11 @@ impl Source {
         #[cfg(not(test))]
         let available_memory = model::available_memory(&self.trace)?;
         #[cfg(test)]
-        let available_memory = model::Options::default().available_memory;
+        let available_memory = if layout::packing::capturing() {
+            model::available_memory(&self.trace)?
+        } else {
+            model::Options::default().available_memory
+        };
         self.load_with_memory(progress, available_memory)
     }
 
@@ -495,7 +510,17 @@ impl Source {
             names.join(" | ")
         };
         let mut options = model::Options {
-            available_memory,
+            available_memory: self.max_memory.map_or(available_memory, |limit| {
+                available_memory.min(limit * 1024 * 1024)
+            }),
+            memory_cap: self.max_memory.map(|limit| limit * 1024 * 1024),
+            planning_time: if cfg!(test)
+                && std::env::var_os("CODESTRAND_PACKING_HISTORY").is_none()
+            {
+                None
+            } else {
+                Some(std::time::Duration::from_secs_f32(self.max_planning_time))
+            },
             contributor_inactivity_days: self.contributor_inactivity_days,
             repository_ends: repositories
                 .iter()
@@ -558,6 +583,10 @@ impl Source {
         progress: &Progress,
     ) -> anyhow::Result<(Vec<timeline::Event>, std::ops::Range<usize>, model::Unread)>
     {
+        #[cfg(test)]
+        if let Some(path) = std::env::var_os("CODESTRAND_PACKING_HISTORY") {
+            return self.load_pinned_events(repositories, Path::new(&path));
+        }
         let root = cache::root();
         if self.preview_selection.is_none() {
             return self.events(root.as_deref(), repositories, progress);
@@ -574,6 +603,49 @@ impl Source {
             events[range.clone()].iter().map(|event| event.seconds),
         );
         Ok((events, range, unread))
+    }
+
+    #[cfg(test)]
+    fn load_pinned_events(
+        &self,
+        repositories: &[repositories::Repository],
+        path: &Path,
+    ) -> anyhow::Result<(Vec<timeline::Event>, std::ops::Range<usize>, model::Unread)>
+    {
+        use anyhow::Context;
+
+        let sources: Vec<(PathBuf, Option<String>)> =
+            serde_json::from_reader(std::fs::File::open(path)?)?;
+        anyhow::ensure!(
+            sources.len() == repositories.len(),
+            "pinned repository count"
+        );
+        let histories = sources
+            .into_iter()
+            .zip(repositories)
+            .enumerate()
+            .map(|(index, ((path, tip), repository))| {
+                let mut events: Vec<timeline::Event> = if let Some(tip) = tip {
+                    cache::read_pinned(&path, &tip).with_context(|| {
+                        format!("invalid snapshot for {}", repository.name())
+                    })?
+                } else {
+                    serde_json::from_reader(std::fs::File::open(path)?)?
+                };
+                repositories::namespace(&mut events, index);
+                if self.no_diff_samples {
+                    for change in events.iter_mut().flat_map(|event| &mut event.changes)
+                    {
+                        change.samples.clear();
+                    }
+                }
+                Ok(events)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let events = repositories::merge(histories);
+        let dates = events.iter().map(|event| event.seconds).collect::<Vec<_>>();
+        let range = self.resolve_range(&dates)?;
+        Ok((events, range, model::Unread::default()))
     }
 
     fn report_preview_selection(
@@ -1045,6 +1117,104 @@ fn gutter_pixels(value: &str) -> Result<f32, String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "renders developer-supplied pinned history with the native exporter"]
+    fn warm_render() -> anyhow::Result<()> {
+        use super::*;
+
+        anyhow::ensure!(std::env::var_os("CODESTRAND_PACKING_HISTORY").is_some());
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("CODESTRAND_PACKING_ARGUMENTS")?)?;
+        let cli = Cli::try_parse_from(args)?;
+        let Some(Command::Export {
+            theme,
+            directory,
+            source,
+            frames,
+            fps,
+            encoding,
+            resolution,
+            camera_path,
+        }) = cli.command
+        else {
+            anyhow::bail!("warm render requires export arguments");
+        };
+        anyhow::ensure!(camera_path.is_none());
+        export::check(&directory)?;
+        encoding.check(fps, resolution)?;
+        let available = model::available_memory(&source.trace)?;
+        let (mut simulation, title) = Source::report_loading(
+            std::time::Duration::from_secs(2),
+            |update| {
+                if let Some(update) = update {
+                    eprintln!("{update}");
+                }
+            },
+            |progress| source.load_with_memory(progress, available),
+        )?;
+        simulation.set_theme(theme.build());
+        let encoder = encoding.start(fps, resolution)?;
+        export::prepare(&directory)?;
+        let (app, target) = scene::headless(simulation, title, fps, resolution);
+        export::render(&directory, (app, target), frames, fps, encoder, None)
+    }
+
+    #[test]
+    #[ignore = "replays developer-supplied pinned history through native ray planning"]
+    fn warm_playback() -> anyhow::Result<()> {
+        use super::*;
+
+        anyhow::ensure!(std::env::var_os("CODESTRAND_PACKING_HISTORY").is_some());
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("CODESTRAND_PACKING_ARGUMENTS")?)?;
+        let cli = Cli::try_parse_from(args)?;
+        let Some(Command::LayoutQuality { source, .. }) = cli.command else {
+            anyhow::bail!("warm playback requires layout-quality source arguments");
+        };
+        let started = Instant::now();
+        let available = model::available_memory(&source.trace)?;
+        let (mut simulation, _) = Source::report_loading(
+            std::time::Duration::from_secs(2),
+            |update| {
+                if let Some(update) = update {
+                    eprintln!("{update}");
+                }
+            },
+            |progress| source.load_with_memory(progress, available),
+        )?;
+        eprintln!("warm native initial planning {:?}", started.elapsed());
+        for frame in 0..18_000 {
+            simulation.advance_to(frame, 30);
+            simulation.report_order(frame);
+        }
+        let rays = simulation.audit_visible_rays(18_000)?;
+        eprintln!(
+            "warm native 18000 ticks rays={rays} elapsed={:?}",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "captures or replays developer-supplied layout-quality inputs"]
+    fn packing_windows() -> anyhow::Result<()> {
+        use super::*;
+
+        if let Some(directory) = std::env::var_os("CODESTRAND_PACKING_REPLAY") {
+            let verify = std::env::var_os("CODESTRAND_PACKING_EXPERIMENT").as_deref()
+                != Some(std::ffi::OsStr::new("1"));
+            return layout::packing::replay(Path::new(&directory), verify);
+        }
+        let specification = std::env::var("CODESTRAND_PACKING_CAPTURE")?;
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("CODESTRAND_PACKING_ARGUMENTS")?)?;
+        let cli = Cli::try_parse_from(args)?;
+        anyhow::ensure!(matches!(cli.command, Some(Command::LayoutQuality { .. })));
+        layout::packing::capture(Path::new(&specification), || {
+            dispatch(cli, Instant::now())
+        })
+    }
+
+    #[test]
     fn date_cli_rejects_positions_and_invalid_dates() {
         for command in [
             vec!["preview"],
@@ -1223,6 +1393,46 @@ mod tests {
         assert_eq!(source.resolve_range(&seconds(&merged)).unwrap().start, 1);
     }
 
+    #[test]
+    fn planner_memory_cap_is_optional() {
+        for command in [vec!["preview"], vec!["export", "frames"]] {
+            let cli =
+                Cli::try_parse_from([vec!["codestrand"], command].concat()).unwrap();
+            let (Command::Preview { source, .. } | Command::Export { source, .. }) =
+                cli.command.unwrap()
+            else {
+                panic!("expected playback command");
+            };
+            assert_eq!(source.max_memory, None);
+        }
+    }
+
+    #[test]
+    fn advanced_budgets_accept_inclusive_limits_and_reject_invalid_values() {
+        for (option, valid, invalid) in [
+            (
+                "--max-planning-time",
+                ["0.01", "86400"],
+                ["0", "86401", "NaN"],
+            ),
+            ("--max-memory", ["1", "1048576"], ["0", "1048577", "-1"]),
+        ] {
+            for command in [vec!["preview"], vec!["export", "frames"]] {
+                for value in valid {
+                    let args =
+                        [vec!["codestrand"], command.clone(), vec![option, value]]
+                            .concat();
+                    assert!(Cli::try_parse_from(args).is_ok(), "{option}={value}");
+                }
+                for value in invalid {
+                    let args =
+                        [vec!["codestrand"], command.clone(), vec![option, value]]
+                            .concat();
+                    assert!(Cli::try_parse_from(args).is_err(), "{option}={value}");
+                }
+            }
+        }
+    }
     #[test]
     fn diff_reveal_uses_the_same_fixed_distance_in_preview_and_export() {
         for command in [vec!["preview"], vec!["export", "frames"]] {
