@@ -460,6 +460,14 @@ within their boundaries. The ground patterns and beam dashes are steady. Switchi
 Each non-deletion touch adds heat based on added plus removed lines. Logarithmic
 damping keeps large changes from overwhelming small ones; repeated touches
 accumulate up to a cap.
+Neon assigns each repository one of eleven fixed tints. Directory edges share a
+brighter shade of the tile colour and a steady halo. All directory depths share one
+nominal core width. Larger tiles have slightly wider edges. The camera keeps visible
+cores at least two pixels wide. When a tile’s file glyphs project below one pixel, its
+glyphs and directory edges disappear together. Rounded joins keep the same brightness
+as isolated edges. A square marks the tile root or a directory awaiting its first
+edge.
+
 Neon and Phosphor brighten file icons through 32 shared brightness levels while
 cold icons remain readable. Heat below 0.001 settles to zero. Activity halos pulse
 on every touch and decay independently with a 1.6-second time constant, unaffected
