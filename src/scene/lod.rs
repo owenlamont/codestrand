@@ -12,6 +12,7 @@ pub(super) struct Lod {
     transition_seconds: crate::model::Time,
     collapsed: Vec<bool>,
     blend: Vec<f32>,
+    pub screen: Option<super::neon::Screen>,
     pub detail: Vec<f32>,
     pub glyph: Vec<f32>,
     pub size: Vec<f32>,
@@ -64,6 +65,30 @@ impl Lod {
                 self.glyphs.push(index);
             }
         }
+    }
+
+    pub(super) fn fade_subpixel(
+        &mut self,
+        layout: &Layout,
+        scales: &crate::model::glyph_scale::GlyphScale,
+        diameter: f32,
+        screen: super::neon::Screen,
+    ) {
+        let tile_pixels: Vec<_> = layout
+            .repositories
+            .iter()
+            .map(|region| screen.tile_pixels_per_unit(region.low, region.high))
+            .collect();
+        for (index, dir) in layout.dirs() {
+            let pixels = diameter
+                * scales.scale(dir.repository, dir.scale)
+                * tile_pixels[dir.repository];
+            if pixels < 1.0 {
+                self.detail[index] = 0.0;
+                self.glyph[index] = 0.0;
+            }
+        }
+        self.glyphs.retain(|&index| self.glyph[index] > 0.0);
     }
 
     #[cfg(test)]
@@ -198,12 +223,112 @@ mod tests {
         }
     }
 
+    fn screen(view: View) -> super::super::neon::Screen {
+        super::super::neon::Screen::perspective(
+            view.eye,
+            view.focus,
+            view.fov,
+            Vec2::splat(view.height * 0.5),
+        )
+    }
+
     fn layout() -> Layout {
         let mut layout = Layout::planned_paths(&["a/b/one.rs", "a/b/two.rs"], 0);
         layout.add("a/b/one.rs", 0.0, 0);
         layout.add("a/b/two.rs", 0.0, 0);
         layout.settle(120, 1.0 / 60.0);
+        layout.repositories = layout
+            .region_sample(&[true])
+            .regions(&["tile".into()], crate::theme::Theme::neon().geometry())
+            .0;
+        layout.repositories[0].low = Vec2::splat(-0.01);
+        layout.repositories[0].high = Vec2::splat(0.01);
         layout
+    }
+
+    #[test]
+    fn subpixel_tiles_hide_at_all_depths_as_the_camera_moves() {
+        let layout = layout();
+        let scales = crate::model::glyph_scale::GlyphScale::default();
+        let focus = Vec3::ZERO;
+        for (direction, height) in [
+            (Vec3::Y, 720.0),
+            (Vec3::new(1.0, 1.0, 0.0).normalize(), 1080.0),
+        ] {
+            let mut lod = Lod::default();
+            for (pixels, expected) in [(0.75, 0.0), (1.5, 1.0), (2.1, 1.0)] {
+                lod.disable(&layout);
+                lod.glyph.fill(1.0);
+                let diameter = 0.48;
+                let fov = std::f32::consts::FRAC_PI_4;
+                let distance = diameter * layout.dir(0).scale * height
+                    / (2.0 * (fov * 0.5).tan() * pixels);
+                lod.fade_subpixel(
+                    &layout,
+                    &scales,
+                    diameter,
+                    screen(View {
+                        eye: focus + direction * distance,
+                        focus,
+                        height,
+                        fov,
+                    }),
+                );
+                assert!(
+                    lod.detail
+                        .iter()
+                        .chain(&lod.glyph)
+                        .all(|&weight| (weight - expected).abs() < 1e-5)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_oblique_tile_keeps_detail_when_only_the_near_side_is_legible() {
+        let mut layout = layout();
+        layout.repositories[0].low = Vec2::splat(-40.0);
+        layout.repositories[0].high = Vec2::splat(40.0);
+        let mut lod = Lod::default();
+        lod.disable(&layout);
+        let view = View {
+            eye: Vec3::new(0.0, 10.0, 60.0),
+            focus: Vec3::ZERO,
+            height: 100.0,
+            fov: std::f32::consts::FRAC_PI_2,
+        };
+        // At the centre the diameter projects to 0.82 px, at the near side to over 2 px.
+        lod.fade_subpixel(
+            &layout,
+            &crate::model::glyph_scale::GlyphScale::default(),
+            1.0 / layout.dir(0).scale,
+            screen(view),
+        );
+        assert!(lod.detail.iter().all(|&detail| detail > 0.0));
+    }
+
+    #[test]
+    fn an_offscreen_near_corner_does_not_keep_subpixel_glyphs_visible() {
+        let mut layout = layout();
+        layout.repositories[0].low = Vec2::new(30.0, -60.0);
+        layout.repositories[0].high = Vec2::new(40.0, -5.0);
+        let mut lod = Lod::default();
+        lod.disable(&layout);
+        let eye = Vec3::Y * 2.0;
+        let view = View {
+            eye,
+            focus: eye - Vec3::Z,
+            height: 100.0,
+            fov: std::f32::consts::FRAC_PI_2,
+        };
+        // Half a world unit spans 5 px at depth 5, but only 0.83 px at the visible depth of 30.
+        lod.fade_subpixel(
+            &layout,
+            &crate::model::glyph_scale::GlyphScale::default(),
+            0.5 / layout.dir(0).scale,
+            screen(view),
+        );
+        assert!(lod.detail.iter().all(|&detail| detail == 0.0));
     }
 
     #[test]
