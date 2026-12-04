@@ -196,7 +196,9 @@ fn background_pixels(image: &image::RgbImage, observation: &Observation) -> usiz
         .count()
 }
 
-fn history(archive: bool) -> Simulation {
+fn history(archived: [bool; 2]) -> Simulation {
+    const SHARED_ARCHIVE_DAY: i64 = 25;
+    let archive = archived.contains(&true);
     let mut events = Vec::new();
     let writes = if archive {
         vec![(0, 0, 8), (1, 16, 1)]
@@ -220,7 +222,11 @@ fn history(archive: bool) -> Simulation {
         crate::repositories::namespace(std::slice::from_mut(&mut event), repository);
         events.push(event);
     }
-    for day in if archive { 17..80 } else { 5..24 } {
+    for day in match archived {
+        [true, true] => 17..SHARED_ARCHIVE_DAY,
+        [false, false] => 5..24,
+        _ => 17..80,
+    } {
         let repository = usize::from(day % 2 != 0 && (!archive || day <= 24));
         let mut event = Event::at(
             day * 86_400,
@@ -243,8 +249,12 @@ fn history(archive: bool) -> Simulation {
         &Options {
             seconds_per_day: if archive { 0.25 } else { 1.0 },
             max_idle_seconds: if archive { 0.25 } else { 5.0 },
-            repository_archived: vec![false, archive],
-            repository_ends: vec![None; 2],
+            repository_archived: archived.into(),
+            repository_ends: vec![
+                (archived == [true; 2])
+                    .then_some(SHARED_ARCHIVE_DAY * 86_400);
+                2
+            ],
             ..default()
         },
         &Theme::neon(),
@@ -263,7 +273,7 @@ fn births_swaps_and_archives_leave_background_only_in_gutters() {
     let root = std::path::PathBuf::from(root);
     std::fs::create_dir_all(&root).unwrap();
     for (name, archive) in [("swap", false), ("birth-archive", true)] {
-        let simulation = history(archive);
+        let simulation = history([false, archive]);
         let frames = simulation.frames(4).unwrap();
         let audit = Audit::default();
         let observations = Arc::clone(&audit.0);
@@ -363,7 +373,7 @@ fn color_pose(frame: u32) -> Transform {
 #[test]
 fn camera_poses_keep_floors_behind_glass_in_the_expected_pass() {
     for archive in [false, true] {
-        let mut simulation = history(archive);
+        let mut simulation = history([false, archive]);
         let mut world = World::new();
         world.init_resource::<Assets<StandardMaterial>>();
         world.init_resource::<Assets<Image>>();
@@ -479,7 +489,12 @@ fn check_projected_floors(
 }
 
 #[derive(Resource, Default)]
-struct ColorAudit(Arc<Mutex<BTreeMap<u32, Vec<ColorSample>>>>);
+struct ColorAudit(Arc<Mutex<BTreeMap<u32, ColorFrame>>>);
+
+struct ColorFrame {
+    pose: Transform,
+    samples: Vec<ColorSample>,
+}
 
 struct ColorSample {
     repository: usize,
@@ -622,12 +637,13 @@ fn sample_tile_colors(world: &mut World) {
         });
     }
     let frame = world.resource::<Frame>().index;
+    let pose = pose.compute_transform();
     world
         .resource::<ColorAudit>()
         .0
         .lock()
         .unwrap()
-        .insert(frame, samples);
+        .insert(frame, ColorFrame { pose, samples });
 }
 
 #[test]
@@ -635,7 +651,7 @@ fn sample_tile_colors(world: &mut World) {
 fn oblique_camera_keeps_tile_colors_through_birth_swap_and_archive() {
     let root = tempfile::tempdir().unwrap();
     for (name, archive) in [("swap", false), ("birth-archive", true)] {
-        let simulation = history(archive);
+        let simulation = history([archive; 2]);
         let fps = 4;
         let frames = simulation.frames(fps).unwrap();
         let audit = ColorAudit::default();
@@ -658,33 +674,62 @@ fn oblique_camera_keeps_tile_colors_through_birth_swap_and_archive() {
         crate::export::prepare(&directory).unwrap();
         crate::export::render(&directory, (app, target), Some(frames), fps, None, None)
             .unwrap();
-        let mut sampled_poses = [0; COLOR_POSES.len()];
-        let mut saw_fade = false;
-        for (&frame, samples) in observations.lock().unwrap().iter() {
-            let pose = frame as usize / 2 % COLOR_POSES.len();
-            sampled_poses[pose] += samples.len();
+        let mut sampled_poses: Vec<(Transform, usize)> = Vec::new();
+        let mut saw_overlapping_fades = false;
+        for (&frame, ColorFrame { pose, samples }) in
+            observations.lock().unwrap().iter()
+        {
+            if samples.is_empty() {
+                continue;
+            }
+            match sampled_poses.iter_mut().find(|(sampled, _)| {
+                sampled.translation.abs_diff_eq(pose.translation, 1e-5)
+                    && sampled.rotation.abs_diff_eq(pose.rotation, 1e-5)
+            }) {
+                Some((_, count)) => *count += samples.len(),
+                None => sampled_poses.push((*pose, samples.len())),
+            }
+            let fading_tiles = [0, 1].map(|repository| {
+                samples
+                    .iter()
+                    .any(|sample| sample.repository == repository && sample.fading)
+            });
+            assert!(
+                archive || fading_tiles == [false; 2],
+                "{name} frame {frame}"
+            );
             let image = image::open(directory.join(format!("frame-{frame:05}.png")))
                 .unwrap()
                 .to_rgb8();
             for sample in samples {
-                saw_fade |= sample.fading;
                 let actual = image.get_pixel(sample.pixel.x, sample.pixel.y).0;
                 assert!(
                     actual
                         .into_iter()
                         .zip(sample.expected)
                         .all(|(a, e)| a.abs_diff(e) <= 4),
-                    "{name} frame {frame}, pose {pose}, tile {} at {}: {actual:?} vs {:?}",
+                    "{name} frame {frame}, fading tiles {fading_tiles:?}, pose {pose:?}, \
+                     tile {} at {}: {actual:?} vs {:?}",
                     sample.repository,
                     sample.pixel,
                     sample.expected,
                 );
             }
+            saw_overlapping_fades |= fading_tiles == [true; 2];
         }
+        let same_eye_poses = sampled_poses
+            .iter()
+            .filter(|(pose, _)| pose.translation.abs_diff_eq(COLOR_POSES[2].0, 1e-5))
+            .count();
+        assert_eq!(
+            same_eye_poses, 2,
+            "{name} must sample both same-eye rotations"
+        );
+        assert_eq!(sampled_poses.len(), COLOR_POSES.len(), "{sampled_poses:?}");
         assert!(
-            sampled_poses.into_iter().all(|count| count >= 2),
+            sampled_poses.iter().all(|(_, count)| *count >= 2),
             "{sampled_poses:?}"
         );
-        assert_eq!(saw_fade, archive);
+        assert_eq!(saw_overlapping_fades, archive, "{name} overlapping fades");
     }
 }
