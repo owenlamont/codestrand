@@ -124,7 +124,8 @@ Every valid count timeline produces a playable schedule. Each layout event build
 legal route first, then improves it within `--max-planning-time`. Log each limit hit
 with the route's move count, lower bound and gap. If no route to the sorted layout is
 found within the work bound, the event keeps the current order, logged; its new tiles
-join after the survivors, and a later layout event retries the reorder. Planning stops
+join after the survivors unless maximum lag admits a birth near its forecast rank.
+A later layout event retries the reorder. Planning stops
 with an error in two cases only. `retained motion plan … exceeds remaining RAM budget`
 reports the memory limit the plan cannot fit. `the field cannot fit another repository
 column at the minimum tile side` means a kept order has no room for a new tile. Full
@@ -141,6 +142,8 @@ commit needing a moving tile waits for it. Rays can land while a tile resizes in
 or another tile is born by resizing. Rays land before a swap, transfer, insert or archive
 fade. A settled order holds for at least 3 s. At maximum lag, births and share changes
 can use that hold, and existing tiles can start a cast during an in-place resize.
+A local reorder may run during service to an unaffected repository if its rays stay
+legal and the move finishes before the next visit.
 During motion, content and title stay in a head that keeps the title floor and the
 minimum side; tails are plain tile background.
 Rank 2's aspect caps apply to settled tiles, and its minimum side is waived only while

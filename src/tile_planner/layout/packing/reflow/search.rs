@@ -143,7 +143,7 @@ fn estimate(layout: &Layout, goal: &Layout, space: Space) -> (usize, usize) {
     (count, duration.max(ticks))
 }
 
-fn builder_bytes(builder: &Builder) -> u128 {
+pub(super) fn builder_bytes(builder: &Builder) -> u128 {
     builder.current.heap_bytes()
         + buffer_bytes(&builder.moves)
         + builder.moves.iter().map(Motion::heap_bytes).sum::<u128>()

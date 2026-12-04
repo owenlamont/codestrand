@@ -322,7 +322,6 @@ impl Sequence {
             + super::buffer_bytes(&self.groups)
             + self.groups.iter().map(Group::heap_bytes).sum::<u128>()
     }
-    #[cfg(test)]
     pub fn new(before: Layout, after: Layout, moves: Vec<Motion>) -> Self {
         Self::from_compact(
             before,
@@ -331,10 +330,13 @@ impl Sequence {
         )
     }
 
-    #[cfg(test)]
     pub fn from_compact(before: Layout, after: Layout, moves: Vec<Compact>) -> Self {
         let groups = vec![Group::new(moves.len(), &before, &after)];
         Self::grouped(before, after, moves, groups)
+    }
+
+    pub(super) fn touches(&self, repository: usize) -> bool {
+        !self.tracks[repository].is_empty()
     }
 
     pub(super) fn resizes_in_place(&self) -> bool {

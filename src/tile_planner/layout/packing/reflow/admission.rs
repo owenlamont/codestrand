@@ -1,6 +1,8 @@
 use super::super::{
     columns::Column,
-    search::{Plan, constructive::held_route},
+    search::{Budget, Plan, builder_bytes, constructive::held_route},
+    successors,
+    topology::Action,
 };
 use super::{
     Event, Layout, Sequence, Space, after_archive_fade, clock::Clock, geometry_is_legal,
@@ -16,6 +18,14 @@ pub(super) struct Attempt<'a, 'services> {
     pub arrived: usize,
     pub layout: usize,
     pub remaining: u128,
+}
+
+pub(super) struct Window {
+    pub counts_at: usize,
+    pub forecast_at: usize,
+    pub source_end: usize,
+    pub next_layout: Option<usize>,
+    pub next_change: Option<usize>,
 }
 
 pub(super) struct Debt {
@@ -189,13 +199,19 @@ impl Attempt<'_, '_> {
         ))
     }
 
-    fn mandatory(&self, counts: &[f32], retained: u128) -> Option<Event> {
+    fn mandatory(
+        &self,
+        counts: &[f32],
+        retained: u128,
+        birth_ranks: Option<&[f32]>,
+    ) -> Option<Event> {
         let (held, plan) = held_route(
             self.current,
             self.target,
             self.space,
             self.remaining.saturating_sub(retained),
             Some(counts),
+            birth_ranks,
         )
         .ok()?;
         if !geometry_is_legal(&held)
@@ -204,6 +220,156 @@ impl Attempt<'_, '_> {
             return None;
         }
         Some(self.schedule(plan, held, None))
+    }
+
+    pub(super) fn plan(
+        &self,
+        debt: &mut Debt,
+        since: Option<usize>,
+        birth: Option<usize>,
+        window: &Window,
+        (memory, budget): ((u128, u128), Budget),
+        counts: &impl Fn(usize) -> Vec<f32>,
+    ) -> Result<(Option<Event>, Option<usize>), crate::tile_planner::Error> {
+        let lag = self.space.motion.max_reorder_lag;
+        if lag == 0 {
+            return Ok((self.ranked(debt, birth, memory, budget)?, None));
+        }
+        let current_counts = counts(window.counts_at);
+        if lag == u32::MAX
+            && since.is_some()
+            && self.ready < window.source_end
+            && self.clock.next_service(self.arrived).is_some()
+        {
+            let arriving = self
+                .target
+                .tiles
+                .iter()
+                .zip(&self.current.tiles)
+                .any(|(after, before)| after.is_some() && before.is_none());
+            let ranks = arriving.then(|| counts(window.forecast_at));
+            if let Some((event, retry)) = self.opportunity(
+                &current_counts,
+                ranks.as_deref(),
+                window
+                    .next_layout
+                    .map_or(window.forecast_at, |tick| tick.min(window.forecast_at)),
+                budget,
+                debt,
+            ) {
+                return Ok((
+                    event,
+                    (retry > self.ready).then_some(retry.min(window.source_end)),
+                ));
+            }
+        }
+        let mut ranked = self.ranked(debt, birth, memory, budget)?;
+        let retry = self.choose(
+            &mut ranked,
+            debt,
+            &current_counts,
+            window.next_layout,
+            since,
+            window.next_change,
+        );
+        Ok((ranked, retry))
+    }
+
+    fn independent_move(
+        &self,
+        counts: &[f32],
+        latest: usize,
+        budget: Budget,
+        remaining: u128,
+    ) -> Option<Event> {
+        let order: Vec<_> = self
+            .current
+            .columns
+            .iter()
+            .flat_map(Column::members)
+            .collect();
+        for from in 1..order.len() {
+            if budget
+                .deadline
+                .is_some_and(|limit| std::time::Instant::now() >= limit)
+            {
+                break;
+            }
+            let guest = order[from];
+            if counts[order[from - 1]] >= counts[guest] {
+                continue;
+            }
+            let to = order[..from]
+                .iter()
+                .rposition(|&id| counts[id] >= counts[guest])
+                .map_or(0, |position| position + 1);
+            for action in [
+                Action::Insert { from, to },
+                Action::Swap(order[from - 1], guest),
+            ] {
+                let Some(step) = successors::construct(
+                    self.current,
+                    self.target,
+                    self.space,
+                    action,
+                ) else {
+                    continue;
+                };
+                if builder_bytes(&step) > remaining || !geometry_is_legal(&step.current)
+                {
+                    continue;
+                }
+                let sequence =
+                    Sequence::new(self.current.clone(), step.current, step.moves);
+                let mut event = self.schedule_sequence(sequence, None, 1);
+                let Some(start) =
+                    self.clock
+                        .service_window(event.start, &event.sequence, latest)
+                else {
+                    continue;
+                };
+                event.end += start - event.start;
+                event.start = start;
+                if event.cache_bytes() <= remaining {
+                    return Some(event);
+                }
+            }
+        }
+        None
+    }
+
+    fn opportunity(
+        &self,
+        counts: &[f32],
+        birth_ranks: Option<&[f32]>,
+        latest: usize,
+        budget: Budget,
+        debt: &mut Debt,
+    ) -> Option<(Option<Event>, usize)> {
+        let cached = debt.ranked.as_ref().map_or(0, |event| event.cache_bytes());
+        let held = self.mandatory(counts, cached, birth_ranks)?;
+        let keeps_members = held.sequence.before.same_membership(&held.sequence.after);
+        let (event, retry) = if !keeps_members || self.layout > self.arrived {
+            let retry = self.layout.max(held.end);
+            (held, retry)
+        } else {
+            let remaining = self.remaining.saturating_sub(cached + held.cache_bytes());
+            let step = self.independent_move(counts, latest, budget, remaining)?;
+            if step.start == self.arrived {
+                let end = step.end;
+                (step, end)
+            } else {
+                (held, step.start)
+            }
+        };
+        let changed = event.sequence.before != event.sequence.after;
+        if changed {
+            debt.ranked = None;
+        }
+        Some((
+            changed.then_some(event),
+            self.ready + retry.saturating_sub(self.arrived),
+        ))
     }
 
     fn defer(&self, event: &mut Option<Event>, debt: &mut Debt, mandatory: Event) {
@@ -252,13 +418,18 @@ impl Attempt<'_, '_> {
                 if deadline.is_some_and(|tick| self.ready >= tick) {
                     Decision::Forced
                 } else if let Some(mandatory) =
-                    self.mandatory(counts, ranked.sequence.heap_bytes())
+                    self.mandatory(counts, ranked.sequence.heap_bytes(), None)
                 {
                     retry = self.clock.retry_after_conflict(
                         self.events,
                         ranked,
                         &mandatory,
                         next,
+                        if self.space.motion.max_reorder_lag == u32::MAX {
+                            ranked.start + ranked.sequence.ticks
+                        } else {
+                            ranked.end
+                        },
                     );
                     if retry.is_some() {
                         self.defer(event, debt, mandatory);

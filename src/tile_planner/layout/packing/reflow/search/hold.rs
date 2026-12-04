@@ -1,5 +1,4 @@
-//! Layouts a deferred reorder can settle on: the surviving tiles in their
-//! present order, with the event's new tiles after them.
+//! Layouts that preserve the relative order of surviving tiles during a deferred reorder.
 
 use glam::DVec2;
 
@@ -166,6 +165,7 @@ pub(super) fn layouts(
     arriving: &[usize],
     space: Space,
     counts: Option<&[f32]>,
+    birth_ranks: Option<&[f32]>,
 ) -> (Vec<Layout>, Vec<Layout>) {
     let builder = Builder::new(survivors.clone(), space);
     let weights: Vec<_> = counts.map_or_else(
@@ -187,6 +187,27 @@ pub(super) fn layouts(
         },
     );
     let present = Slots::from_layout(survivors).0;
+    // Choosing a birth slot can avoid a later exchange without moving any survivor
+    // out of order. The forecast chooses only its position; current counts size it.
+    let ranked = birth_ranks
+        .filter(|_| !arriving.is_empty() && !present.is_empty())
+        .map(|rank| {
+            let mut columns = present.clone();
+            for &id in arriving {
+                let slot = columns.iter().enumerate().find_map(|(column, members)| {
+                    members
+                        .iter()
+                        .position(|&other| rank[id] > rank[other])
+                        .map(|row| (column, row))
+                });
+                if let Some((column, row)) = slot {
+                    columns[column].insert(row, id);
+                } else {
+                    columns.last_mut().expect("occupied field").push(id);
+                }
+            }
+            columns
+        });
     let mut joined = present.clone();
     match joined.last_mut() {
         Some(last) => last.extend(arriving),
@@ -208,8 +229,9 @@ pub(super) fn layouts(
     let shapes = [joined, opened, cut];
     let (builder, weights) = (&builder, &weights);
     let arranged = |capped| {
-        shapes
+        ranked
             .iter()
+            .chain(shapes.iter())
             .filter_map(move |columns| arrange(builder, columns, weights, capped))
     };
     let untouched =

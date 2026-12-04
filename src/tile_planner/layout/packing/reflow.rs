@@ -50,6 +50,13 @@ pub struct Layout {
 }
 
 impl Layout {
+    fn same_membership(&self, other: &Self) -> bool {
+        self.tiles
+            .iter()
+            .zip(&other.tiles)
+            .all(|(a, b)| a.is_some() == b.is_some())
+    }
+
     fn minimum_head(&self, id: usize) -> glam::Vec2 {
         if self.allow_title_gap {
             return glam::Vec2::splat(super::MIN_TILE_SIDE_PX);

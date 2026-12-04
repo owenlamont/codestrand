@@ -480,7 +480,7 @@ pub(in super::super) fn membership_only(
     space: Space,
     limit: u128,
 ) -> Result<(Layout, Plan), Stuck> {
-    held_route(before, goal, space, limit, None)
+    held_route(before, goal, space, limit, None, None)
 }
 
 pub(in super::super) fn held_route(
@@ -489,6 +489,7 @@ pub(in super::super) fn held_route(
     space: Space,
     limit: u128,
     weights: Option<&[f32]>,
+    birth_ranks: Option<&[f32]>,
 ) -> Result<(Layout, Plan), Stuck> {
     let over = Cell::new(None);
     let untitled = Layout {
@@ -517,6 +518,7 @@ pub(in super::super) fn held_route(
                         &arriving,
                         space,
                         weights,
+                        birth_ranks,
                     )
                 })
         });

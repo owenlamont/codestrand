@@ -779,13 +779,16 @@ impl Program {
         let opening = &self.opening;
         let mut retained = std::mem::size_of::<Self>() as u128 + opening.heap_bytes();
         check_memory(0, retained, memory_limit)?;
-        let source_end = self.source_end;
-        let events = &mut self.events;
+        let (source_end, events) = (self.source_end, &mut self.events);
         let mut cursor = 1;
         let lag = space.motion.max_reorder_lag as usize;
         let mut debt =
             admission::Debt::new(if lag == 0 { 0 } else { opening.tiles.len() });
         let mut wake: Option<usize> = None;
+        let mut membership_changes = states
+            .windows(2)
+            .filter_map(|pair| (pair[0].1 != pair[1].1).then_some(pair[1].0))
+            .peekable();
         while cursor < states.len() || wake.is_some() {
             let ready =
                 next_event(states, cursor, source_end, wake.take(), &clock, lag);
@@ -818,11 +821,7 @@ impl Program {
             if ready == source_end
                 && clock.last_service_at(ready)
                 && debt_since.is_some_and(|since| clock.deadline(since, lag).is_none())
-                && current
-                    .tiles
-                    .iter()
-                    .zip(&target.tiles)
-                    .all(|(a, b)| a.is_some() == b.is_some())
+                && current.same_membership(&target)
             {
                 wake = Some(ready + 1);
                 continue;
@@ -846,29 +845,49 @@ impl Program {
                 layout: clock.layout_ready(layout, ready, source_end),
                 remaining: memory_limit.saturating_sub(baseline),
             };
-            let mut event = attempt.ranked(&mut debt, pending_birth, memory, budget)?;
-            if lag > 0 {
-                let next = (cursor < states.len())
-                    .then(|| next_event(states, cursor, source_end, None, &clock, lag));
-                wake = attempt.choose(
-                    &mut event,
-                    &mut debt,
-                    &landed_counts(states[selected].0),
-                    next,
-                    debt_since,
-                    states.get(cursor).map(|state| state.0),
-                );
-            }
+            let next = (cursor < states.len())
+                .then(|| next_event(states, cursor, source_end, None, &clock, lag));
+            let next_layout = if space.motion.max_reorder_lag == u32::MAX {
+                while membership_changes.next_if(|tick| *tick <= ready).is_some() {}
+                membership_changes.peek().copied()
+            } else {
+                next
+            };
+            let window = admission::Window {
+                counts_at: states[selected].0,
+                forecast_at: ready.saturating_add(look_ahead).min(source_end),
+                source_end,
+                next_layout,
+                next_change: states.get(cursor).map(|state| state.0),
+            };
+            let (event, retry) = attempt.plan(
+                &mut debt,
+                debt_since,
+                pending_birth,
+                &window,
+                (memory, budget),
+                &landed_counts,
+            )?;
+            wake = retry;
             self.worst_planning = self.worst_planning.max(began.elapsed());
             if let Some(event) = event {
                 event.retain(events, &mut retained, memory_limit, ready)?;
             }
         }
         drop(debt);
-        let pacing = clock.finish(source_end, events);
+        self.finish_pacing(clock, retained, memory_limit)
+    }
+
+    fn finish_pacing(
+        &mut self,
+        clock: clock::Clock<'_>,
+        retained: u128,
+        memory_limit: u128,
+    ) -> Result<(), crate::tile_planner::Error> {
+        let pacing = clock.finish(self.source_end, &self.events);
         check_memory(
-            source_end,
-            retained + super::buffer_bytes(events) + pacing.retained_bytes(),
+            self.source_end,
+            retained + super::buffer_bytes(&self.events) + pacing.retained_bytes(),
             memory_limit,
         )?;
         self.pacing = pacing;
@@ -1341,6 +1360,51 @@ mod tests {
             let plan = inversion_with_services(u32::MAX, &rows, &[62]);
             prop_assert!(plan.motion_intervals().any(|(start, end)| start <= 62 && 62 < end));
             prop_assert_eq!(plan.pacing().service_tick(0, 62), 62);
+        }
+    }
+
+    #[test]
+    fn a_busy_inversion_leaves_an_independent_pair_free_to_sort() {
+        use crate::tile_planner::{Service, Services};
+
+        let mut rows = vec![vec![12.0, 13.0, 10.0, 11.0]; 201];
+        rows[0] = vec![13.0, 12.0, 11.0, 10.0];
+        let commits: Vec<_> = (1..200)
+            .step_by(10)
+            .map(|tick| Service {
+                tick,
+                repository: 0,
+            })
+            .collect();
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 4],
+                archives: &[None; 4],
+            },
+            space,
+            128 << 20,
+            None,
+            Services {
+                commits: &commits,
+                lifetime: 12,
+            },
+        )
+        .unwrap();
+        let order: Vec<_> = plan
+            .sample(190)
+            .columns
+            .iter()
+            .flat_map(super::super::columns::Column::members)
+            .collect();
+        assert_eq!(order, [0, 1, 3, 2]);
+        for (index, service) in commits.iter().enumerate() {
+            assert_eq!(
+                plan.pacing().service_tick(index, service.tick),
+                service.tick
+            );
         }
     }
 

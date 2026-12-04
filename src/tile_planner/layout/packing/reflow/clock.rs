@@ -74,6 +74,65 @@ impl<'a> Clock<'a> {
             .fold(arrival, usize::max)
     }
 
+    /// First unserved commit at or after this layout tick.
+    pub fn next_service(&self, layout: usize) -> Option<usize> {
+        let pending = &self.services[self.cursor..];
+        pending
+            .get(
+                pending.partition_point(|service| service.tick + self.padding < layout),
+            )
+            .map(|service| service.tick + self.padding)
+    }
+
+    /// Start a move behind an unrelated cast. Staying within a single repository
+    /// visit avoids a gap while the contributor departs for a different tile.
+    pub fn service_window(
+        &self,
+        earliest: usize,
+        sequence: &Sequence,
+        latest: usize,
+    ) -> Option<usize> {
+        let pending = &self.services[self.cursor.saturating_sub(1)..];
+        let end = pending.partition_point(|service| service.tick <= latest);
+        let pending = &pending[..end];
+        let first = pending
+            .partition_point(|service| service.tick + self.padding + 1 < earliest);
+        let mut visits = pending[first..]
+            .chunk_by(|a, b| a.repository == b.repository)
+            .peekable();
+        let mut touched = pending
+            .iter()
+            .filter(|service| sequence.touches(service.repository))
+            .peekable();
+        let mut clear_at = earliest;
+        while let Some(visit) = visits.next() {
+            if sequence.touches(visit[0].repository) {
+                continue;
+            }
+            let limit =
+                visits.peek().map_or(latest, |next| next[0].tick) + self.padding;
+            for cast in visit {
+                // The presentation clock includes travel before this commit when
+                // mapping the tick immediately after service to the displayed move.
+                let start = cast.tick + self.padding + 1;
+                let end = start + sequence.ticks;
+                if end > limit {
+                    break;
+                }
+                while let Some(service) =
+                    touched.next_if(|s| s.tick + self.padding < end)
+                {
+                    clear_at =
+                        clear_at.max(service.tick + self.padding + self.lifetime);
+                }
+                if start >= clear_at {
+                    return Some(start);
+                }
+            }
+        }
+        None
+    }
+
     pub fn through(&self, tick: usize) -> usize {
         self.services
             .partition_point(|service| service.tick <= tick)
@@ -109,6 +168,7 @@ impl<'a> Clock<'a> {
         ranked: &Event,
         mandatory: &Event,
         next_event: Option<usize>,
+        blocking_end: usize,
     ) -> Option<usize> {
         let mut ranked_padding = self.padding;
         let mut held_padding = self.padding;
@@ -129,7 +189,8 @@ impl<'a> Clock<'a> {
             ranked_padding += served - arrival;
             held_padding += held - baseline;
         }
-        next_event.filter(|tick| ranked.end > (tick + self.padding).max(mandatory.end))
+        next_event
+            .filter(|tick| blocking_end > (tick + self.padding).max(mandatory.end))
     }
 
     pub fn advance(&mut self, source: usize, events: &[Event]) -> usize {
