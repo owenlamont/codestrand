@@ -233,10 +233,9 @@ impl Attempt<'_, '_> {
                 .deadline(since, self.space.motion.max_reorder_lag as usize)
         });
         let mut retry = None;
-        let decision = match event.as_mut() {
+        let decision = match event.as_ref() {
             Some(ranked) if ranked.sequence.after.columns == self.target.columns => {
                 if deadline.is_some_and(|tick| self.ready >= tick) {
-                    ranked.forced = true;
                     Decision::Forced
                 } else if let Some(mandatory) =
                     self.mandatory(counts, ranked.sequence.heap_bytes())
