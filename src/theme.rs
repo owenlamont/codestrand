@@ -148,6 +148,24 @@ pub(super) struct FileTile {
     pub(super) transform: Transform,
 }
 
+const NEON_TINTS: [u32; 11] = [
+    0x0000_8f8b,
+    0x0017_43ac,
+    0x007d_0067,
+    0x00b3_46ff,
+    0x00c6_095a,
+    0x00ff_384c,
+    0x00e9_37bf,
+    0x00a2_74ff,
+    0x0000_d9ff,
+    0x0055_33cd,
+    0x0000_ba69,
+];
+
+pub(crate) fn neon_tint(index: usize) -> Color {
+    candidates::color(NEON_TINTS[index % NEON_TINTS.len()]).with_alpha(0.30)
+}
+
 impl Theme {
     pub(super) fn replay_bytes(&self) -> u128 {
         use crate::model::checkpoint_memory::{buffer_bytes, retained_fields};
@@ -199,15 +217,7 @@ impl Theme {
 
     pub(super) fn repository_tint(&self, index: usize) -> Color {
         if self.name == ThemeName::Neon {
-            const TINTS: [u32; 6] = [
-                0x0000_8f8b,
-                0x0017_43ac,
-                0x007d_0067,
-                0x00b3_46ff,
-                0x00c6_095a,
-                0x00ff_384c,
-            ];
-            return candidates::color(TINTS[index % TINTS.len()]).with_alpha(0.30);
+            return neon_tint(index);
         }
         self.glass[index % self.glass.len()]
             .base_color

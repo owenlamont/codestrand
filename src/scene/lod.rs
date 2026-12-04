@@ -12,6 +12,7 @@ pub(super) struct Lod {
     transition_seconds: crate::model::Time,
     collapsed: Vec<bool>,
     blend: Vec<f32>,
+    pub screen: Option<super::neon::Screen>,
     pub detail: Vec<f32>,
     pub glyph: Vec<f32>,
     pub size: Vec<f32>,
@@ -64,6 +65,32 @@ impl Lod {
                 self.glyphs.push(index);
             }
         }
+    }
+
+    pub(super) fn fade_subpixel(
+        &mut self,
+        layout: &Layout,
+        scales: &crate::model::glyph_scale::GlyphScale,
+        diameter: f32,
+        view: View,
+    ) {
+        let forward = (view.focus - view.eye).normalize_or_zero();
+        let focal_length = 0.5 * view.height / (0.5 * view.fov).tan();
+        for (index, dir) in layout.dirs() {
+            let center = layout
+                .repositories
+                .get(dir.repository)
+                .map_or(Vec2::ZERO, |region| region.low.midpoint(region.high));
+            let depth = (Vec3::new(center.x, 0.0, center.y) - view.eye).dot(forward);
+            let pixels =
+                diameter * scales.scale(dir.repository, dir.scale) * focal_length
+                    / depth.max(0.001);
+            if pixels < 1.0 {
+                self.detail[index] = 0.0;
+                self.glyph[index] = 0.0;
+            }
+        }
+        self.glyphs.retain(|&index| self.glyph[index] > 0.0);
     }
 
     #[cfg(test)]
@@ -204,6 +231,44 @@ mod tests {
         layout.add("a/b/two.rs", 0.0, 0);
         layout.settle(120, 1.0 / 60.0);
         layout
+    }
+
+    #[test]
+    fn subpixel_tiles_hide_at_all_depths_as_the_camera_moves() {
+        let layout = layout();
+        let scales = crate::model::glyph_scale::GlyphScale::default();
+        let focus = Vec3::ZERO;
+        for (direction, height) in [
+            (Vec3::Y, 720.0),
+            (Vec3::new(1.0, 1.0, 0.0).normalize(), 1080.0),
+        ] {
+            let mut lod = Lod::default();
+            for (pixels, expected) in [(0.75, 0.0), (1.5, 1.0), (2.1, 1.0)] {
+                lod.disable(&layout);
+                lod.glyph.fill(1.0);
+                let diameter = 0.48;
+                let fov = std::f32::consts::FRAC_PI_4;
+                let distance = diameter * layout.dir(0).scale * height
+                    / (2.0 * (fov * 0.5).tan() * pixels);
+                lod.fade_subpixel(
+                    &layout,
+                    &scales,
+                    diameter,
+                    View {
+                        eye: focus + direction * distance,
+                        focus,
+                        height,
+                        fov,
+                    },
+                );
+                assert!(
+                    lod.detail
+                        .iter()
+                        .chain(&lod.glyph)
+                        .all(|&weight| (weight - expected).abs() < 1e-5)
+                );
+            }
+        }
     }
 
     #[test]

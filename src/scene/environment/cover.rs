@@ -733,3 +733,5 @@ fn oblique_camera_keeps_tile_colors_through_birth_swap_and_archive() {
         assert_eq!(saw_overlapping_fades, archive, "{name} overlapping fades");
     }
 }
+
+mod neon;
