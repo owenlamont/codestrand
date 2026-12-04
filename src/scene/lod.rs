@@ -2,6 +2,7 @@ use bevy::prelude::*;
 
 use crate::layout::Layout;
 
+const MIN_EDGE_TILE_SIDE_PIXELS: f32 = 16.0;
 const COLLAPSE_PIXELS: f32 = 32.0;
 const EXPAND_PIXELS: f32 = 40.0;
 const TRANSITION_SECONDS: f32 = 0.3;
@@ -14,6 +15,7 @@ pub(super) struct Lod {
     blend: Vec<f32>,
     pub screen: Option<super::neon::Screen>,
     pub detail: Vec<f32>,
+    pub edge_detail: Vec<f32>,
     pub glyph: Vec<f32>,
     pub size: Vec<f32>,
     low: Vec<Vec2>,
@@ -25,6 +27,7 @@ pub(super) struct Lod {
 
 impl Lod {
     pub(super) fn disable(&mut self, layout: &Layout) {
+        self.edge_detail.clear();
         let count = layout.dir_count();
         self.collapsed.resize(count, false);
         self.collapsed.fill(false);
@@ -67,6 +70,15 @@ impl Lod {
         }
     }
 
+    pub(super) fn edge_detail(&self) -> &[f32] {
+        // Only Neon fills separate edge weights. Other themes share the detail fade.
+        if self.edge_detail.is_empty() {
+            &self.detail
+        } else {
+            &self.edge_detail
+        }
+    }
+
     pub(super) fn fade_subpixel(
         &mut self,
         layout: &Layout,
@@ -77,12 +89,16 @@ impl Lod {
         let tile_pixels: Vec<_> = layout
             .repositories
             .iter()
-            .map(|region| screen.tile_pixels_per_unit(region.low, region.high))
+            .map(|region| screen.tile_projection(region.low, region.high))
             .collect();
+        self.edge_detail.clone_from(&self.detail);
         for (index, dir) in layout.dirs() {
-            let pixels = diameter
-                * scales.scale(dir.repository, dir.scale)
-                * tile_pixels[dir.repository];
+            let (pixels_per_unit, short_side) = tile_pixels[dir.repository];
+            if short_side < MIN_EDGE_TILE_SIDE_PIXELS {
+                self.edge_detail[index] = 0.0;
+            }
+            let pixels =
+                diameter * scales.scale(dir.repository, dir.scale) * pixels_per_unit;
             if pixels < 1.0 {
                 self.detail[index] = 0.0;
                 self.glyph[index] = 0.0;
@@ -108,6 +124,7 @@ impl Lod {
         let dt = (transition_seconds - self.transition_seconds).max(0.0);
         self.seconds = Some(seconds);
         self.transition_seconds = transition_seconds;
+        self.edge_detail.clear();
         let count = layout.dir_count();
         if reset {
             self.collapsed.clear();
@@ -241,13 +258,43 @@ mod tests {
             .region_sample(&[true])
             .regions(&["tile".into()], crate::theme::Theme::neon().geometry())
             .0;
-        layout.repositories[0].low = Vec2::splat(-0.01);
-        layout.repositories[0].high = Vec2::splat(0.01);
+        layout.repositories[0].low = Vec2::splat(-2.0);
+        layout.repositories[0].high = Vec2::splat(2.0);
         layout
     }
 
     #[test]
-    fn subpixel_tiles_hide_at_all_depths_as_the_camera_moves() {
+    fn subpixel_glyphs_keep_edges_from_a_sixteen_pixel_short_side() {
+        let mut layout = layout();
+        let mut lod = Lod::default();
+        let screen = super::super::neon::Screen {
+            clip: Mat4::from_cols(Vec4::X, Vec4::Z, Vec4::Y, Vec4::W),
+            half_viewport: Vec2::splat(256.0),
+        };
+        let scales = crate::model::glyph_scale::GlyphScale::default();
+        for (width, height, yaw, expected_edge) in [
+            (48.0, 15.0, 0.0, 0.0),
+            (15.0, 48.0, 0.0, 0.0),
+            (48.0, 16.0, 0.0, 1.0),
+            (4.0, 200.0, std::f32::consts::FRAC_PI_4, 0.0),
+            (20.0, 200.0, std::f32::consts::FRAC_PI_4, 1.0),
+        ] {
+            let screen = super::super::neon::Screen {
+                clip: screen.clip * Mat4::from_rotation_y(yaw),
+                ..screen
+            };
+            layout.repositories[0].low = Vec2::ZERO;
+            layout.repositories[0].high =
+                Vec2::new(width, height) / screen.half_viewport;
+            lod.disable(&layout);
+            lod.fade_subpixel(&layout, &scales, 0.001, screen);
+            assert_eq!(lod.edge_detail(), vec![expected_edge; layout.dir_count()]);
+            assert!(lod.detail.iter().all(|&detail| detail == 0.0));
+        }
+    }
+
+    #[test]
+    fn subpixel_glyphs_hide_at_all_depths_as_the_camera_moves() {
         let layout = layout();
         let scales = crate::model::glyph_scale::GlyphScale::default();
         let focus = Vec3::ZERO;

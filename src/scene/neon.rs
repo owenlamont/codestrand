@@ -76,6 +76,7 @@ impl RibbonMaterial {
         }
     }
 }
+const EDGE_FLOOR_PIXELS: f32 = 2.0;
 // In core-width units, including the 1.70-width halo outside each side.
 pub(super) const RADIUS: f32 = 2.2;
 
@@ -179,7 +180,7 @@ impl Screen {
         }
     }
 
-    pub fn tile_pixels_per_unit(self, low: Vec2, high: Vec2) -> f32 {
+    pub fn tile_projection(self, low: Vec2, high: Vec2) -> (f32, f32) {
         let corners = [
             low,
             Vec2::new(high.x, low.y),
@@ -190,13 +191,18 @@ impl Screen {
         let Some((polygon, len)) =
             super::names::clip_quad(corners, &super::names::CLIP_PLANES)
         else {
-            return 0.0;
+            return (0.0, 0.0);
         };
-        let nearest = polygon[..len]
-            .iter()
-            .map(|p| p.w)
-            .fold(f32::INFINITY, f32::min);
-        self.clip.row(1).truncate().length() * self.half_viewport.y / nearest
+        let mut nearest = f32::INFINITY;
+        let mut pixels = [Vec2::ZERO; super::names::MAX_CLIPPED_VERTICES];
+        for (pixel, p) in pixels.iter_mut().zip(&polygon[..len]) {
+            nearest = nearest.min(p.w);
+            *pixel = p.xy() / p.w * self.half_viewport;
+        }
+        (
+            self.clip.row(1).truncate().length() * self.half_viewport.y / nearest,
+            minimum_width(&pixels[..len]),
+        )
     }
 
     pub fn ribbon_floor(self, from: Vec3, to: Vec3, rise: f32, height: f32) -> f32 {
@@ -229,11 +235,29 @@ impl Screen {
             / far.w;
         let pixels_per_unit = tangent.perp_dot(derivative).abs();
         if pixels_per_unit > f32::EPSILON {
-            2.0 / pixels_per_unit
+            EDGE_FLOOR_PIXELS / pixels_per_unit
         } else {
             0.0
         }
     }
+}
+
+fn minimum_width(polygon: &[Vec2]) -> f32 {
+    // A convex polygon's narrowest enclosing strip has one side along an edge.
+    polygon
+        .iter()
+        .zip(polygon.iter().cycle().skip(1))
+        .filter_map(|(&a, &b)| {
+            let direction = (b - a).try_normalize()?;
+            Some(
+                polygon
+                    .iter()
+                    .map(|&p| direction.perp_dot(p - a).abs())
+                    .fold(0.0, f32::max),
+            )
+        })
+        .reduce(f32::min)
+        .unwrap_or(0.0)
 }
 
 #[cfg(test)]
