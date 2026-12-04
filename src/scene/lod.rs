@@ -2,6 +2,7 @@ use bevy::prelude::*;
 
 use crate::layout::Layout;
 
+const MIN_EDGE_TILE_SIDE_PIXELS: f32 = 16.0;
 const COLLAPSE_PIXELS: f32 = 32.0;
 const EXPAND_PIXELS: f32 = 40.0;
 const TRANSITION_SECONDS: f32 = 0.3;
@@ -91,14 +92,13 @@ impl Lod {
             .collect();
         self.edge_detail.clone_from(&self.detail);
         for (index, dir) in layout.dirs() {
-            let (pixels_per_unit, span) = tile_pixels[dir.repository];
-            let tiny = span < super::neon::EDGE_FLOOR_PIXELS;
-            if tiny {
+            let (pixels_per_unit, short_side) = tile_pixels[dir.repository];
+            if short_side < MIN_EDGE_TILE_SIDE_PIXELS {
                 self.edge_detail[index] = 0.0;
             }
             let pixels =
                 diameter * scales.scale(dir.repository, dir.scale) * pixels_per_unit;
-            if pixels < 1.0 || tiny {
+            if pixels < 1.0 {
                 self.detail[index] = 0.0;
                 self.glyph[index] = 0.0;
             }
@@ -263,14 +263,20 @@ mod tests {
     }
 
     #[test]
-    fn subpixel_glyphs_keep_edges_only_when_the_tile_spans_the_stroke() {
+    fn subpixel_glyphs_keep_edges_from_a_sixteen_pixel_short_side() {
         let mut layout = layout();
         let mut lod = Lod::default();
-        let screen = screen(view(100.0));
+        let screen = super::super::neon::Screen {
+            clip: Mat4::from_cols(Vec4::X, Vec4::Z, Vec4::Y, Vec4::W),
+            half_viewport: Vec2::splat(64.0),
+        };
         let scales = crate::model::glyph_scale::GlyphScale::default();
-        for (half_side, expected_edge) in [(4.0, 1.0), (0.01, 0.0)] {
-            layout.repositories[0].low = Vec2::splat(-half_side);
-            layout.repositories[0].high = Vec2::splat(half_side);
+        for (width, height, expected_edge) in
+            [(48.0, 15.0, 0.0), (15.0, 48.0, 0.0), (48.0, 16.0, 1.0)]
+        {
+            layout.repositories[0].low = Vec2::ZERO;
+            layout.repositories[0].high =
+                Vec2::new(width, height) / screen.half_viewport;
             lod.disable(&layout);
             lod.fade_subpixel(&layout, &scales, 0.001, screen);
             assert_eq!(lod.edge_detail(), vec![expected_edge; layout.dir_count()]);
