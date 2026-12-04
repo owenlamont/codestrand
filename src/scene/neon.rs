@@ -194,17 +194,14 @@ impl Screen {
             return (0.0, 0.0);
         };
         let mut nearest = f32::INFINITY;
-        let mut low = Vec2::splat(f32::INFINITY);
-        let mut high = Vec2::splat(f32::NEG_INFINITY);
-        for p in &polygon[..len] {
+        let mut pixels = [Vec2::ZERO; super::names::MAX_CLIPPED_VERTICES];
+        for (pixel, p) in pixels.iter_mut().zip(&polygon[..len]) {
             nearest = nearest.min(p.w);
-            let pixel = p.xy() / p.w * self.half_viewport;
-            low = low.min(pixel);
-            high = high.max(pixel);
+            *pixel = p.xy() / p.w * self.half_viewport;
         }
         (
             self.clip.row(1).truncate().length() * self.half_viewport.y / nearest,
-            (high - low).min_element(),
+            minimum_width(&pixels[..len]),
         )
     }
 
@@ -243,6 +240,24 @@ impl Screen {
             0.0
         }
     }
+}
+
+fn minimum_width(polygon: &[Vec2]) -> f32 {
+    // A convex polygon's narrowest enclosing strip has one side along an edge.
+    polygon
+        .iter()
+        .zip(polygon.iter().cycle().skip(1))
+        .filter_map(|(&a, &b)| {
+            let direction = (b - a).try_normalize()?;
+            Some(
+                polygon
+                    .iter()
+                    .map(|&p| direction.perp_dot(p - a).abs())
+                    .fold(0.0, f32::max),
+            )
+        })
+        .reduce(f32::min)
+        .unwrap_or(0.0)
 }
 
 #[cfg(test)]

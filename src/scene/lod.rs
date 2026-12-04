@@ -71,6 +71,7 @@ impl Lod {
     }
 
     pub(super) fn edge_detail(&self) -> &[f32] {
+        // Only Neon fills separate edge weights. Other themes share the detail fade.
         if self.edge_detail.is_empty() {
             &self.detail
         } else {
@@ -268,12 +269,20 @@ mod tests {
         let mut lod = Lod::default();
         let screen = super::super::neon::Screen {
             clip: Mat4::from_cols(Vec4::X, Vec4::Z, Vec4::Y, Vec4::W),
-            half_viewport: Vec2::splat(64.0),
+            half_viewport: Vec2::splat(256.0),
         };
         let scales = crate::model::glyph_scale::GlyphScale::default();
-        for (width, height, expected_edge) in
-            [(48.0, 15.0, 0.0), (15.0, 48.0, 0.0), (48.0, 16.0, 1.0)]
-        {
+        for (width, height, yaw, expected_edge) in [
+            (48.0, 15.0, 0.0, 0.0),
+            (15.0, 48.0, 0.0, 0.0),
+            (48.0, 16.0, 0.0, 1.0),
+            (4.0, 200.0, std::f32::consts::FRAC_PI_4, 0.0),
+            (20.0, 200.0, std::f32::consts::FRAC_PI_4, 1.0),
+        ] {
+            let screen = super::super::neon::Screen {
+                clip: screen.clip * Mat4::from_rotation_y(yaw),
+                ..screen
+            };
             layout.repositories[0].low = Vec2::ZERO;
             layout.repositories[0].high =
                 Vec2::new(width, height) / screen.half_viewport;

@@ -184,10 +184,10 @@ brighter shade of the tile colour and a steady halo. All directory depths share 
 core width. Larger tiles have slightly wider edges. The camera keeps visible cores at
 least two pixels wide before collapse fades them. Only the part of an edge inside the
 view sets this minimum. File glyphs disappear when their diameter falls below one
-pixel across the visible part of the tile. Directory edges disappear when the shorter
-side of the visible tile projects below 16 pixels. Rounded joins keep the same
-brightness as isolated edges. A square marks the tile root or a directory
-awaiting its first edge.
+physical pixel across the visible part of the tile. Directory edges disappear when
+the visible tile measures less than 16 physical pixels across its narrowest direction.
+Rounded joins keep the same brightness as isolated edges. When glyphs are visible,
+a square marks the tile root or a directory awaiting its first edge.
 
 ## File heat
 
