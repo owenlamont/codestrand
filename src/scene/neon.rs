@@ -136,12 +136,9 @@ pub(super) fn core_width(planner_side: f32, field_scale: f32) -> f32 {
         / field_scale
 }
 
-pub(super) fn edge_width(
+pub(super) fn nominal_width(
     region: &crate::layout::RepositoryRegion,
     field_scale: f32,
-    screen: Option<Screen>,
-    from: Vec3,
-    to: Vec3,
 ) -> f32 {
     let side = region.tile.map_or_else(
         || (region.high - region.low).element_product().sqrt(),
@@ -151,7 +148,6 @@ pub(super) fn edge_width(
         },
     );
     core_width(side, field_scale)
-        .max(screen.map_or(0.0, |projection| projection.core_floor(from, to)))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -161,10 +157,12 @@ pub(super) struct Screen {
 }
 
 impl Screen {
-    pub fn core_floor(self, from: Vec3, to: Vec3) -> f32 {
+    pub fn ribbon_floor(self, from: Vec3, to: Vec3, rise: f32, height: f32) -> f32 {
+        // The vertex shader draws at local y = 0.5 above the raised edge transform.
+        let surface = Vec3::Y * (rise + 0.5 * height);
         let normal = Vec3::Y.cross(to - from).normalize_or_zero();
         let across = self.clip * normal.extend(0.0);
-        let [a, b] = [from, to].map(|point| self.clip * point.extend(1.0));
+        let [a, b] = [from, to].map(|point| self.clip * (point + surface).extend(1.0));
         let ndc = |v: Vec4| v.truncate().truncate() / v.w;
         let tangent = ((ndc(b) - ndc(a)) * self.half_viewport).normalize_or_zero();
         // Perspective derivative perpendicular to the projected centreline, at its far end.
@@ -226,15 +224,19 @@ mod tests {
                 };
                 let from = Vec3::new(-1.0, 0.0, 2.0);
                 for to in [Vec3::X, Vec3::NEG_Z, Vec3::new(-2.0, 0.0, 3.0)] {
-                    assert_floor(screen, from, to);
+                    assert_floor(screen, from, to, 0.0);
+                    assert_floor(screen, from, to, 1.5);
                 }
             }
         }
     }
-    fn assert_floor(screen: Screen, from: Vec3, to: Vec3) {
+    fn assert_floor(screen: Screen, from: Vec3, to: Vec3, rise: f32) {
         let project =
             |p| screen.clip.project_point3(p).truncate() * screen.half_viewport;
-        let width = screen.core_floor(from, to);
+        let height = 0.2;
+        let width = screen.ribbon_floor(from, to, rise, height);
+        let from = from + Vec3::Y * (rise + height / 2.0);
+        let to = to + Vec3::Y * (rise + height / 2.0);
         let offset = Vec3::Y.cross(to - from).normalize() * width * 0.5;
         let tangent = (project(to) - project(from)).normalize();
         let widths = [from, from.midpoint(to), to].map(|p| {

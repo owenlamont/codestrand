@@ -710,11 +710,16 @@ mod tests {
     }
 
     #[test]
-    fn neon_has_bare_untinted_icons_and_wider_trunks() {
+    fn neon_has_bare_untinted_icons() {
         let theme = Theme::neon();
         assert!(theme.file_tile.is_none());
         assert_eq!(theme.glyph_material.base_color, Color::WHITE);
         assert!(theme.glyph_material.unlit);
+    }
+
+    #[test]
+    fn phosphor_has_wider_trunks() {
+        let theme = Theme::phosphor();
         assert!(theme.directory_edge_width(1) > theme.directory_edge_width(4));
         assert_eq!(
             theme.directory_edge_width(4),

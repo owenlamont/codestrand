@@ -77,11 +77,18 @@ impl Lod {
         let forward = (view.focus - view.eye).normalize_or_zero();
         let focal_length = 0.5 * view.height / (0.5 * view.fov).tan();
         for (index, dir) in layout.dirs() {
-            let center = layout
-                .repositories
-                .get(dir.repository)
-                .map_or(Vec2::ZERO, |region| region.low.midpoint(region.high));
-            let depth = (Vec3::new(center.x, 0.0, center.y) - view.eye).dot(forward);
+            let nearest =
+                layout
+                    .repositories
+                    .get(dir.repository)
+                    .map_or(Vec2::ZERO, |region| {
+                        Vec2::select(
+                            forward.xz().cmpge(Vec2::ZERO),
+                            region.low,
+                            region.high,
+                        )
+                    });
+            let depth = (Vec3::new(nearest.x, 0.0, nearest.y) - view.eye).dot(forward);
             let pixels =
                 diameter * scales.scale(dir.repository, dir.scale) * focal_length
                     / depth.max(0.001);
@@ -269,6 +276,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_oblique_tile_keeps_detail_when_only_the_near_side_is_legible() {
+        let mut layout = layout();
+        layout.repositories = layout
+            .region_sample(&[true])
+            .regions(&["tile".into()], crate::theme::Theme::neon().geometry())
+            .0;
+        layout.repositories[0].low = Vec2::splat(-40.0);
+        layout.repositories[0].high = Vec2::splat(40.0);
+        let mut lod = Lod::default();
+        lod.disable(&layout);
+        let view = View {
+            eye: Vec3::new(0.0, 10.0, 60.0),
+            focus: Vec3::ZERO,
+            height: 100.0,
+            fov: std::f32::consts::FRAC_PI_2,
+        };
+        // At the centre the diameter projects to 0.82 px, at the near side to over 2 px.
+        lod.fade_subpixel(
+            &layout,
+            &crate::model::glyph_scale::GlyphScale::default(),
+            1.0 / layout.dir(0).scale,
+            view,
+        );
+        assert!(lod.detail.iter().all(|&detail| detail > 0.0));
     }
 
     #[test]
