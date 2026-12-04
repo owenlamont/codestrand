@@ -603,8 +603,10 @@ fade and closure, only gutters show the background. Tiles stay disjoint during e
 rank (0 through 4294967295, inclusive). The default of 0 reorders eagerly. With a
 positive value, a reorder can use a gap in activity. If it would delay a commit,
 the tiles can keep their order while their areas follow the file counts. At the
-deadline, restoring rank may pause history. A `--max-planning-time` hit can
-extend this best-effort bound.
+deadline, a planned reorder reserves the tiles it moves. Rays already in flight to
+those tiles land first. Commits to other tiles can continue in order until a commit
+needs a moving tile. That commit waits for its tile to finish moving. The deadline is
+best effort when the planner cannot find a ranked route within its limit.
 
 `--tile-motion-speed` scales tile edge travel in preview and export (0.25 through 2,
 inclusive, default 1). At 2, edges can travel 24 reference pixels per tick. The

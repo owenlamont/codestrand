@@ -21,6 +21,7 @@ pub(super) struct Event {
     pub start: usize,
     pub end: usize,
     pub sequence: Sequence,
+    forced: bool,
     #[cfg(test)]
     pending_birth: Option<usize>,
 }
@@ -46,6 +47,7 @@ impl Event {
                 + sequence.ticks
                 + usize::from(primitives > 0) * ORDER_HOLD_TICKS,
             sequence,
+            forced: false,
             #[cfg(test)]
             pending_birth,
         }
@@ -240,6 +242,7 @@ fn current_target(
     let (mut target, mut pending_birth) = target_for(&current);
     if target != current
         && let Some(previous) = events.last_mut()
+        && !previous.forced
         && arrived < previous.start + previous.sequence.ticks
     {
         *retained -= previous.sequence.heap_bytes();
@@ -1232,6 +1235,57 @@ mod tests {
                 );
             } else {
                 assert_eq!(pacing.service_tick(0, 1000), 1000);
+            }
+        }
+    }
+
+    #[test]
+    fn a_forced_reorder_reserves_moving_tiles_while_their_rays_land() {
+        use crate::tile_planner::{Service, Services};
+        for (counts_change, next_target) in [(false, 0), (false, 3), (true, 3)] {
+            let mut rows = vec![vec![12.0, 11.0, 9.0, 10.0]; 125];
+            rows[0].swap(2, 3);
+            if counts_change {
+                for counts in &mut rows[5..] {
+                    counts[3] += 1.0;
+                }
+            }
+            let commits: Vec<_> = (1..=14)
+                .map(|tick| Service {
+                    tick,
+                    repository: match tick {
+                        1..=3 => 3,
+                        8 => next_target,
+                        _ => 0,
+                    },
+                })
+                .collect();
+            let mut space = Space::new(4.0, 1.0);
+            space.motion.max_reorder_lag = 2;
+            let plan = Program::compile_with_services(
+                Timeline {
+                    live_files: &rows,
+                    births: &[(0, 0); 4],
+                    archives: &[None; 4],
+                },
+                space,
+                128 << 20,
+                None,
+                Services {
+                    commits: &commits,
+                    lifetime: 12,
+                },
+            )
+            .unwrap();
+            let (start, end) = plan.motion_intervals().next().unwrap();
+            assert_eq!(start, plan.pacing().service_tick(2, 3) + 12);
+            for tick in 4..8 {
+                assert_eq!(plan.pacing().service_tick(tick - 1, tick), tick);
+            }
+            if next_target == 3 {
+                assert!(plan.pacing().service_tick(7, 8) >= end);
+            } else {
+                assert_eq!(plan.pacing().service_tick(13, 14), 14);
             }
         }
     }

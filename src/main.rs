@@ -276,7 +276,9 @@ struct Source {
     gutter: f32,
 
     /// Maximum displayed commits to defer a tile reorder (0–4294967295, both inclusive).
-    /// Zero reorders eagerly. The bound is best effort; a --max-planning-time hit can extend it.
+    /// Zero reorders eagerly. At the limit, commits to moving tiles wait while in-flight rays
+    /// land and the tiles move. Other tiles can still serve commits in order.
+    /// The deadline is best effort when the planning limit prevents a ranked route.
     #[arg(long, default_value_t = 0, value_name = "COMMITS")]
     max_reorder_lag: u32,
     /// Tile edge speed relative to 12 reference pixels per tick (0.25–2, both inclusive).
