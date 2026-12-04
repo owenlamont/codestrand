@@ -623,6 +623,40 @@ fn a_dominant_repository_keeps_glyph_coverage_when_its_neighbour_arrives() {
     );
 }
 
+#[test]
+fn rays_stay_local_while_other_repositories_reorder() {
+    let cast = |repository, day, files: std::ops::Range<usize>| {
+        namespaced_event(
+            repository,
+            day,
+            Identity::new("Ada", "ada@example.test"),
+            files
+                .map(|id| change(&format!("file-{id}.rs"), Kind::Added))
+                .collect(),
+        )
+    };
+    let mut events: Vec<_> = [12, 11, 10, 9]
+        .into_iter()
+        .enumerate()
+        .map(|(repo, size)| cast(repo, 0, 0..size))
+        .collect();
+    events.push(cast(3, 60, 9..12));
+    for day in 61..81 {
+        let mut event = cast(0, day, 0..1);
+        event.changes[0].kind = Kind::Modified;
+        events.push(event);
+    }
+    let mut options = Options {
+        seconds_per_day: 0.2,
+        max_idle_seconds: 12.0,
+        ..Options::default()
+    };
+    options.tile_motion.max_reorder_lag = u32::MAX;
+    let labels = ["Busy", "Second", "Third", "Growing"].map(String::from);
+    let report = replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+    assert!(report.ray_during_independent_move);
+}
+
 fn exchange_timing_scenario(write_delay: i64) -> (Vec<Event>, Vec<String>, Options) {
     let history = History {
         repositories: 6,
@@ -724,12 +758,20 @@ fn short_histories_preserve_playback_invariants() {
     );
     TestRunner::new(config)
         .run(&histories(2..=5, 1..=8, 0..=2, 6..=12), |history| {
-            let report = history.replay(CI_TICK_LIMIT)?;
-            println!(
-                "Raw glyph width ratios: worst {:.4} at {:?}, P90 {:?} (tick, smallest repo, largest repo)",
-                report.worst_glyph_ratio, report.worst_glyph_at, report.glyph_ratio_p90,
-            );
-            report.check_glyph_exemptions()
+            for lag in [0, u32::MAX] {
+                let (events, labels, mut options) = history.scenario(None);
+                options.tile_motion.max_reorder_lag = lag;
+                let report =
+                    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None)?;
+                println!(
+                    "Lag {lag}: worst raw glyph width ratio {:.4} at {:?}, P90 {:?}",
+                    report.worst_glyph_ratio,
+                    report.worst_glyph_at,
+                    report.glyph_ratio_p90,
+                );
+                report.check_glyph_exemptions()?;
+            }
+            Ok(())
         })
         .unwrap_or_else(|error| panic!("playback seed {seed:?}: {error}"));
 }

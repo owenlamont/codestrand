@@ -45,6 +45,7 @@ pub(super) struct Replay {
     pub arrivals_at_seam: u32,
     pub moving_docks: u32,
     pub rays_on_resizing_tiles: usize,
+    pub ray_during_independent_move: bool,
     pub cross_repo_services: u32,
     pub ring_frames: u32,
     pub ring_seams: u32,
@@ -711,6 +712,9 @@ impl Audit {
             repository,
             target,
         );
+        self.report.ray_during_independent_move =
+            self.report.ray_during_independent_move
+                || sim.packing.independent_move_at(sim.clock.rows(tick).0);
         let from = beam.from.xz();
         let to = beam.to.xz();
         if self.resizing_tiles.contains(&repository) {

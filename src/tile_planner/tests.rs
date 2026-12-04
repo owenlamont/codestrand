@@ -659,7 +659,8 @@ proptest! {
     fn paced_count_changes_finish_with_certified_edges(
         initial in prop::collection::vec(1_u16..=12, 2..=4),
         changes in prop::collection::vec((any::<u8>(), 0_u8..=3, 0_u16..=20), 1..=4),
-        lag in 1..=5_u32,
+        lag in prop::sample::select(vec![1, 5, u32::MAX]),
+        visit in any::<u8>(),
         speed in prop::sample::select(vec![0.25, 1.0, 2.0]),
     ) {
         let history = History::changing(&initial, &changes);
@@ -668,8 +669,20 @@ proptest! {
             max_reorder_lag: lag,
             speed: super::EdgeSpeed(speed),
         };
+        let repository = usize::from(visit) % initial.len();
+        let end = timeline.archives[repository]
+            .map_or(timeline.live_files.len(), |exit| usize::try_from(exit.start).unwrap());
+        let commits: Vec<_> = (1..end)
+            .step_by(10)
+            .map(|tick| super::Service { tick, repository })
+            .collect();
+        let services = super::Services {
+            commits: &commits,
+            flight: 12,
+            lifetime: 24,
+        };
         let planned = super::plan_with_head_sizes(
-            timeline, 4.0, 128 << 20, None, super::Services::default(), &[], motion,
+            timeline, 4.0, 128 << 20, None, services, &[], motion,
         )
         .map_err(|error| TestCaseError::fail(error.to_string()))?;
         audit_case(&planned, timeline)

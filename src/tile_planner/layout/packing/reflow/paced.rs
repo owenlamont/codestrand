@@ -26,6 +26,8 @@ pub(super) struct Event {
     #[cfg(test)]
     pub padding_start: usize,
     casts: CastPolicy,
+    #[cfg(test)]
+    independent: bool,
     holds_order: bool,
     pub start: usize,
     pub end: usize,
@@ -51,6 +53,8 @@ impl Event {
             #[cfg(test)]
             padding_start,
             casts: CastPolicy::Reserve,
+            #[cfg(test)]
+            independent: false,
             holds_order: primitives > 0,
             start,
             end: start
@@ -991,6 +995,15 @@ impl Program {
                 "target": bounds(motion.motion.target()),
             })).collect::<Vec<_>>()),
             "trails": self.trails(tick).iter().map(|(id, tile)| serde_json::json!({"id": id, "bounds": [tile.low.x, tile.low.y, tile.high.x, tile.high.y]})).collect::<Vec<_>>()
+        })
+    }
+
+    #[cfg(test)]
+    pub fn independent_move_at(&self, tick: usize) -> bool {
+        let index = self.events.partition_point(|event| event.start <= tick);
+        index.checked_sub(1).is_some_and(|i| {
+            let event = &self.events[i];
+            event.independent && tick - event.start < event.sequence.ticks
         })
     }
 

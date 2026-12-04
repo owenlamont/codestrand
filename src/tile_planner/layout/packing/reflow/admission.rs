@@ -304,6 +304,10 @@ impl Attempt<'_, '_> {
                 .deadline
                 .is_some_and(|limit| std::time::Instant::now() >= limit)
             {
+                eprintln!(
+                    "tile pacing event={} decision=defer-independent-move limit=planning-time",
+                    self.ready
+                );
                 break;
             }
             let guest = order[from];
@@ -341,9 +345,14 @@ impl Attempt<'_, '_> {
                 };
                 event.end += start - event.start;
                 event.start = start;
-                if event.cache_bytes() <= remaining {
-                    return Some(event);
+                if event.cache_bytes() > remaining {
+                    continue;
                 }
+                #[cfg(test)]
+                {
+                    event.independent = true;
+                }
+                return Some(event);
             }
         }
         None

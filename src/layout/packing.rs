@@ -471,6 +471,13 @@ impl Packing {
     }
 
     #[cfg(test)]
+    pub(crate) fn independent_move_at(&self, tick: u64) -> bool {
+        self.lifecycle.as_ref().is_some_and(|plan| {
+            plan.independent_move_at(usize::try_from(tick).expect("bounded tick"))
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn exchange_count(&self) -> usize {
         self.lifecycle
             .as_deref()
