@@ -43,6 +43,17 @@ codestrand export frames --config codestrand.toml --start-date 2025-06-01
 Codestrand reads a config file only when `--config` names it. A file can enable avatar
 fetching or choose the FFmpeg executable, so treat one from elsewhere like a script.
 
+## Tile motion
+
+`max-reorder-lag` lets commits proceed while a tile waits to regain its size rank.
+It accepts 0 through 4294967295 displayed commits, inclusive. The default of 0
+reorders eagerly. At the limit a reorder can pause commits. A planning limit hit
+can extend the wait.
+
+`tile-motion-speed` multiplies the speed of tile edges. It accepts 0.25 through 2,
+inclusive, and defaults to 1. Doubling it doubles the edge speed limit while
+preserving the settled hold and archive fade durations.
+
 ## Advanced settings
 
 `--max-planning-time` sets the time allowed for each layout event in seconds. The

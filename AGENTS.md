@@ -113,7 +113,8 @@ until a repository or commit arrives. Births and tile motions leave no uncovered
 non-gutter area; whole-playback checks allow only floating-point rounding tolerance.
 Cover counts heads and tails.
 
-Settled tiles sit in columns in descending area, largest at the top left. Shares follow
+By default, settled tiles sit in columns in descending area, largest at the top left.
+With positive reorder lag they may hold order while commits run. Shares follow
 live-file counts within rank 2 and the title floors; the two-tile solver minimises the
 worst relative deviation. Rank 4 is best effort, never a reason to refuse. The generated
 check of ranks 4 and 5 is currently ignored. Coverage is live files × glyph width² ÷
@@ -131,12 +132,12 @@ cover, disjoint finite geometry and the minimum side stay hard. No tile appears 
 its displayed birth begins.
 
 Tiles change place only by swap, transfer or insert; births, archives and share changes
-resize them. A motion's edges hold one speed of at most 12 reference px per tick, with a
-shorter tick allowed at each end. A resize moves 12 px per tick and then the remainder;
-a swap or insert phase splits its travel evenly over whole ticks, so a 25 px phase runs
-8.3 px per tick. History advances during motion: the first commit needing a moving tile
-waits for it, and outstanding rays land before their tile moves. A settled order holds
-for at least 3 s. During a motion, content and title stay in a rectangular head that
+resize them. The default edge cap is 12 reference px per tick, scaled by
+`--tile-motion-speed`. A resize moves at the cap with a shorter final tick;
+a swap or insert phase splits its travel evenly over whole ticks. At default, a 25 px
+phase runs 8.3 px per tick. History advances during motion: the first commit needing a
+moving tile waits for it, and outstanding rays land before their tile moves. A settled
+order holds for at least 3 s. During motion, content and title stay in a head that
 keeps the title floor and the minimum side; tails are plain tile background. Rank 2's
 aspect caps apply to settled tiles, and its minimum side is waived only while a tile
 enters or leaves.

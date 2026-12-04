@@ -308,7 +308,7 @@ Contributor names use a 12-pixel screen font. Directory and touched-file labels 
 10-pixel screen font and can end in an ellipsis when space runs out.
 
 The opening shows every repository still active from before the selected range.
-Tiles sit in columns in descending size, with the largest at the top left.
+By default, tiles sit in columns in descending size, with the largest at the top left.
 If none are active, the first repository has a lead-in tile.
 New tiles use a nominal 1.5 seconds of lead-in and settle before their first commit.
 Growth can overlap for nearby arrivals. Commits retain their order.
@@ -317,8 +317,20 @@ Shared boundaries move to balance area against live file counts. When counts cha
 the size order, tiles swap places, transfer between columns or insert into a new
 position. A moving tile keeps its files and title in a rectangular head, and a tail in
 the tile's background colour covers the ground it is leaving. Tile edges move at up to
-12 reference pixels per tick, 720 per playback second. Apart from an ending tile's
+12 reference pixels per tick at the default speed, or 720 per playback second.
+Apart from an ending tile's
 fade and closure, only gutters show the background. Tiles stay disjoint during every move.
+
+`--max-reorder-lag` sets how many displayed commits a tile can wait to regain its
+rank (0 through 4294967295, inclusive). The default of 0 reorders eagerly. With a
+positive value, a reorder can use a gap in activity. If it would delay a commit,
+the tiles can keep their order while their areas follow the file counts. At the
+deadline, restoring rank may pause history. A `--max-planning-time` hit can
+extend this best-effort bound.
+
+`--tile-motion-speed` scales tile edge travel in preview and export (0.25 through 2,
+inclusive, default 1). At 2, edges can travel 24 reference pixels per tick. The
+three-second hold between reorders and the archive fade keep their durations.
 
 Settled tiles are at most five times as wide as tall and at most twice as tall as wide,
 inclusive, and every side is at least 16 reference pixels. A title keeps at least four
