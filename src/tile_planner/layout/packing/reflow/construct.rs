@@ -198,10 +198,7 @@ impl Builder {
     }
 
     pub fn resize(&mut self, after: Layout) {
-        if self.current.columns == after.columns
-            && !self.current.aligned_columns()
-            && after.aligned_columns()
-        {
+        if self.current.can_align_to(&after) {
             let mut aligned = self.current.clone();
             for (cell, goal) in aligned
                 .tiles
@@ -537,8 +534,28 @@ mod tests {
         }
         builder.current = before.clone();
         builder.resize(after.clone());
-        super::super::sequence::Sequence::new(before, after, builder.moves)
-            .audit(space);
+        super::super::sequence::Sequence::new(
+            before.clone(),
+            after.clone(),
+            builder.moves,
+        )
+        .audit(space);
+        let mut deferred = space;
+        deferred.motion.max_reorder_lag = u32::MAX;
+        let plan = super::super::search::constructive::plan(
+            &before,
+            &after,
+            deferred,
+            u128::MAX,
+        )
+        .expect("a staggered seam can straighten before the rows resize");
+        super::super::sequence::Sequence::grouped(
+            before,
+            after,
+            plan.motions,
+            plan.groups,
+        )
+        .audit(deferred);
     }
 
     use super::*;

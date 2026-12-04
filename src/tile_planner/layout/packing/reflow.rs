@@ -84,6 +84,12 @@ impl Layout {
             .enumerate()
             .all(|(id, tile)| tile.is_none_or(|tile| self.head_fits(id, tile)))
     }
+    fn can_align_to(&self, goal: &Self) -> bool {
+        self.columns == goal.columns
+            && !self.aligned_columns()
+            && goal.aligned_columns()
+    }
+
     fn aligned_columns(&self) -> bool {
         self.columns.iter().all(|column| {
             let mut cells = column.members().filter_map(|id| self.gutters[id]);

@@ -45,7 +45,9 @@ struct Route<'a> {
 
 impl Route<'_> {
     fn finish(mut self, before: &Layout) -> Option<Plan> {
-        if !super::reaches_goal(&self.current, self.goal) {
+        let align = self.space.motion.max_reorder_lag == u32::MAX
+            && self.current.can_align_to(self.goal);
+        if !align && !super::reaches_goal(&self.current, self.goal) {
             return None;
         }
         let mut group = Group::new(self.motions.len(), &self.current, self.goal);
