@@ -61,6 +61,7 @@ fn same_tick_services_keep_their_individual_waits() {
         super::Services {
             commits: &commits,
             lifetime: 0,
+            flight: 0,
         },
     )
     .unwrap();

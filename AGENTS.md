@@ -139,11 +139,13 @@ cross-column inserts also advance at the cap, then cover the remainder. Swaps an
 same-column insert phases split travel evenly over whole ticks. At default, a 25 px
 cross-column insert advances 12, 12 and 1 px. History advances during motion. The first
 commit needing a moving tile waits for it. Rays can land while a tile resizes in place
-or another tile is born by resizing. Rays land before a swap, transfer, insert or archive
-fade. A settled order holds for at least 3 s. At maximum lag, births and share changes
-can use that hold, and existing tiles can start a cast during an in-place resize.
-A local reorder may run during service to an unaffected repository if its rays stay
-legal and the move finishes before the next visit.
+or another tile is born by resizing. Rays land before a swap, transfer or insert. At
+lower lag settings affected rays also land before an archive fades. At maximum lag, an
+archive reserves its swept area and adjacent tiles while distant survivors can serve
+commits. A settled order holds for at least 3 s. At maximum lag, births and share
+changes can use that hold, and existing tiles can start a cast during an in-place
+resize. A local reorder may run during service to an unaffected repository if the move
+finishes while its rays remain active.
 During motion, content and title stay in a head that keeps the title floor and the
 minimum side; tails are plain tile background.
 Rank 2's aspect caps apply to settled tiles, and its minimum side is waived only while

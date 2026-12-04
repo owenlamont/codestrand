@@ -43,6 +43,7 @@ pub struct Service {
 pub struct Services<'a> {
     pub commits: &'a [Service],
     pub lifetime: usize,
+    pub flight: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

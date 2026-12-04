@@ -12,13 +12,20 @@ const COALESCE_TICKS: usize = 60;
 const ORDER_HOLD_TICKS: usize = 180;
 const MEMBERSHIP_LOOK_AHEAD_TICKS: usize = 600;
 
+#[derive(Debug, PartialEq, Eq)]
+enum CastPolicy {
+    Reserve,
+    ResizeInPlace,
+    ArchiveInPlace,
+}
+
 #[derive(Debug)]
 pub(super) struct Event {
     #[cfg(test)]
     pub source: usize,
     #[cfg(test)]
     pub padding_start: usize,
-    concurrent_resize: bool,
+    casts: CastPolicy,
     holds_order: bool,
     pub start: usize,
     pub end: usize,
@@ -43,7 +50,7 @@ impl Event {
             source,
             #[cfg(test)]
             padding_start,
-            concurrent_resize: false,
+            casts: CastPolicy::Reserve,
             holds_order: primitives > 0,
             start,
             end: start
@@ -72,7 +79,9 @@ impl Event {
     }
 
     fn service_ready(&self, repository: usize) -> Option<usize> {
-        if self.concurrent_resize && self.sequence.before.tiles[repository].is_some() {
+        if self.casts == CastPolicy::ResizeInPlace
+            && self.sequence.before.tiles[repository].is_some()
+        {
             return None;
         }
         self.sequence
@@ -82,7 +91,11 @@ impl Event {
                 motion
                     .members
                     .binary_search(&repository)
-                    .is_ok_and(|local| motion.keeps(local))
+                    .is_ok_and(|local| {
+                        motion.keeps(local)
+                            && (self.casts != CastPolicy::ArchiveInPlace
+                                || self.sequence.touches_closure(motion, local))
+                    })
             })
             .map(|motion| self.start + motion.end)
             .chain(
@@ -91,6 +104,13 @@ impl Event {
                     .map(|(.., end)| end),
             )
             .max()
+    }
+
+    fn fade_started(&self, arrived: usize) -> bool {
+        let fade = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
+            .expect("bounded fade");
+        self.casts == CastPolicy::ArchiveInPlace
+            && arrived >= self.start.saturating_sub(fade)
     }
 
     fn finish_started(&mut self, arrived: usize) {
@@ -246,6 +266,7 @@ fn current_target(
     let (mut target, mut pending_birth) = target_for(&current);
     if target != current
         && let Some((previous, earlier)) = events.split_last_mut()
+        && !previous.fade_started(arrived)
         && arrived < previous.start + previous.sequence.ticks
     {
         *retained -= previous.sequence.heap_bytes();
@@ -1228,6 +1249,7 @@ mod tests {
                 Services {
                     commits: &commits,
                     lifetime: 12,
+                    flight: 12,
                 },
             )
             .unwrap();
@@ -1294,6 +1316,7 @@ mod tests {
             Services {
                 commits: &commits,
                 lifetime: 12,
+                flight: 12,
             },
         )
         .unwrap()
@@ -1363,8 +1386,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_busy_inversion_leaves_an_independent_pair_free_to_sort() {
+    fn independent_order_during_casts(flight: usize) -> Vec<usize> {
         use crate::tile_planner::{Service, Services};
 
         let mut rows = vec![vec![12.0, 13.0, 10.0, 11.0]; 201];
@@ -1390,6 +1412,7 @@ mod tests {
             Services {
                 commits: &commits,
                 lifetime: 12,
+                flight,
             },
         )
         .unwrap();
@@ -1399,13 +1422,23 @@ mod tests {
             .iter()
             .flat_map(super::super::columns::Column::members)
             .collect();
-        assert_eq!(order, [0, 1, 3, 2]);
         for (index, service) in commits.iter().enumerate() {
             assert_eq!(
                 plan.pacing().service_tick(index, service.tick),
                 service.tick
             );
         }
+        order
+    }
+
+    #[test]
+    fn a_busy_inversion_leaves_an_independent_pair_free_to_sort() {
+        assert_eq!(independent_order_during_casts(12), [0, 1, 3, 2]);
+    }
+
+    #[test]
+    fn an_independent_move_waits_when_rays_land_between_casts() {
+        assert_eq!(independent_order_during_casts(1), [0, 1, 2, 3]);
     }
 
     fn inversion_with_services(
@@ -1434,6 +1467,7 @@ mod tests {
             crate::tile_planner::Services {
                 commits: &commits,
                 lifetime: 12,
+                flight: 12,
             },
         )
         .unwrap()
@@ -1493,6 +1527,7 @@ mod tests {
             crate::tile_planner::Services {
                 commits: &commits,
                 lifetime: 12,
+                flight: 12,
             },
         );
         let plan = Program::compile(timeline, space);
@@ -2034,6 +2069,7 @@ mod tests {
             crate::tile_planner::Services {
                 commits: &services,
                 lifetime: 0,
+                flight: 0,
             },
         )
         .unwrap();
@@ -2072,6 +2108,7 @@ mod tests {
             crate::tile_planner::Services {
                 commits: &services,
                 lifetime: 0,
+                flight: 0,
             },
         )
         .unwrap();
@@ -2563,6 +2600,7 @@ mod tests {
             crate::tile_planner::Services {
                 commits: &[commit],
                 lifetime: 0,
+                flight: 0,
             },
         )
         .unwrap();
@@ -2607,6 +2645,7 @@ mod tests {
             crate::tile_planner::Services {
                 commits: &services,
                 lifetime: 158,
+                flight: 55,
             },
         )
         .unwrap();
@@ -2624,6 +2663,39 @@ mod tests {
         for tick in 0..plan.layout_tick(91) {
             assert!(plan.source_tick(tick + 1) - plan.source_tick(tick) <= 1);
         }
+    }
+
+    #[test]
+    fn a_new_count_during_a_visible_archive_preserves_its_closure() {
+        let rows = vec![vec![4.0, 1.0]; 301];
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let mut plan = Program::compile(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 2],
+                archives: &[
+                    None,
+                    Some(crate::tile_planner::RepositoryExit { start: 29, end: 30 }),
+                ],
+            },
+            space,
+        );
+        let closure = &plan.events[0];
+        assert_eq!(closure.casts, super::CastPolicy::ArchiveInPlace);
+        let arrived = closure.start - 1;
+        assert!(plan.archive_fade(arrived, 1).is_some());
+        let mut retained = closure.sequence.heap_bytes();
+        let opening = &plan.opening;
+        let (current, _, _, _) = super::current_target(
+            opening,
+            &mut plan.events[..1],
+            arrived,
+            &mut retained,
+            |_| (opening.clone(), None),
+        );
+        assert!(current.tiles[1].is_none());
+        assert!(plan.events[0].sequence.after.tiles[1].is_none());
     }
 
     #[test]

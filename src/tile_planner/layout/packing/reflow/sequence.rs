@@ -145,10 +145,7 @@ impl Compact {
             .iter()
             .flat_map(|&id| [from.gutters[id], to.gutters[id]])
             .flatten()
-            .reduce(|a, b| Tile {
-                low: a.low.min(b.low),
-                high: a.high.max(b.high),
-            })
+            .reduce(envelope)
             .expect("moving territory");
 
         motion.retain_members(&members);
@@ -179,6 +176,16 @@ pub(super) struct Scheduled {
 }
 
 impl Scheduled {
+    fn swept_cell(&self, local: usize) -> Option<Tile> {
+        [
+            self.motion.source().gutters[local],
+            self.motion.target().gutters[local],
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(envelope)
+    }
+
     fn active_at(&self, tick: usize) -> bool {
         self.start <= tick && tick < self.end
     }
@@ -208,6 +215,13 @@ pub(super) struct Sequence {
     pub ticks: usize,
     tracks: Vec<Vec<usize>>,
     groups: Vec<Group>,
+}
+
+fn envelope(a: Tile, b: Tile) -> Tile {
+    Tile {
+        low: a.low.min(b.low),
+        high: a.high.max(b.high),
+    }
 }
 
 fn overlap(a: Tile, b: Tile) -> bool {
@@ -339,6 +353,39 @@ impl Sequence {
         !self.tracks[repository].is_empty()
     }
 
+    pub(super) fn closes_in_place(&self) -> bool {
+        let mut departing = false;
+        for (before, after) in self.before.tiles.iter().zip(&self.after.tiles) {
+            if before.is_none() && after.is_some() {
+                return false;
+            }
+            departing |= before.is_some() && after.is_none();
+        }
+        departing && self.only_resizes()
+    }
+
+    fn only_resizes(&self) -> bool {
+        self.motions
+            .iter()
+            .all(|motion| matches!(motion.motion, Motion::Resize { .. }))
+    }
+
+    /// Reserve a survivor if its swept rectangle touches the closing tile's.
+    pub(super) fn touches_closure(&self, motion: &Scheduled, local: usize) -> bool {
+        let Some(cell) = motion.swept_cell(local) else {
+            return true;
+        };
+        motion.members.iter().enumerate().any(|(index, &id)| {
+            self.before.tiles[id].is_some()
+                && self.after.tiles[id].is_none()
+                && motion.swept_cell(index).is_some_and(|closing| {
+                    (cell.high.min(closing.high) - cell.low.max(closing.low))
+                        .min_element()
+                        >= -1e-5
+                })
+        })
+    }
+
     pub(super) fn resizes_in_place(&self) -> bool {
         let mut born = false;
         for (before, after) in self.before.tiles.iter().zip(&self.after.tiles) {
@@ -347,11 +394,7 @@ impl Sequence {
             }
             born |= before.is_none() && after.is_some();
         }
-        (born || self.before.columns == self.after.columns)
-            && self
-                .motions
-                .iter()
-                .all(|motion| matches!(motion.motion, Motion::Resize { .. }))
+        (born || self.before.columns == self.after.columns) && self.only_resizes()
     }
 
     pub fn grouped(

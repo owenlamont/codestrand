@@ -1380,12 +1380,16 @@ impl Simulation {
     }
 
     fn service_lifetime_ticks(&self) -> usize {
-        let lifetime = (DISBAND
-            + tick_seconds()
-            + PULSE_SECONDS
-            + self.state.fragment_pace.flight())
-            / tick_seconds();
-        let lifetime = lifetime.ceil();
+        Self::duration_ticks(
+            DISBAND
+                + tick_seconds()
+                + PULSE_SECONDS
+                + self.state.fragment_pace.flight(),
+        )
+    }
+
+    fn duration_ticks(seconds: f32) -> usize {
+        let lifetime = (seconds / tick_seconds()).ceil();
         assert!(
             lifetime.is_finite()
                 && lifetime >= 0.0
@@ -1423,6 +1427,7 @@ impl Simulation {
             self.state.gutter,
             crate::tile_planner::Services {
                 commits: &services,
+                flight: Self::duration_ticks(self.state.fragment_pace.flight()),
                 lifetime,
             },
             motion_memory,

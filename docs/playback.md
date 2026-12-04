@@ -342,6 +342,9 @@ those tiles land first. Commits to other tiles can continue in order until a com
 needs a moving tile. That commit waits for its tile to finish moving. The deadline is
 best effort when the planner cannot find a ranked route within its limit.
 At maximum lag, existing tiles can serve commits while they resize in place.
+Once an archive starts fading, its closure keeps its place in the schedule.
+Distant tiles can serve commits during that closure. A discretionary reorder must fit
+within an uninterrupted sequence of casts at another repository.
 Births and share changes can use the three-second hold between reorders. A new tile
 can join near its expected rank without changing the order of existing tiles. During
 a run of commits to one repository, other tiles can sort independently when their

@@ -7,6 +7,7 @@ pub(super) struct Clock<'a> {
     services: Cow<'a, [Service]>,
     cursor: usize,
     lifetime: usize,
+    flight: usize,
     padding: usize,
     landings: Vec<usize>,
     pauses: Vec<(usize, usize, usize)>,
@@ -40,6 +41,7 @@ impl<'a> Clock<'a> {
             services: commits,
             cursor: 0,
             lifetime: services.lifetime,
+            flight: services.flight,
             padding: 0,
             landings: vec![0; timeline.births.len()],
             pauses: Vec::new(),
@@ -98,7 +100,9 @@ impl<'a> Clock<'a> {
         let first = pending
             .partition_point(|service| service.tick + self.padding + 1 < earliest);
         let mut visits = pending[first..]
-            .chunk_by(|a, b| a.repository == b.repository)
+            .chunk_by(|a, b| {
+                a.repository == b.repository && b.tick - a.tick <= self.flight
+            })
             .peekable();
         let mut touched = pending
             .iter()
@@ -109,8 +113,11 @@ impl<'a> Clock<'a> {
             if sequence.touches(visit[0].repository) {
                 continue;
             }
-            let limit =
-                visits.peek().map_or(latest, |next| next[0].tick) + self.padding;
+            let limit = visits
+                .peek()
+                .map_or(latest, |next| next[0].tick)
+                .min(visit.last()?.tick.saturating_add(self.flight))
+                + self.padding;
             for cast in visit {
                 // The presentation clock includes travel before this commit when
                 // mapping the tick immediately after service to the displayed move.
@@ -209,15 +216,28 @@ impl<'a> Clock<'a> {
         source + self.padding
     }
 
-    pub fn drain(&self, sequence: &Sequence, earliest: usize) -> usize {
+    pub fn drain(
+        &self,
+        sequence: &Sequence,
+        earliest: usize,
+        archive_in_place: bool,
+    ) -> usize {
         if sequence.resizes_in_place() {
             return earliest;
         }
         sequence
             .motions
             .iter()
-            .flat_map(|motion| &motion.members)
-            .map(|&id| self.landings[id])
+            .flat_map(|motion| {
+                motion
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(local, &id)| {
+                        (!archive_in_place || sequence.touches_closure(motion, local))
+                            .then_some(self.landings[id])
+                    })
+            })
             .max()
             .unwrap_or(earliest)
             .max(earliest)

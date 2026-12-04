@@ -5,7 +5,8 @@ use super::super::{
     topology::Action,
 };
 use super::{
-    Event, Layout, Sequence, Space, after_archive_fade, clock::Clock, geometry_is_legal,
+    CastPolicy, Event, Layout, Sequence, Space, after_archive_fade, clock::Clock,
+    geometry_is_legal,
 };
 
 pub(super) struct Attempt<'a, 'services> {
@@ -133,19 +134,29 @@ impl Attempt<'_, '_> {
         birth: Option<usize>,
         primitives: usize,
     ) -> Event {
-        let concurrent_resize = self.space.motion.max_reorder_lag == u32::MAX
-            && sequence.resizes_in_place();
+        let casts = if self.space.motion.max_reorder_lag != u32::MAX {
+            CastPolicy::Reserve
+        } else if sequence.resizes_in_place() {
+            CastPolicy::ResizeInPlace
+        } else if sequence.closes_in_place() {
+            CastPolicy::ArchiveInPlace
+        } else {
+            CastPolicy::Reserve
+        };
         let previous = self.events.last();
         // A held order can resize while its next exchange is still barred.
         let earliest = previous
-            .filter(|event| concurrent_resize && self.layout == event.end)
+            .filter(|event| {
+                casts == CastPolicy::ResizeInPlace && self.layout == event.end
+            })
             .map_or(self.layout, |event| {
                 self.arrived.max(event.start + event.sequence.ticks)
             });
         let start = after_archive_fade(
             &sequence,
             previous,
-            self.clock.drain(&sequence, earliest),
+            self.clock
+                .drain(&sequence, earliest, casts == CastPolicy::ArchiveInPlace),
         );
         let mut event = Event::scheduled(
             self.ready,
@@ -155,7 +166,7 @@ impl Attempt<'_, '_> {
             birth,
             primitives,
         );
-        event.concurrent_resize = concurrent_resize;
+        event.casts = casts;
         if let Some(previous) = previous {
             event.end = event.end.max(previous.end);
         }
@@ -354,12 +365,16 @@ impl Attempt<'_, '_> {
             (held, retry)
         } else {
             let remaining = self.remaining.saturating_sub(cached + held.cache_bytes());
-            let step = self.independent_move(counts, latest, budget, remaining)?;
-            if step.start == self.arrived {
-                let end = step.end;
-                (step, end)
-            } else {
-                (held, step.start)
+            match self.independent_move(counts, latest, budget, remaining) {
+                Some(step) if step.start == self.arrived => {
+                    let end = step.end;
+                    (step, end)
+                }
+                Some(step) => (held, step.start),
+                None => (
+                    held,
+                    self.arrived + latest.saturating_sub(self.ready).max(1),
+                ),
             }
         };
         let changed = event.sequence.before != event.sequence.after;
