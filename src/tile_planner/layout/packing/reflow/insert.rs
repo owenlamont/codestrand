@@ -1,3 +1,4 @@
+use super::Space;
 #[path = "insert/across.rs"]
 pub(super) mod across;
 #[path = "insert/cross.rs"]
@@ -59,7 +60,7 @@ impl Insert {
         source: &Layout,
         guest: usize,
         passed: &[usize],
-        gap: f32,
+        space: Space,
     ) -> Option<Self> {
         let group = |rectangles: &[Option<Tile>]| {
             geometry::rectangle_bounds(
@@ -88,14 +89,30 @@ impl Insert {
                 .push((cell.high.y - gutter.low.y) / (gutter.high.y - gutter.low.y));
         }
         let combined = Layout {
-            speed: source.speed,
             allow_title_gap: false,
-            minimum_heads: combined_minimum(source, &ordered, &boundaries, guest, gap),
+            minimum_heads: if source.minimum_heads.is_empty() {
+                std::sync::Arc::default()
+            } else {
+                let minimum = ordered
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &id)| {
+                        let floor = source.minimum_head(id);
+                        Vec2::new(
+                            floor.x,
+                            (floor.y + space.gap)
+                                / (boundaries[index + 1] - boundaries[index])
+                                - space.gap,
+                        )
+                    })
+                    .fold(Vec2::ZERO, Vec2::max);
+                vec![source.minimum_head(guest), minimum].into()
+            },
             gutters: vec![source.gutters[guest], Some(gutter)],
             tiles: vec![source.tiles[guest], Some(glass)],
             columns: Vec::new(),
         };
-        let motion = Swap::exchange(&combined, &[[0, 1]], gap)?;
+        let motion = Swap::exchange(&combined, &[[0, 1]], space)?;
         let mut insert = Self {
             source: source.clone(),
             target: source.clone(),
@@ -103,7 +120,7 @@ impl Insert {
             passed: ordered,
             boundaries,
             motion,
-            gap,
+            gap: space.gap,
         };
         insert.target = insert.frame(insert.duration()).0;
         if passed.len() == 1
@@ -541,28 +558,3 @@ pub(super) fn cross_cells(
 #[cfg(test)]
 #[path = "insert/tests.rs"]
 mod tests;
-
-fn combined_minimum(
-    source: &Layout,
-    ordered: &[usize],
-    boundaries: &[f32],
-    guest: usize,
-    gap: f32,
-) -> std::sync::Arc<[Vec2]> {
-    if source.minimum_heads.is_empty() {
-        std::sync::Arc::default()
-    } else {
-        let minimum = ordered
-            .iter()
-            .enumerate()
-            .map(|(index, &id)| {
-                let floor = source.minimum_head(id);
-                Vec2::new(
-                    floor.x,
-                    (floor.y + gap) / (boundaries[index + 1] - boundaries[index]) - gap,
-                )
-            })
-            .fold(Vec2::ZERO, Vec2::max);
-        vec![source.minimum_head(guest), minimum].into()
-    }
-}

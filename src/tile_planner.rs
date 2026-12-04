@@ -54,9 +54,11 @@ impl Default for EdgeSpeed {
     }
 }
 
+const MAX_EDGE_STEP_PX: f32 = 12.0;
+
 impl EdgeSpeed {
     pub fn pixels_per_tick(self) -> f32 {
-        12.0 * self.0
+        MAX_EDGE_STEP_PX * self.0
     }
 }
 

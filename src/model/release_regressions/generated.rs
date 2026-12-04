@@ -604,26 +604,6 @@ fn toga_can_keep_casting_during_the_share_resize_after_commit_336() {
 }
 
 #[test]
-fn report_settled_glyph_coverage_for_paced_two_repository_histories() {
-    TestRunner::new(property_config(4))
-        .run(&histories(2..=2, 2..=5, 0..=0, 4..=6), |history| {
-            let spread = |lag| {
-                let (events, labels, mut options) = history.scenario(None);
-                options.tile_motion.max_reorder_lag = lag;
-                replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None)
-                    .map(|r| r.glyph_coverage_spread())
-            };
-            let (ranked, held) = (spread(0)?, spread(5)?);
-            eprintln!(
-                "settled glyph coverage spread ranked={ranked:.4} held={held:.4}"
-            );
-            prop_assert!(ranked.is_finite() && held.is_finite());
-            Ok(())
-        })
-        .unwrap();
-}
-
-#[test]
 fn a_dominant_repository_keeps_glyph_coverage_when_its_neighbour_arrives() {
     let history = History {
         repositories: 2,

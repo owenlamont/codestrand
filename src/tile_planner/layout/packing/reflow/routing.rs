@@ -134,13 +134,9 @@ impl Builder {
             let aligned =
                 preparation.opening_target(&preparation.current, donor, source, guest);
             self.resize(aligned);
-            let motion = Swap::transfer(
-                &self.current,
-                &preparation.current,
-                guest,
-                self.space.gap,
-            )
-            .expect("reverse opening closes an adjacent singleton");
+            let motion =
+                Swap::transfer(&self.current, &preparation.current, guest, self.space)
+                    .expect("reverse opening closes an adjacent singleton");
             self.exchange(motion);
             return;
         }
@@ -229,7 +225,7 @@ impl Builder {
             );
         }
         Self::columns(&mut after, &target_columns);
-        let motion = Swap::transfer(&self.current, &after, guest, self.space.gap)?;
+        let motion = Swap::transfer(&self.current, &after, guest, self.space)?;
         self.exchange(motion);
         Some(())
     }
@@ -243,7 +239,7 @@ impl Builder {
         assert!(at == source || at == source + 1);
         self.prepare_opening(source, guest);
         let after = self.opening_target(&self.current, source, at, guest);
-        let motion = Swap::transfer(&self.current, &after, guest, self.space.gap)
+        let motion = Swap::transfer(&self.current, &after, guest, self.space)
             .expect("aligned column opening has supported head");
         self.exchange(motion);
     }
@@ -348,7 +344,6 @@ mod tests {
         }
         let total = if opening { count } else { 2 * count - 1 };
         let mut layout = Layout {
-            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; total],

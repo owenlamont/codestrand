@@ -216,7 +216,7 @@ fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<
     };
     let before = make(&slots)?;
     let after = make(&next)?;
-    let motion = Swap::transfer(&before, &after, guest, builder.space.gap)?;
+    let motion = Swap::transfer(&before, &after, guest, builder.space)?;
     builder.resize(before);
     builder.exchange(motion);
     Some(())
@@ -251,14 +251,14 @@ fn insert(builder: &mut Builder, guest: usize, passed: &[usize]) -> Option<()> {
             &builder.current,
             guest,
             passed,
-            builder.space.gap,
+            builder.space,
         )?))
     } else {
         Motion::Across(Box::new(Across::plan(
             &builder.current,
             guest,
             passed,
-            builder.space.gap,
+            builder.space,
         )?))
     };
     builder.current = motion.target().clone();
@@ -275,7 +275,7 @@ fn swap(builder: &mut Builder, first: usize, second: usize) -> Option<()> {
     }
     if a != b && (columns[a].len() == 1) != (columns[b].len() == 1) {
         let motion =
-            Swap::exchange(&builder.current, &[[first, second]], builder.space.gap)?;
+            Swap::exchange(&builder.current, &[[first, second]], builder.space)?;
         builder.exchange(motion);
     } else {
         if a != b && columns[a].len().max(columns[b].len()) > 1 {
@@ -320,8 +320,7 @@ pub(super) fn construct(
     match action {
         Action::Open | Action::Close => builder.current.columns = expected.columns(),
         Action::Swap(first, second) => {
-            if let Some(motion) = Swap::exchange(current, &[[first, second]], space.gap)
-            {
+            if let Some(motion) = Swap::exchange(current, &[[first, second]], space) {
                 builder.exchange(motion);
             } else {
                 swap(&mut builder, first, second)?;
@@ -400,7 +399,6 @@ mod tests {
     fn splitting_a_narrow_column_reserves_title_width() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: vec![glam::Vec2::new(70.0, 16.0); 3].into(),
             tiles: vec![None; 3],
@@ -440,7 +438,6 @@ mod tests {
     fn empty_end_opening_and_transfer_are_two_separate_actions() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 2],

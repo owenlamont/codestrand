@@ -81,21 +81,26 @@ impl<'a> Clock<'a> {
 
     pub fn deadline(&self, since: usize, lag: usize) -> Option<usize> {
         self.services
-            .get(since.saturating_add(lag).checked_sub(1)?)
+            .get(since.saturating_add(lag))
             .map(|service| service.tick)
     }
 
-    pub fn next_commit(&self, after: usize) -> Option<usize> {
-        let remaining = &self.services[self.cursor..];
-        remaining
-            .get(remaining.partition_point(|service| service.tick <= after))
-            .map(|service| service.tick)
+    pub fn last_service_at(&self, tick: usize) -> bool {
+        self.services
+            .last()
+            .is_some_and(|service| service.tick == tick)
     }
 
-    pub fn due_commits(&self, tick: usize) -> usize {
+    pub fn layout_ready(&self, layout: usize, source: usize, end: usize) -> usize {
+        if source > end {
+            self.landings.iter().copied().fold(layout, usize::max)
+        } else {
+            layout
+        }
+    }
+
+    pub fn displayed(&self) -> usize {
         self.cursor
-            + self.services[self.cursor..]
-                .partition_point(|service| service.tick == tick)
     }
 
     pub fn retry_after_conflict(

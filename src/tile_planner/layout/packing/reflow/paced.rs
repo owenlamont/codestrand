@@ -51,6 +51,18 @@ impl Event {
         }
     }
 
+    fn retain(
+        self,
+        events: &mut Vec<Self>,
+        bytes: &mut u128,
+        limit: u128,
+        ready: usize,
+    ) -> Result<(), crate::tile_planner::Error> {
+        *bytes += self.sequence.heap_bytes();
+        events.push(self);
+        check_memory(ready, *bytes + super::buffer_bytes(events), limit)
+    }
+
     fn cache_bytes(&self) -> u128 {
         std::mem::size_of::<Self>() as u128 + self.sequence.heap_bytes()
     }
@@ -212,6 +224,32 @@ fn event_target(
         }
     }
     (target, pending_birth)
+}
+
+fn current_target(
+    opening: &Layout,
+    events: &mut [Event],
+    arrived: usize,
+    retained: &mut u128,
+    target_for: impl Fn(&Layout) -> (Layout, Option<usize>),
+) -> (Layout, usize, Layout, Option<usize>) {
+    let (mut current, mut layout) = events.last().map_or_else(
+        || (opening.clone(), arrived),
+        |event| (event.sequence.after.clone(), arrived.max(event.end)),
+    );
+    let (mut target, mut pending_birth) = target_for(&current);
+    if target != current
+        && let Some(previous) = events.last_mut()
+        && arrived < previous.start + previous.sequence.ticks
+    {
+        *retained -= previous.sequence.heap_bytes();
+        previous.finish_started(arrived);
+        *retained += previous.sequence.heap_bytes();
+        current = previous.sequence.after.clone();
+        layout = arrived.max(previous.end);
+        (target, pending_birth) = target_for(&current);
+    }
+    (current, layout, target, pending_birth)
 }
 
 fn active(timeline: Timeline<'_>, tick: usize) -> Vec<bool> {
@@ -412,7 +450,6 @@ fn opening_layout(
         counts,
         active,
         &Layout {
-            speed: space.motion.speed,
             minimum_heads: minimum_heads.into(),
             ..Layout::default()
         },
@@ -518,7 +555,6 @@ impl Program {
     pub(crate) fn occupied_transfer_heads(space: Space) -> Vec<[super::Tile; 3]> {
         let mut builder = Builder::new(Layout::default(), space);
         let mut layout = Layout {
-            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 4],
@@ -560,7 +596,6 @@ impl Program {
     ) -> Vec<super::Tile> {
         let mut builder = Builder::new(Layout::default(), space);
         let mut layout = Layout {
-            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; members + 1],
@@ -745,14 +780,11 @@ impl Program {
         while cursor < states.len() || wake.is_some() {
             let ready =
                 next_event(states, cursor, source_end, wake.take(), &clock, lag);
+            let first = cursor;
             cursor += states[cursor..].partition_point(|(tick, _)| *tick <= ready);
             let selected = cursor - 1;
             let arrived = clock.advance(ready, events);
             debt.advance(arrived);
-            let (mut current, mut layout) = events.last().map_or_else(
-                || (opening.clone(), arrived),
-                |event| (event.sequence.after.clone(), arrived.max(event.end)),
-            );
             let began = Instant::now();
             let target_for = |current: &Layout| {
                 event_target(
@@ -764,19 +796,30 @@ impl Program {
                     &landed_counts,
                 )
             };
-            let (mut target, mut pending_birth) = target_for(&current);
-            if target == current {
+            let (mut current, layout, target, pending_birth) =
+                current_target(opening, events, arrived, &mut retained, target_for);
+            let debt_since = debt.first_inversion(
+                &states[first.min(selected)..=selected],
+                &current,
+                &target,
+                space,
+                &clock,
+                &landed_counts,
+            );
+            if ready == source_end
+                && clock.last_service_at(ready)
+                && debt_since.is_some_and(|since| clock.deadline(since, lag).is_none())
+                && current
+                    .tiles
+                    .iter()
+                    .zip(&target.tiles)
+                    .all(|(a, b)| a.is_some() == b.is_some())
+            {
+                wake = Some(ready + 1);
                 continue;
             }
-            if let Some(previous) = events.last_mut()
-                && arrived < previous.start + previous.sequence.ticks
-            {
-                retained -= previous.sequence.heap_bytes();
-                previous.finish_started(arrived);
-                retained += previous.sequence.heap_bytes();
-                current = previous.sequence.after.clone();
-                layout = arrived.max(previous.end);
-                (target, pending_birth) = target_for(&current);
+            if target == current {
+                continue;
             }
             current.allow_title_gap |= target.allow_title_gap;
             let baseline =
@@ -789,10 +832,9 @@ impl Program {
                 space,
                 clock: &clock,
                 events,
-                changed: states[selected].0,
                 ready,
                 arrived,
-                layout,
+                layout: clock.layout_ready(layout, ready, source_end),
                 remaining: memory_limit.saturating_sub(baseline),
             };
             let mut event = attempt.ranked(&mut debt, pending_birth, memory, budget)?;
@@ -804,18 +846,13 @@ impl Program {
                     &mut debt,
                     &landed_counts(states[selected].0),
                     next,
-                    source_end,
+                    debt_since,
+                    states.get(cursor).map(|state| state.0),
                 );
             }
             self.worst_planning = self.worst_planning.max(began.elapsed());
             if let Some(event) = event {
-                retained += event.sequence.heap_bytes();
-                events.push(event);
-                check_memory(
-                    ready,
-                    retained + super::buffer_bytes(events),
-                    memory_limit,
-                )?;
+                event.retain(events, &mut retained, memory_limit, ready)?;
             }
         }
         drop(debt);
@@ -1120,7 +1157,6 @@ mod tests {
                 space,
                 clock: &clock,
                 events: &[],
-                changed: 0,
                 ready: 80,
                 arrived: 110,
                 layout: 120,
@@ -1135,7 +1171,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reorder_uses_idle_time_or_waits_for_its_second_busy_commit() {
+    fn a_reorder_uses_idle_time_or_waits_for_two_busy_commits_then_pauses_the_third() {
         use crate::tile_planner::{Service, Services};
         let mut rows = vec![vec![11.0, 10.0]; 1200];
         rows[1..].fill(vec![10.0, 11.0]);
@@ -1146,12 +1182,16 @@ mod tests {
         };
         let mut space = Space::new(4.0, 1.0);
         space.motion.max_reorder_lag = 2;
-        for (busy, expected) in [(true, 63), (false, 61)] {
-            let commits =
-                if busy { [62, 63] } else { [1000, 1001] }.map(|tick| Service {
-                    tick,
-                    repository: 0,
-                });
+        for (busy, expected) in [(true, 64), (false, 61)] {
+            let commits = if busy {
+                [62, 63, 64]
+            } else {
+                [1000, 1001, 1002]
+            }
+            .map(|tick| Service {
+                tick,
+                repository: 0,
+            });
             let plan = Program::compile_with_services(
                 timeline,
                 space,
@@ -1184,14 +1224,119 @@ mod tests {
             assert_eq!(reordered.source, expected);
             let pacing = plan.pacing();
             if busy {
-                assert!(reordered.start >= pacing.service_tick(0, 62) + 12);
+                assert!(pacing.service_tick(1, 63) < reordered.start);
+                assert!(reordered.start >= pacing.service_tick(1, 63) + 12);
                 assert!(
-                    pacing.service_tick(1, 63)
+                    pacing.service_tick(2, 64)
                         >= reordered.start + reordered.sequence.ticks
                 );
             } else {
                 assert_eq!(pacing.service_tick(0, 1000), 1000);
             }
+        }
+    }
+
+    fn inversion_with_services(rows: &[Vec<f32>], ticks: &[usize]) -> Program {
+        let commits: Vec<_> = ticks
+            .iter()
+            .map(|&tick| crate::tile_planner::Service {
+                tick,
+                repository: 0,
+            })
+            .collect();
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = 2;
+        Program::compile_with_services(
+            Timeline {
+                live_files: rows,
+                births: &[(0, 0); 2],
+                archives: &[None; 2],
+            },
+            space,
+            128 << 20,
+            None,
+            crate::tile_planner::Services {
+                commits: &commits,
+                lifetime: 12,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_coalesced_count_change_keeps_the_first_inversion() {
+        let mut rows = vec![vec![11.0, 10.0]; 13];
+        rows[1..].fill(vec![10.0, 11.0]);
+        rows[3..].fill(vec![10.0, 12.0]);
+        let plan = inversion_with_services(&rows, &(1..=12).collect::<Vec<_>>());
+        assert_eq!(plan.pacing().service_tick(2, 3), 3);
+        let reorder = plan
+            .events
+            .iter()
+            .find(|event| event.sequence.before.columns != event.sequence.after.columns)
+            .unwrap();
+        assert_eq!(reorder.source, 4);
+        assert!(
+            plan.pacing().service_tick(3, 4) >= reorder.start + reorder.sequence.ticks
+        );
+    }
+
+    #[test]
+    fn the_last_service_and_its_rays_finish_before_an_unexpired_reorder() {
+        let mut rows = vec![vec![11.0, 10.0]; 41];
+        rows[1..].fill(vec![10.0, 11.0]);
+        let plan = inversion_with_services(&rows, &[40]);
+        assert_eq!(plan.pacing().service_tick(0, 40), 40);
+        let reorder = plan.events.last().unwrap();
+        assert_ne!(
+            reorder.sequence.before.columns,
+            reorder.sequence.after.columns
+        );
+        assert!(reorder.start >= 52);
+    }
+
+    #[test]
+    fn a_ranked_search_miss_only_retries_at_the_deadline_or_next_change() {
+        let mut rows = vec![vec![11.0, 10.0]; 120];
+        rows[1..].fill(vec![10.0, 11.0]);
+        let commits: Vec<_> = (62..=80)
+            .map(|tick| crate::tile_planner::Service {
+                tick,
+                repository: 0,
+            })
+            .collect();
+        let timeline = Timeline {
+            live_files: &rows,
+            births: &[(0, 0); 2],
+            archives: &[None; 2],
+        };
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = 5;
+        let clock = clock::Clock::new(
+            timeline,
+            crate::tile_planner::Services {
+                commits: &commits,
+                lifetime: 12,
+            },
+        );
+        let plan = Program::compile(timeline, space);
+        let attempt = admission::Attempt {
+            current: &plan.opening,
+            target: &plan.events.last().unwrap().sequence.after,
+            space,
+            clock: &clock,
+            events: &[],
+            ready: 61,
+            arrived: 61,
+            layout: 61,
+            remaining: 128 << 20,
+        };
+        for (next, expected) in [(Some(65), Some(65)), (None, Some(67))] {
+            let mut debt = admission::Debt::new(2);
+            assert_eq!(
+                attempt.choose(&mut None, &mut debt, &rows[1], next, Some(0), next),
+                expected
+            );
         }
     }
 

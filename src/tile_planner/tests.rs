@@ -658,24 +658,34 @@ proptest! {
     fn paced_count_changes_finish_with_certified_edges(
         initial in prop::collection::vec(1_u16..=12, 2..=4),
         changes in prop::collection::vec((any::<u8>(), 0_u8..=3, 0_u16..=20), 1..=4),
-        lag in 1..=5_u32, speed in prop::sample::select(vec![0.25, 1.0, 2.0]),
+        lag in 1..=5_u32,
+        speed in prop::sample::select(vec![0.25, 1.0, 2.0]),
     ) {
         let history = History::changing(&initial, &changes);
         let timeline = history.timeline();
-        let motion = super::MotionOptions { max_reorder_lag: lag, speed: super::EdgeSpeed(speed) };
-        let planned = super::plan_with_head_sizes(timeline, 4.0, 128 << 20, None, super::Services::default(), &[], motion)
+        let motion = super::MotionOptions {
+            max_reorder_lag: lag,
+            speed: super::EdgeSpeed(speed),
+        };
+        let planned = super::plan_with_head_sizes(
+            timeline, 4.0, 128 << 20, None, super::Services::default(), &[], motion,
+        )
+        .map_err(|error| TestCaseError::fail(error.to_string()))?;
+        audit_case(&planned, timeline)
             .map_err(|error| TestCaseError::fail(error.to_string()))?;
-        audit_case(&planned, timeline).map_err(|error| TestCaseError::fail(error.to_string()))?;
         let mut previous = planned.plan.sample(0);
         for tick in 1..=planned.plan.last_tick() {
             let frame = planned.plan.sample(tick);
-            for (before, after) in previous.tiles.iter().zip(&frame.tiles).filter_map(|(a,b)| a.zip(*b)) {
+            let edges = previous.tiles.iter().zip(&frame.tiles);
+            for (before, after) in edges.filter_map(|(a, b)| a.zip(*b)) {
                 let travel = (before.low - after.low).abs().max((before.high - after.high).abs());
-                prop_assert!((travel * super::model::framing::VIEWPORT * 0.5).max_element() <= motion.speed.pixels_per_tick() + 0.001);
+                let pixels = travel * super::model::framing::VIEWPORT * 0.5;
+                prop_assert!(pixels.max_element() <= motion.speed.pixels_per_tick() + 0.001);
             }
             previous = frame;
         }
-        prop_assert_eq!(planned.plan.source_tick(planned.plan.last_tick()), timeline.live_files.len()-1);
+        let end = planned.plan.source_tick(planned.plan.last_tick());
+        prop_assert_eq!(end, timeline.live_files.len() - 1);
     }
 
     #[test]

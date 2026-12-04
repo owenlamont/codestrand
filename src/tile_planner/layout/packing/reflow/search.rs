@@ -72,7 +72,6 @@ impl Key {
             .collect();
         let count = rectangles.len() / 2;
         Layout {
-            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: rectangles[..count].to_vec(),
@@ -127,10 +126,10 @@ impl Budget {
     }
 }
 
-fn estimate(layout: &Layout, goal: &Layout) -> (usize, usize) {
+fn estimate(layout: &Layout, goal: &Layout, space: Space) -> (usize, usize) {
     let (count, duration) = order_bound::estimate(layout, goal);
     let ticks = (super::swap::edge_travel(layout, goal)
-        / (layout.speed.pixels_per_tick() + 0.001))
+        / (space.motion.speed.pixels_per_tick() + 0.001))
         .ceil();
     assert!(
         ticks.is_finite() && ticks >= 0.0 && f64::from(ticks) <= f64::from(u32::MAX)
@@ -403,7 +402,6 @@ mod tests {
                 .collect();
             align_drawn_layout(
                 &Layout {
-                    speed: crate::tile_planner::EdgeSpeed::default(),
                     allow_title_gap: false,
                     minimum_heads: std::sync::Arc::default(),
                     tiles,
@@ -723,7 +721,6 @@ mod tests {
     fn columns(counts: &[usize]) -> Layout {
         let count = counts.iter().sum();
         let mut layout = Layout {
-            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; count],
@@ -966,7 +963,7 @@ mod tests {
         use super::super::{sequence::Sequence, swap::Swap};
         let space = Space::new(4.0, 1.0);
         let before = columns(&[2, 1]);
-        let swap = Swap::exchange(&before, &[[0, 1]], space.gap).unwrap();
+        let swap = Swap::exchange(&before, &[[0, 1]], space).unwrap();
         let sequence = Sequence::new(
             before.clone(),
             swap.target().clone(),
@@ -1053,7 +1050,6 @@ mod tests {
     fn nine_place_walk_is_one_planned_insert() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 10],
@@ -1075,7 +1071,7 @@ mod tests {
             &before,
             9,
             &(0..9).collect::<Vec<_>>(),
-            space.gap,
+            space,
         )
         .unwrap()
         .target;

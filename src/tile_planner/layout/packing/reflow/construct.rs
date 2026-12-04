@@ -13,6 +13,7 @@ pub(super) enum Motion {
         before: Layout,
         after: Layout,
         ticks: usize,
+        step: f32,
     },
     Exchange(Box<Swap>),
     Insert(Box<super::insert::Insert>),
@@ -90,11 +91,12 @@ impl Motion {
                 before,
                 after,
                 ticks,
+                step,
             } => {
                 let mut result = if tick >= *ticks {
                     after.clone()
                 } else {
-                    before.advance_edges(after, tick)
+                    before.advance_edges(after, tick, *step)
                 };
                 for (cell, head) in
                     result.gutters.iter_mut().zip(&mut result.tiles).filter(
@@ -245,7 +247,7 @@ impl Builder {
         }
         let duration = (travel
             / (super::super::timing::REFLOW_LINEAR_FRACTION
-                * self.current.speed.pixels_per_tick()))
+                * self.space.motion.speed.pixels_per_tick()))
         .ceil()
         .max(1.0);
         assert!(duration.is_finite() && f64::from(duration) <= f64::from(u32::MAX));
@@ -259,6 +261,7 @@ impl Builder {
             before: self.current.clone(),
             after: after.clone(),
             ticks,
+            step: self.space.motion.speed.pixels_per_tick(),
         });
         self.current = after;
     }
@@ -268,6 +271,7 @@ impl Builder {
             before,
             after: intermediate,
             ticks,
+            ..
         }) = self.moves.last_mut()
             && intermediate.columns == after.columns
             && before
@@ -298,7 +302,7 @@ impl Builder {
                 }
             }
             let duration = (swap::edge_travel(before, intermediate)
-                / before.speed.pixels_per_tick())
+                / self.space.motion.speed.pixels_per_tick())
             .ceil()
             .max(1.0);
             assert!(duration.is_finite() && f64::from(duration) <= f64::from(u32::MAX));
@@ -489,7 +493,7 @@ impl Builder {
             self.resize(aligned);
         }
         let aligned = self.current.clone();
-        let motion = Swap::exchange(&self.current, &[[first, second]], self.space.gap)?;
+        let motion = Swap::exchange(&self.current, &[[first, second]], self.space)?;
         self.exchange(motion);
         self.resize(aligned.swapped(first, second));
         let original = original.swapped(first, second);

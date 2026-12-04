@@ -165,8 +165,8 @@ pub(super) struct Options {
     pub avatar_max_speed: f32,
     pub avatar_size: f32,
     pub gutter: f32,
-    /// Diff fragment speed relative to the default.
     pub tile_motion: crate::tile_planner::MotionOptions,
+    /// Diff fragment speed relative to the default.
     pub fragment_speed: f32,
     pub progress: Progress,
     pub trace: Trace,

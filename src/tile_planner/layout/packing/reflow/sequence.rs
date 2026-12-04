@@ -751,7 +751,7 @@ impl Sequence {
                 layout = self.after.clone();
             }
             if super::swap::edge_travel(&previous, &layout)
-                > layout.speed.pixels_per_tick() + 0.001
+                > space.motion.speed.pixels_per_tick() + 0.001
             {
                 return Err(format!("head step at {tick}"));
             }
@@ -828,7 +828,6 @@ mod tests {
     fn seam_swap_restores_column_width_before_unequal_heights() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 4],

@@ -1,3 +1,4 @@
+use super::Space;
 #[cfg(test)]
 use super::swap::MAX_EDGE_STEP_PX;
 use glam::Vec2;
@@ -84,10 +85,10 @@ impl Transfer {
         from: &Layout,
         target: &Layout,
         guest: usize,
-        gap: f32,
+        space: Space,
     ) -> Option<Self> {
-        Self::forward(from, target, guest, gap).or_else(|| {
-            Self::forward(target, from, guest, gap).map(|mut motion| {
+        Self::forward(from, target, guest, space).or_else(|| {
+            Self::forward(target, from, guest, space).map(|mut motion| {
                 motion.reversed = true;
                 motion
             })
@@ -134,7 +135,13 @@ impl Transfer {
         Some((source, destination, target_columns))
     }
 
-    fn forward(from: &Layout, target: &Layout, guest: usize, gap: f32) -> Option<Self> {
+    fn forward(
+        from: &Layout,
+        target: &Layout,
+        guest: usize,
+        space: Space,
+    ) -> Option<Self> {
+        let gap = space.gap;
         let (source, destination, target_columns) =
             Self::transfer_columns(from, target, guest)?;
         let mut columns = from.columns.clone();
@@ -211,7 +218,7 @@ impl Transfer {
             field,
             geometry_field,
             glass,
-            edge_step: from.speed.pixels_per_tick(),
+            edge_step: space.motion.speed.pixels_per_tick(),
             gap,
             parks: [from.gutters[guest]?, target.gutters[guest]?],
             spans: [1; 5],
@@ -684,7 +691,6 @@ mod tests {
         use super::super::{Space, construct::Builder, sequence::Sequence, swap::Swap};
         let space = Space::new(0.0, 1.0);
         let mut before = Layout {
-            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 3],
@@ -714,12 +720,13 @@ mod tests {
         builder.column(&mut target, &[1], 1, right - 80.0, right - 40.0, None);
         builder.column(&mut target, &[2], 2, right - 40.0, right, None);
         Builder::columns(&mut target, &[vec![0], vec![1], vec![2]]);
-        let mut transfer = Transfer::forward(&before, &target, 2, 0.0).unwrap();
+        let mut transfer =
+            Transfer::forward(&before, &target, 2, Space::new(0.0, 1.0)).unwrap();
         assert!(transfer.crossing > 0.5);
         transfer.crossing = 0.5;
         transfer.choose_parks().unwrap();
         assert!(transfer.certify().is_none());
-        let motion = Swap::transfer(&before, &target, 2, 0.0).unwrap();
+        let motion = Swap::transfer(&before, &target, 2, Space::new(0.0, 1.0)).unwrap();
         Sequence::new(
             before,
             target,
@@ -750,7 +757,6 @@ mod tests {
             })
             .collect();
         Layout {
-            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles,
@@ -795,8 +801,13 @@ mod tests {
                 }],
                 &[56_000.0; 3],
             );
-            let motion =
-                super::super::swap::Swap::transfer(&from, &target, 2, gap).unwrap();
+            let motion = super::super::swap::Swap::transfer(
+                &from,
+                &target,
+                2,
+                Space::new(gap, 1.0),
+            )
+            .unwrap();
             let mut previous = from.clone();
             for tick in 0..=motion.duration() {
                 let frame = motion.sample(tick);
@@ -815,8 +826,13 @@ mod tests {
             }
             assert_eq!(previous.columns, target.columns);
             assert_eq!(previous.tiles, target.tiles);
-            let reverse =
-                super::super::swap::Swap::transfer(&target, &from, 2, gap).unwrap();
+            let reverse = super::super::swap::Swap::transfer(
+                &target,
+                &from,
+                2,
+                Space::new(gap, 1.0),
+            )
+            .unwrap();
             let mut previous = target;
             for tick in 0..=reverse.duration() {
                 let frame = reverse.sample(tick);
@@ -862,7 +878,7 @@ mod tests {
             &[width * 80.0, width * 1008.0, width * 1088.0],
             4.0,
         );
-        let transfer = Transfer::plan(&from, &target, 0, 4.0).unwrap();
+        let transfer = Transfer::plan(&from, &target, 0, Space::new(4.0, 1.0)).unwrap();
         let middle = transfer.spans[..3].iter().sum::<usize>();
         let parts = transfer.frame(middle + 2).0.parts;
         let notch =
@@ -908,7 +924,7 @@ mod tests {
         destination[0].rows[1].push(3);
         destination[1].rows[0].remove(0);
         let target = layout(destination);
-        let transfer = Transfer::plan(&from, &target, 3, 4.0).unwrap();
+        let transfer = Transfer::plan(&from, &target, 3, Space::new(4.0, 1.0)).unwrap();
         let mut previous = from.clone();
         for tick in 0..=transfer.duration() {
             let mut frame = from.clone();

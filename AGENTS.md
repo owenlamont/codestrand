@@ -134,14 +134,15 @@ its displayed birth begins.
 Tiles change place only by swap, transfer or insert; births, archives and share changes
 resize them. The default edge cap is 12 reference px per tick, scaled by
 `--tile-motion-speed`. A resize moves at the cap with a shorter final tick;
-a swap or insert phase splits its travel evenly over whole ticks. At default, a 25 px
-phase runs 8.3 px per tick. History advances during motion: the first commit needing a
-moving tile waits for it. Rays can land while a tile resizes in place or another tile
-is born by resizing. Rays land before a swap, transfer, insert or archive fade. A settled
-order holds for at least 3 s. During motion, content and title stay in a head that
-keeps the title floor and the minimum side; tails are plain tile background. Rank 2's
-aspect caps apply to settled tiles, and its minimum side is waived only while a tile
-enters or leaves.
+cross-column inserts also advance at the cap, then cover the remainder. Swaps and
+same-column insert phases split travel evenly over whole ticks. At default, a 25 px
+cross-column insert advances 12, 12 and 1 px. History advances during motion. The first
+commit needing a moving tile waits for it. Rays can land while a tile resizes in place
+or another tile is born by resizing. Rays land before a swap, transfer, insert or archive
+fade. A settled order holds for at least 3 s. During motion, content and title stay in a
+head that keeps the title floor and the minimum side; tails are plain tile background.
+Rank 2's aspect caps apply to settled tiles, and its minimum side is waived only while
+a tile enters or leaves.
 
 A title shows from birth as soon as it fits and keeps at least 4 px of ink. When no
 layout fits every title floor, keep cover and the minimum side, log the shortfall and

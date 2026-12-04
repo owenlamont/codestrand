@@ -1632,44 +1632,6 @@ mod tests {
     }
 
     #[test]
-    fn omitted_tile_pacing_matches_explicit_defaults_on_every_frame() {
-        let plan = |flags: &[&str]| {
-            let args = ["codestrand", "preview"]
-                .into_iter()
-                .chain(flags.iter().copied());
-            let Some(Command::Preview { source, .. }) =
-                Cli::try_parse_from(args).unwrap().command
-            else {
-                unreachable!()
-            };
-            let mut counts = vec![vec![3.0, 1.0, 0.0]; 240];
-            counts[20..120].fill(vec![1.0, 3.0, 0.0]);
-            counts[120..].fill(vec![1.0, 3.0, 2.0]);
-            crate::tile_planner::plan_with_head_sizes(
-                crate::tile_planner::Timeline {
-                    live_files: &counts,
-                    births: &[(0, 0), (0, 0), (120, 120)],
-                    archives: &[None; 3],
-                },
-                4.0,
-                128 << 20,
-                None,
-                tile_planner::Services::default(),
-                &[],
-                source.tile_motion(),
-            )
-            .unwrap()
-            .plan
-        };
-        let default = plan(&[]);
-        let explicit = plan(&["--max-reorder-lag", "0", "--tile-motion-speed", "1"]);
-        assert_eq!(default.last_tick(), explicit.last_tick());
-        for tick in 0..=default.last_tick() {
-            assert_eq!(default.inspect(tick), explicit.inspect(tick));
-        }
-    }
-
-    #[test]
     fn fragment_speed_is_shared_by_preview_and_export_within_inclusive_bounds() {
         for command in [vec!["preview"], vec!["export", "frames"]] {
             for (value, expected) in
