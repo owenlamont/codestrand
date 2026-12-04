@@ -144,6 +144,9 @@ impl<'a> Clock<'a> {
     }
 
     pub fn drain(&self, sequence: &Sequence, earliest: usize) -> usize {
+        if sequence.resizes_in_place() {
+            return earliest;
+        }
         sequence
             .motions
             .iter()
@@ -160,6 +163,19 @@ impl<'a> Clock<'a> {
         let settled = events.last().map_or(end, |event| event.end.max(end));
         self.pause(source_end, end, settled);
         Pacing::new(self.pauses.into_iter()).with_services(self.scheduled)
+    }
+
+    /// Reserve room for remaining service and pause records while keeping a retry route.
+    pub fn record_growth_bytes(&self) -> u128 {
+        let capacity = self
+            .services
+            .len()
+            .saturating_add(1)
+            .max(4)
+            .next_power_of_two();
+        ((capacity.saturating_sub(self.pauses.capacity()) as u128) * 3
+            + capacity.saturating_sub(self.scheduled.capacity()) as u128)
+            * std::mem::size_of::<usize>() as u128
     }
 
     pub fn retained_bytes(&self) -> u128 {

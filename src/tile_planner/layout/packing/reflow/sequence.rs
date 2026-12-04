@@ -337,6 +337,21 @@ impl Sequence {
         Self::grouped(before, after, moves, groups)
     }
 
+    pub(super) fn resizes_in_place(&self) -> bool {
+        let mut born = false;
+        for (before, after) in self.before.tiles.iter().zip(&self.after.tiles) {
+            if before.is_some() && after.is_none() {
+                return false;
+            }
+            born |= before.is_none() && after.is_some();
+        }
+        (born || self.before.columns == self.after.columns)
+            && self
+                .motions
+                .iter()
+                .all(|motion| matches!(motion.motion, Motion::Resize { .. }))
+    }
+
     pub fn grouped(
         before: Layout,
         after: Layout,

@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn window_replanning_keeps_content_on_the_held_source_clock() {
-        let (events, labels) = super::super::tests::short_repository_history(2);
+        let (events, labels) = super::super::tests::short_repository_history(8);
         let sim = Simulation::with_repositories(
             events,
             &Options {

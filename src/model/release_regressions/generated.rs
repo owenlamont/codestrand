@@ -580,6 +580,30 @@ fn settled_layout_meets_density_and_coverage_limits() {
 }
 
 #[test]
+fn toga_can_keep_casting_during_the_share_resize_after_commit_336() {
+    let events = vec![
+        write(0, 0, ["app.py".into(), "window.py".into()]),
+        write(1, 0, ["main.py".into()]),
+        write(0, 1, (0..8).map(|file| format!("widget{file}.py"))),
+        write(0, 2, ["app.py".into()]),
+    ];
+    let options = Options {
+        seconds_per_day: 0.5,
+        max_idle_seconds: 0.5,
+        ..Options::default()
+    };
+    let result = replay(
+        events,
+        &["toga".into(), "other".into()],
+        &options,
+        CI_TICK_LIMIT,
+        Fault::None,
+    )
+    .unwrap();
+    assert!(result.rays_on_resizing_tiles > 0);
+}
+
+#[test]
 fn report_settled_glyph_coverage_for_paced_two_repository_histories() {
     TestRunner::new(property_config(4))
         .run(&histories(2..=2, 2..=5, 0..=0, 4..=6), |history| {

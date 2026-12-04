@@ -44,6 +44,7 @@ pub(super) struct Replay {
     pub windows: u32,
     pub arrivals_at_seam: u32,
     pub moving_docks: u32,
+    pub rays_on_resizing_tiles: usize,
     pub cross_repo_services: u32,
     pub ring_frames: u32,
     pub ring_seams: u32,
@@ -120,6 +121,7 @@ impl Replay {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Carry {
+    Casting,
     None,
     Parked,
     Ring,
@@ -156,6 +158,12 @@ impl ContributorFrame {
                 .map(|(dock, tile)| (dock, slots::world(dock.on_network(tile)))),
             carry: if ring_dock.is_some() {
                 Carry::Ring
+            } else if avatar.transmitting
+                && !avatar.travelling
+                && avatar.dock_walk.is_none()
+                && avatar.settle.is_none()
+            {
+                Carry::Casting
             } else if !avatar.travelling
                 && avatar.dock_walk.is_none()
                 && avatar.settle.is_none()
@@ -183,6 +191,7 @@ struct Audit {
     files: BTreeMap<u64, u64>,
     contributors: Vec<ContributorFrame>,
     tiles: Vec<Option<Tile>>,
+    resizing_tiles: BTreeSet<usize>,
     contacts: BTreeMap<(usize, usize), u32>,
     rings: BTreeMap<usize, f32>,
     arrivals: usize,
@@ -681,7 +690,7 @@ impl Audit {
     }
 
     fn check_ray(
-        &self,
+        &mut self,
         sim: &Simulation,
         beam: Beam,
         repository: usize,
@@ -704,6 +713,14 @@ impl Audit {
         );
         let from = beam.from.xz();
         let to = beam.to.xz();
+        if self.resizing_tiles.contains(&repository) {
+            let tile = self.tiles[repository].expect("resizing tile");
+            prop_assert!(
+                ground_rect(tile).inflate(TILE_TOLERANCE).contains(to),
+                "tick {tick}: ray to {target} ended outside resizing repository {repository}"
+            );
+            self.report.rays_on_resizing_tiles += 1;
+        }
         prop_assert!(
             from.is_finite() && to.is_finite(),
             "tick {}: non-finite ray to {}",
@@ -782,7 +799,7 @@ impl Audit {
                     .map_or(Vec3::ZERO, |((dock, anchor), tile)| {
                         slots::world(dock.on_network(tile)) - anchor
                     });
-                if before.carry != Carry::Ring && carried.length() > cap {
+                if before.carry == Carry::Parked && carried.length() > cap {
                     carried = Vec3::ZERO;
                 }
                 self.report.max_carried_step =
@@ -901,10 +918,15 @@ impl Audit {
             .iter()
             .map(|region| region.tile)
             .collect();
+        self.resizing_tiles.clear();
         for (a, tile) in tiles.iter().enumerate() {
             let Some(tile) = *tile else { continue };
             let before = self.tiles.get(a).copied().flatten();
             if let Some(before) = before {
+                if before != tile && !sim.packing.exchanging(sim.clock.rows(tick).0, a)
+                {
+                    self.resizing_tiles.insert(a);
+                }
                 let step = (before.low - tile.low)
                     .abs()
                     .max((before.high - tile.high).abs());

@@ -51,6 +51,10 @@ impl Event {
         }
     }
 
+    fn cache_bytes(&self) -> u128 {
+        std::mem::size_of::<Self>() as u128 + self.sequence.heap_bytes()
+    }
+
     fn service_ready(&self, repository: usize) -> Option<usize> {
         self.sequence
             .motions
@@ -229,27 +233,11 @@ fn geometry_is_legal(layout: &Layout) -> bool {
     !(tiles.is_empty()
         || !layout.heads_fit()
         || tiles.iter().any(|tile| {
-            tile.pixels().min_element() < 16.0 - 0.001
-                || !(0.5 - 1e-6..=5.0 + 1e-6).contains(&tile.ground_aspect())
+            let size = tile.pixels();
+            size.min_element() < 16.0 - 0.001
+                || size.x > 5.0 * size.y + 0.001
+                || size.x < 0.5 * size.y - 0.001
         }))
-}
-
-// The count planner knows tile areas and live-file counts before glyphs are fitted.
-fn coverage_compatible(held: &Layout, ranked: &Layout, counts: &[f32]) -> bool {
-    let within_spread = |layout: &Layout| {
-        let (low, high) = layout
-            .tiles
-            .iter()
-            .zip(counts)
-            .filter_map(|(tile, &count)| {
-                tile.filter(|_| count > 0.0).map(|tile| tile.area() / count)
-            })
-            .fold((f32::INFINITY, 0.0_f32), |(low, high), share| {
-                (low.min(share), high.max(share))
-            });
-        high <= 2.5 * low
-    };
-    within_spread(held) || !within_spread(ranked)
 }
 
 fn settled_layout_is_legal(layout: &Layout, space: Space) -> bool {
@@ -807,9 +795,7 @@ impl Program {
                 layout,
                 remaining: memory_limit.saturating_sub(baseline),
             };
-            let ranked = search_event(&current, &target, space, memory, ready, budget)?;
-            let mut event = ranked
-                .map(|(plan, target)| attempt.schedule(plan, target, pending_birth));
+            let mut event = attempt.ranked(&mut debt, pending_birth, memory, budget)?;
             if lag > 0 {
                 let next = (cursor < states.len())
                     .then(|| next_event(states, cursor, source_end, None, &clock, lag));
@@ -832,6 +818,7 @@ impl Program {
                 )?;
             }
         }
+        drop(debt);
         let pacing = clock.finish(source_end, events);
         check_memory(
             source_end,
@@ -1086,23 +1073,65 @@ impl Program {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_held_order_can_match_but_cannot_introduce_excess_area_per_file_spread() {
-        let layout = |width| Layout {
-            tiles: [width, 1.0]
-                .map(|x| {
-                    Some(super::super::Tile {
-                        low: glam::Vec2::ZERO,
-                        high: glam::Vec2::new(x, 1.0),
-                    })
-                })
-                .to_vec(),
-            ..Layout::default()
+    fn an_android_template_tile_accepts_subpixel_rounding_at_five_to_one() {
+        let height = 32.0;
+        for (ratio, expected) in [(5.000_001_4, true), (5.0001, false)] {
+            let pixels = glam::Vec2::new(height * ratio, height);
+            let layout = Layout {
+                tiles: vec![Some(super::super::Tile {
+                    low: glam::Vec2::ZERO,
+                    high: pixels * 2.0 / crate::tile_planner::model::framing::VIEWPORT,
+                })],
+                ..Layout::default()
+            };
+            assert_eq!(geometry_is_legal(&layout), expected);
+        }
+    }
+
+    #[test]
+    fn a_retry_needs_matching_geometry_and_room_for_the_ranked_route() {
+        let mut rows = vec![vec![11.0, 10.0]; 90];
+        rows[1..].fill(vec![10.0, 11.0]);
+        let timeline = Timeline {
+            live_files: &rows,
+            births: &[(0, 0); 2],
+            archives: &[None; 2],
         };
-        let counts = [2.0, 1.0];
-        let ranked = layout(2.0);
-        assert!(coverage_compatible(&layout(5.0), &ranked, &counts));
-        assert!(!coverage_compatible(&layout(6.0), &ranked, &counts));
-        assert!(coverage_compatible(&layout(6.0), &layout(6.0), &counts));
+        let space = Space::new(4.0, 1.0);
+        let clock =
+            clock::Clock::new(timeline, crate::tile_planner::Services::default());
+        for (same_target, fits, expected) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
+            let mut plan = Program::compile(timeline, space);
+            let event = plan.events.pop().unwrap();
+            let current = event.sequence.before.clone();
+            let target = if same_target {
+                &event.sequence.after
+            } else {
+                &current
+            }
+            .clone();
+            let attempt = admission::Attempt {
+                current: &current,
+                target: &target,
+                space,
+                clock: &clock,
+                events: &[],
+                changed: 0,
+                ready: 80,
+                arrived: 110,
+                layout: 120,
+                remaining: event.cache_bytes() - u128::from(!fits),
+            };
+            let reused = attempt.reuse(event, None);
+            assert_eq!(
+                reused.map(|event| (event.source, event.start)),
+                expected.then_some((80, 120))
+            );
+        }
     }
 
     #[test]

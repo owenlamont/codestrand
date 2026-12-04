@@ -290,7 +290,9 @@ and aspect limits also affect each tile's area.
 
 History advances while tiles move. The first commit needing a moving tile's final
 position or size waits for it to settle; later commits remain in order. Outstanding
-rays land before their repository moves. When the target changes, moves already under
+rays can keep landing while their repository resizes in place, including when a new
+tile appears by resizing. Rays land before swaps, transfers, inserts and archive fades.
+When the target changes, moves already under
 way finish and unstarted moves are replaced. After a rearrangement settles, its order
 stays for at least three seconds while history continues.
 

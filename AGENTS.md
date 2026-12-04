@@ -136,7 +136,8 @@ resize them. The default edge cap is 12 reference px per tick, scaled by
 `--tile-motion-speed`. A resize moves at the cap with a shorter final tick;
 a swap or insert phase splits its travel evenly over whole ticks. At default, a 25 px
 phase runs 8.3 px per tick. History advances during motion: the first commit needing a
-moving tile waits for it, and outstanding rays land before their tile moves. A settled
+moving tile waits for it. Rays can land while a tile resizes in place or another tile
+is born by resizing. Rays land before a swap, transfer, insert or archive fade. A settled
 order holds for at least 3 s. During motion, content and title stay in a head that
 keeps the title floor and the minimum side; tails are plain tile background. Rank 2's
 aspect caps apply to settled tiles, and its minimum side is waived only while a tile

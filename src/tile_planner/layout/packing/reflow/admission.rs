@@ -3,8 +3,7 @@ use super::super::{
     search::{Plan, constructive::held_route},
 };
 use super::{
-    Event, Layout, Sequence, Space, after_archive_fade, clock::Clock,
-    coverage_compatible, geometry_is_legal,
+    Event, Layout, Sequence, Space, after_archive_fade, clock::Clock, geometry_is_legal,
 };
 
 pub(super) struct Attempt<'a, 'services> {
@@ -23,6 +22,8 @@ pub(super) struct Attempt<'a, 'services> {
 pub(super) struct Debt {
     first_commit: Vec<Option<usize>>,
     settled_at: Option<usize>,
+    /// One rejected route for this program, whose space, speed and limits are fixed.
+    ranked: Option<Box<Event>>,
 }
 
 impl Debt {
@@ -30,6 +31,7 @@ impl Debt {
         Self {
             first_commit: vec![None; repositories],
             settled_at: None,
+            ranked: None,
         }
     }
 
@@ -72,6 +74,52 @@ impl Attempt<'_, '_> {
         )
     }
 
+    pub(super) fn ranked(
+        &self,
+        debt: &mut Debt,
+        birth: Option<usize>,
+        memory: (u128, u128),
+        budget: super::super::search::Budget,
+    ) -> Result<Option<Event>, crate::tile_planner::Error> {
+        if let Some(saved) = debt.ranked.take()
+            && let Some(event) = self.reuse(*saved, birth)
+        {
+            return Ok(Some(event));
+        }
+        let ranked = super::search_event(
+            self.current,
+            self.target,
+            self.space,
+            memory,
+            self.ready,
+            budget,
+        )?;
+        Ok(ranked.map(|(plan, target)| self.schedule(plan, target, birth)))
+    }
+
+    pub(super) fn reuse(&self, event: Event, birth: Option<usize>) -> Option<Event> {
+        if event.sequence.before != *self.current
+            || event.sequence.after != *self.target
+            || event.cache_bytes() > self.remaining
+        {
+            return None;
+        }
+        let hold = event.end - event.start - event.sequence.ticks;
+        let start = after_archive_fade(
+            &event.sequence,
+            self.events.last(),
+            self.clock.drain(&event.sequence, self.layout),
+        );
+        Some(Event::scheduled(
+            self.ready,
+            self.arrived,
+            start,
+            event.sequence,
+            birth,
+            usize::from(hold > 0),
+        ))
+    }
+
     fn mandatory(&self, counts: &[f32], retained: u128) -> Option<Event> {
         let (held, plan) = held_route(
             self.current,
@@ -83,7 +131,6 @@ impl Attempt<'_, '_> {
         .ok()?;
         if !geometry_is_legal(&held)
             || (held.allow_title_gap && !self.target.allow_title_gap)
-            || !coverage_compatible(&held, self.target, counts)
         {
             return None;
         }
@@ -119,6 +166,20 @@ impl Attempt<'_, '_> {
             }
         }
         oldest
+    }
+
+    fn defer(&self, event: &mut Option<Event>, debt: &mut Debt, mandatory: Event) {
+        if mandatory.sequence.after != *self.current {
+            *event = Some(mandatory);
+            return;
+        }
+        let available = self.remaining.saturating_sub(
+            self.clock.record_growth_bytes() + mandatory.sequence.heap_bytes(),
+        );
+        debt.ranked = event
+            .take()
+            .filter(|ranked| ranked.cache_bytes() <= available)
+            .map(Box::new);
     }
 
     pub fn choose(
@@ -170,8 +231,7 @@ impl Attempt<'_, '_> {
                         next,
                     );
                     if retry.is_some() {
-                        *event = (mandatory.sequence.after != *self.current)
-                            .then_some(mandatory);
+                        self.defer(event, debt, mandatory);
                         "deferred"
                     } else {
                         "admitted"

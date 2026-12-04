@@ -112,6 +112,12 @@ fn capped_motion_history(rows: &[(usize, &str, Option<&str>)]) -> Simulation {
 
 #[test]
 fn a_visible_contributor_never_steps_above_travel_speed() {
+    struct Sample {
+        position: super::Vec3,
+        presence: f32,
+        repository: usize,
+        anchor: Option<(super::slots::Dock, super::Vec3)>,
+    }
     let mut simulation = capped_motion_history(&[
         (0, "Ada", Some("Choi")),
         (1, "Ben", Some("Dara")),
@@ -126,27 +132,49 @@ fn a_visible_contributor_never_steps_above_travel_speed() {
     let maximum = simulation.state.avatar_max_speed
         * super::framing::WORLD_UNITS_PER_REFERENCE_PIXEL
         / 60.0;
-    let mut previous = Vec::<(super::Vec3, f32)>::new();
+    let mut previous = Vec::<Sample>::new();
     for frame in 0..=simulation.frames(60).unwrap() {
         simulation.advance_to(frame, 60);
-        for (avatar, &(position, presence)) in
-            simulation.avatars().iter().zip(&previous)
-        {
-            if presence > 0.001 && avatar.presence > 0.001 {
+        let mut next = Vec::new();
+        for (author, avatar) in simulation.avatars().iter().enumerate() {
+            let gutter = simulation.layout().repositories[avatar.repository].gutter;
+            let dock = avatar.slot.as_ref().map(|slot| slot.dock);
+            if let Some(before) = previous.get(author)
+                && before.presence > 0.001
+                && avatar.presence > 0.001
+                && avatar.position.distance(before.position) > maximum + 0.0005
+            {
+                let step = avatar.position - before.position;
+                let carried = before
+                    .anchor
+                    .zip(gutter)
+                    .filter(|_| before.repository == avatar.repository)
+                    .map(|((old, anchor), tile)| {
+                        super::slots::world(old.on_network(tile)) - anchor
+                    });
                 assert!(
-                    position.distance(avatar.position) <= maximum + 0.0005,
-                    "{} exceeded the travel speed at frame {frame}: step={} maximum={maximum} from={position:?} to={:?}",
-                    avatar.name,
-                    position.distance(avatar.position),
-                    avatar.position,
+                    carried
+                        .is_some_and(|delta| step.distance(delta) <= maximum + 0.0005),
+                    "{} exceeded travel speed at {frame}: {step:?}, carried {carried:?}",
+                    avatar.name
                 );
             }
+            let casting_dock = simulation
+                .state
+                .casting_ring_seat(author)
+                .map(|(ring, _)| ring.dock)
+                .or_else(|| avatar.transmitting.then_some(dock).flatten());
+            let anchor = casting_dock
+                .zip(gutter)
+                .map(|(dock, tile)| (dock, super::slots::world(dock.on_network(tile))));
+            next.push(Sample {
+                position: avatar.position,
+                presence: avatar.presence,
+                repository: avatar.repository,
+                anchor,
+            });
         }
-        previous = simulation
-            .avatars()
-            .iter()
-            .map(|avatar| (avatar.position, avatar.presence))
-            .collect();
+        previous = next;
     }
 }
 
