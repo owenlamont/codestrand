@@ -139,8 +139,10 @@ same-column insert phases split travel evenly over whole ticks. At default, a 25
 cross-column insert advances 12, 12 and 1 px. History advances during motion. The first
 commit needing a moving tile waits for it. Rays can land while a tile resizes in place
 or another tile is born by resizing. Rays land before a swap, transfer, insert or archive
-fade. A settled order holds for at least 3 s. During motion, content and title stay in a
-head that keeps the title floor and the minimum side; tails are plain tile background.
+fade. A settled order holds for at least 3 s. At maximum lag, births and share changes
+can use that hold, and existing tiles can start a cast during an in-place resize.
+During motion, content and title stay in a head that keeps the title floor and the
+minimum side; tails are plain tile background.
 Rank 2's aspect caps apply to settled tiles, and its minimum side is waived only while
 a tile enters or leaves.
 

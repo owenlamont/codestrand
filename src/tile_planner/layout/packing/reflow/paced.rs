@@ -18,6 +18,8 @@ pub(super) struct Event {
     pub source: usize,
     #[cfg(test)]
     pub padding_start: usize,
+    concurrent_resize: bool,
+    holds_order: bool,
     pub start: usize,
     pub end: usize,
     pub sequence: Sequence,
@@ -41,6 +43,8 @@ impl Event {
             source,
             #[cfg(test)]
             padding_start,
+            concurrent_resize: false,
+            holds_order: primitives > 0,
             start,
             end: start
                 + sequence.ticks
@@ -68,6 +72,9 @@ impl Event {
     }
 
     fn service_ready(&self, repository: usize) -> Option<usize> {
+        if self.concurrent_resize && self.sequence.before.tiles[repository].is_some() {
+            return None;
+        }
         self.sequence
             .motions
             .iter()
@@ -88,13 +95,12 @@ impl Event {
 
     fn finish_started(&mut self, arrived: usize) {
         let target = self.sequence.after.clone();
-        let hold = self.end - self.start - self.sequence.ticks;
         self.sequence
             .finish_started(arrived.saturating_sub(self.start));
-        self.end = self.start + self.sequence.ticks;
-        if self.sequence.after == target {
-            self.end += hold;
-        }
+        self.holds_order &= self.sequence.after == target;
+        self.end = self.start
+            + self.sequence.ticks
+            + usize::from(self.holds_order) * ORDER_HOLD_TICKS;
     }
 
     /// Each repository this event adds, with the ticks its tile starts and
@@ -239,11 +245,14 @@ fn current_target(
     );
     let (mut target, mut pending_birth) = target_for(&current);
     if target != current
-        && let Some(previous) = events.last_mut()
+        && let Some((previous, earlier)) = events.split_last_mut()
         && arrived < previous.start + previous.sequence.ticks
     {
         *retained -= previous.sequence.heap_bytes();
         previous.finish_started(arrived);
+        if let Some(prior) = earlier.last() {
+            previous.end = previous.end.max(prior.end);
+        }
         *retained += previous.sequence.heap_bytes();
         current = previous.sequence.after.clone();
         layout = arrived.max(previous.end);
@@ -1236,7 +1245,7 @@ mod tests {
         }
     }
 
-    fn four_tile_reorder(recover: bool, targets: &[usize]) -> Program {
+    fn four_tile_reorder(lag: u32, recover: bool, targets: &[usize]) -> Program {
         use crate::tile_planner::{Service, Services};
         let mut rows = vec![vec![12.0, 11.0, 9.0, 10.0]; targets.len() + 1];
         rows[0].swap(2, 3);
@@ -1253,7 +1262,7 @@ mod tests {
             })
             .collect();
         let mut space = Space::new(4.0, 1.0);
-        space.motion.max_reorder_lag = 2;
+        space.motion.max_reorder_lag = lag;
         Program::compile_with_services(
             Timeline {
                 live_files: &rows,
@@ -1277,7 +1286,7 @@ mod tests {
             let mut targets = [0; 14];
             targets[..3].fill(3);
             targets[7] = next_target;
-            let plan = four_tile_reorder(false, &targets);
+            let plan = four_tile_reorder(2, false, &targets);
             let (start, end) = plan.motion_intervals().next().unwrap();
             assert_eq!(start, plan.pacing().service_tick(2, 3) + 12);
             for tick in 4..8 {
@@ -1289,7 +1298,7 @@ mod tests {
                 assert_eq!(plan.pacing().service_tick(13, 14), 14);
             }
         }
-        let busy = four_tile_reorder(false, &[3; 128]);
+        let busy = four_tile_reorder(2, false, &[3; 128]);
         let (start, end) = busy.motion_intervals().next().unwrap();
         assert_eq!(start, 15);
         assert_eq!(busy.pacing().service_tick(3, 4), end);
@@ -1300,12 +1309,46 @@ mod tests {
         let mut targets = [0; 14];
         targets[..3].fill(3);
         targets[7] = 3;
-        let plan = four_tile_reorder(true, &targets);
+        let plan = four_tile_reorder(2, true, &targets);
         assert_eq!(plan.motion_intervals().next(), None);
         assert_eq!(plan.pacing().service_tick(7, 8), 8);
     }
 
-    fn inversion_with_services(rows: &[Vec<f32>], ticks: &[usize]) -> Program {
+    proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 16,
+            timeout: 5_000,
+            failure_persistence: None,
+            ..Default::default()
+        })]
+
+        #[test]
+        fn maximum_lag_reorders_without_delaying_any_service(
+            targets in prop::collection::vec(0usize..4, 70..96),
+            recover in any::<bool>(),
+        ) {
+            let plan = four_tile_reorder(u32::MAX, recover, &targets);
+            for index in 0..targets.len() {
+                let due = index + 1;
+                prop_assert_eq!(plan.pacing().service_tick(index, due), due);
+            }
+        }
+
+        #[test]
+        fn maximum_lag_serves_an_existing_tile_during_its_resize(count in 25u16..50) {
+            let mut rows = vec![vec![f32::from(count), 10.0]; 100];
+            rows[0][0] = 11.0;
+            let plan = inversion_with_services(u32::MAX, &rows, &[62]);
+            prop_assert!(plan.motion_intervals().any(|(start, end)| start <= 62 && 62 < end));
+            prop_assert_eq!(plan.pacing().service_tick(0, 62), 62);
+        }
+    }
+
+    fn inversion_with_services(
+        lag: u32,
+        rows: &[Vec<f32>],
+        ticks: &[usize],
+    ) -> Program {
         let commits: Vec<_> = ticks
             .iter()
             .map(|&tick| crate::tile_planner::Service {
@@ -1314,7 +1357,7 @@ mod tests {
             })
             .collect();
         let mut space = Space::new(4.0, 1.0);
-        space.motion.max_reorder_lag = 2;
+        space.motion.max_reorder_lag = lag;
         Program::compile_with_services(
             Timeline {
                 live_files: rows,
@@ -1337,7 +1380,7 @@ mod tests {
         let mut rows = vec![vec![11.0, 10.0]; 13];
         rows[1..].fill(vec![10.0, 11.0]);
         rows[3..].fill(vec![10.0, 12.0]);
-        let plan = inversion_with_services(&rows, &(1..=12).collect::<Vec<_>>());
+        let plan = inversion_with_services(2, &rows, &(1..=12).collect::<Vec<_>>());
         assert_eq!(plan.pacing().service_tick(2, 3), 3);
         let reorder = plan
             .events
@@ -1354,7 +1397,7 @@ mod tests {
     fn the_last_service_and_its_rays_finish_before_an_unexpired_reorder() {
         let mut rows = vec![vec![11.0, 10.0]; 41];
         rows[1..].fill(vec![10.0, 11.0]);
-        let plan = inversion_with_services(&rows, &[40]);
+        let plan = inversion_with_services(2, &rows, &[40]);
         assert_eq!(plan.pacing().service_tick(0, 40), 40);
         let reorder = plan.events.last().unwrap();
         assert_ne!(

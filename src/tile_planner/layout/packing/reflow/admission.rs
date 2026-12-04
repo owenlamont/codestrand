@@ -114,19 +114,42 @@ impl Attempt<'_, '_> {
         let mut before = self.current.clone();
         before.allow_title_gap |= target.allow_title_gap;
         let sequence = Sequence::grouped(before, target, plan.motions, plan.groups);
+        self.schedule_sequence(sequence, birth, plan.primitives)
+    }
+
+    fn schedule_sequence(
+        &self,
+        sequence: Sequence,
+        birth: Option<usize>,
+        primitives: usize,
+    ) -> Event {
+        let concurrent_resize = self.space.motion.max_reorder_lag == u32::MAX
+            && sequence.resizes_in_place();
+        let previous = self.events.last();
+        // A held order can resize while its next exchange is still barred.
+        let earliest = previous
+            .filter(|event| concurrent_resize && self.layout == event.end)
+            .map_or(self.layout, |event| {
+                self.arrived.max(event.start + event.sequence.ticks)
+            });
         let start = after_archive_fade(
             &sequence,
-            self.events.last(),
-            self.clock.drain(&sequence, self.layout),
+            previous,
+            self.clock.drain(&sequence, earliest),
         );
-        Event::scheduled(
+        let mut event = Event::scheduled(
             self.ready,
             self.arrived,
             start,
             sequence,
             birth,
-            plan.primitives,
-        )
+            primitives,
+        );
+        event.concurrent_resize = concurrent_resize;
+        if let Some(previous) = previous {
+            event.end = event.end.max(previous.end);
+        }
+        event
     }
 
     pub(super) fn ranked(
@@ -159,19 +182,10 @@ impl Attempt<'_, '_> {
         {
             return None;
         }
-        let hold = event.end - event.start - event.sequence.ticks;
-        let start = after_archive_fade(
-            &event.sequence,
-            self.events.last(),
-            self.clock.drain(&event.sequence, self.layout),
-        );
-        Some(Event::scheduled(
-            self.ready,
-            self.arrived,
-            start,
+        Some(self.schedule_sequence(
             event.sequence,
             birth,
-            usize::from(hold > 0),
+            usize::from(event.holds_order),
         ))
     }
 
