@@ -72,26 +72,17 @@ impl Lod {
         layout: &Layout,
         scales: &crate::model::glyph_scale::GlyphScale,
         diameter: f32,
-        view: View,
+        screen: super::neon::Screen,
     ) {
-        let forward = (view.focus - view.eye).normalize_or_zero();
-        let focal_length = 0.5 * view.height / (0.5 * view.fov).tan();
+        let tile_pixels: Vec<_> = layout
+            .repositories
+            .iter()
+            .map(|region| screen.tile_pixels_per_unit(region.low, region.high))
+            .collect();
         for (index, dir) in layout.dirs() {
-            let nearest =
-                layout
-                    .repositories
-                    .get(dir.repository)
-                    .map_or(Vec2::ZERO, |region| {
-                        Vec2::select(
-                            forward.xz().cmpge(Vec2::ZERO),
-                            region.low,
-                            region.high,
-                        )
-                    });
-            let depth = (Vec3::new(nearest.x, 0.0, nearest.y) - view.eye).dot(forward);
-            let pixels =
-                diameter * scales.scale(dir.repository, dir.scale) * focal_length
-                    / depth.max(0.001);
+            let pixels = diameter
+                * scales.scale(dir.repository, dir.scale)
+                * tile_pixels[dir.repository];
             if pixels < 1.0 {
                 self.detail[index] = 0.0;
                 self.glyph[index] = 0.0;
@@ -232,11 +223,26 @@ mod tests {
         }
     }
 
+    fn screen(view: View) -> super::super::neon::Screen {
+        super::super::neon::Screen::perspective(
+            view.eye,
+            view.focus,
+            view.fov,
+            Vec2::splat(view.height * 0.5),
+        )
+    }
+
     fn layout() -> Layout {
         let mut layout = Layout::planned_paths(&["a/b/one.rs", "a/b/two.rs"], 0);
         layout.add("a/b/one.rs", 0.0, 0);
         layout.add("a/b/two.rs", 0.0, 0);
         layout.settle(120, 1.0 / 60.0);
+        layout.repositories = layout
+            .region_sample(&[true])
+            .regions(&["tile".into()], crate::theme::Theme::neon().geometry())
+            .0;
+        layout.repositories[0].low = Vec2::splat(-0.01);
+        layout.repositories[0].high = Vec2::splat(0.01);
         layout
     }
 
@@ -261,12 +267,12 @@ mod tests {
                     &layout,
                     &scales,
                     diameter,
-                    View {
+                    screen(View {
                         eye: focus + direction * distance,
                         focus,
                         height,
                         fov,
-                    },
+                    }),
                 );
                 assert!(
                     lod.detail
@@ -281,10 +287,6 @@ mod tests {
     #[test]
     fn an_oblique_tile_keeps_detail_when_only_the_near_side_is_legible() {
         let mut layout = layout();
-        layout.repositories = layout
-            .region_sample(&[true])
-            .regions(&["tile".into()], crate::theme::Theme::neon().geometry())
-            .0;
         layout.repositories[0].low = Vec2::splat(-40.0);
         layout.repositories[0].high = Vec2::splat(40.0);
         let mut lod = Lod::default();
@@ -300,9 +302,33 @@ mod tests {
             &layout,
             &crate::model::glyph_scale::GlyphScale::default(),
             1.0 / layout.dir(0).scale,
-            view,
+            screen(view),
         );
         assert!(lod.detail.iter().all(|&detail| detail > 0.0));
+    }
+
+    #[test]
+    fn an_offscreen_near_corner_does_not_keep_subpixel_glyphs_visible() {
+        let mut layout = layout();
+        layout.repositories[0].low = Vec2::new(30.0, -60.0);
+        layout.repositories[0].high = Vec2::new(40.0, -5.0);
+        let mut lod = Lod::default();
+        lod.disable(&layout);
+        let eye = Vec3::Y * 2.0;
+        let view = View {
+            eye,
+            focus: eye - Vec3::Z,
+            height: 100.0,
+            fov: std::f32::consts::FRAC_PI_2,
+        };
+        // Half a world unit spans 5 px at depth 5, but only 0.83 px at the visible depth of 30.
+        lod.fade_subpixel(
+            &layout,
+            &crate::model::glyph_scale::GlyphScale::default(),
+            0.5 / layout.dir(0).scale,
+            screen(view),
+        );
+        assert!(lod.detail.iter().all(|&detail| detail == 0.0));
     }
 
     #[test]

@@ -1636,25 +1636,13 @@ fn sync_lod(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
         pools.names.sample(simulation, &view);
         pools.lod.expand_names(layout, &pools.names.targets);
     }
-    if simulation.theme().name == crate::theme::ThemeName::Neon {
+    if let Some(screen) = pools.lod.screen {
         pools.glyph_scale.sample(simulation);
-        let field = simulation.field_space();
-        let physical_height = world
-            .query_filtered::<&Camera, With<SceneCamera>>()
-            .single(world)
-            .ok()
-            .and_then(Camera::physical_viewport_size)
-            .map_or(height, |size| size.as_vec2().y);
         pools.lod.fade_subpixel(
             layout,
             &pools.glyph_scale,
             simulation.theme().glyph_transform().scale.x,
-            lod::View {
-                eye: field.to_planner(eye),
-                focus: field.to_planner(focus),
-                height: physical_height,
-                fov,
-            },
+            screen,
         );
     }
 }
@@ -4375,10 +4363,13 @@ mod tests {
         let palette = world.remove_resource::<Palette>().unwrap();
         let mut pools = world.remove_resource::<Pools>().unwrap();
         // Force the screen floor to dominate and foreshorten the two branches differently.
-        pools.lod.screen = Some(neon::Screen {
-            clip: Mat4::from_rotation_x(0.3),
-            half_viewport: Vec2::ONE,
-        });
+        let target = world.get::<Transform>(pools.edges[0]).unwrap().translation;
+        pools.lod.screen = Some(neon::Screen::perspective(
+            target + Vec3::new(8.0, 9.0, 14.0),
+            target,
+            1.2,
+            Vec2::ONE,
+        ));
         sync_directory_edges(world, &palette, &mut pools, &playback.0);
         let [trunk, branch] = pools.edges[..] else {
             panic!("expected a trunk and branch")

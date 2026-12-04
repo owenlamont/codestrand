@@ -458,10 +458,11 @@ within their boundaries. The ground patterns and beam dashes are steady. Switchi
 Neon assigns each repository one of eleven fixed tints. Directory edges share a
 brighter shade of the tile colour and a steady halo. All directory depths share one
 core width. Larger tiles have slightly wider edges. The camera keeps visible cores at
-least two pixels wide before collapse fades them. When even the nearest side of a tile
-projects file glyphs below one pixel, its glyphs and directory edges disappear
-together. Rounded joins keep the same brightness as isolated edges. A square marks the
-tile root or a directory awaiting its first edge.
+least two pixels wide before collapse fades them. Only the part of an edge inside the
+view sets this minimum. When file glyphs project below one pixel across the visible
+part of a tile, its glyphs and directory edges disappear together. Rounded joins keep the
+same brightness as isolated edges. A square marks the tile root or a directory awaiting
+its first edge.
 
 ## File heat
 

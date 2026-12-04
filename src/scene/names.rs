@@ -65,6 +65,21 @@ pub(super) fn project_quad(
     corners: [Vec4; 4],
     planes: &[Vec4],
 ) -> Option<ProjectedQuad> {
+    let (polygon, len) = clip_quad(corners, planes)?;
+    let mut points = [Vec2::ZERO; MAX_CLIPPED_VERTICES];
+    for (&clip, point) in polygon[..len].iter().zip(&mut points) {
+        if !clip.is_finite() || clip.w <= 0.0 {
+            return None;
+        }
+        *point = clip.xy() / clip.w;
+    }
+    Some(ProjectedQuad { points, len })
+}
+
+pub(super) fn clip_quad(
+    corners: [Vec4; 4],
+    planes: &[Vec4],
+) -> Option<([Vec4; MAX_CLIPPED_VERTICES], usize)> {
     let mut polygon = [Vec4::ZERO; MAX_CLIPPED_VERTICES];
     let mut clipped = [Vec4::ZERO; MAX_CLIPPED_VERTICES];
     polygon[..4].copy_from_slice(&corners);
@@ -89,14 +104,7 @@ pub(super) fn project_quad(
         std::mem::swap(&mut polygon, &mut clipped);
         len = count;
     }
-    let mut points = [Vec2::ZERO; MAX_CLIPPED_VERTICES];
-    for (&clip, point) in polygon[..len].iter().zip(&mut points) {
-        if !clip.is_finite() || clip.w <= 0.0 {
-            return None;
-        }
-        *point = clip.xy() / clip.w;
-    }
-    Some(ProjectedQuad { points, len })
+    Some((polygon, len))
 }
 
 struct BroadPhase {
