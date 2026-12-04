@@ -42,6 +42,7 @@ mod transfer;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
+    pub(crate) speed: crate::tile_planner::EdgeSpeed,
     pub tiles: Vec<Option<Tile>>,
     pub gutters: Vec<Option<Tile>>,
     pub(crate) columns: Vec<columns::Column>,
@@ -130,7 +131,7 @@ impl Layout {
     fn advance_edges(&self, to: &Self, tick: usize) -> Self {
         let mut layout = self.clone();
         let distance = glam::Vec2::splat(
-            crate::tile_planner::model::count(tick) * swap::MAX_EDGE_STEP_PX,
+            crate::tile_planner::model::count(tick) * self.speed.pixels_per_tick(),
         ) / (crate::tile_planner::model::framing::VIEWPORT * 0.5);
         let advance = |from: glam::Vec2, to: glam::Vec2| {
             from + (to - from).clamp(-distance, distance)

@@ -80,6 +80,7 @@ pub(super) fn audit(
 
 fn empty(count: usize) -> Layout {
     Layout {
+        speed: crate::tile_planner::EdgeSpeed::default(),
         allow_title_gap: false,
         minimum_heads: std::sync::Arc::default(),
         tiles: vec![None; count],

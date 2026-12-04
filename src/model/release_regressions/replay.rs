@@ -97,6 +97,11 @@ impl Replay {
         Ok(())
     }
 
+    pub(super) fn glyph_coverage_spread(&self) -> f32 {
+        self.worst_coverage_spread
+            .map_or(1.0, |sample| sample.value)
+    }
+
     pub(super) fn check_layout_quality(&self) -> TestCaseResult {
         let violations: Vec<_> = [("density error", self.worst_density, 0.20),
             ("glyph coverage spread", self.worst_coverage_spread, 2.5)]

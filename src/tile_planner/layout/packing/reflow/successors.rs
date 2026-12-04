@@ -400,6 +400,7 @@ mod tests {
     fn splitting_a_narrow_column_reserves_title_width() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: vec![glam::Vec2::new(70.0, 16.0); 3].into(),
             tiles: vec![None; 3],
@@ -439,6 +440,7 @@ mod tests {
     fn empty_end_opening_and_transfer_are_two_separate_actions() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 2],

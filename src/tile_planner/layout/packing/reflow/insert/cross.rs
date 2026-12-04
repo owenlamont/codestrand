@@ -24,10 +24,9 @@ fn blend(a: Tile, b: Tile, t: f32) -> Tile {
     }
 }
 
-fn advance(a: Tile, b: Tile, tick: usize) -> Tile {
-    let distance =
-        Vec2::splat(crate::tile_planner::model::count(tick) * swap::MAX_EDGE_STEP_PX)
-            / (framing::VIEWPORT * 0.5);
+fn advance(a: Tile, b: Tile, tick: usize, step: f32) -> Tile {
+    let distance = Vec2::splat(crate::tile_planner::model::count(tick) * step)
+        / (framing::VIEWPORT * 0.5);
     Tile {
         low: a.low + (b.low - a.low).clamp(-distance, distance),
         high: a.high + (b.high - a.high).clamp(-distance, distance),
@@ -304,8 +303,8 @@ impl Cross {
         let length = head_travel.max(raw_travel);
         let ticks = (length
             / (super::super::super::timing::REFLOW_LINEAR_FRACTION
-                * swap::MAX_EDGE_STEP_PX))
-            .ceil();
+                * self.source.speed.pixels_per_tick()))
+        .ceil();
         if !ticks.is_finite() || ticks < 0.0 || f64::from(ticks) > f64::from(u32::MAX) {
             return None;
         }
@@ -404,7 +403,10 @@ impl Cross {
             .zip(self.raw(phase, 1.0))
             .map(|((id, from), (other, to))| {
                 assert_eq!(id, other);
-                (id, advance(from, to, tick))
+                (
+                    id,
+                    advance(from, to, tick, self.source.speed.pixels_per_tick()),
+                )
             })
             .filter(|(_, cell)| cell.high.cmpgt(cell.low).all())
             .collect()
@@ -451,8 +453,12 @@ impl Cross {
         let mut layout = self.source.clone();
         let mut tails = Vec::new();
         for (local, &id) in self.slots.iter().enumerate() {
-            let head =
-                advance(self.heads[phase][local], self.heads[phase + 1][local], tick);
+            let head = advance(
+                self.heads[phase][local],
+                self.heads[phase + 1][local],
+                tick,
+                self.source.speed.pixels_per_tick(),
+            );
             layout.tiles[id] = Some(head);
             layout.gutters[id] = Some(Tile {
                 low: head.low - self.gap,

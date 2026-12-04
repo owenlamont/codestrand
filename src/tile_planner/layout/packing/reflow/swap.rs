@@ -3,6 +3,7 @@ use glam::{DVec2, Vec2};
 use super::{Layout, Tile, geometry};
 use crate::tile_planner::model::framing;
 
+#[cfg(test)]
 pub(super) const MAX_EDGE_STEP_PX: f32 = 12.0;
 
 pub(super) fn moving_glass(
@@ -76,6 +77,7 @@ pub(super) struct Swap {
 
 #[derive(Debug)]
 struct Path {
+    edge_step: f32,
     pair: [usize; 2],
     union: Tile,
     field: Tile,
@@ -446,6 +448,7 @@ impl Path {
             return None;
         }
         let mut swap = Self {
+            edge_step: from.speed.pixels_per_tick(),
             pair: [a, b],
             union,
             field: geometry::gutter_bounds(from)?,
@@ -499,7 +502,7 @@ impl Path {
         }) {
             return None;
         }
-        let step = super::super::timing::REFLOW_LINEAR_FRACTION * MAX_EDGE_STEP_PX;
+        let step = super::super::timing::REFLOW_LINEAR_FRACTION * self.edge_step;
         let duration = (self.phase_travel(phase) / (step + 1e-3)).ceil();
         if !duration.is_finite() || f64::from(duration) > f64::from(u32::MAX) {
             return None;
@@ -522,7 +525,7 @@ impl Path {
                         * framing::VIEWPORT
                         * 0.5)
                         .max_element()
-                        <= MAX_EDGE_STEP_PX + 1e-3
+                        <= self.edge_step + 1e-3
                 });
                 previous = current;
                 valid
@@ -663,6 +666,7 @@ mod tests {
 
     fn from_cells(cells: &[[f64; 4]]) -> Layout {
         Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             columns: Vec::new(),
@@ -864,6 +868,7 @@ mod tests {
             high: DVec2::new(x + 240.0, 240.0),
         });
         Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             columns: Vec::new(),
             tiles: cells
@@ -942,6 +947,7 @@ mod tests {
         }
         .tile();
         let from = Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             columns: Vec::new(),
             minimum_heads: std::sync::Arc::default(),

@@ -579,6 +579,46 @@ fn settled_layout_meets_density_and_coverage_limits() {
         .unwrap_or_else(|error| panic!("layout quality seed {seed:?}: {error}"));
 }
 
+#[test]
+fn report_settled_glyph_coverage_for_paced_two_repository_histories() {
+    TestRunner::new(property_config(4))
+        .run(&histories(2..=2, 2..=5, 0..=0, 4..=6), |history| {
+            let spread = |lag| {
+                let (events, labels, mut options) = history.scenario(None);
+                options.tile_motion.max_reorder_lag = lag;
+                replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None)
+                    .map(|r| r.glyph_coverage_spread())
+            };
+            let (ranked, held) = (spread(0)?, spread(5)?);
+            eprintln!(
+                "settled glyph coverage spread ranked={ranked:.4} held={held:.4}"
+            );
+            prop_assert!(ranked.is_finite() && held.is_finite());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_dominant_repository_keeps_glyph_coverage_when_its_neighbour_arrives() {
+    let history = History {
+        repositories: 2,
+        files_per_repo: 2,
+        skew: Skew::Dominant,
+        archive: 0,
+        shared_contributor: false,
+        writes: vec![0; 4],
+    };
+    let (events, labels, mut options) = history.scenario(None);
+    options.tile_motion.max_reorder_lag = 5;
+    let held = replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+    assert!(
+        held.glyph_coverage_spread() <= 2.5,
+        "{}",
+        held.glyph_coverage_spread()
+    );
+}
+
 fn exchange_timing_scenario(write_delay: i64) -> (Vec<Event>, Vec<String>, Options) {
     let history = History {
         repositories: 6,
@@ -848,7 +888,9 @@ fn a_generated_late_birth_and_overlapping_exits_use_flat_cells() {
             );
             prop_assert!(report.overlapping_exits && report.arrivals_at_seam > 0);
             prop_assert!(
-                report.max_tile_step_px <= 12.001 && report.final_gap <= 1e-5,
+                report.max_tile_step_px
+                    <= Options::default().tile_motion.speed.pixels_per_tick() + 0.001
+                    && report.final_gap <= 1e-5,
                 "{:?}",
                 report
             );

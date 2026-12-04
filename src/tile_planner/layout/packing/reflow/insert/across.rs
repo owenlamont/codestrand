@@ -92,6 +92,7 @@ impl Across {
             return None;
         }
         let mut local = Layout {
+            speed: source.speed,
             allow_title_gap: false,
             minimum_heads: (0..=dummy).map(|id| source.minimum_head(id)).collect(),
             tiles: vec![None; dummy + 1],
@@ -353,6 +354,7 @@ mod tests {
     fn layout(counts: &[usize]) -> Layout {
         let count = counts.iter().sum();
         let mut source = Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; count],
@@ -400,10 +402,10 @@ mod tests {
         }
     }
 
-    /// Whether each head edge holds one speed of 9 to 12 px per tick inside
+    /// Whether each head edge holds a speed within 75–100% of the cap inside
     /// every phase, with a shorter tick only at the phase's start or end.
     fn holds_phase_speed(motion: &Across, phase_ticks: &[usize]) -> bool {
-        let cap = super::super::super::swap::MAX_EDGE_STEP_PX;
+        let cap = motion.source.speed.pixels_per_tick();
         let pixels = framing::VIEWPORT * 0.5;
         let edges = |tick| {
             let (frame, _) = motion.frame(tick);

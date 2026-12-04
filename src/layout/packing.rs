@@ -330,10 +330,10 @@ impl Packing {
             inputs,
             exits,
             gutter_scale,
-            &[],
-            0,
+            tile_planner::Services::default(),
             2 * 1024 * 1024 * 1024,
             None,
+            tile_planner::MotionOptions::default(),
         )
     }
 
@@ -341,10 +341,10 @@ impl Packing {
         inputs: Inputs,
         exits: Arc<[Option<crate::model::RepositoryExit>]>,
         gutter_scale: f32,
-        services: &[tile_planner::Service],
-        service_lifetime: usize,
+        services: tile_planner::Services,
         memory_limit: u128,
         planning_time: Option<std::time::Duration>,
+        motion: tile_planner::MotionOptions,
     ) -> anyhow::Result<Self> {
         let Inputs {
             labels,
@@ -392,11 +392,9 @@ impl Packing {
             gutter_scale,
             memory_limit,
             planning_time,
-            tile_planner::Services {
-                commits: services,
-                lifetime: service_lifetime,
-            },
+            services,
             &minimum_heads,
+            motion,
         )?;
         let growth = planned.growth;
         let program = planned.plan;

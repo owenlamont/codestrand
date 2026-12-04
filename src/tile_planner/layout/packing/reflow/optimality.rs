@@ -56,6 +56,7 @@ fn archiving_a_neighbour_needs_an_archive_and_a_transfer() {
 fn opening_one_end_column_then_transferring_costs_two_actions() {
     let space = Space::new(4.0, 1.0);
     let mut before = Layout {
+        speed: crate::tile_planner::EdgeSpeed::default(),
         allow_title_gap: false,
         minimum_heads: std::sync::Arc::default(),
         tiles: vec![None; 2],

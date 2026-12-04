@@ -88,25 +88,9 @@ impl Insert {
                 .push((cell.high.y - gutter.low.y) / (gutter.high.y - gutter.low.y));
         }
         let combined = Layout {
+            speed: source.speed,
             allow_title_gap: false,
-            minimum_heads: if source.minimum_heads.is_empty() {
-                std::sync::Arc::default()
-            } else {
-                let minimum = ordered
-                    .iter()
-                    .enumerate()
-                    .map(|(index, &id)| {
-                        let floor = source.minimum_head(id);
-                        Vec2::new(
-                            floor.x,
-                            (floor.y + gap)
-                                / (boundaries[index + 1] - boundaries[index])
-                                - gap,
-                        )
-                    })
-                    .fold(Vec2::ZERO, Vec2::max);
-                vec![source.minimum_head(guest), minimum].into()
-            },
+            minimum_heads: combined_minimum(source, &ordered, &boundaries, guest, gap),
             gutters: vec![source.gutters[guest], Some(gutter)],
             tiles: vec![source.tiles[guest], Some(glass)],
             columns: Vec::new(),
@@ -557,3 +541,28 @@ pub(super) fn cross_cells(
 #[cfg(test)]
 #[path = "insert/tests.rs"]
 mod tests;
+
+fn combined_minimum(
+    source: &Layout,
+    ordered: &[usize],
+    boundaries: &[f32],
+    guest: usize,
+    gap: f32,
+) -> std::sync::Arc<[Vec2]> {
+    if source.minimum_heads.is_empty() {
+        std::sync::Arc::default()
+    } else {
+        let minimum = ordered
+            .iter()
+            .enumerate()
+            .map(|(index, &id)| {
+                let floor = source.minimum_head(id);
+                Vec2::new(
+                    floor.x,
+                    (floor.y + gap) / (boundaries[index + 1] - boundaries[index]) - gap,
+                )
+            })
+            .fold(Vec2::ZERO, Vec2::max);
+        vec![source.minimum_head(guest), minimum].into()
+    }
+}

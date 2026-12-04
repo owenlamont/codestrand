@@ -244,9 +244,10 @@ impl Builder {
             return;
         }
         let duration = (travel
-            / (super::super::timing::REFLOW_LINEAR_FRACTION * swap::MAX_EDGE_STEP_PX))
-            .ceil()
-            .max(1.0);
+            / (super::super::timing::REFLOW_LINEAR_FRACTION
+                * self.current.speed.pixels_per_tick()))
+        .ceil()
+        .max(1.0);
         assert!(duration.is_finite() && f64::from(duration) <= f64::from(u32::MAX));
         #[expect(
             clippy::cast_possible_truncation,
@@ -297,9 +298,9 @@ impl Builder {
                 }
             }
             let duration = (swap::edge_travel(before, intermediate)
-                / swap::MAX_EDGE_STEP_PX)
-                .ceil()
-                .max(1.0);
+                / before.speed.pixels_per_tick())
+            .ceil()
+            .max(1.0);
             assert!(duration.is_finite() && f64::from(duration) <= f64::from(u32::MAX));
             #[expect(
                 clippy::cast_possible_truncation,

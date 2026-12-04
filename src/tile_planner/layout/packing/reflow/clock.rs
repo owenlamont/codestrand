@@ -59,6 +59,74 @@ impl<'a> Clock<'a> {
         self.padding += end - start;
     }
 
+    fn settled(
+        events: &[Event],
+        candidate: Option<&Event>,
+        repository: usize,
+        arrival: usize,
+    ) -> usize {
+        let first = events
+            .partition_point(|event| event.start + event.sequence.ticks <= arrival);
+        events[first..]
+            .iter()
+            .chain(candidate)
+            .filter_map(|event| event.service_ready(repository))
+            .fold(arrival, usize::max)
+    }
+
+    pub fn through(&self, tick: usize) -> usize {
+        self.services
+            .partition_point(|service| service.tick <= tick)
+    }
+
+    pub fn deadline(&self, since: usize, lag: usize) -> Option<usize> {
+        self.services
+            .get(since.saturating_add(lag).checked_sub(1)?)
+            .map(|service| service.tick)
+    }
+
+    pub fn next_commit(&self, after: usize) -> Option<usize> {
+        let remaining = &self.services[self.cursor..];
+        remaining
+            .get(remaining.partition_point(|service| service.tick <= after))
+            .map(|service| service.tick)
+    }
+
+    pub fn due_commits(&self, tick: usize) -> usize {
+        self.cursor
+            + self.services[self.cursor..]
+                .partition_point(|service| service.tick == tick)
+    }
+
+    pub fn retry_after_conflict(
+        &self,
+        events: &[Event],
+        ranked: &Event,
+        mandatory: &Event,
+        next_event: Option<usize>,
+    ) -> Option<usize> {
+        let mut ranked_padding = self.padding;
+        let mut held_padding = self.padding;
+        for service in &self.services[self.cursor..] {
+            let early = service.tick + ranked_padding.min(held_padding);
+            if early >= ranked.end.max(mandatory.end) {
+                break;
+            }
+            let arrival = service.tick + ranked_padding;
+            let baseline = service.tick + held_padding;
+            let served =
+                Self::settled(events, Some(ranked), service.repository, arrival);
+            let held =
+                Self::settled(events, Some(mandatory), service.repository, baseline);
+            if served > held {
+                return Some(service.tick.saturating_add(1));
+            }
+            ranked_padding += served - arrival;
+            held_padding += held - baseline;
+        }
+        next_event.filter(|tick| ranked.end > (tick + self.padding).max(mandatory.end))
+    }
+
     pub fn advance(&mut self, source: usize, events: &[Event]) -> usize {
         while let Some(&service) = self
             .services
@@ -66,32 +134,7 @@ impl<'a> Clock<'a> {
             .filter(|service| service.tick < source)
         {
             let arrival = service.tick + self.padding;
-            let first = events
-                .partition_point(|event| event.start + event.sequence.ticks <= arrival);
-            let settled = events[first..]
-                .iter()
-                .flat_map(|event| {
-                    event
-                        .sequence
-                        .motions
-                        .iter()
-                        .filter(|motion| {
-                            motion
-                                .members
-                                .binary_search(&service.repository)
-                                .is_ok_and(|local| motion.keeps(local))
-                        })
-                        .map(|motion| event.start + motion.end)
-                        .chain(
-                            event
-                                .birth_intervals()
-                                .filter(|&(id, ..)| id == service.repository)
-                                .map(|(.., end)| end),
-                        )
-                })
-                .max()
-                .unwrap_or(arrival)
-                .max(arrival);
+            let settled = Self::settled(events, None, service.repository, arrival);
             self.pause(service.tick, arrival, settled);
             self.landings[service.repository] = settled + self.lifetime;
             self.scheduled.push(settled);

@@ -480,6 +480,16 @@ pub(in super::super) fn membership_only(
     space: Space,
     limit: u128,
 ) -> Result<(Layout, Plan), Stuck> {
+    held_route(before, goal, space, limit, None)
+}
+
+pub(in super::super) fn held_route(
+    before: &Layout,
+    goal: &Layout,
+    space: Space,
+    limit: u128,
+    weights: Option<&[f32]>,
+) -> Result<(Layout, Plan), Stuck> {
     let over = Cell::new(None);
     let untitled = Layout {
         allow_title_gap: true,
@@ -501,7 +511,13 @@ pub(in super::super) fn membership_only(
             survivors
                 .archive_departing(start, &Slots::from_layout(goal))
                 .map_or_else(Default::default, |arriving| {
-                    super::hold::layouts(&survivors.current, goal, &arriving, space)
+                    super::hold::layouts(
+                        &survivors.current,
+                        goal,
+                        &arriving,
+                        space,
+                        weights,
+                    )
                 })
         });
     let (held, plan) = [

@@ -1,10 +1,12 @@
+#[cfg(test)]
+use super::swap::MAX_EDGE_STEP_PX;
 use glam::Vec2;
 
 use super::{
     Layout, Tile,
     columns::{self, Column},
     geometry,
-    swap::{MAX_EDGE_STEP_PX, Rect},
+    swap::Rect,
 };
 use crate::tile_planner::model::{count, framing};
 
@@ -19,6 +21,7 @@ pub(super) struct Transfer {
     field: Tile,
     geometry_field: Tile,
     glass: Tile,
+    edge_step: f32,
     gap: f32,
     parks: [Tile; 2],
     spans: [usize; 5],
@@ -208,6 +211,7 @@ impl Transfer {
             field,
             geometry_field,
             glass,
+            edge_step: from.speed.pixels_per_tick(),
             gap,
             parks: [from.gutters[guest]?, target.gutters[guest]?],
             spans: [1; 5],
@@ -303,7 +307,7 @@ impl Transfer {
                 ))
             };
             self.distances[phase] = distance;
-            let ticks = (distance / MAX_EDGE_STEP_PX).ceil();
+            let ticks = (distance / self.edge_step).ceil();
             if !ticks.is_finite() || f64::from(ticks) > f64::from(u32::MAX) {
                 return None;
             }
@@ -337,7 +341,7 @@ impl Transfer {
                     .cmplt(self.minimum_heads[guest])
                     .any()
                 || edge_step(&previous, &current, |cell| self.inset(cell))
-                    > MAX_EDGE_STEP_PX + 1e-3
+                    > self.edge_step + 1e-3
                 || geometry
                     .cells
                     .iter()
@@ -464,7 +468,7 @@ impl Transfer {
                 let progress = if self.distances[phase] == 0.0 {
                     1.0
                 } else {
-                    (count(tick) * MAX_EDGE_STEP_PX / self.distances[phase]).min(1.0)
+                    (count(tick) * self.edge_step / self.distances[phase]).min(1.0)
                 };
                 return self.phase(phase, progress);
             }
@@ -680,6 +684,7 @@ mod tests {
         use super::super::{Space, construct::Builder, sequence::Sequence, swap::Swap};
         let space = Space::new(0.0, 1.0);
         let mut before = Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 3],
@@ -745,6 +750,7 @@ mod tests {
             })
             .collect();
         Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles,

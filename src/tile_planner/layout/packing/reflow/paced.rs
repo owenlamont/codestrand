@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 use super::{Layout, Space, construct::Builder, endpoint, sequence::Sequence};
 use crate::tile_planner::Timeline;
 
+#[path = "admission.rs"]
+mod admission;
 #[path = "clock.rs"]
 mod clock;
 
@@ -47,6 +49,25 @@ impl Event {
             #[cfg(test)]
             pending_birth,
         }
+    }
+
+    fn service_ready(&self, repository: usize) -> Option<usize> {
+        self.sequence
+            .motions
+            .iter()
+            .filter(|motion| {
+                motion
+                    .members
+                    .binary_search(&repository)
+                    .is_ok_and(|local| motion.keeps(local))
+            })
+            .map(|motion| self.start + motion.end)
+            .chain(
+                self.birth_intervals()
+                    .filter(|&(id, ..)| id == repository)
+                    .map(|(.., end)| end),
+            )
+            .max()
     }
 
     fn finish_started(&mut self, arrived: usize) {
@@ -113,6 +134,30 @@ fn ready_event(
         .find(|(_, next)| next != membership)
         .map_or(ready, |(barrier, _)| *barrier)
 }
+fn next_event(
+    states: &[(usize, Vec<bool>)],
+    cursor: usize,
+    source_end: usize,
+    wake: Option<usize>,
+    clock: &clock::Clock<'_>,
+    lag: usize,
+) -> usize {
+    let changed = states.get(cursor).map(|(tick, _)| {
+        let ready = ready_event(states, cursor, source_end);
+        if lag == 0 {
+            return ready;
+        }
+        clock
+            .deadline(clock.through(*tick), lag)
+            .map_or(ready, |deadline| ready.min(deadline))
+    });
+    changed
+        .into_iter()
+        .chain(wake)
+        .min()
+        .expect("pending event")
+}
+
 fn changed_states(timeline: Timeline<'_>) -> Vec<(usize, Vec<bool>)> {
     let mut states = vec![(0, active(timeline, 0))];
     for tick in 1..timeline.live_files.len() {
@@ -179,15 +224,36 @@ fn active(timeline: Timeline<'_>, tick: usize) -> Vec<bool> {
         .collect()
 }
 
-fn settled_layout_is_legal(layout: &Layout, space: Space) -> bool {
+fn geometry_is_legal(layout: &Layout) -> bool {
     let tiles: Vec<_> = layout.tiles.iter().flatten().collect();
-    if tiles.is_empty()
+    !(tiles.is_empty()
         || !layout.heads_fit()
         || tiles.iter().any(|tile| {
             tile.pixels().min_element() < 16.0 - 0.001
                 || !(0.5 - 1e-6..=5.0 + 1e-6).contains(&tile.ground_aspect())
-        })
-    {
+        }))
+}
+
+// The count planner knows tile areas and live-file counts before glyphs are fitted.
+fn coverage_compatible(held: &Layout, ranked: &Layout, counts: &[f32]) -> bool {
+    let within_spread = |layout: &Layout| {
+        let (low, high) = layout
+            .tiles
+            .iter()
+            .zip(counts)
+            .filter_map(|(tile, &count)| {
+                tile.filter(|_| count > 0.0).map(|tile| tile.area() / count)
+            })
+            .fold((f32::INFINITY, 0.0_f32), |(low, high), share| {
+                (low.min(share), high.max(share))
+            });
+        high <= 2.5 * low
+    };
+    within_spread(held) || !within_spread(ranked)
+}
+
+fn settled_layout_is_legal(layout: &Layout, space: Space) -> bool {
+    if !geometry_is_legal(layout) {
         return false;
     }
     let ordered: Vec<_> = layout
@@ -358,6 +424,7 @@ fn opening_layout(
         counts,
         active,
         &Layout {
+            speed: space.motion.speed,
             minimum_heads: minimum_heads.into(),
             ..Layout::default()
         },
@@ -463,6 +530,7 @@ impl Program {
     pub(crate) fn occupied_transfer_heads(space: Space) -> Vec<[super::Tile; 3]> {
         let mut builder = Builder::new(Layout::default(), space);
         let mut layout = Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 4],
@@ -504,6 +572,7 @@ impl Program {
     ) -> Vec<super::Tile> {
         let mut builder = Builder::new(Layout::default(), space);
         let mut layout = Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; members + 1],
@@ -643,42 +712,72 @@ impl Program {
         services: crate::tile_planner::Services<'_>,
         minimum_heads: &[glam::Vec2],
     ) -> Result<Self, crate::tile_planner::Error> {
-        let landed_counts = landed_counts(timeline);
-        let opening = opening_layout(
+        let counts = landed_counts(timeline);
+        let opening =
+            opening_layout(space, &counts(0), &active(timeline, 0), minimum_heads);
+        let mut program = Self {
+            opening,
+            events: Vec::new(),
+            source_end: timeline.live_files.len() - 1,
+            worst_planning: Duration::ZERO,
+            pacing: crate::tile_planner::Pacing::default(),
+            #[cfg(test)]
             space,
-            &landed_counts(0),
-            &active(timeline, 0),
-            minimum_heads,
-        );
+        };
+        program.plan_events(
+            &changed_states(timeline),
+            space,
+            look_ahead,
+            (memory_limit, planning_time),
+            clock::Clock::new(timeline, services),
+            counts,
+        )?;
+        Ok(program)
+    }
+
+    fn plan_events(
+        &mut self,
+        states: &[(usize, Vec<bool>)],
+        space: Space,
+        look_ahead: usize,
+        (memory_limit, planning_time): (u128, Option<Duration>),
+        mut clock: clock::Clock<'_>,
+        landed_counts: impl Fn(usize) -> Vec<f32>,
+    ) -> Result<(), crate::tile_planner::Error> {
+        let opening = &self.opening;
         let mut retained = std::mem::size_of::<Self>() as u128 + opening.heap_bytes();
         check_memory(0, retained, memory_limit)?;
-        let states = changed_states(timeline);
-        let source_end = timeline.live_files.len() - 1;
-        let mut events: Vec<Event> = Vec::new();
-        let mut clock = clock::Clock::new(timeline, services);
+        let source_end = self.source_end;
+        let events = &mut self.events;
         let mut cursor = 1;
-        let mut worst_planning = Duration::ZERO;
-        while cursor < states.len() {
-            let ready = ready_event(&states, cursor, source_end);
-            while cursor + 1 < states.len() && states[cursor + 1].0 <= ready {
-                cursor += 1;
-            }
-            let arrived = clock.advance(ready, &events);
+        let lag = space.motion.max_reorder_lag as usize;
+        let mut debt =
+            admission::Debt::new(if lag == 0 { 0 } else { opening.tiles.len() });
+        let mut wake: Option<usize> = None;
+        while cursor < states.len() || wake.is_some() {
+            let ready =
+                next_event(states, cursor, source_end, wake.take(), &clock, lag);
+            cursor += states[cursor..].partition_point(|(tick, _)| *tick <= ready);
+            let selected = cursor - 1;
+            let arrived = clock.advance(ready, events);
+            debt.advance(arrived);
             let (mut current, mut layout) = events.last().map_or_else(
                 || (opening.clone(), arrived),
                 |event| (event.sequence.after.clone(), arrived.max(event.end)),
             );
             let began = Instant::now();
-            let (mut target, mut pending_birth) = event_target(
-                &current,
-                &states,
-                cursor,
-                space,
-                ready.saturating_add(look_ahead),
-                &landed_counts,
-            );
+            let target_for = |current: &Layout| {
+                event_target(
+                    current,
+                    states,
+                    selected,
+                    space,
+                    ready.saturating_add(look_ahead),
+                    &landed_counts,
+                )
+            };
+            let (mut target, mut pending_birth) = target_for(&current);
             if target == current {
-                cursor += 1;
                 continue;
             }
             if let Some(previous) = events.last_mut()
@@ -689,59 +788,58 @@ impl Program {
                 retained += previous.sequence.heap_bytes();
                 current = previous.sequence.after.clone();
                 layout = arrived.max(previous.end);
-                (target, pending_birth) = event_target(
-                    &current,
-                    &states,
-                    cursor,
-                    space,
-                    ready.saturating_add(look_ahead),
-                    &landed_counts,
-                );
+                (target, pending_birth) = target_for(&current);
             }
             current.allow_title_gap |= target.allow_title_gap;
             let baseline =
-                retained + super::buffer_bytes(&events) + clock.retained_bytes();
+                retained + super::buffer_bytes(events) + clock.retained_bytes();
             let memory = (baseline, memory_limit);
             let budget = super::search::Budget::event(planning_time, began);
-            if let Some((plan, target)) =
-                search_event(&current, &target, space, memory, ready, budget)?
-            {
-                let (motions, groups) = (plan.motions, plan.groups);
-                current.allow_title_gap |= target.allow_title_gap;
-                let sequence = Sequence::grouped(current, target, motions, groups);
-                layout = clock.drain(&sequence, layout);
-                layout = after_archive_fade(&sequence, events.last(), layout);
-                worst_planning = worst_planning.max(began.elapsed());
-                retained += sequence.heap_bytes();
-                let count = plan.primitives;
-                events.push(Event::scheduled(
-                    ready,
-                    arrived,
-                    layout,
-                    sequence,
-                    pending_birth,
-                    count,
-                ));
-                let retained = retained + super::buffer_bytes(&events);
-                check_memory(ready, retained, memory_limit)?;
+            let attempt = admission::Attempt {
+                current: &current,
+                target: &target,
+                space,
+                clock: &clock,
+                events,
+                changed: states[selected].0,
+                ready,
+                arrived,
+                layout,
+                remaining: memory_limit.saturating_sub(baseline),
+            };
+            let ranked = search_event(&current, &target, space, memory, ready, budget)?;
+            let mut event = ranked
+                .map(|(plan, target)| attempt.schedule(plan, target, pending_birth));
+            if lag > 0 {
+                let next = (cursor < states.len())
+                    .then(|| next_event(states, cursor, source_end, None, &clock, lag));
+                wake = attempt.choose(
+                    &mut event,
+                    &mut debt,
+                    &landed_counts(states[selected].0),
+                    next,
+                    source_end,
+                );
             }
-            cursor += 1;
+            self.worst_planning = self.worst_planning.max(began.elapsed());
+            if let Some(event) = event {
+                retained += event.sequence.heap_bytes();
+                events.push(event);
+                check_memory(
+                    ready,
+                    retained + super::buffer_bytes(events),
+                    memory_limit,
+                )?;
+            }
         }
-        let pacing = clock.finish(source_end, &events);
+        let pacing = clock.finish(source_end, events);
         check_memory(
             source_end,
-            retained + super::buffer_bytes(&events) + pacing.retained_bytes(),
+            retained + super::buffer_bytes(events) + pacing.retained_bytes(),
             memory_limit,
         )?;
-        Ok(Self {
-            opening,
-            events,
-            source_end,
-            worst_planning,
-            pacing,
-            #[cfg(test)]
-            space,
-        })
+        self.pacing = pacing;
+        Ok(())
     }
 
     pub fn layout_tick(&self, source: usize) -> usize {
@@ -987,6 +1085,87 @@ impl Program {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_held_order_can_match_but_cannot_introduce_excess_area_per_file_spread() {
+        let layout = |width| Layout {
+            tiles: [width, 1.0]
+                .map(|x| {
+                    Some(super::super::Tile {
+                        low: glam::Vec2::ZERO,
+                        high: glam::Vec2::new(x, 1.0),
+                    })
+                })
+                .to_vec(),
+            ..Layout::default()
+        };
+        let counts = [2.0, 1.0];
+        let ranked = layout(2.0);
+        assert!(coverage_compatible(&layout(5.0), &ranked, &counts));
+        assert!(!coverage_compatible(&layout(6.0), &ranked, &counts));
+        assert!(coverage_compatible(&layout(6.0), &layout(6.0), &counts));
+    }
+
+    #[test]
+    fn a_reorder_uses_idle_time_or_waits_for_its_second_busy_commit() {
+        use crate::tile_planner::{Service, Services};
+        let mut rows = vec![vec![11.0, 10.0]; 1200];
+        rows[1..].fill(vec![10.0, 11.0]);
+        let timeline = Timeline {
+            live_files: &rows,
+            births: &[(0, 0); 2],
+            archives: &[None; 2],
+        };
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = 2;
+        for (busy, expected) in [(true, 63), (false, 61)] {
+            let commits =
+                if busy { [62, 63] } else { [1000, 1001] }.map(|tick| Service {
+                    tick,
+                    repository: 0,
+                });
+            let plan = Program::compile_with_services(
+                timeline,
+                space,
+                128 << 20,
+                None,
+                Services {
+                    commits: &commits,
+                    lifetime: 12,
+                },
+            )
+            .unwrap();
+            let reordered = plan
+                .events
+                .iter()
+                .find(|event| {
+                    event
+                        .sequence
+                        .before
+                        .columns
+                        .iter()
+                        .flat_map(super::super::columns::Column::members)
+                        .ne(event
+                            .sequence
+                            .after
+                            .columns
+                            .iter()
+                            .flat_map(super::super::columns::Column::members))
+                })
+                .expect("both histories regain rank");
+            assert_eq!(reordered.source, expected);
+            let pacing = plan.pacing();
+            if busy {
+                assert!(reordered.start >= pacing.service_tick(0, 62) + 12);
+                assert!(
+                    pacing.service_tick(1, 63)
+                        >= reordered.start + reordered.sequence.ticks
+                );
+            } else {
+                assert_eq!(pacing.service_tick(0, 1000), 1000);
+            }
+        }
+    }
+
     #[test]
     fn ranking_eight_tiles_preserves_cover_during_alignment() {
         let rows = [

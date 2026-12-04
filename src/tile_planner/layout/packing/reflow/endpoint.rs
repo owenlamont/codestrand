@@ -509,6 +509,7 @@ fn select_order(
     fit_titles: bool,
 ) -> Option<Layout> {
     let result = Layout {
+        speed: previous.speed,
         minimum_heads: previous.minimum_heads.clone(),
         allow_title_gap: false,
         tiles: vec![None; counts.len()],

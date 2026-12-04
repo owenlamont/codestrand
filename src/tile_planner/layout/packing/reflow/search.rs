@@ -72,6 +72,7 @@ impl Key {
             .collect();
         let count = rectangles.len() / 2;
         Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: rectangles[..count].to_vec(),
@@ -129,7 +130,7 @@ impl Budget {
 fn estimate(layout: &Layout, goal: &Layout) -> (usize, usize) {
     let (count, duration) = order_bound::estimate(layout, goal);
     let ticks = (super::swap::edge_travel(layout, goal)
-        / (super::swap::MAX_EDGE_STEP_PX + 0.001))
+        / (layout.speed.pixels_per_tick() + 0.001))
         .ceil();
     assert!(
         ticks.is_finite() && ticks >= 0.0 && f64::from(ticks) <= f64::from(u32::MAX)
@@ -402,6 +403,7 @@ mod tests {
                 .collect();
             align_drawn_layout(
                 &Layout {
+                    speed: crate::tile_planner::EdgeSpeed::default(),
                     allow_title_gap: false,
                     minimum_heads: std::sync::Arc::default(),
                     tiles,
@@ -721,6 +723,7 @@ mod tests {
     fn columns(counts: &[usize]) -> Layout {
         let count = counts.iter().sum();
         let mut layout = Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; count],
@@ -1050,6 +1053,7 @@ mod tests {
     fn nine_place_walk_is_one_planned_insert() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
+            speed: crate::tile_planner::EdgeSpeed::default(),
             allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 10],

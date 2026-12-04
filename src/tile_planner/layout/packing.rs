@@ -14,11 +14,16 @@ pub(crate) const MAX_REBALANCE_TILES: usize = 128;
 pub struct Space {
     pub(crate) gap: f32,
     pub(crate) growth: f32,
+    pub(crate) motion: crate::tile_planner::MotionOptions,
 }
 
 impl Space {
     pub fn new(gap: f32, growth: f32) -> Self {
-        Self { gap, growth }
+        Self {
+            gap,
+            growth,
+            motion: crate::tile_planner::MotionOptions::default(),
+        }
     }
 
     pub fn field(self, margin: f32) -> Tile {
@@ -107,6 +112,7 @@ pub(crate) fn plan(
     planning_time: Option<std::time::Duration>,
     services: crate::tile_planner::Services<'_>,
     minimum_heads: &[Vec2],
+    motion: crate::tile_planner::MotionOptions,
 ) -> Result<crate::tile_planner::Planned, crate::tile_planner::Error> {
     use crate::tile_planner::{Error, Planned};
     let repositories = timeline.births.len();
@@ -172,7 +178,10 @@ pub(crate) fn plan(
     Ok(Planned {
         plan: crate::tile_planner::MotionPlan::compile_with_head_sizes(
             timeline,
-            Space::new(gutter, growth),
+            Space {
+                motion,
+                ..Space::new(gutter, growth)
+            },
             memory_limit,
             planning_time,
             services,

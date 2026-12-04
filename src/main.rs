@@ -275,6 +275,14 @@ struct Source {
     #[arg(long, default_value_t = 4.0, value_parser = gutter_pixels)]
     gutter: f32,
 
+    /// Maximum displayed commits to defer a tile reorder (0–4294967295, both inclusive).
+    /// Zero reorders eagerly. The bound is best effort; a --max-planning-time hit can extend it.
+    #[arg(long, default_value_t = 0, value_name = "COMMITS")]
+    max_reorder_lag: u32,
+    /// Tile edge speed relative to 12 reference pixels per tick (0.25–2, both inclusive).
+    #[arg(long, default_value_t = 1.0, value_parser = tile_motion_speed, value_name = "FACTOR")]
+    tile_motion_speed: f32,
+
     /// File heat half-life in canonical playback seconds.
     #[arg(long, default_value_t = 3.0, value_parser = positive_seconds)]
     heat_half_life: f32,
@@ -284,6 +292,13 @@ struct Source {
 }
 
 impl Source {
+    fn tile_motion(&self) -> tile_planner::MotionOptions {
+        tile_planner::MotionOptions {
+            speed: tile_planner::EdgeSpeed(self.tile_motion_speed),
+            max_reorder_lag: self.max_reorder_lag,
+        }
+    }
+
     /// Imports the selected range of every repository, led by the boundary events that
     /// settle the state before it, and returns where the selection lies and what the
     /// import left unread.
@@ -555,6 +570,7 @@ impl Source {
                 / model::framing::WORLD_UNITS_PER_REFERENCE_PIXEL,
             avatar_size: self.avatar_scale,
             gutter: self.gutter,
+            tile_motion: self.tile_motion(),
             fragment_speed: self.fragment_speed,
             progress: progress.clone(),
             trace: self.trace.clone(),
@@ -943,6 +959,10 @@ fn avatar_speed(value: &str) -> Result<f32, String> {
 
 fn avatar_size(value: &str) -> Result<f32, String> {
     between(value, 0.5, 2.0, "avatar scale")
+}
+
+fn tile_motion_speed(value: &str) -> Result<f32, String> {
+    between(value, 0.25, 2.0, "tile motion speed")
 }
 
 fn fragment_speed(value: &str) -> Result<f32, String> {
@@ -1608,6 +1628,44 @@ mod tests {
                 panic!("playback command")
             };
             assert_eq!(source.heat_half_life, 2.0);
+        }
+    }
+
+    #[test]
+    fn omitted_tile_pacing_matches_explicit_defaults_on_every_frame() {
+        let plan = |flags: &[&str]| {
+            let args = ["codestrand", "preview"]
+                .into_iter()
+                .chain(flags.iter().copied());
+            let Some(Command::Preview { source, .. }) =
+                Cli::try_parse_from(args).unwrap().command
+            else {
+                unreachable!()
+            };
+            let mut counts = vec![vec![3.0, 1.0, 0.0]; 240];
+            counts[20..120].fill(vec![1.0, 3.0, 0.0]);
+            counts[120..].fill(vec![1.0, 3.0, 2.0]);
+            crate::tile_planner::plan_with_head_sizes(
+                crate::tile_planner::Timeline {
+                    live_files: &counts,
+                    births: &[(0, 0), (0, 0), (120, 120)],
+                    archives: &[None; 3],
+                },
+                4.0,
+                128 << 20,
+                None,
+                tile_planner::Services::default(),
+                &[],
+                source.tile_motion(),
+            )
+            .unwrap()
+            .plan
+        };
+        let default = plan(&[]);
+        let explicit = plan(&["--max-reorder-lag", "0", "--tile-motion-speed", "1"]);
+        assert_eq!(default.last_tick(), explicit.last_tick());
+        for tick in 0..=default.last_tick() {
+            assert_eq!(default.inspect(tick), explicit.inspect(tick));
         }
     }
 
