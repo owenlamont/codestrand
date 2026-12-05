@@ -2935,15 +2935,61 @@ mod tests {
         }
     }
 
+    fn audit_256_weights(weights: &[u16]) {
+        let rows: Vec<Vec<_>> = weights
+            .as_chunks::<256>()
+            .0
+            .iter()
+            .map(|row| row.iter().copied().map(f32::from).collect())
+            .collect();
+        let space = Space::new(4.0, 1.0);
+        let plan = Program::compile(
+            Timeline {
+                live_files: &rows,
+                births: &[(0, 0); 256],
+                archives: &[None; 256],
+            },
+            space,
+        );
+        eprintln!(
+            "256 repositories worst construction {:?}",
+            plan.worst_planning
+        );
+        for event in &plan.events {
+            event.sequence.audit(space);
+        }
+    }
+
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 2, ..crate::tile_planner::tests::configuration()
+        })]
         #[test]
         #[ignore = "diagnostic above the routine 64-tile scale"]
         fn never_refuse_256(seed in prop::collection::vec(1u16..100, 512)) {
-            let rows: Vec<Vec<f32>> = seed.as_chunks::<256>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
-            let plan = Program::compile(Timeline { live_files: &rows, births: &[(0, 0); 256], archives: &[None; 256] }, Space::new(4.0, 1.0));
-            eprintln!("256 repositories worst construction {:?}", plan.worst_planning);
-            for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
+            audit_256_weights(&seed);
         }
+    }
+
+    #[test]
+    #[ignore = "256-repository soak replay"]
+    fn slow_256_repository_reorder_finishes_with_certified_geometry() {
+        use proptest::test_runner::{Config, RngSeed, TestRunner};
+
+        let config = Config {
+            cases: 8,
+            rng_seed: RngSeed::Fixed(271_000),
+            test_name: Some(concat!(
+                module_path!(),
+                "::slow_256_repository_reorder_finishes_with_certified_geometry"
+            )),
+            ..crate::tile_planner::tests::configuration()
+        };
+        TestRunner::new(config)
+            .run(&prop::collection::vec(1u16..100, 512), |weights| {
+                audit_256_weights(&weights);
+                Ok(())
+            })
+            .unwrap();
     }
 }

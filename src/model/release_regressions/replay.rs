@@ -203,11 +203,23 @@ struct Audit {
     item_counts: Vec<(usize, u64)>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TickLimit {
+    Total(u32),
+    WithoutCommit(u32),
+}
+
+impl From<u32> for TickLimit {
+    fn from(ticks: u32) -> Self {
+        Self::Total(ticks)
+    }
+}
+
 pub(super) fn replay(
     events: Vec<Event>,
     labels: &[String],
     options: &Options,
-    tick_limit: u32,
+    tick_limit: impl Into<TickLimit>,
     fault: Fault,
 ) -> Result<Replay, TestCaseError> {
     const FPS: u16 = 60;
@@ -223,7 +235,15 @@ pub(super) fn replay(
     let commits = sim.events.len();
     let mut audit = Audit::default();
     audit.report.planner_wait = started.elapsed();
-    for tick in 0..=tick_limit {
+    let limit = tick_limit.into();
+    let mut deadline = match limit {
+        TickLimit::Total(ticks) | TickLimit::WithoutCommit(ticks) => ticks,
+    };
+    for tick in 0..=u32::MAX {
+        if tick > deadline {
+            break;
+        }
+        let applied = sim.state.next_event;
         let window = sim.initial.tick;
         let mut ending_arrivals = None;
         if !sim.frame_ready(tick, FPS) {
@@ -261,6 +281,11 @@ pub(super) fn replay(
             );
         }
         audit.observe(&sim, seam, fault)?;
+        if let TickLimit::WithoutCommit(ticks) = limit
+            && sim.state.next_event > applied
+        {
+            deadline = tick.saturating_add(ticks);
+        }
         if sim.planning_complete() && u64::from(tick) == sim.end_tick() {
             prop_assert_eq!(
                 sim.state.next_event,
@@ -289,23 +314,12 @@ pub(super) fn replay(
                 "settled glass does not fill its field around the gutters: {:?}",
                 audit.report
             );
-            let mut exits: Vec<_> =
-                sim.repository_exits.iter().flatten().copied().collect();
-            exits.sort_unstable_by_key(|exit| exit.start);
-            audit.report.overlapping_exits =
-                exits.windows(2).any(|pair| pair[1].start < pair[0].end);
-            audit
-                .glyph_ratios
-                .sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            if !audit.glyph_ratios.is_empty() {
-                audit.report.glyph_ratio_p90 =
-                    audit.glyph_ratios[(audit.glyph_ratios.len() - 1) * 9 / 10];
-            }
-            return Ok(audit.report);
+            return Ok(audit.finish(&sim));
         }
     }
     Err(TestCaseError::fail(format!(
-        "playback exceeded {tick_limit} ticks"
+        "playback exceeded tick {deadline} after {}/{} commits",
+        sim.state.next_event, commits
     )))
 }
 
@@ -346,6 +360,21 @@ fn retained_identity(sim: &Simulation, tick: u64) -> Option<(String, u64)> {
 }
 
 impl Audit {
+    fn finish(mut self, sim: &Simulation) -> Replay {
+        let mut exits: Vec<_> =
+            sim.repository_exits.iter().flatten().copied().collect();
+        exits.sort_unstable_by_key(|exit| exit.start);
+        self.report.overlapping_exits =
+            exits.windows(2).any(|pair| pair[1].start < pair[0].end);
+        self.glyph_ratios
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        if !self.glyph_ratios.is_empty() {
+            self.report.glyph_ratio_p90 =
+                self.glyph_ratios[(self.glyph_ratios.len() - 1) * 9 / 10];
+        }
+        self.report
+    }
+
     fn observe(
         &mut self,
         sim: &Simulation,

@@ -1,5 +1,5 @@
 use super::{
-    replay::{Fault, Replay, replay},
+    replay::{Fault, Replay, TickLimit, replay},
     *,
 };
 use proptest::{
@@ -138,6 +138,27 @@ fn seam_history(extra_files: u8, fault: Fault) -> Result<Replay, TestCaseError> 
         CI_TICK_LIMIT,
         fault,
     )
+}
+
+#[test]
+fn a_long_replay_keeps_its_tick_budget_while_commits_advance() {
+    let events = (0..10)
+        .map(|day| write(0, day, ["main.rs".into()]))
+        .collect();
+    let options = Options {
+        seconds_per_day: 1.0,
+        max_idle_seconds: 1.0,
+        ..Options::default()
+    };
+    let report = replay(
+        events,
+        &["one".into()],
+        &options,
+        TickLimit::WithoutCommit(300),
+        Fault::None,
+    )
+    .unwrap();
+    assert!(report.ticks > 300);
 }
 
 #[test]
@@ -288,7 +309,7 @@ impl History {
 
     fn replay_variant(
         &self,
-        tick_limit: u32,
+        tick_limit: impl Into<TickLimit>,
         variation: Option<(TreeShape, PlaybackVariation)>,
     ) -> Result<Replay, TestCaseError> {
         let (events, labels, options) = self.scenario(variation);
@@ -830,7 +851,7 @@ fn extended_histories_preserve_playback_invariants() {
                 tree.branches, tree.max_depth,
             );
             println!("Playback settings {playback:?}, shared contributors {}", history.shared_contributor);
-            let report = history.replay_variant(12_000, Some((tree, playback)))?;
+            let report = history.replay_variant(TickLimit::WithoutCommit(12_000), Some((tree, playback)))?;
             println!(
                 "Completed with {} peak files, {} peak dirs, {} ticks, {:.2?}",
                 report.peak_live_files, report.peak_live_directories, report.ticks, started.elapsed(),

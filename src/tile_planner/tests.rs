@@ -259,7 +259,7 @@ fn replay_count_timeline() {
     super::diagnostics::replay(std::path::Path::new(&directory), false).unwrap();
 }
 
-fn configuration() -> proptest::test_runner::Config {
+pub(super) fn configuration() -> proptest::test_runner::Config {
     let soak = std::env::var_os("CODESTRAND_TILE_SOAK").is_some();
     proptest::test_runner::Config {
         cases: std::env::var("CODESTRAND_TILE_CASES")
