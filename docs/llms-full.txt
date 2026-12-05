@@ -455,8 +455,9 @@ Outrun uses a magenta grid, and Blueprint uses a drafting grid. Tiles cover the 
 within their boundaries. The ground patterns and beam dashes are steady. Switching with
 `,` and `.` preserves playback and file positions.
 
-Neon assigns each repository one of eleven fixed tints. Directory edges share a
-brighter shade of the tile colour and a steady halo. All directory depths share one
+Neon cycles through eleven repository tints and Outrun through eight synthwave hues.
+Both draw directory edges in a brighter shade of the tile colour with a steady halo.
+Across all themes, all directory depths in a tile share one
 core width. Larger tiles have slightly wider edges. The camera keeps visible cores at
 least two pixels wide before collapse fades them. Only the part of an edge inside the
 view sets this minimum. File glyphs disappear when their diameter falls below one
@@ -464,7 +465,7 @@ physical pixel across the visible part of the tile. Directory edges and their gl
 disappear together when the visible tile is under 16 physical pixels across.
 In tiles under 32 pixels across, short spokes fade with their contents when their
 combined widths exceed a full turn around a junction.
-Rounded joins keep the same brightness as isolated edges. When glyphs are visible,
+Rounded joins keep the same brightness as isolated edges. In Neon, when glyphs are visible,
 a square marks the tile root or a directory awaiting its first edge.
 
 ## File heat

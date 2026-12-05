@@ -116,7 +116,6 @@ pub(super) struct Theme {
     pub(super) glass: [StandardMaterial; 6],
     pub(super) directories: Vec<Vec<StandardMaterial>>,
     pub(super) directory_node_scale: Vec3,
-    pub(super) directory_edge_widths: Vec<f32>,
     pub(super) directory_edge_height: f32,
     pub(super) label: Color,
     pub(super) diff_added: Color,
@@ -162,6 +161,17 @@ const NEON_TINTS: [u32; 11] = [
     0x0000_ba69,
 ];
 
+const OUTRUN_TINTS: [u32; 8] = [
+    0x00ff_2785,
+    0x0019_efff,
+    0x00a7_15bb,
+    0x00ff_6c1c,
+    0x0089_3fff,
+    0x00ff_9199,
+    0x0021_53ed,
+    0x00ff_c72b,
+];
+
 pub(crate) fn neon_tint(index: usize) -> Color {
     candidates::color(NEON_TINTS[index % NEON_TINTS.len()]).with_alpha(0.30)
 }
@@ -170,8 +180,8 @@ impl Theme {
     pub(super) fn replay_bytes(&self) -> u128 {
         use crate::model::checkpoint_memory::{buffer_bytes, retained_fields};
 
-        let (directories, directory_edge_widths) = retained_fields!(self, Theme {
-            directories, directory_edge_widths;
+        let (directories,) = retained_fields!(self, Theme {
+            directories;
             glyph_style, beam_style, avatar_style, font, blackbody, edge_dash,
             label_style, territories, name, glyph_ink, glyphs, glyph_material, heat_gain,
             glyph_texture, file_glyph_transform, file_tile, membership_radii, membership_transform,
@@ -180,8 +190,7 @@ impl Theme {
             label, diff_added, diff_removed, label_shadow, heading, label_emphasis,
             label_landmark, avatar_radius, label_height,
         });
-        buffer_bytes::<f32>(directory_edge_widths.capacity())
-            + buffer_bytes::<Vec<StandardMaterial>>(directories.capacity())
+        buffer_bytes::<Vec<StandardMaterial>>(directories.capacity())
             + directories
                 .iter()
                 .map(|row| buffer_bytes::<StandardMaterial>(row.capacity()))
@@ -218,6 +227,10 @@ impl Theme {
     pub(super) fn repository_tint(&self, index: usize) -> Color {
         if self.name == ThemeName::Neon {
             return neon_tint(index);
+        }
+        if self.name == ThemeName::Outrun {
+            return candidates::color(OUTRUN_TINTS[index % OUTRUN_TINTS.len()])
+                .with_alpha(0.30);
         }
         self.glass[index % self.glass.len()]
             .base_color
@@ -297,7 +310,6 @@ impl Theme {
             })
             .to_vec(),
             directory_node_scale: Vec3::new(0.24, 0.04, 0.24),
-            directory_edge_widths: vec![0.20, 0.15, 0.11, 0.08],
             directory_edge_height: 0.025,
             label: Color::srgb(0.72, 0.83, 0.9),
             diff_added: candidates::color(0x0064_ecff),
@@ -422,11 +434,6 @@ impl Theme {
             avatar_radius: self.avatar_radius,
             label_height: self.label_height,
         }
-    }
-
-    pub(super) fn directory_edge_width(&self, depth: u16) -> f32 {
-        self.directory_edge_widths[usize::from(depth.saturating_sub(1))
-            .min(self.directory_edge_widths.len() - 1)]
     }
 
     pub(super) fn glyph_kind(&self, name: &str) -> usize {
@@ -715,15 +722,5 @@ mod tests {
         assert!(theme.file_tile.is_none());
         assert_eq!(theme.glyph_material.base_color, Color::WHITE);
         assert!(theme.glyph_material.unlit);
-    }
-
-    #[test]
-    fn phosphor_has_wider_trunks() {
-        let theme = Theme::phosphor();
-        assert!(theme.directory_edge_width(1) > theme.directory_edge_width(4));
-        assert_eq!(
-            theme.directory_edge_width(4),
-            theme.directory_edge_width(u16::MAX)
-        );
     }
 }

@@ -21,9 +21,17 @@ impl Plugin for NeonPlugin {
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone, PartialEq)]
+#[bind_group_data(bool)]
 pub(super) struct RibbonMaterial {
+    glow: bool,
     #[uniform(0)]
     tint: LinearRgba,
+}
+
+impl From<&RibbonMaterial> for bool {
+    fn from(material: &RibbonMaterial) -> Self {
+        material.glow
+    }
 }
 
 impl Material for RibbonMaterial {
@@ -40,9 +48,15 @@ impl Material for RibbonMaterial {
         _: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         _: &MeshVertexBufferLayoutRef,
-        _: MaterialPipelineKey<Self>,
+        key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
         descriptor.primitive.cull_mode = None;
+        if !key.bind_group_data {
+            if let Some(fragment) = &mut descriptor.fragment {
+                fragment.entry_point = Some("ink".into());
+            }
+            return Ok(());
+        }
         let color = BlendComponent {
             src_factor: BlendFactor::One,
             dst_factor: BlendFactor::One,
@@ -64,14 +78,21 @@ impl Material for RibbonMaterial {
 }
 
 impl RibbonMaterial {
-    pub fn for_tile(index: usize, grey: f32, alpha: f32) -> Self {
-        let tint = crate::theme::neon_tint(index).to_srgba();
+    pub fn new(color: Color, glow: bool, grey: f32, alpha: f32) -> Self {
+        let tint = color.to_srgba();
         let peak = tint.red.max(tint.green).max(tint.blue);
-        let bright = |channel| 0.35 + 0.65 * channel / peak;
+        let bright = |channel| {
+            if glow {
+                0.35 + 0.65 * channel / peak
+            } else {
+                channel
+            }
+        };
         let rgb = Vec3::new(bright(tint.red), bright(tint.green), bright(tint.blue));
         let luminance = rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722));
         let rgb = rgb.lerp(Vec3::splat(luminance), grey);
         Self {
+            glow,
             tint: Color::srgba(rgb.x, rgb.y, rgb.z, alpha).to_linear(),
         }
     }
@@ -80,24 +101,66 @@ pub(super) const EDGE_FLOOR_PIXELS: f32 = 2.0;
 // In core-width units, including the 1.70-width halo outside each side.
 pub(super) const RADIUS: f32 = 2.2;
 
-pub(super) fn sync_materials(
-    world: &mut World,
-    simulation: &crate::model::Simulation,
-    handles: &mut Vec<Handle<RibbonMaterial>>,
-) {
-    let mut materials = world.resource_mut::<Assets<RibbonMaterial>>();
-    for repository in 0..simulation.layout().repositories.len() {
-        let (grey, alpha, _) = simulation.repository_effect(repository);
-        let tint = RibbonMaterial::for_tile(repository, grey, alpha);
-        if let Some(handle) = handles.get(repository) {
-            if materials.get(handle) != Some(&tint) {
-                materials
-                    .insert(handle.id(), tint)
-                    .expect("live ribbon material");
+#[derive(Default)]
+pub(super) struct RibbonMaterials {
+    tiles: std::collections::HashMap<
+        (usize, Option<AssetId<StandardMaterial>>),
+        CachedRibbon,
+    >,
+}
+
+struct CachedRibbon {
+    handle: Handle<RibbonMaterial>,
+    appearance: (crate::theme::ThemeName, f32, f32),
+}
+
+impl RibbonMaterials {
+    pub fn resolve(
+        &mut self,
+        world: &mut World,
+        theme: &crate::theme::Theme,
+        repository: usize,
+        ink: Option<AssetId<StandardMaterial>>,
+        grey: f32,
+        alpha: f32,
+    ) -> &Handle<RibbonMaterial> {
+        use std::collections::hash_map::Entry;
+        let appearance = (theme.name, grey, alpha);
+        let make_ribbon = |world: &World| {
+            let color = ink.map_or_else(
+                || theme.repository_tint(repository),
+                |id| {
+                    world
+                        .resource::<Assets<StandardMaterial>>()
+                        .get(id)
+                        .expect("live directory ink")
+                        .base_color
+                },
+            );
+            RibbonMaterial::new(color, ink.is_none(), grey, alpha)
+        };
+        let cached = match self.tiles.entry((repository, ink)) {
+            Entry::Occupied(entry) => {
+                let cached = entry.into_mut();
+                if cached.appearance != appearance {
+                    let ribbon = make_ribbon(world);
+                    world
+                        .resource_mut::<Assets<RibbonMaterial>>()
+                        .insert(cached.handle.id(), ribbon)
+                        .expect("live ribbon material");
+                    cached.appearance = appearance;
+                }
+                cached
             }
-        } else {
-            handles.push(materials.add(tint));
-        }
+            Entry::Vacant(entry) => {
+                let ribbon = make_ribbon(world);
+                entry.insert(CachedRibbon {
+                    handle: world.resource_mut::<Assets<RibbonMaterial>>().add(ribbon),
+                    appearance,
+                })
+            }
+        };
+        &cached.handle
     }
 }
 
@@ -113,18 +176,6 @@ pub(super) fn set_material(
     } else {
         edge.remove::<(MeshMaterial3d<StandardMaterial>, super::LifecycleMaterial)>()
             .insert(material);
-    }
-}
-
-pub(super) fn restore_standard_material(
-    world: &mut World,
-    entity: Entity,
-    default: &Handle<StandardMaterial>,
-) {
-    let mut edge = world.entity_mut(entity);
-    if edge.contains::<MeshMaterial3d<RibbonMaterial>>() {
-        edge.remove::<MeshMaterial3d<RibbonMaterial>>()
-            .insert(MeshMaterial3d(default.clone()));
     }
 }
 
@@ -266,19 +317,21 @@ mod tests {
 
     #[test]
     fn every_ribbon_brightens_its_own_repository_tint() {
-        for index in 0..11 {
-            let floor = crate::theme::neon_tint(index).to_linear().to_vec3();
-            let core = RibbonMaterial::for_tile(index, 0.0, 1.0).tint.to_vec3();
-            assert!(
-                core.cmpge(floor).all()
-                    && core.length_squared() > floor.length_squared()
-            );
-            assert_eq!(
-                RibbonMaterial::for_tile(index + 11, 0.0, 1.0)
-                    .tint
-                    .to_vec3(),
-                core
-            );
+        use crate::theme::ThemeName::{Neon, Outrun};
+        use bevy::color::ColorToPacked;
+        for (theme, period) in [(Neon.build(), 11), (Outrun.build(), 8)] {
+            let mut seen = std::collections::HashSet::new();
+            for index in 0..period {
+                let tint = theme.repository_tint(index);
+                assert!(seen.insert(tint.to_srgba().to_u8_array()));
+                assert_eq!(tint, theme.repository_tint(index + period));
+                let floor = tint.to_linear().to_vec3();
+                let core = RibbonMaterial::new(tint, true, 0.0, 1.0).tint.to_vec3();
+                assert!(
+                    core.cmpge(floor).all()
+                        && core.length_squared() > floor.length_squared()
+                );
+            }
         }
     }
 
