@@ -646,6 +646,18 @@ impl Packing {
     }
 
     #[cfg(test)]
+    pub(crate) fn verify_tile_cover(&self) -> anyhow::Result<()> {
+        let plan = self.lifecycle.as_ref().expect("nonempty packing schedule");
+        tile_planner::verify_cover(
+            plan,
+            plan.field(),
+            self.gutter_scale,
+            0,
+            plan.last_tick(),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn flat_lifecycle_counts(&self) -> (usize, usize) {
         self.lifecycle
             .as_ref()

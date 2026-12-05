@@ -59,6 +59,13 @@ impl Forecast {
         commits: &[Service],
         limit: u128,
     ) -> Result<Self, Error> {
+        let working = timeline.births.len() as u128
+            * (size_of::<usize>() + size_of::<bool>()) as u128;
+        check_memory(
+            0,
+            working + timeline.births.len() as u128 * size_of::<Tile>() as u128,
+            limit,
+        )?;
         let mut forecast = Self {
             tiles: (0..timeline.births.len())
                 .map(|_| Tile::default())
@@ -71,7 +78,7 @@ impl Forecast {
             .map(|(id, &(start, _))| start == 0 && timeline.live_files[0][id] > 0.0)
             .collect();
         let mut order = Vec::with_capacity(seen.len());
-        let mut bytes = forecast.bytes();
+        let mut bytes = forecast.bytes() + working;
         for (commit, service) in commits.iter().enumerate() {
             seen[service.repository] = true;
             let counts = &timeline.live_files[service.tick];
@@ -122,10 +129,11 @@ impl Forecast {
         for (commit, tick) in displays {
             let index = events.partition_point(|e| e.start <= tick);
             let event = index.checked_sub(1).map(|i| &events[i]);
-            let order = event.map_or_else(
+            let mut order: Vec<_> = event.map_or_else(
                 || opening.order().collect(),
                 |event| self.displayed_order(commit, tick, event),
             );
+            order.retain(|&id| self.tiles[id].at(commit).is_some());
             for (rank, id) in order.into_iter().enumerate() {
                 if self.tiles[id].at(commit).is_some_and(|s| s.contains(rank)) {
                     self.tiles[id].last_reset = commit + 1;
@@ -163,6 +171,16 @@ impl Forecast {
         order
     }
 
+    fn live_order<'a>(
+        &'a self,
+        layout: &'a Layout,
+        commit: usize,
+    ) -> impl Iterator<Item = usize> + 'a {
+        layout
+            .order()
+            .filter(move |&id| self.tiles[id].at(commit).is_some())
+    }
+
     pub fn next_overdue(
         &self,
         layout: &Layout,
@@ -173,8 +191,7 @@ impl Forecast {
             return None;
         }
         let displayed = clock.displayed();
-        layout
-            .order()
+        self.live_order(layout, displayed)
             .enumerate()
             .filter_map(|(rank, id)| {
                 let tile = &self.tiles[id];
@@ -200,19 +217,23 @@ impl Forecast {
         let Some(commit) = displayed.checked_sub(1) else {
             return false;
         };
-        let before = super::admission::ranks(sequence.before.order(), self.tiles.len());
-        sequence.after.order().enumerate().any(|(rank, id)| {
-            let tile = &self.tiles[id];
-            tile.at(commit).is_some_and(|span| {
-                displayed.saturating_sub(span.start.max(tile.last_reset))
-                    > motion.overdue_commits
-                    && (span.end.saturating_sub(completed) as u64)
-                        >= motion.stable_commits
-                    && completed <= span.end
-                    && span.contains(rank)
-                    && before[id].is_some_and(|old| !span.contains(old))
+        let before = super::admission::ranks(
+            self.live_order(&sequence.before, commit),
+            self.tiles.len(),
+        );
+        self.live_order(&sequence.after, commit)
+            .enumerate()
+            .any(|(rank, id)| {
+                let tile = &self.tiles[id];
+                tile.at(commit).is_some_and(|span| {
+                    displayed.saturating_sub(span.start.max(tile.last_reset))
+                        > motion.overdue_commits
+                        && (span.end.saturating_sub(completed) as u64)
+                            >= motion.stable_commits
+                        && span.contains(rank)
+                        && before[id].is_some_and(|old| !span.contains(old))
+                })
             })
-        })
     }
 }
 
@@ -220,6 +241,52 @@ impl Forecast {
 mod tests {
     use super::*;
     use crate::tile_planner::RepositoryExit;
+
+    #[test]
+    fn visible_newborn_and_archiving_tiles_do_not_displace_live_ranks() {
+        let counts = [vec![3.0, 0.0, 2.0], vec![3.0, 1.0, 2.0]];
+        let timeline = Timeline {
+            live_files: &counts,
+            births: &[(0, 0), (1, 1), (0, 0)],
+            archives: &[Some(RepositoryExit { start: 1, end: 2 }), None, None],
+        };
+        let commits = [0, 1].map(|tick| Service {
+            tick,
+            repository: 2,
+        });
+        let mut forecast = Forecast::new(timeline, &commits, 1024).unwrap();
+        let layout = Layout {
+            columns: vec![super::super::super::columns::Column {
+                rows: vec![vec![0, 1, 2]],
+                reversed: vec![false],
+                upward: false,
+            }],
+            ..Layout::default()
+        };
+        assert_eq!(forecast.live_order(&layout, 1).collect::<Vec<_>>(), [2]);
+        forecast.update([(1, 1)].into_iter(), &[], &layout);
+        assert_eq!(forecast.tiles[2].last_reset, 2);
+    }
+
+    #[test]
+    fn optional_forecast_releases_its_memory_when_spans_exceed_the_budget() {
+        use super::super::{Space, admission::Debt, clock::Clock};
+        use crate::tile_planner::Services;
+        let counts = [vec![1.0], vec![2.0]];
+        let timeline = Timeline {
+            live_files: &counts,
+            births: &[(0, 0)],
+            archives: &[None],
+        };
+        let clock = Clock::new(timeline, Services::default());
+        let mut debt = Debt::new(1);
+        let mut space = Space::new(0.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        space.motion.pause_ticks = 120;
+        let budget = (size_of::<Tile>() + size_of::<usize>() + 1) as u128;
+        assert_eq!(debt.prepare_forecast(timeline, &clock, space, 0, budget), 0);
+        assert!(debt.forecast.is_empty());
+    }
 
     #[test]
     fn tied_ranks_remain_stable_across_count_changes() {

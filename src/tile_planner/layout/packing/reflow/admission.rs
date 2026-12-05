@@ -54,15 +54,19 @@ impl Debt {
         space: Space,
         retained: u128,
         limit: u128,
-    ) -> Result<u128, crate::tile_planner::Error> {
+    ) -> u128 {
         if space.motion.max_reorder_lag > 0 && space.motion.pause_ticks > 0 {
             self.forecast = super::overdue::Forecast::new(
                 timeline,
                 clock.services(),
                 limit.saturating_sub(retained),
-            )?;
+            )
+            .unwrap_or_else(|error| {
+                eprintln!("overdue tile pauses disabled: {error}");
+                super::overdue::Forecast::default()
+            });
         }
-        Ok(self.forecast.bytes())
+        self.forecast.bytes()
     }
 
     pub fn advance_clock(
@@ -328,7 +332,7 @@ impl Attempt<'_, '_> {
         budget: Budget,
         remaining: u128,
         debt: &Debt,
-    ) -> Option<Event> {
+    ) -> Option<(Event, bool)> {
         let order: Vec<_> = self
             .current
             .columns
@@ -373,7 +377,8 @@ impl Attempt<'_, '_> {
                 let sequence =
                     Sequence::new(self.current.clone(), step.current, step.moves);
                 let mut event = self.schedule_sequence(sequence, None, 1);
-                let start = if self.can_pause(&event, debt) {
+                let can_pause = self.can_pause(&event, debt);
+                let start = if can_pause {
                     event.start
                 } else if let Some(start) =
                     self.clock
@@ -392,7 +397,7 @@ impl Attempt<'_, '_> {
                 {
                     event.independent = true;
                 }
-                return Some(event);
+                return Some((event, can_pause));
             }
         }
         None
@@ -430,13 +435,11 @@ impl Attempt<'_, '_> {
         } else {
             let remaining = self.remaining.saturating_sub(cached + held.cache_bytes());
             match self.independent_move(counts, latest, budget, remaining, debt) {
-                Some(step)
-                    if step.start == self.arrived || self.can_pause(&step, debt) =>
-                {
+                Some((step, can_pause)) if step.start == self.arrived || can_pause => {
                     let end = step.end;
                     (step, end)
                 }
-                Some(step) => (held, step.start),
+                Some((step, _)) => (held, step.start),
                 None => {
                     let retry = debt
                         .forecast

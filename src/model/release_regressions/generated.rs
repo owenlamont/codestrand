@@ -624,6 +624,31 @@ fn a_dominant_repository_keeps_glyph_coverage_when_its_neighbour_arrives() {
 }
 
 #[test]
+fn default_tile_pacing_preserves_cover_speed_and_local_rays() {
+    use clap::Parser as _;
+    let Some(crate::Command::Preview { source, .. }) =
+        crate::Cli::parse_from(["codestrand", "preview"]).command
+    else {
+        unreachable!()
+    };
+    let (events, labels, mut options) = super::rank_swap_scenario(0);
+    options.tile_motion = source.tile_motion().unwrap();
+    let sim = Simulation::with_repositories(
+        events.clone(),
+        &options,
+        &Theme::neon(),
+        &Mappings::default(),
+        &labels,
+    );
+    sim.packing.verify_tile_cover().unwrap();
+    let report = replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+    assert!(
+        report.max_tile_step_px <= options.tile_motion.speed.pixels_per_tick() + 0.001,
+        "{report:?}"
+    );
+}
+
+#[test]
 fn rays_stay_local_while_other_repositories_reorder() {
     let cast = |repository, day, files: std::ops::Range<usize>| {
         namespaced_event(

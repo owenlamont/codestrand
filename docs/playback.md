@@ -337,13 +337,13 @@ Apart from an ending tile's
 fade and closure, only gutters show the background. Tiles stay disjoint during every move.
 
 `--max-reorder-lag` sets how many displayed commits a tile can wait to regain its
-rank (0 through 4294967295, inclusive). The default is 4294967295. Set it to 0 for eager
-reordering. With positive lag, a reorder can use a gap in activity. If it would delay
-a commit, tiles can keep their order while their areas follow the file counts. At the
-deadline, a planned reorder reserves the tiles it moves. Rays already in flight to
-those tiles land first. Commits to other tiles can continue in order until a commit
-needs a moving tile. That commit waits for its tile to finish moving. The deadline is
-best effort when the planner cannot find a ranked route within its limit.
+rank (0 through 4294967295 inclusive). The default, 4294967295, has no forced deadline.
+Set it to 0 for eager reordering. With positive lag, a reorder can use a gap in
+activity. If it would delay a commit, tiles can keep their order while their areas
+follow the file counts. At a finite deadline, a reorder reserves the tiles it moves.
+Rays already in flight to those tiles land first. Commits to other tiles can continue
+in order until a commit needs a moving tile. That commit waits for the move to finish.
+The deadline is best effort when the planner cannot find a ranked route within its limit.
 At maximum lag, existing tiles can serve commits while they resize in place.
 Once an archive starts fading, its closure keeps its place in the schedule.
 Distant tiles can serve commits during that closure. With a zero pause budget,
@@ -355,12 +355,15 @@ a run of commits to one repository, other tiles can sort independently when thei
 rays have landed and the move fits before the next repository needs service.
 
 Use `--max-overdue-tile-pause` to allow a contributor pause per reorder (0 through
-86400 seconds inclusive, default 2). A tile qualifies after **more than**
+86400 seconds inclusive, default 2). Budgets below 1/60 second allow no pause.
+A tile qualifies after **more than**
 `--overdue-tile-commits` consecutive commits outside the same ideal rank range
-(default 1). Repositories tied by live-file count can occupy any rank in their
-tie. Births and archives accrue no debt. The move must put the tile in range for
+(0 through 4294967295 inclusive, default 1). Repositories tied by live-file count can
+occupy any rank in their tie. Births and archives accrue no debt. The move must put
+the tile in range for
 **at least** `--min-stable-rank-commits` further commits after it finishes. The
-minimum defaults to four times the overdue threshold (normally 4) and must exceed it.
+minimum accepts 1 through 18446744073709551615 inclusive and must exceed the overdue
+threshold. It defaults to four times that threshold (normally 4).
 With a zero threshold, supply a positive minimum. The maximum reorder lag takes
 precedence over the pause budget.
 

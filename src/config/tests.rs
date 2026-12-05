@@ -59,6 +59,17 @@ fn tile_pacing_defaults_and_stability_horizon() {
         .tile_motion()
         .unwrap();
     assert_eq!(motion.stable_commits, 100);
+
+    let source = preview(&file, &["--overdue-tile-commits", "0"]);
+    assert!(
+        source
+            .tile_motion()
+            .unwrap_err()
+            .to_string()
+            .contains("4 × 0 = 0")
+    );
+    let source = preview(&file, &["--max-overdue-tile-pause", "0.016666666666"]);
+    assert_eq!(source.tile_motion().unwrap().pause_ticks, 0);
 }
 
 #[test]

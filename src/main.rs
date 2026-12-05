@@ -276,18 +276,18 @@ struct Source {
     gutter: f32,
 
     /// Maximum displayed commits to defer a tile reorder (0–4294967295, both inclusive).
-    /// Zero reorders eagerly. At the limit, commits to moving tiles wait while in-flight rays
+    /// Zero reorders eagerly. At 4294967295 there is no forced deadline. At a finite deadline, commits to moving tiles wait while in-flight rays
     /// land and the tiles move. Other tiles can still serve commits in order.
     /// The deadline is best effort when the planning limit prevents a ranked route.
     #[arg(long, default_value_t = u32::MAX, value_name = "COMMITS")]
     max_reorder_lag: u32,
-    /// Maximum contributor pause per overdue tile move, in seconds (0-86400 inclusive).
-    #[arg(long, default_value_t = 2.0, value_parser = reorder_pause)]
+    /// Maximum contributor pause per overdue tile move, in seconds (0–86400 inclusive). Below 1/60 s no pause is allowed.
+    #[arg(long, default_value_t = 2.0, value_parser = reorder_pause, value_name = "SECONDS")]
     max_overdue_tile_pause: f64,
-    /// A tile becomes overdue after more than this many commits outside one ideal rank range.
-    #[arg(long, default_value_t = 1, value_name = "COMMITS")]
-    overdue_tile_commits: u32,
-    /// Commits the target rank must hold after moving (inclusive minimum).
+    /// A tile becomes overdue after more than this many commits outside one ideal rank range (0–4294967295 inclusive).
+    #[arg(long, default_value_t = 1, value_name = "COMMITS", value_parser = clap::value_parser!(u64).range(0..=4_294_967_295))]
+    overdue_tile_commits: u64,
+    /// Commits the target rank must hold after moving (1–18446744073709551615 inclusive).
     /// Must exceed --overdue-tile-commits. Defaults to four times its value (normally 4). Supply a positive minimum for a zero threshold.
     #[arg(long, value_name = "COMMITS")]
     min_stable_rank_commits: Option<u64>,
@@ -306,24 +306,26 @@ struct Source {
 impl Source {
     fn tile_motion(&self) -> anyhow::Result<tile_planner::MotionOptions> {
         let overdue = self.overdue_tile_commits;
-        let stable = self
-            .min_stable_rank_commits
-            .unwrap_or(4 * u64::from(overdue));
+        let stable = self.min_stable_rank_commits.unwrap_or(4 * overdue);
+        if self.min_stable_rank_commits.is_none() && overdue == 0 {
+            anyhow::bail!(
+                "--min-stable-rank-commits defaults to four times --overdue-tile-commits (4 × 0 = 0); supply a positive minimum"
+            );
+        }
         anyhow::ensure!(
-            stable > u64::from(overdue),
+            stable > overdue,
             "--min-stable-rank-commits {stable} must exceed --overdue-tile-commits {overdue}"
         );
         Ok(tile_planner::MotionOptions {
             stable_commits: stable,
             speed: tile_planner::EdgeSpeed(self.tile_motion_speed),
             max_reorder_lag: self.max_reorder_lag,
-            overdue_commits: self.overdue_tile_commits as usize,
+            overdue_commits: usize::try_from(overdue)
+                .expect("bounded commit threshold"),
             pause_ticks: std::time::Duration::from_secs_f64(
-                self.max_overdue_tile_pause,
+                (self.max_overdue_tile_pause * 60.0).floor(),
             )
-            .as_nanos()
-            .saturating_mul(60)
-            .div_euclid(1_000_000_000)
+            .as_secs()
             .try_into()
             .expect("bounded pause"),
         })

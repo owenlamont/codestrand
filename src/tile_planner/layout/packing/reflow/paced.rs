@@ -819,7 +819,7 @@ impl Program {
         let mut debt =
             admission::Debt::new(if lag == 0 { 0 } else { opening.tiles.len() });
         retained +=
-            debt.prepare_forecast(timeline, &clock, space, retained, memory_limit)?;
+            debt.prepare_forecast(timeline, &clock, space, retained, memory_limit);
         let mut wake: Option<usize> = None;
         let mut membership_changes = membership_ticks(states).peekable();
         while cursor < states.len() || wake.is_some() {
