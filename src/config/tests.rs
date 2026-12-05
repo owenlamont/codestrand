@@ -46,6 +46,78 @@ fn error(command: &[&str], config: &Path) -> String {
 }
 
 #[test]
+fn tile_pacing_defaults_and_stability_horizon() {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = config(scratch.path(), "");
+    let motion = preview(&file, &[]).tile_motion().unwrap();
+    assert_eq!(motion.max_reorder_lag, u32::MAX);
+    assert_eq!(motion.pause_ticks, 0);
+    assert_eq!(motion.overdue_commits, 1);
+    assert_eq!(motion.stable_commits, 4);
+
+    let motion = preview(&file, &["--overdue-tile-commits", "25"])
+        .tile_motion()
+        .unwrap();
+    assert_eq!(motion.stable_commits, 100);
+
+    let source = preview(&file, &["--overdue-tile-commits", "0"]);
+    assert!(
+        source
+            .tile_motion()
+            .unwrap_err()
+            .to_string()
+            .contains("4 × 0 = 0")
+    );
+    let source = preview(&file, &["--max-overdue-tile-pause", "2"]);
+    assert_eq!(source.tile_motion().unwrap().pause_ticks, 120);
+    let source = preview(&file, &["--max-overdue-tile-pause", "0.016666666666"]);
+    assert_eq!(source.tile_motion().unwrap().pause_ticks, 0);
+}
+
+#[test]
+fn tile_pacing_config_uses_the_shared_preview_and_export_bounds() {
+    let scratch = tempfile::tempdir().unwrap();
+    for (lag, speed) in [(0_u32, 0.25_f32), (u32::MAX, 2.0)] {
+        let file = config(
+            scratch.path(),
+            &format!("max-reorder-lag = {lag}\ntile-motion-speed = {speed}\n"),
+        );
+        for command in [&["preview"][..], &["export", "frames"]] {
+            let args = arguments(command, &file, &[]);
+            let (Command::Preview { source, .. } | Command::Export { source, .. }) =
+                Cli::try_parse_from(args).unwrap().command.unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(source.max_reorder_lag, lag);
+            assert_eq!(source.tile_motion_speed.to_bits(), speed.to_bits());
+        }
+    }
+    for invalid in ["-1", "4294967296"] {
+        assert!(
+            Cli::try_parse_from([
+                "codestrand",
+                "preview",
+                "--max-reorder-lag",
+                invalid
+            ])
+            .is_err()
+        );
+    }
+    for invalid in ["0.249", "2.001", "NaN", "inf"] {
+        assert!(
+            Cli::try_parse_from([
+                "codestrand",
+                "preview",
+                "--tile-motion-speed",
+                invalid
+            ])
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn file_sets_options_and_command_line_flags_override_them() {
     let scratch = tempfile::tempdir().unwrap();
     let file = config(

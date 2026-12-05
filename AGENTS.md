@@ -113,7 +113,8 @@ until a repository or commit arrives. Births and tile motions leave no uncovered
 non-gutter area; whole-playback checks allow only floating-point rounding tolerance.
 Cover counts heads and tails.
 
-Settled tiles sit in columns in descending area, largest at the top left. Shares follow
+Tiles aim for descending area in columns, largest at the top left.
+With positive reorder lag they may hold order while commits run. Shares follow
 live-file counts within rank 2 and the title floors; the two-tile solver minimises the
 worst relative deviation. Rank 4 is best effort, never a reason to refuse. The generated
 check of ranks 4 and 5 is currently ignored. Coverage is live files × glyph width² ÷
@@ -123,7 +124,8 @@ Every valid count timeline produces a playable schedule. Each layout event build
 legal route first, then improves it within `--max-planning-time`. Log each limit hit
 with the route's move count, lower bound and gap. If no route to the sorted layout is
 found within the work bound, the event keeps the current order, logged; its new tiles
-join after the survivors, and a later layout event retries the reorder. Planning stops
+join after the survivors unless maximum lag admits a birth near its forecast rank.
+A later layout event retries the reorder. Planning stops
 with an error in two cases only. `retained motion plan … exceeds remaining RAM budget`
 reports the memory limit the plan cannot fit. `the field cannot fit another repository
 column at the minimum tile side` means a kept order has no room for a new tile. Full
@@ -131,15 +133,23 @@ cover, disjoint finite geometry and the minimum side stay hard. No tile appears 
 its displayed birth begins.
 
 Tiles change place only by swap, transfer or insert; births, archives and share changes
-resize them. A motion's edges hold one speed of at most 12 reference px per tick, with a
-shorter tick allowed at each end. A resize moves 12 px per tick and then the remainder;
-a swap or insert phase splits its travel evenly over whole ticks, so a 25 px phase runs
-8.3 px per tick. History advances during motion: the first commit needing a moving tile
-waits for it, and outstanding rays land before their tile moves. A settled order holds
-for at least 3 s. During a motion, content and title stay in a rectangular head that
-keeps the title floor and the minimum side; tails are plain tile background. Rank 2's
-aspect caps apply to settled tiles, and its minimum side is waived only while a tile
-enters or leaves.
+resize them. The default edge cap is 12 reference px per tick, scaled by
+`--tile-motion-speed`. A resize moves at the cap with a shorter final tick;
+cross-column inserts also advance at the cap, then cover the remainder. Swaps and
+same-column insert phases split travel evenly over whole ticks. At default, a 25 px
+cross-column insert advances 12, 12 and 1 px. History advances during motion. The first
+commit needing a moving tile waits for it. Rays can land while a tile resizes in place
+or another tile is born by resizing. Rays land before a swap, transfer or insert. At
+lower lag settings affected rays also land before an archive fades. At maximum lag, an
+archive reserves its swept area and adjacent tiles while distant survivors can serve
+commits. A settled order holds for at least 3 s. At maximum lag, births and share
+changes can use that hold, and existing tiles can start a cast during an in-place
+resize. A local reorder may run during service to an unaffected repository if the move
+finishes while its rays remain active.
+During motion, content and title stay in a head that keeps the title floor and the
+minimum side; tails are plain tile background.
+Rank 2's aspect caps apply to settled tiles, and its minimum side is waived only while
+a tile enters or leaves.
 
 A title shows from birth as soon as it fits and keeps at least 4 px of ink. When no
 layout fits every title floor, keep cover and the minimum side, log the shortfall and

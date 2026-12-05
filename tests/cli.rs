@@ -16,6 +16,27 @@ fn codestrand_in(directory: &Path) -> Command {
 }
 
 #[test]
+fn stable_rank_must_outlast_the_overdue_threshold() {
+    let scratch = tempfile::tempdir().unwrap();
+    for stable in ["99", "100"] {
+        let output = codestrand_in(scratch.path())
+            .args([
+                "layout-quality",
+                "unused",
+                "--overdue-tile-commits",
+                "100",
+                "--min-stable-rank-commits",
+                stable,
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&format!("--min-stable-rank-commits {stable} must exceed --overdue-tile-commits 100")), "{stderr}");
+    }
+}
+
+#[test]
 fn omitted_repository_outside_git_explains_how_to_supply_one() {
     let scratch = tempfile::tempdir().unwrap();
     for arguments in [&["export", "frames"][..], &["preview"]] {

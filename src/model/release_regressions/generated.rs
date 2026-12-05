@@ -579,6 +579,109 @@ fn settled_layout_meets_density_and_coverage_limits() {
         .unwrap_or_else(|error| panic!("layout quality seed {seed:?}: {error}"));
 }
 
+#[test]
+fn toga_can_keep_casting_during_the_share_resize_after_commit_336() {
+    let events = vec![
+        write(0, 0, ["app.py".into(), "window.py".into()]),
+        write(1, 0, ["main.py".into()]),
+        write(0, 1, (0..8).map(|file| format!("widget{file}.py"))),
+        write(0, 2, ["app.py".into()]),
+    ];
+    let options = Options {
+        seconds_per_day: 0.5,
+        max_idle_seconds: 0.5,
+        ..Options::default()
+    };
+    let result = replay(
+        events,
+        &["toga".into(), "other".into()],
+        &options,
+        CI_TICK_LIMIT,
+        Fault::None,
+    )
+    .unwrap();
+    assert!(result.rays_on_resizing_tiles > 0);
+}
+
+#[test]
+fn a_dominant_repository_keeps_glyph_coverage_when_its_neighbour_arrives() {
+    let history = History {
+        repositories: 2,
+        files_per_repo: 2,
+        skew: Skew::Dominant,
+        archive: 0,
+        shared_contributor: false,
+        writes: vec![0; 4],
+    };
+    let (events, labels, mut options) = history.scenario(None);
+    options.tile_motion.max_reorder_lag = 5;
+    let held = replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+    assert!(
+        held.glyph_coverage_spread() <= 2.5,
+        "{}",
+        held.glyph_coverage_spread()
+    );
+}
+
+#[test]
+fn default_tile_pacing_preserves_cover_speed_and_local_rays() {
+    use clap::Parser as _;
+    let Some(crate::Command::Preview { source, .. }) =
+        crate::Cli::parse_from(["codestrand", "preview"]).command
+    else {
+        unreachable!()
+    };
+    let (events, labels, mut options) = super::rank_swap_scenario(0);
+    options.tile_motion = source.tile_motion().unwrap();
+    let sim = Simulation::with_repositories(
+        events.clone(),
+        &options,
+        &Theme::neon(),
+        &Mappings::default(),
+        &labels,
+    );
+    sim.packing.verify_tile_cover().unwrap();
+    let report = replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+    assert!(
+        report.max_tile_step_px <= options.tile_motion.speed.pixels_per_tick() + 0.001,
+        "{report:?}"
+    );
+}
+
+#[test]
+fn rays_stay_local_while_other_repositories_reorder() {
+    let cast = |repository, day, files: std::ops::Range<usize>| {
+        namespaced_event(
+            repository,
+            day,
+            Identity::new("Ada", "ada@example.test"),
+            files
+                .map(|id| change(&format!("file-{id}.rs"), Kind::Added))
+                .collect(),
+        )
+    };
+    let mut events: Vec<_> = [12, 11, 10, 9]
+        .into_iter()
+        .enumerate()
+        .map(|(repo, size)| cast(repo, 0, 0..size))
+        .collect();
+    events.push(cast(3, 60, 9..12));
+    for day in 61..81 {
+        let mut event = cast(0, day, 0..1);
+        event.changes[0].kind = Kind::Modified;
+        events.push(event);
+    }
+    let mut options = Options {
+        seconds_per_day: 0.2,
+        max_idle_seconds: 12.0,
+        ..Options::default()
+    };
+    options.tile_motion.max_reorder_lag = u32::MAX;
+    let labels = ["Busy", "Second", "Third", "Growing"].map(String::from);
+    let report = replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+    assert!(report.ray_during_independent_move);
+}
+
 fn exchange_timing_scenario(write_delay: i64) -> (Vec<Event>, Vec<String>, Options) {
     let history = History {
         repositories: 6,
@@ -680,12 +783,20 @@ fn short_histories_preserve_playback_invariants() {
     );
     TestRunner::new(config)
         .run(&histories(2..=5, 1..=8, 0..=2, 6..=12), |history| {
-            let report = history.replay(CI_TICK_LIMIT)?;
-            println!(
-                "Raw glyph width ratios: worst {:.4} at {:?}, P90 {:?} (tick, smallest repo, largest repo)",
-                report.worst_glyph_ratio, report.worst_glyph_at, report.glyph_ratio_p90,
-            );
-            report.check_glyph_exemptions()
+            for lag in [0, u32::MAX] {
+                let (events, labels, mut options) = history.scenario(None);
+                options.tile_motion.max_reorder_lag = lag;
+                let report =
+                    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None)?;
+                println!(
+                    "Lag {lag}: worst raw glyph width ratio {:.4} at {:?}, P90 {:?}",
+                    report.worst_glyph_ratio,
+                    report.worst_glyph_at,
+                    report.glyph_ratio_p90,
+                );
+                report.check_glyph_exemptions()?;
+            }
+            Ok(())
         })
         .unwrap_or_else(|error| panic!("playback seed {seed:?}: {error}"));
 }
@@ -848,7 +959,9 @@ fn a_generated_late_birth_and_overlapping_exits_use_flat_cells() {
             );
             prop_assert!(report.overlapping_exits && report.arrivals_at_seam > 0);
             prop_assert!(
-                report.max_tile_step_px <= 12.001 && report.final_gap <= 1e-5,
+                report.max_tile_step_px
+                    <= Options::default().tile_motion.speed.pixels_per_tick() + 0.001
+                    && report.final_gap <= 1e-5,
                 "{:?}",
                 report
             );

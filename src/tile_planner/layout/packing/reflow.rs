@@ -50,6 +50,17 @@ pub struct Layout {
 }
 
 impl Layout {
+    fn order(&self) -> impl Iterator<Item = usize> + '_ {
+        self.columns.iter().flat_map(columns::Column::members)
+    }
+
+    fn same_membership(&self, other: &Self) -> bool {
+        self.tiles
+            .iter()
+            .zip(&other.tiles)
+            .all(|(a, b)| a.is_some() == b.is_some())
+    }
+
     fn minimum_head(&self, id: usize) -> glam::Vec2 {
         if self.allow_title_gap {
             return glam::Vec2::splat(super::MIN_TILE_SIDE_PX);
@@ -77,6 +88,12 @@ impl Layout {
             .enumerate()
             .all(|(id, tile)| tile.is_none_or(|tile| self.head_fits(id, tile)))
     }
+    fn can_align_to(&self, goal: &Self) -> bool {
+        self.columns == goal.columns
+            && !self.aligned_columns()
+            && goal.aligned_columns()
+    }
+
     fn aligned_columns(&self) -> bool {
         self.columns.iter().all(|column| {
             let mut cells = column.members().filter_map(|id| self.gutters[id]);
@@ -127,11 +144,11 @@ impl Layout {
                 .sum::<u128>()
     }
 
-    fn advance_edges(&self, to: &Self, tick: usize) -> Self {
+    fn advance_edges(&self, to: &Self, tick: usize, step: f32) -> Self {
         let mut layout = self.clone();
-        let distance = glam::Vec2::splat(
-            crate::tile_planner::model::count(tick) * swap::MAX_EDGE_STEP_PX,
-        ) / (crate::tile_planner::model::framing::VIEWPORT * 0.5);
+        let distance =
+            glam::Vec2::splat(crate::tile_planner::model::count(tick) * step)
+                / (crate::tile_planner::model::framing::VIEWPORT * 0.5);
         let advance = |from: glam::Vec2, to: glam::Vec2| {
             from + (to - from).clamp(-distance, distance)
         };

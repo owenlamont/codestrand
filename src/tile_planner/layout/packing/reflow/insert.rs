@@ -1,3 +1,4 @@
+use super::Space;
 #[path = "insert/across.rs"]
 pub(super) mod across;
 #[path = "insert/cross.rs"]
@@ -59,7 +60,7 @@ impl Insert {
         source: &Layout,
         guest: usize,
         passed: &[usize],
-        gap: f32,
+        space: Space,
     ) -> Option<Self> {
         let group = |rectangles: &[Option<Tile>]| {
             geometry::rectangle_bounds(
@@ -99,9 +100,9 @@ impl Insert {
                         let floor = source.minimum_head(id);
                         Vec2::new(
                             floor.x,
-                            (floor.y + gap)
+                            (floor.y + space.gap)
                                 / (boundaries[index + 1] - boundaries[index])
-                                - gap,
+                                - space.gap,
                         )
                     })
                     .fold(Vec2::ZERO, Vec2::max);
@@ -111,7 +112,7 @@ impl Insert {
             tiles: vec![source.tiles[guest], Some(glass)],
             columns: Vec::new(),
         };
-        let motion = Swap::exchange(&combined, &[[0, 1]], gap)?;
+        let motion = Swap::exchange(&combined, &[[0, 1]], space)?;
         let mut insert = Self {
             source: source.clone(),
             target: source.clone(),
@@ -119,7 +120,7 @@ impl Insert {
             passed: ordered,
             boundaries,
             motion,
-            gap,
+            gap: space.gap,
         };
         insert.target = insert.frame(insert.duration()).0;
         if passed.len() == 1

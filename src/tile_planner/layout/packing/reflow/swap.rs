@@ -1,9 +1,11 @@
+use super::Space;
 use glam::{DVec2, Vec2};
 
 use super::{Layout, Tile, geometry};
 use crate::tile_planner::model::framing;
 
-pub(super) const MAX_EDGE_STEP_PX: f32 = 12.0;
+#[cfg(test)]
+pub(super) use crate::tile_planner::MAX_EDGE_STEP_PX;
 
 pub(super) fn moving_glass(
     cell: Tile,
@@ -76,6 +78,7 @@ pub(super) struct Swap {
 
 #[derive(Debug)]
 struct Path {
+    edge_step: f32,
     pair: [usize; 2],
     union: Tile,
     field: Tile,
@@ -161,20 +164,23 @@ impl Swap {
         from: &Layout,
         target: &Layout,
         guest: usize,
-        gap: f32,
+        space: Space,
     ) -> Option<Self> {
         Some(Self {
             from: from.clone(),
             target: target.clone(),
             paths: Vec::new(),
-            transfer: Some(super::transfer::Transfer::plan(from, target, guest, gap)?),
+            transfer: Some(super::transfer::Transfer::plan(
+                from, target, guest, space,
+            )?),
         })
     }
     pub(super) fn exchange(
         from: &Layout,
         pairs: &[[usize; 2]],
-        gap: f32,
+        space: Space,
     ) -> Option<Self> {
+        let gap = space.gap;
         let field = geometry::gutter_bounds(from)?;
         let glass = geometry::rectangle_bounds(&from.tiles)?;
         let padding = Vec2::splat(gap) / framing::VIEWPORT;
@@ -209,7 +215,7 @@ impl Swap {
                     Some(super::geometry::glass_in_cell(cell, field, glass, padding));
             }
         }
-        Self::parallel(from, &target, pairs, gap)
+        Self::parallel(from, &target, pairs, space)
     }
 
     pub(super) fn heap_bytes(&self) -> u128 {
@@ -223,7 +229,7 @@ impl Swap {
     }
 
     #[cfg(test)]
-    pub(super) fn plan(from: &Layout, target: &Layout, gap: f32) -> Option<Self> {
+    pub(super) fn plan(from: &Layout, target: &Layout, space: Space) -> Option<Self> {
         let changed: Vec<_> = from
             .gutters
             .iter()
@@ -234,18 +240,18 @@ impl Swap {
         let [a, b] = *changed.as_slice() else {
             return None;
         };
-        Self::parallel(from, target, &[[a, b]], gap)
+        Self::parallel(from, target, &[[a, b]], space)
     }
 
     pub(super) fn parallel(
         from: &Layout,
         target: &Layout,
         pairs: &[[usize; 2]],
-        gap: f32,
+        space: Space,
     ) -> Option<Self> {
         let mut paths: Vec<Path> = Vec::new();
         for &pair in pairs {
-            let path = Path::plan(from, target, pair, gap)?;
+            let path = Path::plan(from, target, pair, space)?;
             if paths.iter().any(|other| {
                 pair.iter().any(|i| other.pair.contains(i))
                     || (path.union.high.min(other.union.high)
@@ -392,8 +398,9 @@ impl Path {
         from: &Layout,
         target: &Layout,
         [mut a, mut b]: [usize; 2],
-        gap: f32,
+        space: Space,
     ) -> Option<Self> {
+        let gap = space.gap;
         if from.tiles.len() != target.tiles.len()
             || from.gutters.len() != target.gutters.len()
         {
@@ -446,6 +453,7 @@ impl Path {
             return None;
         }
         let mut swap = Self {
+            edge_step: space.motion.speed.pixels_per_tick(),
             pair: [a, b],
             union,
             field: geometry::gutter_bounds(from)?,
@@ -499,7 +507,7 @@ impl Path {
         }) {
             return None;
         }
-        let step = super::super::timing::REFLOW_LINEAR_FRACTION * MAX_EDGE_STEP_PX;
+        let step = super::super::timing::REFLOW_LINEAR_FRACTION * self.edge_step;
         let duration = (self.phase_travel(phase) / (step + 1e-3)).ceil();
         if !duration.is_finite() || f64::from(duration) > f64::from(u32::MAX) {
             return None;
@@ -522,7 +530,7 @@ impl Path {
                         * framing::VIEWPORT
                         * 0.5)
                         .max_element()
-                        <= MAX_EDGE_STEP_PX + 1e-3
+                        <= self.edge_step + 1e-3
                 });
                 previous = current;
                 valid
@@ -734,7 +742,8 @@ mod tests {
     #[test]
     fn thin_rolling_tails_cover_the_field_outside_configured_gutters() {
         let from = from_cells(&[[0.0, 0.0, 240.0, 360.0], [240.0, 0.0, 480.0, 360.0]]);
-        let swap = Swap::plan(&from, &from.swapped(0, 1), 4.0).unwrap();
+        let swap =
+            Swap::plan(&from, &from.swapped(0, 1), Space::new(4.0, 1.0)).unwrap();
         let field = Rect {
             low: DVec2::ZERO,
             high: DVec2::new(480.0, 360.0),
@@ -783,7 +792,8 @@ mod tests {
             [[0.0, 0.0, 360.0, 240.0], [0.0, 240.0, 360.0, 480.0]],
         ] {
             let from = from_cells(&cells);
-            let swap = Swap::plan(&from, &from.swapped(0, 1), 4.0).unwrap();
+            let swap =
+                Swap::plan(&from, &from.swapped(0, 1), Space::new(4.0, 1.0)).unwrap();
             let path = &swap.paths[0];
             let outgoing = path.quads(1, 1.0);
             let incoming = path.quads(2, 0.0);
@@ -816,7 +826,7 @@ mod tests {
         let from = from_cells(&[[0.0, 0.0, 200.0, 360.0], [200.0, 0.0, 480.0, 360.0]]);
         let target =
             from_cells(&[[280.0, 0.0, 480.0, 360.0], [0.0, 0.0, 280.0, 360.0]]);
-        let swap = Swap::plan(&from, &target, 4.0).unwrap();
+        let swap = Swap::plan(&from, &target, Space::new(4.0, 1.0)).unwrap();
         certify(&swap);
         for (a, b) in from.tiles.iter().zip(&target.tiles) {
             assert!((a.unwrap().area() - b.unwrap().area()).abs() < 1e-6);
@@ -828,7 +838,7 @@ mod tests {
         let from = from_cells(&[[0.0, 0.0, 240.0, 360.0], [240.0, 0.0, 480.0, 360.0]]);
         let target =
             from_cells(&[[0.0, 0.0, 480.0, 180.0], [0.0, 180.0, 480.0, 360.0]]);
-        let swap = Swap::plan(&from, &target, 4.0).unwrap();
+        let swap = Swap::plan(&from, &target, Space::new(4.0, 1.0)).unwrap();
         assert!(swap.paths[0].rotation);
         certify(&swap);
     }
@@ -838,7 +848,7 @@ mod tests {
         let from = from_cells(&[[0.0, 0.0, 240.0, 360.0], [240.0, 0.0, 480.0, 360.0]]);
         let target =
             from_cells(&[[0.0, 180.0, 480.0, 360.0], [0.0, 0.0, 480.0, 180.0]]);
-        let swap = Swap::plan(&from, &target, 4.0).unwrap();
+        let swap = Swap::plan(&from, &target, Space::new(4.0, 1.0)).unwrap();
         certify(&swap);
     }
 
@@ -851,11 +861,16 @@ mod tests {
             [240.0, 360.0, 480.0, 720.0],
         ]);
         let target = from.swapped(0, 1).swapped(2, 3);
-        let swap = Swap::parallel(&from, &target, &[[0, 1], [2, 3]], 4.0).unwrap();
+        let swap =
+            Swap::parallel(&from, &target, &[[0, 1], [2, 3]], Space::new(4.0, 1.0))
+                .unwrap();
         assert_eq!(swap.duration(), swap.paths[0].duration());
         assert_eq!(swap.repositories().len(), 4);
         certify(&swap);
-        assert!(Swap::parallel(&from, &target, &[[0, 1], [1, 2]], 4.0).is_none());
+        assert!(
+            Swap::parallel(&from, &target, &[[0, 1], [1, 2]], Space::new(4.0, 1.0))
+                .is_none()
+        );
     }
 
     fn layout() -> Layout {
@@ -886,7 +901,8 @@ mod tests {
     #[test]
     fn a_two_tick_phase_is_not_stretched_to_three() {
         let from = from_cells(&[[0.0, 0.0, 240.0, 48.0], [240.0, 0.0, 480.0, 48.0]]);
-        let swap = Swap::plan(&from, &from.swapped(0, 1), 4.0).unwrap();
+        let swap =
+            Swap::plan(&from, &from.swapped(0, 1), Space::new(4.0, 1.0)).unwrap();
         let path = &swap.paths[0];
         let travel: Vec<_> = (0..4).map(|phase| path.phase_travel(phase)).collect();
         assert!((travel[0] - 24.0).abs() < 1e-3, "{travel:?}");
@@ -900,7 +916,7 @@ mod tests {
         let mut target = from.clone();
         target.tiles.swap(0, 1);
         target.gutters.swap(0, 1);
-        let swap = Swap::plan(&from, &target, 4.0).unwrap();
+        let swap = Swap::plan(&from, &target, Space::new(4.0, 1.0)).unwrap();
         let mut previous = swap.sample(0);
         for tick in 1..=swap.duration() {
             let frame = swap.sample(tick);
@@ -961,7 +977,7 @@ mod tests {
         let mut target = from.clone();
         target.tiles.swap(0, 1);
         target.gutters.swap(0, 1);
-        let swap = Swap::plan(&from, &target, 4.0).unwrap();
+        let swap = Swap::plan(&from, &target, Space::new(4.0, 1.0)).unwrap();
         let mut previous = from.clone();
         for tick in 1..=swap.duration() {
             let frame = swap.sample(tick);
@@ -995,10 +1011,10 @@ mod tests {
         let mut target = from.clone();
         target.tiles.swap(0, 2);
         target.gutters.swap(0, 2);
-        assert!(Swap::plan(&from, &target, 4.0).is_none());
+        assert!(Swap::plan(&from, &target, Space::new(4.0, 1.0)).is_none());
         target = from.clone();
         target.tiles.rotate_left(1);
         target.gutters.rotate_left(1);
-        assert!(Swap::plan(&from, &target, 4.0).is_none());
+        assert!(Swap::plan(&from, &target, Space::new(4.0, 1.0)).is_none());
     }
 }

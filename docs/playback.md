@@ -183,10 +183,13 @@ Neon assigns each repository one of eleven fixed tints. Directory edges share a
 brighter shade of the tile colour and a steady halo. All directory depths share one
 core width. Larger tiles have slightly wider edges. The camera keeps visible cores at
 least two pixels wide before collapse fades them. Only the part of an edge inside the
-view sets this minimum. When file glyphs project below one pixel across the visible
-part of a tile, its glyphs and directory edges disappear together. Rounded joins keep the
-same brightness as isolated edges. A square marks the tile root or a directory awaiting
-its first edge.
+view sets this minimum. File glyphs disappear when their diameter falls below one
+physical pixel across the visible part of the tile. Directory edges and their glyphs
+disappear together when the visible tile is under 16 physical pixels across.
+In tiles under 32 pixels across, short spokes fade with their contents when their
+combined widths exceed a full turn around a junction.
+Rounded joins keep the same brightness as isolated edges. When glyphs are visible,
+a square marks the tile root or a directory awaiting its first edge.
 
 ## File heat
 
@@ -300,7 +303,9 @@ and aspect limits also affect each tile's area.
 
 History advances while tiles move. The first commit needing a moving tile's final
 position or size waits for it to settle; later commits remain in order. Outstanding
-rays land before their repository moves. When the target changes, moves already under
+rays can keep landing while their repository resizes in place, including when a new
+tile appears by resizing. Rays land before swaps, transfers, inserts and archive fades.
+When the target changes, moves already under
 way finish and unstarted moves are replaced. After a rearrangement settles, its order
 stays for at least three seconds while history continues.
 
@@ -318,7 +323,7 @@ Contributor names use a 12-pixel screen font. Directory and touched-file labels 
 10-pixel screen font and can end in an ellipsis when space runs out.
 
 The opening shows every repository still active from before the selected range.
-Tiles sit in columns in descending size, with the largest at the top left.
+Tiles aim for descending size in columns, with the largest at the top left.
 If none are active, the first repository has a lead-in tile.
 New tiles use a nominal 1.5 seconds of lead-in and settle before their first commit.
 Growth can overlap for nearby arrivals. Commits retain their order.
@@ -327,8 +332,44 @@ Shared boundaries move to balance area against live file counts. When counts cha
 the size order, tiles swap places, transfer between columns or insert into a new
 position. A moving tile keeps its files and title in a rectangular head, and a tail in
 the tile's background colour covers the ground it is leaving. Tile edges move at up to
-12 reference pixels per tick, 720 per playback second. Apart from an ending tile's
+12 reference pixels per tick at the default speed, or 720 per playback second.
+Apart from an ending tile's
 fade and closure, only gutters show the background. Tiles stay disjoint during every move.
+
+`--max-reorder-lag` sets how many displayed commits a tile can wait to regain its
+rank (0 through 4294967295 inclusive). The default, 4294967295, has no forced deadline.
+Set it to 0 for eager reordering. With positive lag, a reorder can use a gap in
+activity. If it would delay a commit, tiles can keep their order while their areas
+follow the file counts. At a finite deadline, a reorder reserves the tiles it moves.
+Rays already in flight to those tiles land first. Commits to other tiles can continue
+in order until a commit needs a moving tile. That commit waits for the move to finish.
+The deadline is best effort when the planner cannot find a ranked route within its limit.
+At maximum lag, existing tiles can serve commits while they resize in place.
+Once an archive starts fading, its closure keeps its place in the schedule.
+Distant tiles can serve commits during that closure. With a zero pause budget,
+a discretionary reorder must fit within an uninterrupted sequence of casts at another
+repository.
+Births and share changes can use the three-second hold between reorders. A new tile
+can join near its expected rank without changing the order of existing tiles. During
+a run of commits to one repository, other tiles can sort independently when their
+rays have landed and the move fits before the next repository needs service.
+
+Use `--max-overdue-tile-pause` to allow a contributor pause per reorder (0 through
+86400 seconds inclusive, default 0). Budgets below 1/60 second allow no pause.
+A tile qualifies after **more than**
+`--overdue-tile-commits` consecutive commits outside the same ideal rank range
+(0 through 4294967295 inclusive, default 1). Repositories tied by live-file count can
+occupy any rank in their tie. Births and archives accrue no debt. The move must put
+the tile in range for
+**at least** `--min-stable-rank-commits` further commits after it finishes. The
+minimum accepts 1 through 18446744073709551615 inclusive and must exceed the overdue
+threshold. It defaults to four times that threshold (normally 4).
+With a zero threshold, supply a positive minimum. The maximum reorder lag takes
+precedence over the pause budget.
+
+`--tile-motion-speed` scales tile edge travel in preview and export (0.25 through 2,
+inclusive, default 1). At 2, edges can travel 24 reference pixels per tick. The
+three-second hold between reorders and the archive fade keep their durations.
 
 Settled tiles are at most five times as wide as tall and at most twice as tall as wide,
 inclusive, and every side is at least 16 reference pixels. A title keeps at least four

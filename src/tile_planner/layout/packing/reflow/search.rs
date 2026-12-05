@@ -126,10 +126,10 @@ impl Budget {
     }
 }
 
-fn estimate(layout: &Layout, goal: &Layout) -> (usize, usize) {
+fn estimate(layout: &Layout, goal: &Layout, space: Space) -> (usize, usize) {
     let (count, duration) = order_bound::estimate(layout, goal);
     let ticks = (super::swap::edge_travel(layout, goal)
-        / (super::swap::MAX_EDGE_STEP_PX + 0.001))
+        / (space.motion.speed.pixels_per_tick() + 0.001))
         .ceil();
     assert!(
         ticks.is_finite() && ticks >= 0.0 && f64::from(ticks) <= f64::from(u32::MAX)
@@ -143,7 +143,7 @@ fn estimate(layout: &Layout, goal: &Layout) -> (usize, usize) {
     (count, duration.max(ticks))
 }
 
-fn builder_bytes(builder: &Builder) -> u128 {
+pub(super) fn builder_bytes(builder: &Builder) -> u128 {
     builder.current.heap_bytes()
         + buffer_bytes(&builder.moves)
         + builder.moves.iter().map(Motion::heap_bytes).sum::<u128>()
@@ -963,7 +963,7 @@ mod tests {
         use super::super::{sequence::Sequence, swap::Swap};
         let space = Space::new(4.0, 1.0);
         let before = columns(&[2, 1]);
-        let swap = Swap::exchange(&before, &[[0, 1]], space.gap).unwrap();
+        let swap = Swap::exchange(&before, &[[0, 1]], space).unwrap();
         let sequence = Sequence::new(
             before.clone(),
             swap.target().clone(),
@@ -1071,7 +1071,7 @@ mod tests {
             &before,
             9,
             &(0..9).collect::<Vec<_>>(),
-            space.gap,
+            space,
         )
         .unwrap()
         .target;

@@ -1,3 +1,4 @@
+use super::super::Space;
 #[cfg(test)]
 use super::geometry;
 use super::{Layout, Tile, cross::Cross};
@@ -43,18 +44,19 @@ impl Across {
         source: &Layout,
         guest: usize,
         passed: &[usize],
-        gap: f32,
+        space: Space,
     ) -> Option<Self> {
-        Self::forward(source, guest, passed, gap)
-            .or_else(|| Self::backward(source, guest, passed, gap))
+        Self::forward(source, guest, passed, space)
+            .or_else(|| Self::backward(source, guest, passed, space))
     }
 
     fn forward(
         source: &Layout,
         guest: usize,
         passed: &[usize],
-        gap: f32,
+        space: Space,
     ) -> Option<Self> {
+        let gap = space.gap;
         let columns: Vec<Vec<_>> = source
             .columns
             .iter()
@@ -119,7 +121,7 @@ impl Across {
                 columns[right][..=origin].to_vec(),
             ],
         );
-        let motion = Cross::plan(&local, gap)?;
+        let motion = Cross::plan(&local, space)?;
         let mut target = source.clone();
         for &id in &members {
             target.tiles[id] = motion.target.tiles[id].map(transform);
@@ -154,7 +156,7 @@ impl Across {
         source: &Layout,
         guest: usize,
         passed: &[usize],
-        gap: f32,
+        space: Space,
     ) -> Option<Self> {
         let flat: Vec<_> = source
             .columns
@@ -201,11 +203,8 @@ impl Across {
         {
             *id = new;
         }
-        let mut result = Self::forward(&candidate, guest, passed, gap)?;
-        let mut builder = super::super::construct::Builder::new(
-            source.clone(),
-            super::super::Space::new(gap, 1.0),
-        );
+        let mut result = Self::forward(&candidate, guest, passed, space)?;
+        let mut builder = super::super::construct::Builder::new(source.clone(), space);
         builder.resize(result.target.clone());
         result.preparation = builder.moves;
         result.target = candidate;
@@ -389,21 +388,28 @@ mod tests {
                     .chain(&right[..origin])
                     .copied()
                     .collect();
-                let motion = Across::plan(&source, guest, &passed, 4.0).unwrap();
+                let motion =
+                    Across::plan(&source, guest, &passed, Space::new(4.0, 1.0))
+                        .unwrap();
                 audit_motion(&motion);
                 if destination == 0 {
-                    let reverse =
-                        Across::plan(&motion.target, guest, &passed, 4.0).unwrap();
+                    let reverse = Across::plan(
+                        &motion.target,
+                        guest,
+                        &passed,
+                        Space::new(4.0, 1.0),
+                    )
+                    .unwrap();
                     audit_motion(&reverse);
                 }
             }
         }
     }
 
-    /// Whether each head edge holds one speed of 9 to 12 px per tick inside
+    /// Whether each head edge holds a speed within 75–100% of the cap inside
     /// every phase, with a shorter tick only at the phase's start or end.
     fn holds_phase_speed(motion: &Across, phase_ticks: &[usize]) -> bool {
-        let cap = super::super::super::swap::MAX_EDGE_STEP_PX;
+        let cap = crate::tile_planner::MAX_EDGE_STEP_PX;
         let pixels = framing::VIEWPORT * 0.5;
         let edges = |tick| {
             let (frame, _) = motion.frame(tick);
@@ -440,7 +446,9 @@ mod tests {
 
     #[test]
     fn cross_insert_declares_each_phase_end() {
-        let motion = Across::plan(&layout(&[3, 4]), 5, &[1, 2, 3, 4], 4.0).unwrap();
+        let motion =
+            Across::plan(&layout(&[3, 4]), 5, &[1, 2, 3, 4], Space::new(4.0, 1.0))
+                .unwrap();
         let declared = motion.phase_ticks();
         assert_eq!(
             motion.inspect(&motion.members)["phase_ticks"],
@@ -458,13 +466,20 @@ mod tests {
         );
 
         let passed = [0, 1, 2, 3, 4, 5];
-        let forward = Across::plan(&layout(&[3, 4]), 6, &passed, 4.0).unwrap();
-        let reverse = Across::plan(&forward.target, 6, &passed, 4.0).unwrap();
+        let forward =
+            Across::plan(&layout(&[3, 4]), 6, &passed, Space::new(4.0, 1.0)).unwrap();
+        let reverse =
+            Across::plan(&forward.target, 6, &passed, Space::new(4.0, 1.0)).unwrap();
         assert!(reverse.reverse);
         assert!(holds_phase_speed(&reverse, &reverse.phase_ticks()));
 
-        let prepared =
-            Across::plan(&layout(&[6, 3]), 8, &[2, 3, 4, 5, 6, 7], 4.0).unwrap();
+        let prepared = Across::plan(
+            &layout(&[6, 3]),
+            8,
+            &[2, 3, 4, 5, 6, 7],
+            Space::new(4.0, 1.0),
+        )
+        .unwrap();
         let declared = prepared.phase_ticks();
         assert_eq!(declared.len(), 6, "preparation span");
         assert_eq!(declared.iter().sum::<usize>(), prepared.duration());
@@ -493,9 +508,11 @@ mod tests {
             let guest = source.columns[column + 1].members().next().unwrap();
             for destination in [0, 2] {
                 let passed = &left[destination..];
-                let motion = Across::plan(&source, guest, passed, 4.0).unwrap();
+                let motion =
+                    Across::plan(&source, guest, passed, Space::new(4.0, 1.0)).unwrap();
                 audit_motion(&motion);
-                let reverse = Across::plan(&motion.target, guest, passed, 4.0);
+                let reverse =
+                    Across::plan(&motion.target, guest, passed, Space::new(4.0, 1.0));
                 if destination == 0 {
                     audit_motion(&reverse.unwrap());
                 } else {
@@ -520,7 +537,8 @@ mod tests {
                 .chain(&right[..right.len() - 1])
                 .copied()
                 .collect();
-            let motion = Across::plan(&source, guest, &passed, 4.0).unwrap();
+            let motion =
+                Across::plan(&source, guest, &passed, Space::new(4.0, 1.0)).unwrap();
             let target = motion.target.clone();
             Sequence::new(
                 source,
@@ -528,7 +546,8 @@ mod tests {
                 vec![Motion::Across(Box::new(motion))],
             )
             .audit(super::super::super::Space::new(4.0, 1.0));
-            let reverse = Across::plan(&target, guest, &passed, 4.0).unwrap();
+            let reverse =
+                Across::plan(&target, guest, &passed, Space::new(4.0, 1.0)).unwrap();
             Sequence::new(
                 target,
                 reverse.target.clone(),
