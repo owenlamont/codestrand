@@ -346,12 +346,23 @@ needs a moving tile. That commit waits for its tile to finish moving. The deadli
 best effort when the planner cannot find a ranked route within its limit.
 At maximum lag, existing tiles can serve commits while they resize in place.
 Once an archive starts fading, its closure keeps its place in the schedule.
-Distant tiles can serve commits during that closure. A discretionary reorder must fit
-within an uninterrupted sequence of casts at another repository.
+Distant tiles can serve commits during that closure. With the default pause budget,
+a discretionary reorder must fit within an uninterrupted sequence of casts at another
+repository.
 Births and share changes can use the three-second hold between reorders. A new tile
 can join near its expected rank without changing the order of existing tiles. During
 a run of commits to one repository, other tiles can sort independently when their
 rays have landed and the move fits before the next repository needs service.
+
+Use `--max-overdue-tile-pause` to allow a contributor pause per reorder (0 through
+86400 seconds inclusive, default 0). A tile qualifies after **more than**
+`--overdue-tile-commits` consecutive commits outside the same ideal rank range
+(default 25). Repositories tied by live-file count can occupy any rank in their
+tie. Births and archives accrue no debt. The move must put the tile in range for
+**at least** `--min-stable-rank-commits` further commits after it finishes. The
+minimum defaults to four times the overdue threshold and must exceed that threshold.
+With a zero threshold, supply a positive minimum. The maximum reorder lag takes
+precedence over the pause budget.
 
 `--tile-motion-speed` scales tile edge travel in preview and export (0.25 through 2,
 inclusive, default 1). At 2, edges can travel 24 reference pixels per tick. The

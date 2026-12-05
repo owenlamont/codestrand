@@ -140,6 +140,36 @@ impl<'a> Clock<'a> {
         None
     }
 
+    pub fn services(&self) -> &[Service] {
+        &self.services
+    }
+
+    pub fn displays_since(&self, from: usize) -> impl Iterator<Item = (usize, usize)> {
+        self.scheduled[from..]
+            .iter()
+            .enumerate()
+            .map(move |(i, &tick)| (from + i, tick))
+    }
+
+    pub fn cost(&self, event: &Event) -> (usize, usize) {
+        let end = event.start + event.sequence.ticks;
+        let mut delay = 0;
+        let mut completed = self.cursor;
+        for service in &self.services[self.cursor..] {
+            let arrival = service.tick + self.padding + delay;
+            if arrival > end {
+                break;
+            }
+            let served = event
+                .service_ready(service.repository)
+                .unwrap_or(arrival)
+                .max(arrival);
+            delay += served - arrival;
+            completed += usize::from(served <= end);
+        }
+        (delay, completed)
+    }
+
     pub fn through(&self, tick: usize) -> usize {
         self.services
             .partition_point(|service| service.tick <= tick)

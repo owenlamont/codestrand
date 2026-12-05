@@ -7,6 +7,8 @@ use crate::tile_planner::Timeline;
 mod admission;
 #[path = "clock.rs"]
 mod clock;
+#[path = "overdue.rs"]
+mod overdue;
 
 const COALESCE_TICKS: usize = 60;
 const ORDER_HOLD_TICKS: usize = 180;
@@ -202,6 +204,12 @@ fn next_event(
         .chain(wake)
         .min()
         .expect("pending event")
+}
+
+fn membership_ticks(states: &[(usize, Vec<bool>)]) -> impl Iterator<Item = usize> + '_ {
+    states
+        .windows(2)
+        .filter_map(|pair| (pair[0].1 != pair[1].1).then_some(pair[1].0))
 }
 
 fn changed_states(timeline: Timeline<'_>) -> Vec<(usize, Vec<bool>)> {
@@ -782,7 +790,7 @@ impl Program {
             space,
         };
         program.plan_events(
-            &changed_states(timeline),
+            timeline,
             space,
             look_ahead,
             (memory_limit, planning_time),
@@ -794,13 +802,14 @@ impl Program {
 
     fn plan_events(
         &mut self,
-        states: &[(usize, Vec<bool>)],
+        timeline: Timeline<'_>,
         space: Space,
         look_ahead: usize,
         (memory_limit, planning_time): (u128, Option<Duration>),
         mut clock: clock::Clock<'_>,
         landed_counts: impl Fn(usize) -> Vec<f32>,
     ) -> Result<(), crate::tile_planner::Error> {
+        let states = &*changed_states(timeline);
         let opening = &self.opening;
         let mut retained = std::mem::size_of::<Self>() as u128 + opening.heap_bytes();
         check_memory(0, retained, memory_limit)?;
@@ -809,19 +818,17 @@ impl Program {
         let lag = space.motion.max_reorder_lag as usize;
         let mut debt =
             admission::Debt::new(if lag == 0 { 0 } else { opening.tiles.len() });
+        retained +=
+            debt.prepare_forecast(timeline, &clock, space, retained, memory_limit)?;
         let mut wake: Option<usize> = None;
-        let mut membership_changes = states
-            .windows(2)
-            .filter_map(|pair| (pair[0].1 != pair[1].1).then_some(pair[1].0))
-            .peekable();
+        let mut membership_changes = membership_ticks(states).peekable();
         while cursor < states.len() || wake.is_some() {
             let ready =
                 next_event(states, cursor, source_end, wake.take(), &clock, lag);
             let first = cursor;
             cursor += states[cursor..].partition_point(|(tick, _)| *tick <= ready);
             let selected = cursor - 1;
-            let arrived = clock.advance(ready, events);
-            debt.advance(arrived);
+            let arrived = debt.advance_clock(&mut clock, ready, events, opening);
             let began = Instant::now();
             let target_for = |current: &Layout| {
                 event_target(
@@ -870,13 +877,12 @@ impl Program {
                 layout: clock.layout_ready(layout, ready, source_end),
                 remaining: memory_limit.saturating_sub(baseline),
             };
-            let next = (cursor < states.len())
-                .then(|| next_event(states, cursor, source_end, None, &clock, lag));
-            let next_layout = if space.motion.max_reorder_lag == u32::MAX {
+            let next_layout = if lag == u32::MAX as usize {
                 while membership_changes.next_if(|tick| *tick <= ready).is_some() {}
                 membership_changes.peek().copied()
             } else {
-                next
+                (cursor < states.len())
+                    .then(|| next_event(states, cursor, source_end, None, &clock, lag))
             };
             let window = admission::Window {
                 counts_at: states[selected].0,
@@ -899,6 +905,7 @@ impl Program {
                 event.retain(events, &mut retained, memory_limit, ready)?;
             }
         }
+        retained -= debt.forecast.bytes();
         drop(debt);
         self.finish_pacing(clock, retained, memory_limit)
     }
@@ -1300,6 +1307,21 @@ mod tests {
     }
 
     fn four_tile_reorder(lag: u32, recover: bool, targets: &[usize]) -> Program {
+        four_tile_budget(
+            crate::tile_planner::MotionOptions {
+                max_reorder_lag: lag,
+                ..Default::default()
+            },
+            recover,
+            targets,
+        )
+    }
+
+    fn four_tile_budget(
+        motion: crate::tile_planner::MotionOptions,
+        recover: bool,
+        targets: &[usize],
+    ) -> Program {
         use crate::tile_planner::{Service, Services};
         let mut rows = vec![vec![12.0, 11.0, 9.0, 10.0]; targets.len() + 1];
         rows[0].swap(2, 3);
@@ -1316,7 +1338,7 @@ mod tests {
             })
             .collect();
         let mut space = Space::new(4.0, 1.0);
-        space.motion.max_reorder_lag = lag;
+        space.motion = motion;
         Program::compile_with_services(
             Timeline {
                 live_files: &rows,
@@ -1333,6 +1355,26 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_overdue_tile_can_pause_only_for_a_lasting_rank() {
+        let run = |pause_ticks, stable_commits| {
+            let motion = crate::tile_planner::MotionOptions {
+                max_reorder_lag: u32::MAX,
+                overdue_commits: 64,
+                stable_commits,
+                pause_ticks,
+                ..Default::default()
+            };
+            let plan = four_tile_budget(motion, false, &[3; 256]);
+            plan.pacing().service_tick(255, 256) - 256
+        };
+        let delay = run(120, 65);
+        assert!((1..=120).contains(&delay), "delay {delay}");
+        assert_eq!(run(delay, 65), delay);
+        assert_eq!(run(0, 65), 0);
+        assert_eq!(run(120, 256), 0);
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub(super) struct Window {
 }
 
 pub(super) struct Debt {
+    pub forecast: super::overdue::Forecast,
     first_commit: Vec<Option<usize>>,
     settled_at: Option<usize>,
     /// One rejected route for this program, whose space, speed and limits are fixed.
@@ -39,10 +40,44 @@ pub(super) struct Debt {
 impl Debt {
     pub fn new(repositories: usize) -> Self {
         Self {
+            forecast: super::overdue::Forecast::default(),
             first_commit: vec![None; repositories],
             settled_at: None,
             ranked: None,
         }
+    }
+
+    pub fn prepare_forecast(
+        &mut self,
+        timeline: crate::tile_planner::Timeline<'_>,
+        clock: &Clock<'_>,
+        space: Space,
+        retained: u128,
+        limit: u128,
+    ) -> Result<u128, crate::tile_planner::Error> {
+        if space.motion.max_reorder_lag > 0 && space.motion.pause_ticks > 0 {
+            self.forecast = super::overdue::Forecast::new(
+                timeline,
+                clock.services(),
+                limit.saturating_sub(retained),
+            )?;
+        }
+        Ok(self.forecast.bytes())
+    }
+
+    pub fn advance_clock(
+        &mut self,
+        clock: &mut Clock<'_>,
+        ready: usize,
+        events: &[Event],
+        opening: &Layout,
+    ) -> usize {
+        let displayed = clock.displayed();
+        let arrived = clock.advance(ready, events);
+        self.forecast
+            .update(clock.displays_since(displayed), events, opening);
+        self.advance(arrived);
+        arrived
     }
 
     pub fn advance(&mut self, arrived: usize) {
@@ -109,7 +144,7 @@ impl Debt {
     }
 }
 
-fn ranks(
+pub(super) fn ranks(
     members: impl Iterator<Item = usize>,
     repositories: usize,
 ) -> Vec<Option<usize>> {
@@ -292,6 +327,7 @@ impl Attempt<'_, '_> {
         latest: usize,
         budget: Budget,
         remaining: u128,
+        debt: &Debt,
     ) -> Option<Event> {
         let order: Vec<_> = self
             .current
@@ -337,10 +373,14 @@ impl Attempt<'_, '_> {
                 let sequence =
                     Sequence::new(self.current.clone(), step.current, step.moves);
                 let mut event = self.schedule_sequence(sequence, None, 1);
-                let Some(start) =
+                let start = if self.can_pause(&event, debt) {
+                    event.start
+                } else if let Some(start) =
                     self.clock
                         .service_window(event.start, &event.sequence, latest)
-                else {
+                {
+                    start
+                } else {
                     continue;
                 };
                 event.end += start - event.start;
@@ -356,6 +396,21 @@ impl Attempt<'_, '_> {
             }
         }
         None
+    }
+
+    fn can_pause(&self, event: &Event, debt: &Debt) -> bool {
+        if debt.forecast.is_empty() {
+            return false;
+        }
+        let (delay, completed) = self.clock.cost(event);
+        delay > 0
+            && delay <= self.space.motion.pause_ticks
+            && debt.forecast.corrects(
+                &event.sequence,
+                self.clock.displayed(),
+                completed,
+                self.space.motion,
+            )
     }
 
     fn opportunity(
@@ -374,16 +429,21 @@ impl Attempt<'_, '_> {
             (held, retry)
         } else {
             let remaining = self.remaining.saturating_sub(cached + held.cache_bytes());
-            match self.independent_move(counts, latest, budget, remaining) {
-                Some(step) if step.start == self.arrived => {
+            match self.independent_move(counts, latest, budget, remaining, debt) {
+                Some(step)
+                    if step.start == self.arrived || self.can_pause(&step, debt) =>
+                {
                     let end = step.end;
                     (step, end)
                 }
                 Some(step) => (held, step.start),
-                None => (
-                    held,
-                    self.arrived + latest.saturating_sub(self.ready).max(1),
-                ),
+                None => {
+                    let retry = debt
+                        .forecast
+                        .next_overdue(self.current, self.clock, self.space.motion)
+                        .map_or(latest, |tick| latest.min(tick));
+                    (held, self.arrived + retry.saturating_sub(self.ready).max(1))
+                }
             }
         };
         let changed = event.sequence.before != event.sequence.after;
@@ -441,6 +501,8 @@ impl Attempt<'_, '_> {
             Some(ranked) if ranked.sequence.after.columns == self.target.columns => {
                 if deadline.is_some_and(|tick| self.ready >= tick) {
                     Decision::Forced
+                } else if self.can_pause(ranked, debt) {
+                    Decision::Routine
                 } else if let Some(mandatory) =
                     self.mandatory(counts, ranked.sequence.heap_bytes(), None)
                 {

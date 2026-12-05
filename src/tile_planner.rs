@@ -67,6 +67,9 @@ impl EdgeSpeed {
 pub struct MotionOptions {
     pub speed: EdgeSpeed,
     pub max_reorder_lag: u32,
+    pub overdue_commits: usize,
+    pub stable_commits: u64,
+    pub pause_ticks: usize,
 }
 
 pub struct Planned {

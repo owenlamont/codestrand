@@ -281,6 +281,16 @@ struct Source {
     /// The deadline is best effort when the planning limit prevents a ranked route.
     #[arg(long, default_value_t = 0, value_name = "COMMITS")]
     max_reorder_lag: u32,
+    /// Maximum contributor pause per overdue tile move, in seconds (0-86400 inclusive).
+    #[arg(long, default_value_t = 0.0, value_parser = reorder_pause)]
+    max_overdue_tile_pause: f64,
+    /// A tile becomes overdue after more than this many commits outside one ideal rank range.
+    #[arg(long, default_value_t = 25, value_name = "COMMITS")]
+    overdue_tile_commits: u32,
+    /// Commits the target rank must hold after moving (inclusive minimum).
+    /// Must exceed --overdue-tile-commits. Defaults to four times its value. Supply a positive minimum for a zero threshold.
+    #[arg(long, value_name = "COMMITS")]
+    min_stable_rank_commits: Option<u64>,
     /// Tile edge speed relative to 12 reference pixels per tick (0.25–2, both inclusive).
     #[arg(long, default_value_t = 1.0, value_parser = tile_motion_speed, value_name = "FACTOR")]
     tile_motion_speed: f32,
@@ -294,11 +304,29 @@ struct Source {
 }
 
 impl Source {
-    fn tile_motion(&self) -> tile_planner::MotionOptions {
-        tile_planner::MotionOptions {
+    fn tile_motion(&self) -> anyhow::Result<tile_planner::MotionOptions> {
+        let overdue = self.overdue_tile_commits;
+        let stable = self
+            .min_stable_rank_commits
+            .unwrap_or(4 * u64::from(overdue));
+        anyhow::ensure!(
+            stable > u64::from(overdue),
+            "--min-stable-rank-commits {stable} must exceed --overdue-tile-commits {overdue}"
+        );
+        Ok(tile_planner::MotionOptions {
+            stable_commits: stable,
             speed: tile_planner::EdgeSpeed(self.tile_motion_speed),
             max_reorder_lag: self.max_reorder_lag,
-        }
+            overdue_commits: self.overdue_tile_commits as usize,
+            pause_ticks: std::time::Duration::from_secs_f64(
+                self.max_overdue_tile_pause,
+            )
+            .as_nanos()
+            .saturating_mul(60)
+            .div_euclid(1_000_000_000)
+            .try_into()
+            .expect("bounded pause"),
+        })
     }
 
     /// Imports the selected range of every repository, led by the boundary events that
@@ -504,6 +532,7 @@ impl Source {
         progress: &Progress,
         available_memory: u64,
     ) -> anyhow::Result<(model::Simulation, String)> {
+        let tile_motion = self.tile_motion()?;
         let paths = self.repositories()?;
         let file = self.repositories_file.as_deref();
         let repositories = if self.config.is_some()
@@ -572,7 +601,7 @@ impl Source {
                 / model::framing::WORLD_UNITS_PER_REFERENCE_PIXEL,
             avatar_size: self.avatar_scale,
             gutter: self.gutter,
-            tile_motion: self.tile_motion(),
+            tile_motion,
             fragment_speed: self.fragment_speed,
             progress: progress.clone(),
             trace: self.trace.clone(),
@@ -931,6 +960,14 @@ fn directory_collapsing(value: &str) -> Result<bool, &'static str> {
         "off" => Ok(false),
         _ => Err("expected on or off"),
     }
+}
+
+fn reorder_pause(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|s| (0.0..=86400.0).contains(s))
+        .ok_or_else(|| "expected seconds between 0 and 86400 inclusive".to_owned())
 }
 
 fn positive_seconds(value: &str) -> Result<f32, String> {

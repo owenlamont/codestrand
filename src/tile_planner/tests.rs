@@ -668,6 +668,7 @@ proptest! {
         let motion = super::MotionOptions {
             max_reorder_lag: lag,
             speed: super::EdgeSpeed(speed),
+            ..Default::default()
         };
         let repository = usize::from(visit) % initial.len();
         let end = timeline.archives[repository]
