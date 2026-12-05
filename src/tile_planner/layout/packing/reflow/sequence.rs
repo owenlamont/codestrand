@@ -175,7 +175,55 @@ pub(super) struct Scheduled {
     group: usize,
 }
 
+// Reference-pixel displacement on this tick, after each edge has consumed its travel.
+fn centre_step(from: Tile, to: Tile, elapsed: usize, step: f32) -> glam::Vec2 {
+    use crate::tile_planner::model::{count, framing::VIEWPORT};
+    let travel = count(elapsed) * step;
+    let edge = |delta: glam::Vec2| {
+        let pixels = delta * (VIEWPORT * 0.5);
+        pixels.signum()
+            * (pixels.abs() - travel).clamp(glam::Vec2::ZERO, glam::Vec2::splat(step))
+    };
+    (edge(to.low - from.low) + edge(to.high - from.high)) * 0.5
+}
+
 impl Scheduled {
+    fn reverses_into(&self, next: &Motion, members: &[usize]) -> bool {
+        let (
+            Motion::Resize {
+                before,
+                after,
+                ticks,
+                step,
+            },
+            Motion::Resize {
+                before: opening,
+                after: target,
+                step: next_step,
+                ..
+            },
+        ) = (&self.motion, next)
+        else {
+            return false;
+        };
+        self.members.iter().enumerate().any(|(old, id)| {
+            let Ok(new) = members.binary_search(id) else {
+                return false;
+            };
+            let (Some(a), Some(b), Some(c), Some(d)) = (
+                before.tiles[old],
+                after.tiles[old],
+                opening.tiles[new],
+                target.tiles[new],
+            ) else {
+                return false;
+            };
+            let arriving = centre_step(a, b, ticks - 1, *step);
+            let leaving = centre_step(c, d, 0, *next_step);
+            (arriving * leaving).min_element() < 0.0
+        })
+    }
+
     fn swept_cell(&self, local: usize) -> Option<Tile> {
         [
             self.motion.source().gutters[local],
@@ -224,7 +272,7 @@ fn envelope(a: Tile, b: Tile) -> Tile {
     }
 }
 
-fn overlap(a: Tile, b: Tile) -> bool {
+pub(super) fn overlap(a: Tile, b: Tile) -> bool {
     (a.high.min(b.high) - a.low.max(b.low)).min_element() > 1e-6
 }
 
@@ -423,6 +471,14 @@ impl Sequence {
                 }) {
                     start = end;
                 }
+            }
+            // Let the tile come to rest before the next resize reverses its centre.
+            if endings.get(&start).is_some_and(|ending| {
+                ending
+                    .iter()
+                    .any(|&i| motions[i].reverses_into(&motion, &members))
+            }) {
+                start += 1;
             }
             while let Some(limit) = MAX_SIMULTANEOUS_MOTIONS {
                 let end = start + motion.duration();
@@ -832,6 +888,38 @@ impl Sequence {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn consecutive_resizes_pause_only_when_the_tile_centre_reverses_at_the_handoff() {
+        let layout = |left| {
+            let cell = Some(Tile {
+                low: glam::Vec2::new(left, 0.0),
+                high: glam::Vec2::ONE,
+            });
+            Layout {
+                tiles: vec![cell],
+                gutters: vec![cell],
+                ..Layout::default()
+            }
+        };
+        let resize = |before, after, ticks| Motion::Resize {
+            before,
+            after,
+            ticks,
+            step: 12.0,
+        };
+        for incoming_ticks in [1, 2] {
+            let initial = layout(0.0);
+            let shifted = layout(0.01);
+            // The left edge finishes on tick one, even if the resize lasts two ticks.
+            let moves = vec![
+                resize(initial.clone(), shifted.clone(), incoming_ticks),
+                resize(shifted, initial.clone(), 1),
+            ];
+            let sequence = Sequence::new(initial.clone(), initial, moves);
+            assert_eq!(sequence.motions[1].start, 2);
+        }
+    }
+
     #[test]
     fn retaining_a_later_row_swap_does_not_apply_an_unstarted_swap() {
         let make = |order: Vec<usize>| {

@@ -7,7 +7,7 @@ use crate::model::{
 };
 
 #[test]
-fn realistic_history_has_stable_framing_and_uniform_icons_at_sixty_hz() {
+fn row_birth_with_moving_column_seams_keeps_framing_steady_and_icons_uniform() {
     let histories = (0..5)
         .map(|i| {
             let mut events = crate::timeline::synthetic();

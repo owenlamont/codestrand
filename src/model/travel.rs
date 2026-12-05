@@ -90,6 +90,7 @@ pub(super) fn seat_clearance(
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Pose {
+    actual: Vec2,
     tick: u64,
     point: Vec2,
     dock: slots::Dock,
@@ -497,6 +498,7 @@ pub(super) struct Plan {
     trips: Vec<Trip>,
     /// Planned docks by commit and avatar.
     pub(super) docks: BTreeMap<(usize, usize), slots::Dock>,
+    pub(super) cast_end: super::Time,
     pub(super) replanning: bool,
     pub(super) frozen: usize,
     /// Reserved gutter spans by commit and avatar.
@@ -651,6 +653,7 @@ impl Plan {
     }
     pub(super) fn preferences(self) -> Self {
         Self {
+            cast_end: self.cast_end,
             docks: self.docks,
             occupancy: self.occupancy,
             unreached_docks: self.unreached_docks,
@@ -843,18 +846,21 @@ fn capture_poses(capture: &mut Capture, state: &super::State) {
     capture.poses.resize_with(state.avatars.len(), Vec::new);
     for (index, avatar) in state.avatars.iter().enumerate() {
         let visible = avatar.slot_presence > 0.0;
+        let actual = slots::field_point(avatar.position);
         let seated = avatar.slot.as_ref().is_some_and(|slot| {
             slots::field_point(avatar.position).distance(slot.point) < NETWORK_EPSILON
         });
         if let Some(slot) = &avatar.slot
             && capture.poses[index].last().is_none_or(|last| {
-                last.point != slot.centre()
+                (!seated && last.actual != actual)
+                    || last.point != slot.centre()
                     || last.dock != slot.dock
                     || last.visible != visible
                     || last.seated != seated
             })
         {
             capture.poses[index].push(Pose {
+                actual,
                 tick: state.tick,
                 point: slot.centre(),
                 dock: slot.dock,
@@ -1330,6 +1336,7 @@ impl Simulation {
             trips,
             docks,
             stats,
+            cast_end: self.travel.cast_end,
             replanning: false,
             frozen: self.travel.frozen,
             occupancy: std::mem::take(&mut self.travel.occupancy),
@@ -1363,7 +1370,9 @@ impl Simulation {
                     service.commit == trip.commit && service.author == trip.author
                 })
             {
-                let rejected = (options.travel_cap != super::TravelCap::None)
+                let fits = trip.route.duration
+                    <= ticks_duration(trip.arrival - trip.departure);
+                let rejected = (options.travel_cap != super::TravelCap::None || fits)
                     .then_some(service.dock);
                 retry |= self
                     .travel
@@ -1520,31 +1529,60 @@ fn nearest_gutter_edge(from: Vec2, rect: Rect) -> Vec2 {
     .expect("four gutter edges")
 }
 
+fn gutter_entrance(from: Vec2, home: Rect, cells: &[Rect]) -> Vec2 {
+    if on_network(from, cells) {
+        return from;
+    }
+    let cell = if home.contains(from) {
+        home
+    } else {
+        cells
+            .iter()
+            .copied()
+            .find(|cell| cell.contains(from))
+            .unwrap_or(home)
+    };
+    nearest_gutter_edge(from, cell)
+}
+
+pub(super) fn cast_approach(
+    from: Vec2,
+    target: Vec2,
+    home: Rect,
+    cells: &[Rect],
+    speed: f32,
+) -> f32 {
+    let entrance = gutter_entrance(from, home, cells);
+    let routed = slot_seconds(entrance, target, cells, speed);
+    let walking = if routed.is_finite() {
+        routed
+    } else {
+        (entrance - target).abs().element_sum() / speed
+    };
+    from.distance(entrance) / speed + walking
+}
+
 pub(super) fn join_gutter(
     from: Vec2,
     target: Vec2,
     source: Option<crate::layout::packing::Tile>,
     cells: &[Rect],
     step: f32,
-) -> (Vec2, Option<Vec2>) {
+) -> Option<(Vec2, Option<Vec2>)> {
     let entrance = if on_network(from, cells) {
         from
-    } else if let Some(tile) = source {
-        nearest_gutter_edge(from, field_rect(tile))
     } else {
-        return (from, None);
+        gutter_entrance(from, field_rect(source?), cells)
     };
-    let Ok(path) = Router::default().route(entrance, target, cells) else {
-        return (from, None);
-    };
+    let path = Router::default().route(entrance, target, cells).ok()?;
     let next = std::iter::once(entrance)
         .chain(path)
         .find(|point| point.distance_squared(from) > 0.00001)
         .unwrap_or(target);
-    (
+    Some((
         from.move_towards(next, step),
         (next == entrance).then_some(entrance),
-    )
+    ))
 }
 
 impl Router {
@@ -1949,6 +1987,72 @@ mod tests {
             (captured, conflicts, sim.travel.round_state(None))
         });
         assert_eq!(held, advanced);
+    }
+
+    #[test]
+    fn a_cast_budgets_the_walk_around_a_foreign_tile() {
+        let foreign = Rect::from_corners(Vec2::ZERO, Vec2::splat(100.0));
+        let home = Rect::from_corners(Vec2::new(100.0, 0.0), Vec2::new(200.0, 100.0));
+        let seconds = cast_approach(
+            Vec2::new(0.0, 50.0),
+            Vec2::new(100.0, 50.0),
+            home,
+            &[foreign, home],
+            100.0,
+        );
+        assert!(seconds >= 2.0);
+    }
+
+    #[test]
+    fn a_displaced_contributor_rejoins_the_gutter_and_reaches_its_dock() {
+        let mut sim = Simulation::new(
+            vec![crate::timeline::synthetic().remove(0)],
+            &super::super::Options::default(),
+            &crate::theme::Theme::neon(),
+            &crate::contributors::Mappings::default(),
+        );
+        sim.advance_to(60, 60);
+        let now = sim.seconds();
+        let state = &mut *sim.state;
+        let home = crate::layout::packing::Tile {
+            low: Vec2::ZERO,
+            high: Vec2::splat(100.0) / HALF,
+        };
+        state.layout.repositories[0].gutter = Some(home);
+        let foreign = crate::layout::packing::Tile {
+            low: Vec2::new(100.0, 0.0) / HALF,
+            high: Vec2::new(200.0, 100.0) / HALF,
+        };
+        state
+            .layout
+            .repositories
+            .push(crate::layout::RepositoryRegion {
+                gutter: Some(foreign),
+                tile: Some(foreign),
+                ..state.layout.repositories[0].clone()
+            });
+        let avatar = &mut state.avatars[0];
+        let start = Vec2::new(170.0, 10.0);
+        avatar.position = slots::world(start);
+        avatar.group = None;
+        avatar.transmitting = false;
+        avatar.presence = 1.0;
+        let slot = avatar.slot.as_mut().unwrap();
+        slot.point = Vec2::ZERO;
+        slot.offset = Vec2::ZERO;
+
+        let dt = super::super::tick_seconds();
+        let mut previous = start;
+        for frame in 0..40 {
+            state.advance_avatars(now, dt, &Plan::default(), false);
+            let point = slots::field_point(state.avatars[0].position);
+            if frame == 0 {
+                assert!((point.x - start.x).abs() < 0.001 && point.y < start.y);
+            }
+            assert!(point.distance(previous) <= state.avatar_max_speed * dt + 0.001);
+            previous = point;
+        }
+        assert!(previous.length() < 0.001);
     }
 
     #[test]

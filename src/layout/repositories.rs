@@ -72,10 +72,9 @@ impl RegionSample {
         &self,
         labels: &[String],
         geometry: crate::theme::Geometry,
-    ) -> (Vec<RepositoryRegion>, Vec<f32>) {
+    ) -> Vec<RepositoryRegion> {
         let mut supports = vec![[f32::NEG_INFINITY; 8]; labels.len()];
         let mut counts = vec![0_u32; labels.len()];
-        let mut files = vec![0_u32; labels.len()];
         for dir in self.dirs.iter().filter(|dir| dir.live) {
             counts[dir.repository] = counts[dir.repository].saturating_add(1);
             super::outline::include(
@@ -92,7 +91,6 @@ impl RegionSample {
             let dir = &self.dirs[file.dir];
             if file.counted {
                 counts[dir.repository] = counts[dir.repository].saturating_add(1);
-                files[dir.repository] = files[dir.repository].saturating_add(1);
             }
             let presence = super::visible_presence(
                 file.presence,
@@ -109,9 +107,16 @@ impl RegionSample {
                         0.0,
                     );
                 }
+            } else {
+                // A gliding file remains a ray target outside its destination directory.
+                super::outline::include(
+                    &mut supports[dir.repository],
+                    file.position,
+                    0.0,
+                );
             }
         }
-        let regions = labels
+        labels
             .iter()
             .enumerate()
             .map(|(repository, label)| {
@@ -122,7 +127,11 @@ impl RegionSample {
                     low,
                     high,
                     live: self.live[repository],
-                    items: crate::model::count_u32(counts[repository]),
+                    items: if self.live[repository] {
+                        crate::model::count_u32(counts[repository])
+                    } else {
+                        0.0
+                    },
                     tile: None,
                     gutter: None,
                     outline,
@@ -131,11 +140,7 @@ impl RegionSample {
                     stretch: Vec2::ONE,
                 }
             })
-            .collect();
-        (
-            regions,
-            files.into_iter().map(crate::model::count_u32).collect(),
-        )
+            .collect()
     }
 }
 
@@ -387,6 +392,31 @@ mod tests {
         }
         crate::repositories::namespace(&mut events, index);
         events
+    }
+
+    #[test]
+    fn tile_weight_counts_the_root_and_each_live_file_and_directory() {
+        let mut layout = Layout::planned_paths(&["src/main.rs"], 0);
+        layout.add("src/main.rs", 0.0, 0);
+        for (live, expected) in [(false, 0.0), (true, 3.0)] {
+            let regions = layout
+                .region_sample(&[live])
+                .regions(&["repo".to_owned()], Theme::neon().geometry());
+            assert_eq!(regions[0].items, expected);
+        }
+    }
+
+    #[test]
+    fn planned_outline_contains_a_gliding_file_before_its_glyph_is_visible() {
+        let mut layout = Layout::planned_paths(&["relocated/file.rs"], 0);
+        layout.add("relocated/file.rs", 0.0, 0);
+        let mut sample = layout.region_sample(&[true]);
+        // The file is still at its old position when its destination directory fits.
+        let old_position = Vec2::new(0.0, 20.0);
+        sample.files[0].presence = 1.0;
+        sample.files[0].position = old_position;
+        let regions = sample.regions(&["repo".to_owned()], Theme::neon().geometry());
+        assert!(regions[0].high.y >= old_position.y);
     }
 
     fn snapshot(simulation: &Simulation) -> Vec<(u64, String, Vec2)> {

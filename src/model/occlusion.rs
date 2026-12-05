@@ -329,6 +329,8 @@ fn pinned_seats(state: &State, plan: &travel::Plan) -> Vec<bool> {
         .enumerate()
         .map(|(index, avatar)| {
             avatar.transmitting
+                || avatar.travelling
+                    && super::tick_time(state.tick) <= avatar.arrivals_land
                 || state.casting_ring_seat(index).is_some()
                     && !plan.travelling(index, state.tick)
         })
@@ -591,7 +593,7 @@ pub(super) fn walk_contact_pairs(
 impl Audit {
     pub(crate) fn observe(&mut self, sim: &Simulation) {
         let labels: Vec<_> = sim
-            .labels_for_detail(|_| true)
+            .labels()
             .into_iter()
             .filter(|label| label.opacity > 0.001 && !label.text.is_empty())
             .map(|label| (label_bounds(sim, &label), label.text))
@@ -707,6 +709,89 @@ mod tests {
         newcomer.projection_scale = slots::projection_scale(newcomer.position);
         state.avatars.push(newcomer);
         sim
+    }
+
+    #[test]
+    fn a_returning_author_inside_settle_reach_keeps_walking_to_its_tile() {
+        let mut sim = crowded_first_seat();
+        let tile = sim.state.layout.repositories[0].gutter.unwrap();
+        let corner = travel::field_rect(tile).min;
+        let reach = sim.state.settle_reach();
+        let avatar = &mut sim.state.avatars[0];
+        let seat = corner + Vec2::Y * 2.0;
+        let slot = avatar.slot.as_mut().unwrap();
+        slot.point = seat;
+        slot.offset = Vec2::ZERO;
+        avatar.position = slots::world(corner - Vec2::Y * 2.0);
+        avatar.travelling = true;
+
+        assert!(avatar.position.distance(slots::world(seat)) < reach);
+        let next = avatar.recovery_step(0, Some(tile), 4.0, reach, |_, dock| {
+            assert_eq!(dock, seat);
+            Some(slots::world(corner))
+        });
+        assert_eq!(next, Some(slots::world(corner)));
+    }
+
+    #[test]
+    fn a_nearby_seat_can_be_reached_across_a_gap_in_the_gutter_network() {
+        let mut sim = crowded_first_seat();
+        let state = &mut *sim.state;
+        state.avatars.truncate(1);
+        let corner =
+            travel::field_rect(state.layout.repositories[0].gutter.unwrap()).min;
+        let avatar = &mut state.avatars[0];
+        let seat = corner + Vec2::splat(3.0);
+        let slot = avatar.slot.as_mut().unwrap();
+        slot.point = seat;
+        slot.offset = Vec2::ZERO;
+        let start = slots::world(corner - Vec2::splat(3.0));
+        avatar.position = start;
+        avatar.travelling = true;
+        avatar.transmitting = false;
+
+        state.advance_avatars(
+            super::super::tick_time(state.tick),
+            super::super::tick_seconds(),
+            &sim.travel,
+            false,
+        );
+        assert!(
+            state.avatars[0].position.distance(slots::world(seat))
+                < start.distance(slots::world(seat))
+        );
+    }
+
+    #[test]
+    fn a_walking_author_reaches_the_gutter_before_casting_at_a_corner() {
+        let mut sim = crowded_first_seat();
+        let tile = sim.state.layout.repositories[0].gutter.unwrap();
+        let corner = travel::field_rect(tile).min;
+        let avatar = &mut sim.state.avatars[0];
+        avatar.travelling = true;
+        avatar.position = slots::world(corner - Vec2::splat(2.0));
+        assert!(!avatar.beside_gutter(Some(tile), 4.0));
+        avatar.position = slots::world(corner);
+        assert!(avatar.beside_gutter(Some(tile), 4.0));
+    }
+
+    #[test]
+    fn a_parked_contributor_yields_to_a_walker_returning_to_cast() {
+        let mut sim = crowded_first_seat();
+        let now = sim.seconds();
+        let state = &mut *sim.state;
+        let position = state.avatars[0].position;
+        state.avatars[0].transmitting = false;
+        let caster = &mut state.avatars[1];
+        caster.travelling = true;
+        caster.presence = 1.0;
+        caster.arrivals_land = now + super::super::ARRIVAL_SECONDS;
+        caster.position = position;
+        let previous = [Some(position), Some(position + Vec3::X * 0.5)];
+
+        clear_seat_transitions(state, &travel::Plan::default(), &previous, 0.5);
+        assert_eq!(state.avatars[1].position, position);
+        assert_ne!(state.avatars[0].position, position);
     }
 
     #[test]

@@ -115,6 +115,19 @@ impl Dock {
             _ => Vec2::new(low.x, low.y + (high.y - low.y) * fraction),
         }
     }
+    fn fitting_seats(self, tile: Tile, capacity: u8, radius: f32) -> Self {
+        if capacity < 2 {
+            return self;
+        }
+        let axis = usize::from(self.edge % 2);
+        let length = ((tile.high - tile.low) * HALF)[axis];
+        let margin = (seat_spread(capacity, radius) / length).min(0.5);
+        Self {
+            fraction: self.fraction.clamp(margin, 1.0 - margin),
+            ..self
+        }
+    }
+
     fn point(self, tile: Tile, gap: Vec2) -> Vec2 {
         let fraction = self.fraction;
         let inset = Vec2::splat(0.05);
@@ -1686,14 +1699,14 @@ impl Choice<'_> {
         transmitting: bool,
         blocked: bool,
     ) -> Option<Placement> {
-        (transmitting || blocked)
-            .then(|| self.assess(dock).0)
-            .filter(|place| {
-                transmitting
-                    || (!self.rejected.contains(&dock)
-                        && place.valid()
-                        && self.clearance_cost(place) <= 0.001)
-            })
+        if transmitting {
+            return Some(self.assess_at(dock).0);
+        }
+        blocked.then(|| self.assess(dock).0).filter(|place| {
+            !self.rejected.contains(&place.dock)
+                && place.valid()
+                && self.clearance_cost(place) <= 0.001
+        })
     }
 
     fn pick(
@@ -1706,7 +1719,7 @@ impl Choice<'_> {
     ) -> Placement {
         if let Some(parked) = previous {
             let selected = self.assess(parked.dock).0;
-            if self.rejected.contains(&parked.dock)
+            if self.rejected.contains(&selected.dock)
                 || self.clearance_cost(&selected) > 0.001
                 || (parked.commit != commit
                     && self.reserved_cost(selected.point) > 0.001)
@@ -1717,7 +1730,9 @@ impl Choice<'_> {
                 return selected;
             }
         }
-        if let Some(dock) = planned.filter(|dock| !self.rejected.contains(dock)) {
+        if let Some(dock) =
+            planned.filter(|dock| !self.rejected.contains(&self.fitted(*dock)))
+        {
             let selected = self.assess(dock).0;
             if locked
                 || (selected.valid() && self.reserved_cost(selected.point) <= 0.001)
@@ -1749,7 +1764,7 @@ impl Choice<'_> {
                     fraction: f32::from(i) / 16.0,
                 })
             }))
-            .filter(|dock| !self.rejected.contains(dock))
+            .filter(|dock| !self.rejected.contains(&self.fitted(*dock)))
             .map(|dock| self.assess(dock).0)
             .filter(Placement::valid)
             .map(|slot| {
@@ -1861,7 +1876,15 @@ impl Choice<'_> {
             .map(|r| (clearance - point.distance(r.center())).max(0.0))
             .sum()
     }
+    fn fitted(&self, dock: Dock) -> Dock {
+        dock.fitting_seats(self.gutter.unwrap_or(self.tile), self.capacity, self.radius)
+    }
+
     fn assess(&self, dock: Dock) -> (Placement, f32) {
+        self.assess_at(self.fitted(dock))
+    }
+
+    fn assess_at(&self, dock: Dock) -> (Placement, f32) {
         let point = self.point(dock);
         let centre = point + ring_offset(self.capacity, dock.edge, self.radius);
         let transition = if self.capacity > 1 {
@@ -1916,7 +1939,7 @@ impl Choice<'_> {
 
     fn select(&self, previous: Option<Dock>) -> Placement {
         if let Some((p, _)) = previous
-            .filter(|dock| !self.rejected.contains(dock))
+            .filter(|dock| !self.rejected.contains(&self.fitted(*dock)))
             .map(|dock| self.assess(dock))
             .filter(|(p, _)| p.valid())
         {
@@ -1964,7 +1987,6 @@ impl Choice<'_> {
         };
         docks
             .enumerate()
-            .filter(|(_, dock)| !self.rejected.contains(dock))
             .map(|(id, dock)| {
                 let (p, span) = self.assess(dock);
                 let rank = match (dock.edge, id) {
@@ -1972,12 +1994,18 @@ impl Choice<'_> {
                     (0, _) => 1,
                     _ => 2,
                 };
-                let cost = (p.overlaps, p.crossings, usize::from(!p.half_plane), rank);
+                let cost = (
+                    self.rejected.contains(&p.dock),
+                    p.overlaps,
+                    p.crossings,
+                    usize::from(!p.half_plane),
+                    rank,
+                );
                 (p, cost, span, id)
             })
             .min_by(|a, b| {
-                (a.1.0, a.1.1, a.1.2)
-                    .cmp(&(b.1.0, b.1.1, b.1.2))
+                (a.1.0, a.1.1, a.1.2, a.1.3)
+                    .cmp(&(b.1.0, b.1.1, b.1.2, b.1.3))
                     .then(
                         self.clearance_cost(&a.0)
                             .total_cmp(&self.clearance_cost(&b.0)),
@@ -1987,7 +2015,7 @@ impl Choice<'_> {
                             .total_cmp(&self.avatar_cost(b.0.point)),
                     )
                     .then(crowding(&a.0).total_cmp(&crowding(&b.0)))
-                    .then(a.1.3.cmp(&b.1.3))
+                    .then(a.1.4.cmp(&b.1.4))
                     .then(a.2.total_cmp(&b.2))
                     .then(a.3.cmp(&b.3))
             })
@@ -2159,6 +2187,58 @@ fn touched_mean(points: &[Vec3], tile: Tile) -> Option<f32> {
 mod tests {
     use super::*;
     use crate::{contributors::Mappings, model::Options, theme::Theme};
+
+    #[test]
+    fn a_corner_dock_keeps_each_group_member_along_its_tile_edge() {
+        let tile = choice(&[], &[]).tile;
+        let bounds = super::super::travel::field_rect(tile);
+        for edge in 0..4 {
+            for fraction in [0.0, 1.0] {
+                let dock = Dock { edge, fraction }.fitting_seats(tile, 3, 8.0);
+                let axis = usize::from(edge % 2);
+                for seat in 0..3 {
+                    let point = dock.on_network(tile) + seat_offset(seat, 3, edge, 8.0);
+                    assert!(
+                        (bounds.min[axis]..=bounds.max[axis]).contains(&point[axis])
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rejected_fitted_dock_cannot_be_reselected_at_the_corner() {
+        let mut chooser = choice(&[], &[]);
+        chooser.capacity = 3;
+        let corner = Dock {
+            edge: 0,
+            fraction: 0.0,
+        };
+        let middle = Dock {
+            edge: 0,
+            fraction: 0.5,
+        };
+        let rejected = [chooser.fitted(corner)];
+        chooser.rejected = &rejected;
+        assert_eq!(chooser.best([corner, middle].into_iter()).dock, middle);
+        assert_eq!(chooser.held_dock(corner, true, false).unwrap().dock, corner);
+    }
+
+    #[test]
+    fn a_small_tile_keeps_a_seat_when_all_four_fitted_docks_are_rejected() {
+        let mut chooser = choice(&[], &[]);
+        chooser.tile = Tile {
+            low: Vec2::ZERO,
+            high: Vec2::splat(0.02),
+        };
+        chooser.capacity = 8;
+        let rejected = [0, 1, 2, 3].map(|edge| Dock {
+            edge,
+            fraction: 0.5,
+        });
+        chooser.rejected = &rejected;
+        assert!(rejected.contains(&chooser.select(None).dock));
+    }
 
     #[test]
     fn replanning_keeps_a_new_dock_for_the_whole_commit() {

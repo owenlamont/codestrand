@@ -265,35 +265,42 @@ impl Transfer {
                 high: low.max(glass.low + padding) + size,
             }
         };
-        self.parks = [
-            park(intersection(source, source_middle)),
-            park(intersection(destination, destination_middle)),
-        ];
-        let support = |index, begin: f32, finish: f32, initial| {
+        let source = intersection(source, source_middle);
+        let destination = intersection(destination, destination_middle);
+        self.parks = [source, destination].map(park);
+        let source = intersection(source, self.field);
+        let destination = intersection(destination, self.field);
+        let fits = |a: Tile, b: Tile| {
+            let shared = intersection(a, b);
+            (a.high.x - a.low.x).min(b.high.x - b.low.x) >= size.x
+                && shared.high.y - shared.low.y >= size.y
+        };
+        // Intersecting more samples can only shrink the space for a parked head.
+        if !fits(source, destination) {
+            return Some(());
+        }
+        let support = |index, begin: f32, finish: f32, initial, other| {
             (0..=256).try_fold(initial, |shared, sample| {
                 let fraction = begin + (finish - begin) * count(sample) / 256.0;
-                Some(intersection(shared, self.geometry(fraction).cells[index]?))
+                let shared =
+                    intersection(shared, self.geometry(fraction).cells[index]?);
+                fits(shared, other).then_some(shared)
             })
         };
-        if let Some((source, destination)) = support(guest, 0.0, self.crossing, source)
-            .zip(support(virtual_guest, self.crossing, 1.0, destination))
+        if let Some(source) = support(guest, 0.0, self.crossing, source, destination)
+            && let Some(destination) =
+                support(virtual_guest, self.crossing, 1.0, destination, source)
         {
-            let interior = self.field;
-            let source = intersection(source, interior);
-            let destination = intersection(destination, interior);
             let shared = intersection(source, destination);
             let width = (source.high.x - source.low.x)
                 .min(destination.high.x - destination.low.x);
-            let height = shared.high.y - shared.low.y;
-            if width >= size.x && height >= size.y {
-                self.parks = [source, destination].map(|support| {
-                    let x = (support.low.x + support.high.x - width) * 0.5;
-                    Tile {
-                        low: Vec2::new(x.max(support.low.x), shared.low.y),
-                        high: Vec2::new((x + width).min(support.high.x), shared.high.y),
-                    }
-                });
-            }
+            self.parks = [source, destination].map(|support| {
+                let x = (support.low.x + support.high.x - width) * 0.5;
+                Tile {
+                    low: Vec2::new(x.max(support.low.x), shared.low.y),
+                    high: Vec2::new((x + width).min(support.high.x), shared.high.y),
+                }
+            });
         }
         Some(())
     }

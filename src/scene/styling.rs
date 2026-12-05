@@ -654,14 +654,6 @@ pub(super) fn beams(
 ) {
     let arrivals: std::collections::BTreeMap<_, _> = simulation
         .file_arrival_beams()
-        .filter(|(dir, _)| {
-            pools
-                .lod
-                .detail
-                .get(*dir)
-                .is_some_and(|detail| *detail > 0.0)
-        })
-        .map(|(_, beam)| beam)
         .chain(pools.directory_arrival_beams.iter().copied())
         .map(|beam| {
             let destination = beam.to.to_array().map(f32::to_bits);
@@ -999,8 +991,7 @@ mod tests {
             assert_eq!(current[0].alpha, lines[0].alpha);
             let anchor = current[0].position;
             let mut pools = world.remove_resource::<Pools>().unwrap();
-            pools.lod.detail =
-                vec![1.0; world.resource::<Playback>().0.layout().dir_count()];
+
             world.resource_scope(|world, playback: Mut<Playback>| {
                 world.resource_scope(|world, palette: Mut<Palette>| {
                     super::super::sync_activity(
@@ -1185,14 +1176,14 @@ mod tests {
             &crate::contributors::Mappings::default(),
         );
         simulation.advance_to(65, 60);
-        let (_, file_ray) = simulation.file_arrival_beams().next().unwrap();
+        let file_ray = simulation.file_arrival_beams().next().unwrap();
         assert!(matches!(file_ray.target, crate::model::Target::Dir(_)));
         let directory_ray = crate::model::Beam {
             to: file_ray.to - Vec3::Y * 0.05,
             ..file_ray
         };
         let mut pools = Pools::default();
-        pools.lod.detail = vec![1.0; simulation.layout().dir_count()];
+
         pools.directory_arrival_beams.push(directory_ray);
         let mut world = World::new();
         world.init_resource::<Assets<Mesh>>();

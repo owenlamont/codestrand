@@ -214,10 +214,10 @@ fn membership_ticks(states: &[(usize, Vec<bool>)]) -> impl Iterator<Item = usize
 
 fn changed_states(timeline: Timeline<'_>) -> Vec<(usize, Vec<bool>)> {
     let mut states = vec![(0, active(timeline, 0))];
-    for tick in 1..timeline.live_files.len() {
+    for tick in 1..timeline.live_items.len() {
         let membership = active(timeline, tick);
         if membership != states.last().expect("initial state").1
-            || timeline.live_files[tick] != timeline.live_files[tick - 1]
+            || timeline.live_items[tick] != timeline.live_items[tick - 1]
         {
             states.push((tick, membership));
         }
@@ -348,14 +348,14 @@ fn landed_counts(timeline: Timeline<'_>) -> impl Fn(usize) -> Vec<f32> + '_ {
     let first_counts: Vec<_> = (0..timeline.births.len())
         .map(|id| {
             timeline
-                .live_files
+                .live_items
                 .iter()
                 .enumerate()
                 .find_map(|(tick, row)| (row[id] > 0.0).then_some((tick, row[id])))
         })
         .collect();
     move |tick: usize| {
-        timeline.live_files[tick]
+        timeline.live_items[tick]
             .iter()
             .enumerate()
             .map(|(id, &count)| {
@@ -783,7 +783,7 @@ impl Program {
         let mut program = Self {
             opening,
             events: Vec::new(),
-            source_end: timeline.live_files.len() - 1,
+            source_end: timeline.live_items.len() - 1,
             worst_planning: Duration::ZERO,
             pacing: crate::tile_planner::Pacing::default(),
             #[cfg(test)]
@@ -1199,7 +1199,7 @@ mod tests {
         let mut rows = vec![vec![11.0, 10.0]; 90];
         rows[1..].fill(vec![10.0, 11.0]);
         let timeline = Timeline {
-            live_files: &rows,
+            live_items: &rows,
             births: &[(0, 0); 2],
             archives: &[None; 2],
         };
@@ -1245,7 +1245,7 @@ mod tests {
         let mut rows = vec![vec![11.0, 10.0]; 1200];
         rows[1..].fill(vec![10.0, 11.0]);
         let timeline = Timeline {
-            live_files: &rows,
+            live_items: &rows,
             births: &[(0, 0); 2],
             archives: &[None; 2],
         };
@@ -1341,7 +1341,7 @@ mod tests {
         space.motion = motion;
         Program::compile_with_services(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0); 4],
                 archives: &[None; 4],
             },
@@ -1457,7 +1457,7 @@ mod tests {
         space.motion.max_reorder_lag = u32::MAX;
         let plan = Program::compile_with_services(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0); 4],
                 archives: &[None; 4],
             },
@@ -1512,7 +1512,7 @@ mod tests {
         space.motion.max_reorder_lag = lag;
         Program::compile_with_services(
             Timeline {
-                live_files: rows,
+                live_items: rows,
                 births: &[(0, 0); 2],
                 archives: &[None; 2],
             },
@@ -1571,7 +1571,7 @@ mod tests {
             })
             .collect();
         let timeline = Timeline {
-            live_files: &rows,
+            live_items: &rows,
             births: &[(0, 0); 2],
             archives: &[None; 2],
         };
@@ -1615,7 +1615,7 @@ mod tests {
         let space = super::Space::new(4.0, 1.0);
         let plan = super::Program::compile(
             super::Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0); 8],
                 archives: &[None; 8],
             },
@@ -1630,7 +1630,7 @@ mod tests {
         let mut counts = vec![vec![1.0, 0.0]; 11];
         counts[10][1] = 1.0;
         let timeline = crate::tile_planner::Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0), (10, 10)],
             archives: &[None; 2],
         };
@@ -1656,7 +1656,7 @@ mod tests {
         rows[100][3] = 2.0;
         let plan = Program::compile(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0), (0, 0), (0, 0), (100, 100)],
                 archives: &[
                     None,
@@ -1690,7 +1690,7 @@ mod tests {
         }
         let bounded = Program::compile_with_look_ahead(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0), (0, 0), (0, 0), (100, 100)],
                 archives: &[
                     None,
@@ -1761,7 +1761,7 @@ mod tests {
     fn membership_look_ahead_history_probe() {
         #[derive(serde::Deserialize)]
         struct Counts {
-            live_files: Vec<Vec<f32>>,
+            live_items: Vec<Vec<f32>>,
             births: Vec<(usize, usize)>,
             archives: Vec<Option<crate::tile_planner::RepositoryExit>>,
             gutter: f32,
@@ -1777,7 +1777,7 @@ mod tests {
         ))
         .unwrap();
         let peak = data
-            .live_files
+            .live_items
             .iter()
             .map(|row| row.iter().sum::<f32>())
             .fold(1.0, f32::max);
@@ -1789,7 +1789,7 @@ mod tests {
         let began = Instant::now();
         let plan = Program::compile_with_look_ahead(
             Timeline {
-                live_files: &data.live_files,
+                live_items: &data.live_items,
                 births: &data.births,
                 archives: &data.archives,
             },
@@ -1899,7 +1899,7 @@ mod tests {
         eprintln!("PROFILE incremental_commits={}", history.len() - 1);
         let result = Program::compile_with_memory_limit(
             Timeline {
-                live_files: &history,
+                live_items: &history,
                 births: &births,
                 archives: &archives,
             },
@@ -2060,7 +2060,7 @@ mod tests {
         let space = Space::new(4.0, 1.0);
         let plan = Program::compile(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0), (0, 0), (10, 99)],
                 archives: &[None; 3],
             },
@@ -2084,7 +2084,7 @@ mod tests {
         let rows = vec![vec![4.0, 3.0, 2.0, 1.0], vec![1.0, 2.0, 3.0, 4.0]];
         let plan = Program::compile(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0); 4],
                 archives: &[None; 4],
             },
@@ -2114,7 +2114,7 @@ mod tests {
         });
         let plan = Program::compile_with_services(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0); 4],
                 archives: &[None; 4],
             },
@@ -2153,7 +2153,7 @@ mod tests {
         );
         let plan = Program::compile_with_services(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0); 6],
                 archives: &[None; 6],
             },
@@ -2226,7 +2226,7 @@ mod tests {
         let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 91];
         rows[90] = vec![1.0, 2.0, 3.0, 4.0];
         let timeline = Timeline {
-            live_files: &rows,
+            live_items: &rows,
             births: &[(0, 0); 4],
             archives: &[None; 4],
         };
@@ -2268,7 +2268,7 @@ mod tests {
         super::super::search::BACKSTOP_WORK.set(Some(work));
         let plan = Program::compile_with_services(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &births,
                 archives: &archives,
             },
@@ -2293,7 +2293,7 @@ mod tests {
         super::super::search::BACKSTOP_WORK.set(Some(work));
         let plan = Program::compile(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0); 16],
                 archives: &[None; 16],
             },
@@ -2317,7 +2317,7 @@ mod tests {
         super::super::search::BACKSTOP_WORK.set(Some(0));
         let plan = Program::compile_bounded(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &births,
                 archives: &[None; 6],
             },
@@ -2353,7 +2353,7 @@ mod tests {
         heads[0].x = 1000.0;
         Program::compile_bounded(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0), (0, 0), (200, 300)],
                 archives: &[None; 3],
             },
@@ -2484,7 +2484,7 @@ mod tests {
         rows[200..320].fill(vec![0.0, 0.0]);
         rows[320..].fill(vec![0.0, 10.0]);
         let timeline = Timeline {
-            live_files: &rows,
+            live_items: &rows,
             births: &[(0, 0), (200, 300)],
             archives: &[
                 Some(crate::tile_planner::RepositoryExit {
@@ -2504,7 +2504,7 @@ mod tests {
         let mut rows = vec![vec![10.0, 0.0]; 400];
         rows[200..].fill(vec![0.0, 10.0]);
         let timeline = Timeline {
-            live_files: &rows,
+            live_items: &rows,
             births: &[(0, 0), (200, 300)],
             archives: &[
                 Some(crate::tile_planner::RepositoryExit {
@@ -2555,7 +2555,7 @@ mod tests {
         super::super::search::BACKSTOP_WORK.set(Some(0));
         let plan = Program::compile(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0); 3],
                 archives: &[None, Some(exit), None],
             },
@@ -2639,7 +2639,7 @@ mod tests {
         };
         let plan = Program::compile_with_services(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0), (200, 200)],
                 archives: &[
                     Some(crate::tile_planner::RepositoryExit {
@@ -2690,7 +2690,7 @@ mod tests {
         });
         let plan = Program::compile_with_services(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0); 4],
                 archives: &[None; 4],
             },
@@ -2727,7 +2727,7 @@ mod tests {
         space.motion.max_reorder_lag = u32::MAX;
         let mut plan = Program::compile(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0); 2],
                 archives: &[
                     None,
@@ -2758,7 +2758,7 @@ mod tests {
         let rows = vec![vec![4.0, 1.0]; 301];
         let plan = Program::compile(
             Timeline {
-                live_files: &rows,
+                live_items: &rows,
                 births: &[(0, 0); 2],
                 archives: &[
                     Some(crate::tile_planner::RepositoryExit { start: 29, end: 30 }),
@@ -2823,7 +2823,7 @@ mod tests {
         let space = Space::new(4.0, 1.0);
         let plan = Program::compile(
             Timeline {
-                live_files: rows,
+                live_items: rows,
                 births: &births,
                 archives: &archives,
             },
@@ -2887,7 +2887,7 @@ mod tests {
                 let births = vec![(0, 0); repositories];
                 let exits = vec![None; repositories];
                 eprintln!("LADDER_START repositories={repositories} rows={rows:?}");
-                let plan = Program::compile(Timeline { live_files: &rows, births: &births, archives: &exits }, Space::new(4.0, 1.0));
+                let plan = Program::compile(Timeline { live_items: &rows, births: &births, archives: &exits }, Space::new(4.0, 1.0));
                 eprintln!("LADDER_PLANNED repositories={repositories}");
                 for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
                 let last = plan.sample(plan.layout_tick(plan.source_end));
@@ -2906,7 +2906,7 @@ mod tests {
         #[test]
         fn never_refuse_32(seed in prop::collection::vec(1u16..100, 64)) {
             let rows: Vec<Vec<f32>> = seed.as_chunks::<32>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
-            let plan = Program::compile(Timeline { live_files: &rows, births: &[(0, 0); 32], archives: &[None; 32] }, Space::new(4.0, 1.0));
+            let plan = Program::compile(Timeline { live_items: &rows, births: &[(0, 0); 32], archives: &[None; 32] }, Space::new(4.0, 1.0));
             eprintln!("32 repositories worst construction {:?}", plan.worst_planning);
             for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
         }
@@ -2917,7 +2917,7 @@ mod tests {
         #[test]
         fn never_refuse_64(seed in prop::collection::vec(1u16..100, 128)) {
             let rows: Vec<Vec<f32>> = seed.as_chunks::<64>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
-            let plan = Program::compile(Timeline { live_files: &rows, births: &[(0, 0); 64], archives: &[None; 64] }, Space::new(4.0, 1.0));
+            let plan = Program::compile(Timeline { live_items: &rows, births: &[(0, 0); 64], archives: &[None; 64] }, Space::new(4.0, 1.0));
             eprintln!("64 repositories worst construction {:?}", plan.worst_planning);
             for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
         }
@@ -2929,21 +2929,67 @@ mod tests {
         #[ignore = "diagnostic above the routine 64-tile scale"]
         fn never_refuse_128(seed in prop::collection::vec(1u16..100, 256)) {
             let rows: Vec<Vec<f32>> = seed.as_chunks::<128>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
-            let plan = Program::compile(Timeline { live_files: &rows, births: &[(0, 0); 128], archives: &[None; 128] }, Space::new(4.0, 1.0));
+            let plan = Program::compile(Timeline { live_items: &rows, births: &[(0, 0); 128], archives: &[None; 128] }, Space::new(4.0, 1.0));
             eprintln!("128 repositories worst construction {:?}", plan.worst_planning);
             for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
         }
     }
 
+    fn audit_256_weights(weights: &[u16]) {
+        let rows: Vec<Vec<_>> = weights
+            .as_chunks::<256>()
+            .0
+            .iter()
+            .map(|row| row.iter().copied().map(f32::from).collect())
+            .collect();
+        let space = Space::new(4.0, 1.0);
+        let plan = Program::compile(
+            Timeline {
+                live_items: &rows,
+                births: &[(0, 0); 256],
+                archives: &[None; 256],
+            },
+            space,
+        );
+        eprintln!(
+            "256 repositories worst construction {:?}",
+            plan.worst_planning
+        );
+        for event in &plan.events {
+            event.sequence.audit(space);
+        }
+    }
+
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 2, ..crate::tile_planner::tests::configuration()
+        })]
         #[test]
         #[ignore = "diagnostic above the routine 64-tile scale"]
         fn never_refuse_256(seed in prop::collection::vec(1u16..100, 512)) {
-            let rows: Vec<Vec<f32>> = seed.as_chunks::<256>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
-            let plan = Program::compile(Timeline { live_files: &rows, births: &[(0, 0); 256], archives: &[None; 256] }, Space::new(4.0, 1.0));
-            eprintln!("256 repositories worst construction {:?}", plan.worst_planning);
-            for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
+            audit_256_weights(&seed);
         }
+    }
+
+    #[test]
+    #[ignore = "256-repository soak replay"]
+    fn slow_256_repository_reorder_finishes_with_certified_geometry() {
+        use proptest::test_runner::{Config, RngSeed, TestRunner};
+
+        let config = Config {
+            cases: 8,
+            rng_seed: RngSeed::Fixed(271_000),
+            test_name: Some(concat!(
+                module_path!(),
+                "::slow_256_repository_reorder_finishes_with_certified_geometry"
+            )),
+            ..crate::tile_planner::tests::configuration()
+        };
+        TestRunner::new(config)
+            .run(&prop::collection::vec(1u16..100, 512), |weights| {
+                audit_256_weights(&weights);
+                Ok(())
+            })
+            .unwrap();
     }
 }

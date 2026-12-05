@@ -184,10 +184,6 @@ impl ContributorTravel {
 }
 
 #[derive(clap::Args, serde::Serialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each bool is an independent clap switch"
-)]
 struct Source {
     /// Seconds allowed per tile event (0.01–86400, both endpoints inclusive).
     /// Target selection and the baseline spend it first and may overrun; improvement gets the rest. Results can vary between machines when reached.
@@ -231,9 +227,6 @@ struct Source {
     /// Hide changed source lines in preview and exported frames.
     #[arg(long)]
     no_diff_samples: bool,
-    /// Collapse small directory subtrees into file-sized folder icons (on|off).
-    #[arg(long, action = clap::ArgAction::Set, default_value = "on", value_parser = directory_collapsing)]
-    collapse_directories: bool,
     /// Contributor TOML file; defaults to the Codestrand user configuration directory.
     #[arg(long)]
     contributors: Option<PathBuf>,
@@ -621,7 +614,6 @@ impl Source {
         }
         let mut simulation = Self::playback(events, &options, &mappings, &names)?;
         simulation.repository_boundary = self.repository_boundary;
-        simulation.collapse_directories = self.collapse_directories;
         simulation.caption_style = self.caption_style;
         Ok((simulation, title))
     }
@@ -953,14 +945,6 @@ mod single_source_tests {
         assert!(audit.maximum_avatar_radius <= 17.0, "{audit:?}");
         assert_eq!(audit.avatar_text_observations, 0, "{audit:?}");
         assert_eq!(audit.parked_avatar_observations, 0, "{audit:?}");
-    }
-}
-
-fn directory_collapsing(value: &str) -> Result<bool, &'static str> {
-    match value {
-        "on" => Ok(true),
-        "off" => Ok(false),
-        _ => Err("expected on or off"),
     }
 }
 

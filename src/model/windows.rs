@@ -52,23 +52,33 @@ impl Simulation {
                 &mut self.caption_plan,
             );
         }
-        let boundary = if complete {
+        self.restart();
+        self.travel.cast_end = self.state.cast_end;
+        let mut boundary = if complete {
             self.end_tick()
         } else {
             self.clock.present_layout(end).ticks(true)
         };
         {
             let _phase = self.trace.phase(Phase::CheckpointReplay);
-            self.trace.count_replay(boundary.saturating_sub(begin));
-            self.restart();
-            for frame in u32::try_from(begin)?..=u32::try_from(boundary)? {
-                self.progress.report_range(
-                    crate::progress::Stage::Checkpoint,
-                    frame.into(),
-                    begin,
-                    boundary,
-                );
-                self.advance_to(frame, 60);
+            let mut first = begin;
+            loop {
+                self.trace.count_replay(boundary.saturating_sub(first));
+                for frame in u32::try_from(first)?..=u32::try_from(boundary)? {
+                    self.progress.report_range(
+                        crate::progress::Stage::Checkpoint,
+                        frame.into(),
+                        begin,
+                        boundary,
+                    );
+                    self.advance_to(frame, 60);
+                }
+                let final_tick = if complete { self.end_tick() } else { boundary };
+                if final_tick <= boundary {
+                    break;
+                }
+                first = boundary + 1;
+                boundary = final_tick;
             }
             self.trace.add_ticks(&mut self.tick_times);
         }
@@ -364,7 +374,6 @@ impl Simulation {
             packing: self.packing.for_playback(),
             envelopes: self.envelopes.clone(),
             repository_boundary: self.repository_boundary,
-            collapse_directories: self.collapse_directories,
             diff_text_distance: self.diff_text_distance,
             events,
             offset: self.offset,

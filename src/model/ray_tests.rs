@@ -205,7 +205,7 @@ fn arrival_rays_end_when_a_contributor_transfers() {
     let mut arrivals = 0;
     for frame in 0..=simulation.frames(60).unwrap() {
         simulation.advance_to(frame, 60);
-        let files = simulation.file_arrival_beams().map(|(_, beam)| beam);
+        let files = simulation.file_arrival_beams();
         let directories = crate::scene::directory_rays_for_test(&simulation);
         for beam in files.chain(directories) {
             arrivals += 1;
@@ -374,7 +374,7 @@ impl Simulation {
         for frame in 0..=last_frame {
             simulation.prepare_frame(frame, 60, true)?;
             simulation.advance_to(frame, 60);
-            let arrivals = simulation.file_arrival_beams().map(|(_, beam)| beam);
+            let arrivals = simulation.file_arrival_beams();
             let directories = crate::scene::directory_rays_for_test(simulation);
             for beam in simulation
                 .beams()
@@ -466,7 +466,7 @@ fn transmitting_tiles_wait_for_their_last_arrival() {
     let mut previous_flights = std::collections::BTreeSet::new();
     for frame in 0..=simulation.frames(60).unwrap() {
         simulation.advance_to(frame, 60);
-        let files = simulation.file_arrival_beams().map(|(_, beam)| beam);
+        let files = simulation.file_arrival_beams();
         let directories = crate::scene::directory_rays_for_test(&simulation);
         let flights: Vec<_> = files.chain(directories).collect();
         for beam in &flights {

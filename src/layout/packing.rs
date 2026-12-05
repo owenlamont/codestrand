@@ -100,7 +100,6 @@ pub(crate) struct Inputs {
     labels: Vec<String>,
     rows: Vec<Vec<Input>>,
     items: Vec<Vec<f32>>,
-    live_files: Vec<Vec<f32>>,
 }
 
 impl Inputs {
@@ -109,21 +108,10 @@ impl Inputs {
             labels: Vec::new(),
             rows: Vec::with_capacity(ticks),
             items: Vec::with_capacity(ticks),
-            live_files: Vec::with_capacity(ticks),
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn push(&mut self, regions: Vec<RepositoryRegion>) {
-        let files = regions.iter().map(|region| region.items).collect();
-        self.push_with_files(regions, files);
-    }
-
-    pub(crate) fn push_with_files(
-        &mut self,
-        regions: Vec<RepositoryRegion>,
-        files: Vec<f32>,
-    ) {
         if self.rows.is_empty() {
             self.labels = regions.iter().map(|region| region.label.clone()).collect();
         }
@@ -136,7 +124,6 @@ impl Inputs {
             .unzip();
         self.rows.push(rows);
         self.items.push(items);
-        self.live_files.push(files);
     }
 }
 impl Input {
@@ -349,8 +336,7 @@ impl Packing {
         let Inputs {
             labels,
             rows: regions,
-            items,
-            mut live_files,
+            mut items,
         } = inputs;
         let Some(first) = regions.first().filter(|r| !r.is_empty()) else {
             return Ok(Self::default());
@@ -361,9 +347,9 @@ impl Packing {
         if archives
             .iter()
             .flatten()
-            .any(|exit| exit.end == live_files.len() as u64)
+            .any(|exit| exit.end == items.len() as u64)
         {
-            live_files.push(live_files.last().expect("nonempty inputs").clone());
+            items.push(items.last().expect("nonempty inputs").clone());
         }
         let births: Vec<_> = (0..first.len())
             .map(|i| regions.iter().position(|r| r[i].live).unwrap_or(usize::MAX))
@@ -385,7 +371,7 @@ impl Packing {
         let minimum_heads = crate::scene::minimum_title_sizes(&labels);
         let planned = tile_planner::plan_with_head_sizes(
             tile_planner::Timeline {
-                live_files: &live_files,
+                live_items: &items,
                 births: &windows,
                 archives: &archives,
             },
@@ -402,6 +388,7 @@ impl Packing {
             "tile planning worst_event_ms={:.3}",
             program.worst_planning.as_secs_f64() * 1000.0
         );
+        items.truncate(regions.len());
         let samples = samples(items, &windows, &births, order[0], &exits);
         let rotated = vec![false; first.len()];
         let mut packing = Self {

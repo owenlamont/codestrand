@@ -19,7 +19,7 @@ impl<'a> Clock<'a> {
         let commits = if services.commits.is_empty() {
             Cow::Owned(
                 timeline
-                    .live_files
+                    .live_items
                     .windows(2)
                     .enumerate()
                     .flat_map(|(tick, rows)| {

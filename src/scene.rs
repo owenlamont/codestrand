@@ -33,13 +33,10 @@ mod acceptance;
 mod caption;
 #[cfg(test)]
 pub(crate) use acceptance::drawn_geometry;
-#[cfg(test)]
-mod collapse_tests;
 mod environment;
 #[cfg(test)]
 mod file_sync_tests;
 mod loading;
-mod lod;
 #[cfg(test)]
 mod name_tests;
 mod names;
@@ -118,11 +115,9 @@ struct FileVisual {
 
 #[derive(Resource)]
 struct Palette {
-    folder: Handle<Mesh>,
     cube: Handle<Mesh>,
     root_cube: Handle<Mesh>,
     directory_cubes: Vec<Vec<Handle<Mesh>>>,
-    directory_folders: Vec<Vec<Handle<Mesh>>>,
     avatar_spheres: Vec<Handle<Mesh>>,
     avatar_discs: Vec<Handle<Mesh>>,
     disc: Handle<Mesh>,
@@ -153,7 +148,6 @@ impl Palette {
         let mut meshes = world.resource_mut::<Assets<Mesh>>();
         let cube = meshes.add(Cuboid::default());
         let neon_ribbon = meshes.add(Plane3d::default().mesh().size(4.4, 1.0));
-        let folder = meshes.add(folder_mesh());
         let disc = meshes.add(Circle::new(theme.avatar_radius));
         let beam = meshes.add(Cylinder::new(0.035, 1.0));
         let glyph_mesh = meshes.add(Rectangle::default());
@@ -172,7 +166,6 @@ impl Palette {
                 .collect()
         };
         let directory_cubes = per_directory(Cuboid::default().into());
-        let directory_folders = per_directory(folder_mesh());
         let directory_rings = per_directory(ring);
         let glyph_textures = Self::preload_glyphs(world, theme);
         let textures = &glyph_textures
@@ -221,11 +214,9 @@ impl Palette {
             })
             .collect();
         Self {
-            folder,
             cube,
             root_cube,
             directory_cubes,
-            directory_folders,
             avatar_spheres,
             avatar_discs,
             disc,
@@ -299,10 +290,6 @@ impl Palette {
         .map(|(count, mesh)| (0..count).map(|_| meshes.add(mesh.clone())).collect())
     }
 
-    fn directory_folder(&self, slot: usize, depth: u16) -> &Handle<Mesh> {
-        Self::by_depth(&self.folder, &self.directory_folders, slot, depth)
-    }
-
     fn membership_ring(&self, slot: usize, depth: u16) -> &Handle<Mesh> {
         Self::by_depth(&self.membership_mesh, &self.directory_rings, slot, depth)
     }
@@ -345,39 +332,6 @@ struct DirectoryHues {
     top_levels: usize,
 }
 
-fn folder_mesh() -> Mesh {
-    let mut folder =
-        Mesh::from(Cuboid::new(1.4, 0.1, 0.9)).translated_by(Vec3::Z * 0.1);
-    folder
-        .merge(
-            &Mesh::from(Cuboid::new(0.55, 0.1, 0.2))
-                .translated_by(Vec3::new(-0.425, 0.0, -0.45)),
-        )
-        .expect("folder parts share mesh attributes");
-    folder
-}
-
-fn folder_transform(
-    theme: &Theme,
-    position: Vec2,
-    scale: f32,
-    weight: f32,
-) -> Transform {
-    let glyph = theme.glyph_transform();
-    let surface = theme
-        .geometry()
-        .file_max
-        .y
-        .max(theme.directory_edge_height * 0.5)
-        .max(theme.directory_node_scale.y * 0.5 - 0.05);
-    Transform::from_translation(
-        ground(position) + Vec3::Y * (surface + 0.015 + 0.005 * weight) * scale,
-    )
-    .with_scale(
-        Vec3::new(glyph.scale.x / 1.4, 0.1, glyph.scale.y / 1.1) * scale * weight,
-    )
-}
-
 impl DirectoryHues {
     fn sync(&mut self, layout: &Layout) {
         // Retired directories count too, so frame sampling cannot shift later hues.
@@ -400,9 +354,7 @@ impl DirectoryHues {
 struct Pools {
     glyph_scale: model::glyph_scale::GlyphScale,
     sync_stamp: Option<SyncStamp>,
-    lod: lod::Lod,
     names: names::Names,
-    aggregates: Vec<Entity>,
     files: HashMap<u64, Entity>,
     beams: Vec<Entity>,
     directory_arrival_beams: Vec<model::Beam>,
@@ -420,10 +372,8 @@ pub(super) fn reset_scene_pools(world: &mut World) {
         let Pools {
             glyph_scale: _,
             sync_stamp: _,
-            lod: _,
             names: _,
             hues: _,
-            aggregates,
             files,
             beams,
             directory_arrival_beams: _,
@@ -434,7 +384,7 @@ pub(super) fn reset_scene_pools(world: &mut World) {
             avatars,
             groups,
         } = pools;
-        for entity in [aggregates, beams, fragments, edges, directories, avatars]
+        for entity in [beams, fragments, edges, directories, avatars]
             .into_iter()
             .flatten()
             .chain(files.into_values())
@@ -455,47 +405,26 @@ pub(super) fn reset_scene_pools(world: &mut World) {
 
 #[derive(PartialEq)]
 struct SyncStamp {
-    screen: Option<neon::Screen>,
     seconds: model::Time,
     ray_view: Option<model::RayView>,
     theme: crate::theme::ThemeName,
-    collapse: bool,
     rate: u32,
-    detail: Vec<f32>,
-    edge_detail: Vec<f32>,
-    glyph: Vec<f32>,
-    size: Vec<f32>,
-    glyphs: Vec<usize>,
 }
 
 impl SyncStamp {
-    fn matches(&self, simulation: &Simulation, lod: &lod::Lod) -> bool {
-        self.screen == lod.screen
-            && self.seconds == simulation.seconds()
+    fn matches(&self, simulation: &Simulation) -> bool {
+        self.seconds == simulation.seconds()
             && self.ray_view == simulation.ray_view()
             && self.theme == simulation.theme().name
-            && self.collapse == simulation.collapse_directories
             && self.rate == simulation.playback_multiplier().to_bits()
-            && self.edge_detail == lod.edge_detail
-            && self.detail == lod.detail
-            && self.glyph == lod.glyph
-            && self.size == lod.size
-            && self.glyphs == lod.glyphs
     }
 
-    fn new(simulation: &Simulation, lod: &lod::Lod) -> Self {
+    fn new(simulation: &Simulation) -> Self {
         Self {
-            screen: lod.screen,
             seconds: simulation.seconds(),
             ray_view: simulation.ray_view(),
             theme: simulation.theme().name,
-            collapse: simulation.collapse_directories,
             rate: simulation.playback_multiplier().to_bits(),
-            detail: lod.detail.clone(),
-            edge_detail: lod.edge_detail.clone(),
-            glyph: lod.glyph.clone(),
-            size: lod.size.clone(),
-            glyphs: lod.glyphs.clone(),
         }
     }
 }
@@ -1544,16 +1473,16 @@ pub(super) fn animate(world: &mut World) {
             world.resource_scope(|world, mut pools: Mut<Pools>| {
                 let simulation = &playback.0;
                 environment::place_ground(world);
-                sync_lod(world, &mut pools, simulation);
+                sync_names(world, &mut pools, simulation);
                 if restored
                     || !pools
                         .sync_stamp
                         .as_ref()
-                        .is_some_and(|stamp| stamp.matches(simulation, &pools.lod))
+                        .is_some_and(|stamp| stamp.matches(simulation))
                 {
                     sync_files(world, &palette, &mut pools, simulation);
                     sync_structure(world, &palette, &mut pools, simulation);
-                    pools.sync_stamp = Some(SyncStamp::new(simulation, &pools.lod));
+                    pools.sync_stamp = Some(SyncStamp::new(simulation));
                 }
                 sync_activity(world, &palette, &mut pools, simulation);
                 sync_repository_regions(world, simulation);
@@ -1564,59 +1493,7 @@ pub(super) fn animate(world: &mut World) {
     });
 }
 
-fn sync_lod(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
-    let layout = simulation.layout();
-    let (focus, distance) = simulation.world_view();
-    let (mut eye, mut focus) = world.get_resource::<PreviewCamera>().map_or(
-        (focus + model::view_direction() * distance, focus),
-        PreviewCamera::pose,
-    );
-    if let Some(camera) = world.get_resource::<ScriptedCamera>() {
-        eye = camera.0.translation;
-        focus = eye + *camera.0.forward();
-    }
-    if let Ok(pose) = world
-        .query_filtered::<&Transform, With<SceneCamera>>()
-        .single(world)
-    {
-        eye = pose.translation;
-        focus = eye + *pose.forward();
-    }
-    let height = 720.0;
-    let fov = world
-        .query_filtered::<&Projection, With<SceneCamera>>()
-        .iter(world)
-        .next()
-        .and_then(|projection| match projection {
-            Projection::Perspective(perspective) => Some(perspective.fov),
-            _ => None,
-        })
-        .unwrap_or(std::f32::consts::FRAC_PI_4);
-    let seconds = if world.contains_resource::<PreviewCamera>() {
-        model::Time::ZERO
-            + world
-                .get_resource::<Time<Real>>()
-                .map_or(0.0, Time::elapsed_secs)
-    } else {
-        simulation.seconds()
-    };
-    if simulation.collapse_directories {
-        let field = simulation.field_space();
-        pools.lod.sample_clocks(
-            layout,
-            simulation.seconds(),
-            seconds,
-            lod::View {
-                eye: field.to_planner(eye),
-                focus: field.to_planner(focus),
-                height,
-                fov,
-            },
-        );
-    } else {
-        pools.lod.disable(layout);
-    }
-    pools.lod.screen = None;
+fn sync_names(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
     if let Ok((camera, transform, projection)) = world
         .query_filtered::<(&Camera, &Transform, &Projection), With<SceneCamera>>()
         .single(world)
@@ -1627,26 +1504,7 @@ fn sync_lod(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
                 * simulation.field_space().transform().to_matrix(),
             viewport: reference_viewport(camera),
         };
-        if simulation.theme().name == crate::theme::ThemeName::Neon {
-            pools.lod.screen = Some(neon::Screen {
-                clip: view.clip_from_world,
-                half_viewport: camera
-                    .physical_viewport_size()
-                    .map_or(view.viewport, UVec2::as_vec2)
-                    * 0.5,
-            });
-        }
         pools.names.sample(simulation, &view);
-        pools.lod.expand_names(layout, &pools.names.targets);
-    }
-    if let Some(screen) = pools.lod.screen {
-        pools.glyph_scale.sample(simulation);
-        pools.lod.fade_subpixel(
-            layout,
-            &pools.glyph_scale,
-            simulation.theme().glyph_transform().scale.x,
-            screen,
-        );
     }
 }
 
@@ -1704,14 +1562,6 @@ fn sync_files(
     pools.hues.sync(layout);
     let mut seen = 0;
     for (id, file) in layout.files() {
-        let detail = pools.lod.detail[file.dir];
-        if detail == 0.0 {
-            if let Some(&entity) = pools.files.get(&id) {
-                seen += 1;
-                set_visible(world, entity, false);
-            }
-            continue;
-        }
         let entity = *pools.files.entry(id).or_insert_with(|| {
             spawn_file(world, palette, simulation.theme(), file.name())
         });
@@ -1728,7 +1578,7 @@ fn sync_files(
             };
             transform.set_if_neq(
                 Transform::from_translation(position)
-                    .with_scale(Vec3::splat(file.draw_scale(dir) * detail * ratio)),
+                    .with_scale(Vec3::splat(file.draw_scale(dir) * ratio)),
             );
         }
         let visual = world
@@ -2007,7 +1857,8 @@ fn sync_directory_edges(
     let layout = simulation.layout();
     let field_scale = simulation.field_space().scale();
     let neon = simulation.theme().name == crate::theme::ThemeName::Neon;
-    let mut tile_widths: Vec<_> = if neon {
+    let glyph_diameter = simulation.theme().file_glyph_transform.scale.x;
+    let tile_widths: Vec<_> = if neon {
         layout
             .repositories
             .iter()
@@ -2021,8 +1872,7 @@ fn sync_directory_edges(
         .dirs()
         .filter_map(|(index, dir)| {
             let parent_index = dir.parent?;
-            let detail = pools.lod.incoming_edge(index, parent_index);
-            if !dir.has_landed_file || detail == 0.0 {
+            if !dir.has_landed_file {
                 return None;
             }
             let parent = layout.dir(parent_index);
@@ -2030,27 +1880,21 @@ fn sync_directory_edges(
                 palette.directory_edge_height(pools.hues.slots[index], dir.depth);
             let from = ground(parent.position) + Vec3::Y * (height - 0.05);
             let to = ground(dir.position) + Vec3::Y * (height - 0.05);
-            let width_factor = if neon {
-                if let Some(screen) = pools.lod.screen {
-                    let rise = simulation.repository_effect(dir.repository).2;
-                    let floor = screen.ribbon_floor(
-                        from,
-                        to,
-                        rise,
-                        simulation.theme().directory_edge_height,
-                    );
-                    tile_widths[dir.repository] =
-                        tile_widths[dir.repository].max(floor);
-                }
-                detail
+            let width = if neon {
+                pools.glyph_scale.edge_width(
+                    dir.repository,
+                    dir.scale,
+                    glyph_diameter,
+                    tile_widths[dir.repository],
+                )
             } else {
-                standard_edge_width(simulation, pools, dir, field_scale) * detail
+                standard_edge_width(simulation, pools, dir, field_scale)
             };
             Some((
                 from,
                 to,
                 (pools.hues.slots[index], dir.depth),
-                width_factor,
+                width,
                 dir.repository,
             ))
         })
@@ -2073,18 +1917,13 @@ fn sync_directory_edges(
     for (entity, (from, to, (slot, depth), width, repository)) in
         pool.iter().zip(&edges)
     {
-        let width = if neon {
-            tile_widths[*repository] * width
-        } else {
-            *width
-        };
         let (grey, alpha, rise) = simulation.repository_effect(*repository);
         if let Some(mut transform) = world.get_mut::<Transform>(*entity) {
             transform.set_if_neq(edge_transform(
                 *from,
                 *to,
                 rise,
-                width,
+                *width,
                 simulation.theme().directory_edge_height,
                 neon,
             ));
@@ -2129,75 +1968,28 @@ fn sync_structure(
             dir.depth,
         );
         let (grey, alpha, rise) = simulation.repository_effect(dir.repository);
-        let detail = pools.lod.detail[index];
         let target = ground(dir.position).with_y(rise - 0.05);
         let pose = directory_arrival_position(
             simulation,
             &mut pools.directory_arrival_beams,
             index,
             target,
-            detail > 0.0,
         );
         if let Some((position, size)) = pose
             && let Some(mut transform) = world.get_mut::<Transform>(*entity)
         {
             transform.set_if_neq(Transform::from_translation(position).with_scale(
-                simulation.theme().directory_node_scale * detail * dir.scale * size,
+                simulation.theme().directory_node_scale * dir.scale * size,
             ));
         }
         let represented_by_edge = simulation.theme().name
             == crate::theme::ThemeName::Neon
             && dir.has_landed_file
-            && dir
-                .parent
-                .is_some_and(|parent| pools.lod.incoming_edge(index, parent) > 0.0);
-        set_visible(
-            world,
-            *entity,
-            detail > 0.0 && pose.is_some() && !represented_by_edge,
-        );
+            && dir.parent.is_some();
+        set_visible(world, *entity, pose.is_some() && !represented_by_edge);
         fade(world, *entity, grey, alpha);
     }
     hide_rest(world, pool, dirs.len());
-    let glyphs = &pools.lod.glyphs;
-    let pool = grow(
-        world,
-        &mut pools.aggregates,
-        glyphs.len(),
-        &palette.folder,
-        &palette.edge,
-    );
-    for (&entity, &index) in pool.iter().zip(glyphs) {
-        let dir = layout.dir(index);
-        let slot = pools.hues.slots[index];
-        set_mesh(world, entity, palette.directory_folder(slot, dir.depth));
-        set_material(world, entity, palette.directory(slot, dir.depth));
-        let (grey, alpha, rise) = simulation.repository_effect(dir.repository);
-        let mut folder = folder_transform(
-            simulation.theme(),
-            dir.position,
-            pools.lod.size[index],
-            pools.lod.glyph[index],
-        );
-        folder.translation.y += rise;
-        let pose = directory_arrival_position(
-            simulation,
-            &mut pools.directory_arrival_beams,
-            index,
-            folder.translation,
-            true,
-        );
-        if let Some((position, size)) = pose
-            && let Some(mut transform) = world.get_mut::<Transform>(entity)
-        {
-            folder.translation = position;
-            folder.scale *= size;
-            transform.set_if_neq(folder);
-        }
-        set_visible(world, entity, pose.is_some());
-        fade(world, entity, grey, alpha);
-    }
-    hide_rest(world, pool, glyphs.len());
     if world.contains_resource::<styling::Styles>() {
         styling::sync_territories(world, palette, &pools.hues.slots, simulation);
     }
@@ -2208,16 +2000,13 @@ fn directory_arrival_position(
     beams: &mut Vec<model::Beam>,
     index: usize,
     target: Vec3,
-    visible: bool,
 ) -> Option<(Vec3, f32)> {
     let Some((beam, position, progress)) = simulation.directory_arrival(index, target)
     else {
         return Some((target, 1.0));
     };
     let beam = beam?;
-    if visible {
-        beams.push(beam);
-    }
+    beams.push(beam);
     Some((position, 0.15 + 0.85 * progress))
 }
 
@@ -2231,7 +2020,6 @@ pub(super) fn directory_rays_for_test(simulation: &Simulation) -> Vec<model::Bea
             &mut beams,
             index,
             ground(dir.position).with_y(rise - 0.05),
-            true,
         );
     }
     beams
@@ -2479,7 +2267,7 @@ fn sync_fragments(
     pools: &mut Pools,
     simulation: &Simulation,
 ) {
-    let fragments = simulation.fragments_for_detail(|dir| pools.lod.detail[dir]);
+    let fragments = simulation.fragments();
     let mut pool = std::mem::take(&mut pools.fragments);
     while pool.len() < fragments.len() {
         let material = world
@@ -3034,7 +2822,6 @@ fn labels(world: &mut World) {
     diff_samples(world, &camera, &transform);
     let playback = world.resource::<Playback>();
     let geometry = playback.0.theme();
-    let lod = &world.resource::<Pools>().lod;
     let panes = projected_panes(&playback.0, &camera, &transform);
     let mut avatars = playback
         .0
@@ -3044,13 +2831,7 @@ fn labels(world: &mut World) {
         .filter(|(_, avatar)| avatar.presence > 0.0);
     let wanted = playback
         .0
-        .labels_with_names(
-            |index| {
-                lod.detail.get(index).is_none_or(|&weight| weight > 0.0)
-                    || lod.glyph.get(index).is_some_and(|&weight| weight > 0.0)
-            },
-            &world.resource::<Pools>().names.targets,
-        )
+        .labels_with_names(&world.resource::<Pools>().names.targets)
         .into_iter()
         .chain(world.resource::<Pools>().names.labels.iter().cloned())
         .filter_map(|mut label| {
@@ -3158,7 +2939,7 @@ fn diff_samples(world: &mut World, camera: &Camera, transform: &GlobalTransform)
 
     let mut replacements = Vec::new();
     let wanted: Vec<_> = playback
-        .diff_lines_for_detail(|dir| world.resource::<Pools>().lod.detail[dir])
+        .diff_lines()
         .into_iter()
         .filter_map(|line| {
             let point = project_point(camera, transform, line.position)?;
@@ -3171,7 +2952,7 @@ fn diff_samples(world: &mut World, camera: &Camera, transform: &GlobalTransform)
             let visibility = crate::diff_samples::sample_visibility(
                 projected,
                 playback.diff_text_distance,
-            ) * line.detail;
+            );
             if visibility == 0.0 {
                 return None;
             }
@@ -3911,27 +3692,17 @@ mod tests {
         check_sample_crossfade(
             1.0,
             &[
-                (4.0, 1.0, 0.0),
-                (10.0, 1.0, 0.5),
-                (16.0, 1.0, 1.0),
-                (10.0, 1.0, 0.5),
-                (4.0, 1.0, 0.0),
+                (4.0, 0.0),
+                (10.0, 0.5),
+                (16.0, 1.0),
+                (10.0, 0.5),
+                (4.0, 0.0),
             ],
         );
-        check_sample_crossfade(
-            4.0,
-            &[
-                (2.5, 1.0, 0.5),
-                (4.0, 1.0, 1.0),
-                (4.0, 0.5, 0.5),
-                (4.0, 0.0, 0.0),
-                (4.0, 1.0, 1.0),
-                (1.0, 1.0, 0.0),
-            ],
-        );
+        check_sample_crossfade(4.0, &[(2.5, 0.5), (4.0, 1.0), (4.0, 1.0), (1.0, 0.0)]);
     }
 
-    fn check_sample_crossfade(distance: f32, cases: &[(f32, f32, f32)]) {
+    fn check_sample_crossfade(distance: f32, cases: &[(f32, f32)]) {
         let mut events = crate::timeline::synthetic();
         events.truncate(1);
         events[0].changes.truncate(1);
@@ -3967,10 +3738,8 @@ mod tests {
             ))
             .id();
         world.insert_resource(Playback(simulation));
-        for &(pixels, detail, opacity) in cases {
+        for &(pixels, opacity) in cases {
             let mut pools = world.remove_resource::<Pools>().unwrap_or_default();
-            pools.lod.detail =
-                vec![detail; world.resource::<Playback>().0.layout().dir_count()];
             world.resource_scope(|world, playback: Mut<Playback>| {
                 sync_activity(world, &palette, &mut pools, &playback.0);
             });
@@ -4289,13 +4058,12 @@ mod tests {
         event.changes.truncate(1);
         event.changes[0].path = "src/nested/first.rs".into();
         event.changes[0].kind = crate::timeline::Kind::Added;
-        let mut simulation = Simulation::new(
+        let simulation = Simulation::new(
             vec![event],
             &model::Options::default(),
             &Theme::neon(),
             &crate::contributors::Mappings::default(),
         );
-        simulation.collapse_directories = false;
         let frames = simulation.frames(60).unwrap();
         let mut world = rewind_preview_world(simulation);
         let mut saw_flight = false;
@@ -4343,7 +4111,18 @@ mod tests {
                             .0,
                         pools.neon_materials[dir.repository]
                     );
-                    assert!(world.get::<Transform>(edge).unwrap().scale.x >= nominal);
+                    let glyph_width = world
+                        .resource::<Playback>()
+                        .0
+                        .theme()
+                        .file_glyph_transform
+                        .scale
+                        .x
+                        * dir.scale;
+                    assert_eq!(
+                        world.get::<Transform>(edge).unwrap().scale.x,
+                        nominal.min(glyph_width)
+                    );
                 }
                 for (&entity, (_, dir)) in pools.directories.iter().zip(layout.dirs()) {
                     assert_eq!(
@@ -4351,7 +4130,6 @@ mod tests {
                         dir.parent.is_some()
                     );
                 }
-                check_tile_width_during_collapse(&mut world);
                 assert!(saw_flight);
                 return;
             }
@@ -4359,33 +4137,6 @@ mod tests {
             assert_eq!(rendered_edges, 0, "frame {frame}");
         }
         panic!("the file never landed");
-    }
-
-    fn check_tile_width_during_collapse(world: &mut World) {
-        let playback = world.remove_resource::<Playback>().unwrap();
-        let palette = world.remove_resource::<Palette>().unwrap();
-        let mut pools = world.remove_resource::<Pools>().unwrap();
-        // Force the screen floor to dominate and foreshorten the two branches differently.
-        let target = world.get::<Transform>(pools.edges[0]).unwrap().translation;
-        pools.lod.screen = Some(neon::Screen::perspective(
-            target + Vec3::new(8.0, 9.0, 14.0),
-            target,
-            1.2,
-            Vec2::ONE,
-        ));
-        sync_directory_edges(world, &palette, &mut pools, &playback.0);
-        let [trunk, branch] = pools.edges[..] else {
-            panic!("expected a trunk and branch")
-        };
-        let width = |world: &World, edge| world.get::<Transform>(edge).unwrap().scale.x;
-        let full = width(world, trunk);
-        assert!(full >= 2.0);
-        assert_eq!(full.to_bits(), width(world, branch).to_bits());
-        let (_, leaf) = playback.0.layout().files().next().unwrap();
-        pools.lod.edge_detail[leaf.dir] = 0.5;
-        sync_directory_edges(world, &palette, &mut pools, &playback.0);
-        assert_eq!(full.to_bits(), width(world, trunk).to_bits());
-        assert_eq!((full * 0.5).to_bits(), width(world, branch).to_bits());
     }
 
     #[test]
@@ -4400,13 +4151,12 @@ mod tests {
             name: b"Pair".to_vec(),
             email: b"pair@example.invalid".to_vec(),
         });
-        let mut simulation = Simulation::new(
+        let simulation = Simulation::new(
             vec![first, shared],
             &model::Options::default(),
             &Theme::neon(),
             &crate::contributors::Mappings::default(),
         );
-        simulation.collapse_directories = false;
         let frames = simulation.frames(60).unwrap();
         let mut world = rewind_preview_world(simulation);
         let mut waited = false;
@@ -4593,18 +4343,16 @@ mod tests {
         clock.add_systems(preview_clock);
         clock.run(&mut world);
         animate(&mut world);
-        let stale = [(); 7].map(|()| world.spawn_empty().id());
+        let stale = [(); 6].map(|()| world.spawn_empty().id());
         let stale_styles = styling::seed_replay_pools(&mut world);
         {
             let mut pools = world.resource_mut::<Pools>();
-            pools.aggregates.push(stale[0]);
-            pools.files.insert(u64::MAX, stale[1]);
-            pools.beams.push(stale[2]);
-            pools.fragments.push(stale[3]);
-            pools.edges.push(stale[4]);
-            pools.directories.push(stale[5]);
-            pools.avatars.push(stale[6]);
-            pools.lod.detail.push(0.5);
+            pools.files.insert(u64::MAX, stale[0]);
+            pools.beams.push(stale[1]);
+            pools.fragments.push(stale[2]);
+            pools.edges.push(stale[3]);
+            pools.directories.push(stale[4]);
+            pools.avatars.push(stale[5]);
             pools.names.targets.insert(model::Target::File(0));
             pools.hues.slots.push(1);
         }
@@ -4618,7 +4366,6 @@ mod tests {
         assert_eq!(world.resource::<Frame>().index, 0);
         let pools = world.resource::<Pools>();
         let empty = [] as [Entity; 0];
-        assert_eq!(pools.aggregates, empty);
         assert!(pools.files.is_empty());
         assert_eq!(pools.beams, empty);
         assert_eq!(pools.fragments, empty);
@@ -4626,7 +4373,6 @@ mod tests {
         assert_eq!(pools.directories, empty);
         assert_eq!(pools.avatars, empty);
         assert_eq!(pools.groups, empty);
-        assert_eq!(pools.lod.detail, [] as [f32; 0]);
         assert!(pools.names.targets.is_empty());
         assert_eq!(pools.hues.slots, [] as [usize; 0]);
         assert!(pools.sync_stamp.is_none());
@@ -5823,7 +5569,7 @@ mod tests {
                 continue;
             }
             flight_frames += 1;
-            sync_lod(&mut world, &mut pools, &simulation);
+            sync_names(&mut world, &mut pools, &simulation);
             sync_files(&mut world, &palette, &mut pools, &simulation);
             sync_structure(&mut world, &palette, &mut pools, &simulation);
             styling::beams(&mut world, &palette, &mut pools, &simulation);
@@ -5895,7 +5641,7 @@ mod tests {
         let mut pools = Pools::default();
         simulation.advance_to(60, 60);
         assert_eq!(simulation.layout().arriving_files().count(), 30);
-        sync_lod(&mut world, &mut pools, &simulation);
+        sync_names(&mut world, &mut pools, &simulation);
         sync_structure(&mut world, &palette, &mut pools, &simulation);
         styling::beams(&mut world, &palette, &mut pools, &simulation);
         assert_eq!(
@@ -5928,7 +5674,7 @@ mod tests {
         );
         for frame in [0, 18, 120, 240, 0, 240] {
             simulation.advance_to(frame, 30);
-            sync_lod(&mut world, &mut pools, &simulation);
+            sync_names(&mut world, &mut pools, &simulation);
             sync_files(&mut world, &palette, &mut pools, &simulation);
             sync_structure(&mut world, &palette, &mut pools, &simulation);
             assert_eq!(
@@ -5999,20 +5745,15 @@ mod tests {
         let theme = Theme::neon();
         let palette = Palette::new(&mut world, &theme);
         let slot_meshes = |palette: &Palette| -> Vec<_> {
-            [
-                &palette.root_cube,
-                &palette.membership_mesh,
-                &palette.folder,
-            ]
-            .into_iter()
-            .chain(palette.directory_cubes.iter().flatten())
-            .chain(palette.directory_rings.iter().flatten())
-            .chain(palette.directory_folders.iter().flatten())
-            .chain(&palette.avatar_spheres)
-            .chain(&palette.avatar_discs)
-            .chain(&palette.segment_beams)
-            .map(Handle::id)
-            .collect()
+            [&palette.root_cube, &palette.membership_mesh]
+                .into_iter()
+                .chain(palette.directory_cubes.iter().flatten())
+                .chain(palette.directory_rings.iter().flatten())
+                .chain(&palette.avatar_spheres)
+                .chain(&palette.avatar_discs)
+                .chain(&palette.segment_beams)
+                .map(Handle::id)
+                .collect()
         };
         let handles = slot_meshes(&palette);
         let unique: std::collections::HashSet<_> = handles.iter().copied().collect();
@@ -6156,7 +5897,7 @@ mod tests {
             (18, paths[0]),
         ] {
             simulation.advance_to(frame, 30);
-            sync_lod(&mut world, &mut pools, &simulation);
+            sync_names(&mut world, &mut pools, &simulation);
             sync_files(&mut world, &palette, &mut pools, &simulation);
             let entity = pools.files[&0];
             assert_eq!(*original.get_or_insert(entity), entity);
@@ -6184,108 +5925,6 @@ mod tests {
             );
             assert_eq!(world.resource::<Assets<Image>>().len(), image_count);
         }
-    }
-
-    #[test]
-    fn collapsed_files_restore_visibility_after_zoom_and_theme_switch() {
-        let events = crate::timeline::synthetic();
-        let simulation = Simulation::new(
-            events.clone(),
-            &model::Options {
-                start: events.len(),
-                ..default()
-            },
-            &Theme::neon(),
-            &crate::contributors::Mappings::default(),
-        );
-        let mut world = World::new();
-        world.init_resource::<Assets<Mesh>>();
-        world.init_resource::<Assets<Image>>();
-        world.init_resource::<Assets<StandardMaterial>>();
-        let palette = Palette::new(&mut world, &Theme::neon());
-        let mut pools = Pools::default();
-        world.insert_resource(Time::<Real>::default());
-        sync_lod(&mut world, &mut pools, &simulation);
-        sync_files(&mut world, &palette, &mut pools, &simulation);
-        let (focus, distance) = simulation.world_view();
-        let mut fallback = lod::Lod::default();
-        fallback.sample(
-            simulation.layout(),
-            simulation.seconds().lossy_secs_f32(),
-            lod::View {
-                eye: focus + model::view_direction() * distance,
-                focus,
-                height: 720.0,
-                fov: std::f32::consts::FRAC_PI_4,
-            },
-        );
-        assert_eq!(pools.lod.detail, fallback.detail);
-        assert_eq!(pools.lod.glyph, fallback.glyph);
-        assert_eq!(pools.lod.size, fallback.size);
-        world.insert_resource(PreviewCamera::new((Vec3::ZERO, 1.0)));
-        world
-            .resource_mut::<Time<Real>>()
-            .advance_by(std::time::Duration::from_secs(1));
-        sync_lod(&mut world, &mut pools, &simulation);
-        sync_files(&mut world, &palette, &mut pools, &simulation);
-        assert_eq!(pools.files.len(), simulation.layout().files().count());
-        world.insert_resource(PreviewCamera::new((Vec3::ZERO, 200.0)));
-        world
-            .resource_mut::<Time<Real>>()
-            .advance_by(std::time::Duration::from_secs(1));
-        sync_lod(&mut world, &mut pools, &simulation);
-        sync_files(&mut world, &palette, &mut pools, &simulation);
-        assert!(pools.lod.glyph.iter().any(|&weight| weight > 0.0));
-        let hidden: Vec<_> = pools
-            .files
-            .values()
-            .copied()
-            .filter(|&entity| {
-                world.get::<Visibility>(entity) == Some(&Visibility::Hidden)
-            })
-            .collect();
-        assert_ne!(hidden, []);
-        world.insert_resource(palette);
-        world.insert_resource(Playback(simulation));
-        switch_theme(&mut world, crate::theme::ThemeName::Phosphor);
-        let palette = world.remove_resource::<Palette>().unwrap();
-        let simulation = world.remove_resource::<Playback>().unwrap().0;
-        world.insert_resource(PreviewCamera::new((Vec3::ZERO, 1.0)));
-        world
-            .resource_mut::<Time<Real>>()
-            .advance_by(std::time::Duration::from_secs(1));
-        sync_lod(&mut world, &mut pools, &simulation);
-        sync_files(&mut world, &palette, &mut pools, &simulation);
-        assert_eq!(pools.files.len(), simulation.layout().files().count());
-        assert!(
-            hidden.iter().all(|&entity| world.get::<Visibility>(entity)
-                == Some(&Visibility::Inherited))
-        );
-        for &entity in &hidden {
-            let visual = world.get::<FileVisual>(entity).unwrap();
-            let material = world
-                .resource::<Assets<StandardMaterial>>()
-                .get(&visual.heat_material)
-                .unwrap();
-            let textures = &palette
-                .glyph_textures
-                .iter()
-                .find(|(name, _)| *name == crate::theme::ThemeName::Phosphor)
-                .unwrap()
-                .1;
-            assert_eq!(
-                material.base_color_texture.as_ref(),
-                Some(&textures[visual.glyph_kind])
-            );
-            assert_eq!(
-                world.get::<Transform>(visual.glyph),
-                Some(&simulation.theme().glyph_transform())
-            );
-        }
-        sync_structure(&mut world, &palette, &mut pools, &simulation);
-        assert!(pools.aggregates.iter().all(
-            |&entity| world.get::<Visibility>(entity) == Some(&Visibility::Hidden)
-        ));
     }
 
     #[test]
@@ -6331,7 +5970,7 @@ mod tests {
         let mut pools = Pools::default();
         for (frame, slot) in [(18, 0), (45, 1), (18, 0), (45, 1)] {
             simulation.advance_to(frame, 30);
-            sync_lod(&mut world, &mut pools, &simulation);
+            sync_names(&mut world, &mut pools, &simulation);
             sync_files(&mut world, &palette, &mut pools, &simulation);
             assert_eq!(pools.files.len(), 1);
             let entity = pools.files[&0];
@@ -6402,7 +6041,7 @@ mod tests {
             .init_asset::<StandardMaterial>();
         let palette = Palette::new(app.world_mut(), &Theme::neon());
         let mut pools = Pools::default();
-        sync_lod(app.world_mut(), &mut pools, &simulation);
+        sync_names(app.world_mut(), &mut pools, &simulation);
         sync_files(app.world_mut(), &palette, &mut pools, &simulation);
         app.update();
         app.world_mut()
@@ -6411,7 +6050,7 @@ mod tests {
         let material_count = app.world().resource::<Assets<StandardMaterial>>().len();
         let mut mutations = 0;
         for _ in 0..60 {
-            sync_lod(app.world_mut(), &mut pools, &simulation);
+            sync_names(app.world_mut(), &mut pools, &simulation);
             sync_files(app.world_mut(), &palette, &mut pools, &simulation);
             app.update();
             mutations += app

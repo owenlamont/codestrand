@@ -199,7 +199,6 @@ fn invalid_values_are_errors_that_name_the_key() {
     for (text, reason) in [
         ("gutter = 99", "between 0 and 20"),
         ("caption-style = 'nope'", "expected one of"),
-        ("collapse-directories = false", "expected on or off"),
         ("no-cache = 'yes'", "must be true or false"),
         ("gutter = [1]", "takes a single value"),
         ("start-date = '2026-02-30'", "YYYY-MM-DD"),

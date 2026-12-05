@@ -832,7 +832,7 @@ mod tests {
         counts[0] = vec![6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
         let plan = crate::tile_planner::plan_with_services(
             Timeline {
-                live_files: &counts,
+                live_items: &counts,
                 births: &[(0, 0); 6],
                 archives: &[None; 6],
             },

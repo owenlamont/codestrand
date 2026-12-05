@@ -35,6 +35,7 @@ struct Route<'a> {
     space: Space,
     current: Layout,
     motions: Vec<Compact>,
+    payload_bytes: u128,
     actions: Vec<Action>,
     groups: Vec<Group>,
     limit: u128,
@@ -159,10 +160,11 @@ impl Route<'_> {
     }
 
     fn append(&mut self, action: Action, edge: Builder) -> Option<()> {
-        let retained = compact_bytes(&self.motions)
+        let retained = self.payload_bytes
+            + buffer_bytes(&self.motions)
             + builder_bytes(&edge)
             + buffer_bytes(&self.actions)
-            + groups_bytes(&self.groups)
+            + buffer_bytes(&self.groups)
             + self.goal.heap_bytes();
         self.peak = self.peak.max(retained);
         if retained > self.limit {
@@ -179,9 +181,15 @@ impl Route<'_> {
         }
         let mut group = Group::new(0, &self.current, &edge.current);
         self.current = edge.current;
+        let first = self.motions.len();
         self.motions
             .extend(edge.moves.into_iter().filter_map(Compact::new));
         group.end = self.motions.len();
+        self.payload_bytes += group.heap_bytes()
+            + self.motions[first..]
+                .iter()
+                .map(Compact::heap_bytes)
+                .sum::<u128>();
         self.groups.push(group);
         self.actions.push(action);
         Some(())
@@ -343,12 +351,13 @@ impl Route<'_> {
                 self.apply(Action::Close)?;
                 continue;
             }
-            let mut actual = 0;
-            let mut desired = 0;
+            let mut actual: usize = slots.0.iter().map(Vec::len).sum();
+            let mut desired: usize = wanted.0.iter().map(Vec::len).sum();
             let mut chosen = None;
-            for seam in 0..slots.0.len() - 1 {
-                actual += slots.0[seam].len();
-                desired += wanted.0.get(seam).map_or(0, Vec::len);
+            // The rightmost feasible transfer takes precedence.
+            for seam in (0..slots.0.len() - 1).rev() {
+                actual -= slots.0[seam + 1].len();
+                desired -= wanted.0.get(seam + 1).map_or(0, Vec::len);
                 let action = if actual > desired && !slots.0[seam].is_empty() {
                     Action::Transfer {
                         source: seam,
@@ -364,6 +373,7 @@ impl Route<'_> {
                 };
                 if let Some(candidate) = self.candidate(action) {
                     chosen = Some(candidate);
+                    break;
                 }
             }
             #[cfg(test)]
@@ -438,6 +448,7 @@ fn reach(
             space,
             current: before.clone(),
             motions: Vec::new(),
+            payload_bytes: 0,
             actions: Vec::new(),
             groups: Vec::new(),
             limit,
@@ -505,6 +516,7 @@ pub(in super::super) fn held_route(
                 space,
                 current: start.clone(),
                 motions: Vec::new(),
+                payload_bytes: 0,
                 actions: Vec::new(),
                 groups: Vec::new(),
                 limit,
@@ -561,6 +573,7 @@ fn membership_plan(
         space,
         current: before.clone(),
         motions: Vec::new(),
+        payload_bytes: 0,
         actions: Vec::new(),
         groups: Vec::new(),
         limit,
@@ -606,6 +619,8 @@ fn membership_plan(
         return None;
     };
     route.peak = route.peak.max(prefix_bytes + middle.peak_bytes);
+    route.payload_bytes += middle.motions.iter().map(Compact::heap_bytes).sum::<u128>()
+        + middle.groups.iter().map(Group::heap_bytes).sum::<u128>();
     let offset = route.motions.len();
     route
         .groups
