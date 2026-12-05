@@ -181,8 +181,8 @@ Neon gives each repository one of eleven fixed tints, and Outrun one of eight sy
 hues. In both, directory edges share a brighter shade of the tile colour and a steady
 halo. Every theme draws directory edges at the same width. Dense trees have thinner
 cores to separate neighbouring branches. Zooming scales the entire tree together.
-Rounded joins keep the same brightness as isolated edges. In Neon and Outrun, a square
-marks the tile root or a directory awaiting its first edge.
+Rounded joins keep the same brightness as isolated edges. Directories appear only as
+edges: no theme draws a marker at a directory, including the tile root.
 
 ## File heat
 

@@ -117,7 +117,6 @@ struct FileVisual {
 struct Palette {
     cube: Handle<Mesh>,
     root_cube: Handle<Mesh>,
-    directory_cubes: Vec<Vec<Handle<Mesh>>>,
     avatar_spheres: Vec<Handle<Mesh>>,
     avatar_discs: Vec<Handle<Mesh>>,
     disc: Handle<Mesh>,
@@ -165,7 +164,6 @@ impl Palette {
                 .map(|depths| depths.iter().map(|_| meshes.add(mesh.clone())).collect())
                 .collect()
         };
-        let directory_cubes = per_directory(Cuboid::default().into());
         let directory_rings = per_directory(ring);
         let glyph_textures = Self::preload_glyphs(world, theme);
         let textures = &glyph_textures
@@ -216,7 +214,6 @@ impl Palette {
         Self {
             cube,
             root_cube,
-            directory_cubes,
             avatar_spheres,
             avatar_discs,
             disc,
@@ -272,10 +269,6 @@ impl Palette {
         // Separate coplanar edge tops by palette key rather than allocation order.
         0.01 * model::count_u32(u32::try_from(rank).expect("palette rank fits u32"))
             / model::count_u32(u32::try_from(count).expect("palette size fits u32"))
-    }
-
-    fn directory_cube(&self, slot: usize, depth: u16) -> &Handle<Mesh> {
-        Self::by_depth(&self.root_cube, &self.directory_cubes, slot, depth)
     }
 
     fn colour_meshes(
@@ -361,7 +354,6 @@ struct Pools {
     fragments: Vec<Entity>,
     edges: Vec<Entity>,
     ribbon_materials: neon::RibbonMaterials,
-    directories: Vec<Entity>,
     hues: DirectoryHues,
     avatars: Vec<Entity>,
     groups: Vec<Entity>,
@@ -380,11 +372,10 @@ pub(super) fn reset_scene_pools(world: &mut World) {
             fragments,
             edges,
             ribbon_materials: _,
-            directories,
             avatars,
             groups,
         } = pools;
-        for entity in [beams, fragments, edges, directories, avatars]
+        for entity in [beams, fragments, edges, avatars]
             .into_iter()
             .flatten()
             .chain(files.into_values())
@@ -1907,80 +1898,29 @@ fn sync_structure(
     pools: &mut Pools,
     simulation: &Simulation,
 ) {
-    let layout = simulation.layout();
-    pools.directory_arrival_beams.clear();
-    pools.hues.sync(layout);
+    pools.hues.sync(simulation.layout());
     sync_directory_edges(world, palette, pools, simulation);
-    let dirs: Vec<_> = layout.dirs().collect();
-    let pool = grow(
-        world,
-        &mut pools.directories,
-        dirs.len(),
-        &palette.root_cube,
-        &palette.edge,
-    );
-    for (entity, &(index, dir)) in pool.iter().zip(&dirs) {
-        set_directory_mesh_and_material(
-            world,
-            *entity,
-            palette,
-            pools.hues.slots[index],
-            dir.depth,
-        );
-        let (grey, alpha, rise) = simulation.repository_effect(dir.repository);
-        let target = ground(dir.position).with_y(rise - 0.05);
-        let pose = directory_arrival_position(
-            simulation,
-            &mut pools.directory_arrival_beams,
-            index,
-            target,
-        );
-        if let Some((position, size)) = pose
-            && let Some(mut transform) = world.get_mut::<Transform>(*entity)
-        {
-            transform.set_if_neq(Transform::from_translation(position).with_scale(
-                simulation.theme().directory_node_scale * dir.scale * size,
-            ));
-        }
-        let represented_by_edge = simulation.theme().glowing_edges()
-            && dir.has_landed_file
-            && dir.parent.is_some();
-        set_visible(world, *entity, pose.is_some() && !represented_by_edge);
-        fade(world, *entity, grey, alpha);
-    }
-    hide_rest(world, pool, dirs.len());
+    pools.directory_arrival_beams.clear();
+    push_directory_arrival_beams(simulation, &mut pools.directory_arrival_beams);
     if world.contains_resource::<styling::Styles>() {
         styling::sync_territories(world, palette, &pools.hues.slots, simulation);
     }
 }
 
-fn directory_arrival_position(
-    simulation: &Simulation,
-    beams: &mut Vec<model::Beam>,
-    index: usize,
-    target: Vec3,
-) -> Option<(Vec3, f32)> {
-    let Some((beam, position, progress)) = simulation.directory_arrival(index, target)
-    else {
-        return Some((target, 1.0));
-    };
-    let beam = beam?;
-    beams.push(beam);
-    Some((position, 0.15 + 0.85 * progress))
+fn push_directory_arrival_beams(simulation: &Simulation, beams: &mut Vec<model::Beam>) {
+    for (index, dir) in simulation.layout().dirs() {
+        let rise = simulation.repository_effect(dir.repository).2;
+        let target = ground(dir.position).with_y(rise - 0.05);
+        if let Some((Some(beam), _, _)) = simulation.directory_arrival(index, target) {
+            beams.push(beam);
+        }
+    }
 }
 
 #[cfg(test)]
 pub(super) fn directory_rays_for_test(simulation: &Simulation) -> Vec<model::Beam> {
     let mut beams = Vec::new();
-    for (index, dir) in simulation.layout().dirs() {
-        let rise = simulation.repository_effect(dir.repository).2;
-        let _ = directory_arrival_position(
-            simulation,
-            &mut beams,
-            index,
-            ground(dir.position).with_y(rise - 0.05),
-        );
-    }
+    push_directory_arrival_beams(simulation, &mut beams);
     beams
 }
 
@@ -1997,17 +1937,6 @@ fn set_material(
             .entity_mut(entity)
             .insert(MeshMaterial3d(material.clone()));
     }
-}
-
-fn set_directory_mesh_and_material(
-    world: &mut World,
-    entity: Entity,
-    palette: &Palette,
-    slot: usize,
-    depth: u16,
-) {
-    set_mesh(world, entity, palette.directory_cube(slot, depth));
-    set_material(world, entity, palette.directory(slot, depth));
 }
 
 fn set_mesh(world: &mut World, entity: Entity, mesh: &Handle<Mesh>) {
@@ -2422,18 +2351,9 @@ pub(super) fn assert_birth_visibility_for_test(
                     && pools.files.get(id).is_some_and(|&entity| visible(entity))
             })
             .count();
-        let dirs = pools
-            .directories
-            .iter()
-            .zip(layout.dirs())
-            .filter(|(entity, (_, dir))| {
-                dir.repository == repository && visible(**entity)
-            })
-            .count();
         if index < arrival {
             assert_eq!(
-                (files, dirs),
-                (0, 0),
+                files, 0,
                 "early content: repo={repository} tick={index} service={arrival}"
             );
         } else {
@@ -4093,12 +4013,6 @@ mod tests {
                         nominal.min(glyph_width)
                     );
                 }
-                for (&entity, (_, dir)) in pools.directories.iter().zip(layout.dirs()) {
-                    assert_eq!(
-                        world.get::<Visibility>(entity) == Some(&Visibility::Hidden),
-                        dir.parent.is_some()
-                    );
-                }
                 assert!(saw_flight);
                 return;
             }
@@ -4108,24 +4022,29 @@ mod tests {
         panic!("the file never landed");
     }
 
-    #[test]
-    fn every_theme_draws_directory_edges_at_one_width() {
+    fn landed_nested_file(theme: &Theme) -> World {
         let mut event = crate::timeline::synthetic().remove(0);
         event.changes.truncate(1);
         event.changes[0].path = "src/nested/first.rs".into();
         event.changes[0].kind = crate::timeline::Kind::Added;
+        let simulation = Simulation::new(
+            vec![event],
+            &model::Options::default(),
+            theme,
+            &crate::contributors::Mappings::default(),
+        );
+        let frames = simulation.frames(60).unwrap();
+        let mut world = rewind_preview_world(simulation);
+        world.resource_mut::<Frame>().index = frames - 1;
+        animate(&mut world);
+        world
+    }
+
+    #[test]
+    fn every_theme_draws_directory_edges_at_one_width() {
         let widths = crate::theme::ThemeName::ALL.map(|name| {
             let theme = name.build();
-            let simulation = Simulation::new(
-                vec![event.clone()],
-                &model::Options::default(),
-                &theme,
-                &crate::contributors::Mappings::default(),
-            );
-            let frames = simulation.frames(60).unwrap();
-            let mut world = rewind_preview_world(simulation);
-            world.resource_mut::<Frame>().index = frames - 1;
-            animate(&mut world);
+            let world = landed_nested_file(&theme);
             let edge = world.resource::<Pools>().edges[0];
             assert_eq!(
                 world.get::<Mesh3d>(edge).unwrap().0,
@@ -4148,7 +4067,23 @@ mod tests {
     }
 
     #[test]
-    fn a_new_directory_is_hidden_until_its_arrival_ray_can_launch() {
+    fn no_theme_draws_a_directory_node_at_any_depth() {
+        for name in crate::theme::ThemeName::ALL {
+            let mut world = landed_nested_file(&name.build());
+            let root_cube = world.resource::<Palette>().root_cube.clone();
+            assert!(
+                world.query::<(&Mesh3d, &Visibility)>().iter(&world).all(
+                    |(mesh, visibility)| {
+                        mesh.0 != root_cube || visibility == Visibility::Hidden
+                    }
+                ),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_directory_ray_launches_after_the_coauthor_prelude() {
         let mut first = crate::timeline::synthetic().remove(0);
         first.changes.truncate(1);
         let mut shared = first.clone();
@@ -4172,22 +4107,17 @@ mod tests {
             world.resource_mut::<Frame>().index = frame;
             animate(&mut world);
             let layout = world.resource::<Playback>().0.layout();
-            let Some((ordinal, (index, dir))) = layout
-                .dirs()
-                .enumerate()
-                .find(|(_, (_, dir))| dir.path.ends_with("/src"))
+            let Some((index, dir)) =
+                layout.dirs().find(|(_, dir)| dir.path.ends_with("/src"))
             else {
                 continue;
             };
             assert!(dir.arrival.is_some());
             let pools = world.resource::<Pools>();
-            let visible = world.get::<Visibility>(pools.directories[ordinal])
-                == Some(&Visibility::Inherited);
             let on_ray = pools
                 .directory_arrival_beams
                 .iter()
                 .any(|beam| beam.target == model::Target::Dir(index));
-            assert_eq!(visible, on_ray, "frame {frame}");
             if on_ray {
                 assert!(waited, "the ring should need a prelude");
                 return;
@@ -4357,7 +4287,7 @@ mod tests {
         clock.add_systems(preview_clock);
         clock.run(&mut world);
         animate(&mut world);
-        let stale = [(); 6].map(|()| world.spawn_empty().id());
+        let stale = [(); 5].map(|()| world.spawn_empty().id());
         let stale_styles = styling::seed_replay_pools(&mut world);
         {
             let mut pools = world.resource_mut::<Pools>();
@@ -4365,8 +4295,7 @@ mod tests {
             pools.beams.push(stale[1]);
             pools.fragments.push(stale[2]);
             pools.edges.push(stale[3]);
-            pools.directories.push(stale[4]);
-            pools.avatars.push(stale[5]);
+            pools.avatars.push(stale[4]);
             pools.names.targets.insert(model::Target::File(0));
             pools.hues.slots.push(1);
         }
@@ -4384,7 +4313,6 @@ mod tests {
         assert_eq!(pools.beams, empty);
         assert_eq!(pools.fragments, empty);
         assert_eq!(pools.edges, empty);
-        assert_eq!(pools.directories, empty);
         assert_eq!(pools.avatars, empty);
         assert_eq!(pools.groups, empty);
         assert!(pools.names.targets.is_empty());
@@ -5592,10 +5520,10 @@ mod tests {
             let arrivals = flights
                 .iter()
                 .map(|(id, file)| {
-                    (pools.files[id], ground(file.position), file.presence)
+                    (Some(pools.files[id]), ground(file.position), file.presence)
                 })
                 .chain([(
-                    pools.directories[1],
+                    None,
                     ground(directory.position) - Vec3::Y * 0.05,
                     flights[0].1.presence,
                 )]);
@@ -5620,11 +5548,13 @@ mod tests {
                             > 0.0
                 });
                 assert!(drawn, "missing ray to {target} at frame {frame}");
-                let position = world.get::<Transform>(entity).unwrap().translation;
-                assert!(
-                    position.distance(source.lerp(target, progress)) < 1e-4,
-                    "off ray at frame {frame}: {position} toward {target}"
-                );
+                if let Some(entity) = entity {
+                    let position = world.get::<Transform>(entity).unwrap().translation;
+                    assert!(
+                        position.distance(source.lerp(target, progress)) < 1e-4,
+                        "off ray at frame {frame}: {position} toward {target}"
+                    );
+                }
             }
         }
         assert!(flight_frames >= 35);
@@ -5696,22 +5626,6 @@ mod tests {
                 world.resource::<Assets<StandardMaterial>>().len(),
                 materials
             );
-            for (&entity, (index, dir)) in
-                pools.directories.iter().zip(simulation.layout().dirs())
-            {
-                assert_eq!(
-                    &world.get::<Mesh3d>(entity).unwrap().0,
-                    palette.directory_cube(pools.hues.slots[index], dir.depth),
-                );
-                assert_eq!(
-                    &world
-                        .get::<MeshMaterial3d<StandardMaterial>>(entity)
-                        .expect("pooled nodes have materials")
-                        .0,
-                    palette.directory(pools.hues.slots[index], dir.depth),
-                );
-                assert_ne!(world.get::<Visibility>(entity), Some(&Visibility::Hidden));
-            }
             let drawn = simulation
                 .layout()
                 .dirs()
@@ -5736,20 +5650,8 @@ mod tests {
                     ))
                 );
             }
-            for &entity in &pools.directories[simulation.layout().dirs().count()..] {
-                assert_eq!(world.get::<Visibility>(entity), Some(&Visibility::Hidden));
-            }
         }
         assert_eq!(palette.directory(0, 0), &palette.edge);
-        assert_eq!(palette.directory_cube(0, 0), &palette.root_cube);
-        assert_eq!(
-            palette.directory_cube(0, u16::MAX),
-            palette.directory_cube(0, 4)
-        );
-        assert_eq!(
-            palette.directory_cube(0, 1),
-            palette.directory_cube(theme.directories.len(), 1)
-        );
         assert_eq!(palette.directory(0, u16::MAX), palette.directory(0, 4));
         assert_eq!(
             palette.directory(0, 1),
@@ -5768,7 +5670,6 @@ mod tests {
         let slot_meshes = |palette: &Palette| -> Vec<_> {
             [&palette.root_cube, &palette.membership_mesh]
                 .into_iter()
-                .chain(palette.directory_cubes.iter().flatten())
                 .chain(palette.directory_rings.iter().flatten())
                 .chain(&palette.avatar_spheres)
                 .chain(&palette.avatar_discs)
@@ -5787,11 +5688,11 @@ mod tests {
             ))
             .id();
         for (slot, depth) in [(0, 0), (1, 1), (1, u16::MAX), (0, 0)] {
-            set_directory_mesh_and_material(&mut world, entity, &palette, slot, depth);
+            set_material(&mut world, entity, palette.directory(slot, depth));
             let mesh = world.get::<Mesh3d>(entity).unwrap().0.clone();
-            assert_eq!(&mesh, palette.directory_cube(slot, depth));
+            assert_eq!(mesh, palette.root_cube);
             world.clear_trackers();
-            set_directory_mesh_and_material(&mut world, entity, &palette, slot, depth);
+            set_material(&mut world, entity, palette.directory(slot, depth));
             assert!(
                 !world
                     .entity(entity)
