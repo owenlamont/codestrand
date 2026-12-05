@@ -4,7 +4,7 @@ use super::*;
 struct RibbonWitness;
 
 #[derive(Component)]
-struct OverlappingRibbon;
+struct JoinedFrame(bool);
 
 #[derive(Resource, Default)]
 struct Samples(Arc<Mutex<BTreeMap<u32, [UVec2; 10]>>>);
@@ -53,7 +53,8 @@ fn spawn_witness(world: &mut World) {
         ));
     }
     for width in [0.08, 0.16] {
-        let mut tip = world.spawn((
+        world.spawn((
+            JoinedFrame(width > 0.08),
             RibbonWitness,
             Mesh3d(mesh.clone()),
             MeshMaterial3d(material.clone()),
@@ -63,15 +64,12 @@ fn spawn_witness(world: &mut World) {
                 4.4 * width,
             )),
         ));
-        if width > 0.08 {
-            tip.insert(OverlappingRibbon);
-        }
     }
     let joint = Vec3::Z * 4.0;
     let tip = joint + Vec3::new(-8.0, 0.0, 6.0);
     world.spawn((
         RibbonWitness,
-        OverlappingRibbon,
+        JoinedFrame(true),
         Mesh3d(mesh),
         MeshMaterial3d(material),
         Transform::from_translation(joint.midpoint(tip))
@@ -90,11 +88,11 @@ fn isolate_ribbon(world: &mut World) {
         spawn_witness(world);
     }
     let joined = world.resource::<Frame>().index % 2 == 1;
-    for mut visibility in world
-        .query_filtered::<&mut Visibility, With<OverlappingRibbon>>()
+    for (phase, mut visibility) in world
+        .query::<(&JoinedFrame, &mut Visibility)>()
         .iter_mut(world)
     {
-        *visibility = if joined {
+        *visibility = if phase.0 == joined {
             Visibility::Visible
         } else {
             Visibility::Hidden
