@@ -631,7 +631,7 @@ a run of commits to one repository, other tiles can sort independently when thei
 rays have landed and the move fits before the next repository needs service.
 
 Use `--max-overdue-tile-pause` to allow a contributor pause per reorder (0 through
-86400 seconds inclusive, default 2). Budgets below 1/60 second allow no pause.
+86400 seconds inclusive, default 0). Budgets below 1/60 second allow no pause.
 A tile qualifies after **more than**
 `--overdue-tile-commits` consecutive commits outside the same ideal rank range
 (0 through 4294967295 inclusive, default 1). Repositories tied by live-file count can

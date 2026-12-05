@@ -282,7 +282,7 @@ struct Source {
     #[arg(long, default_value_t = u32::MAX, value_name = "COMMITS")]
     max_reorder_lag: u32,
     /// Maximum contributor pause per overdue tile move, in seconds (0–86400 inclusive). Below 1/60 s no pause is allowed.
-    #[arg(long, default_value_t = 2.0, value_parser = reorder_pause, value_name = "SECONDS")]
+    #[arg(long, default_value_t = 0.0, value_parser = reorder_pause, value_name = "SECONDS")]
     max_overdue_tile_pause: f64,
     /// A tile becomes overdue after more than this many commits outside one ideal rank range (0–4294967295 inclusive).
     #[arg(long, default_value_t = 1, value_name = "COMMITS", value_parser = clap::value_parser!(u64).range(0..=4_294_967_295))]
