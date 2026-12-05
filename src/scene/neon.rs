@@ -76,7 +76,7 @@ impl RibbonMaterial {
         }
     }
 }
-const EDGE_FLOOR_PIXELS: f32 = 2.0;
+pub(super) const EDGE_FLOOR_PIXELS: f32 = 2.0;
 // In core-width units, including the 1.70-width halo outside each side.
 pub(super) const RADIUS: f32 = 2.2;
 

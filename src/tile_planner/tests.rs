@@ -24,6 +24,7 @@ fn title_floor_fallback_preserves_motion_and_recovers() {
             Some(budget),
             super::Services::default(),
             &heads,
+            super::MotionOptions::default(),
         )
         .unwrap()
         .plan;
@@ -60,6 +61,7 @@ fn same_tick_services_keep_their_individual_waits() {
         super::Services {
             commits: &commits,
             lifetime: 0,
+            flight: 0,
         },
     )
     .unwrap();
@@ -652,6 +654,54 @@ impl History {
 
 proptest! {
     #![proptest_config(configuration())]
+
+    #[test]
+    fn paced_count_changes_finish_with_certified_edges(
+        initial in prop::collection::vec(1_u16..=12, 2..=4),
+        changes in prop::collection::vec((any::<u8>(), 0_u8..=3, 0_u16..=20), 1..=4),
+        lag in prop::sample::select(vec![1, 5, u32::MAX]),
+        visit in any::<u8>(),
+        speed in prop::sample::select(vec![0.25, 1.0, 2.0]),
+    ) {
+        let history = History::changing(&initial, &changes);
+        let timeline = history.timeline();
+        let motion = super::MotionOptions {
+            max_reorder_lag: lag,
+            speed: super::EdgeSpeed(speed),
+            ..Default::default()
+        };
+        let repository = usize::from(visit) % initial.len();
+        let end = timeline.archives[repository]
+            .map_or(timeline.live_files.len(), |exit| usize::try_from(exit.start).unwrap());
+        let commits: Vec<_> = (1..end)
+            .step_by(10)
+            .map(|tick| super::Service { tick, repository })
+            .collect();
+        let services = super::Services {
+            commits: &commits,
+            flight: 12,
+            lifetime: 24,
+        };
+        let planned = super::plan_with_head_sizes(
+            timeline, 4.0, 128 << 20, None, services, &[], motion,
+        )
+        .map_err(|error| TestCaseError::fail(error.to_string()))?;
+        audit_case(&planned, timeline)
+            .map_err(|error| TestCaseError::fail(error.to_string()))?;
+        let mut previous = planned.plan.sample(0);
+        for tick in 1..=planned.plan.last_tick() {
+            let frame = planned.plan.sample(tick);
+            let edges = previous.tiles.iter().zip(&frame.tiles);
+            for (before, after) in edges.filter_map(|(a, b)| a.zip(*b)) {
+                let travel = (before.low - after.low).abs().max((before.high - after.high).abs());
+                let pixels = travel * super::model::framing::VIEWPORT * 0.5;
+                prop_assert!(pixels.max_element() <= motion.speed.pixels_per_tick() + 0.001);
+            }
+            previous = frame;
+        }
+        let end = planned.plan.source_tick(planned.plan.last_tick());
+        prop_assert_eq!(end, timeline.live_files.len() - 1);
+    }
 
     #[test]
     fn changing_counts_preserve_certified_geometry(

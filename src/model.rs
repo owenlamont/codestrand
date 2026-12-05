@@ -165,6 +165,7 @@ pub(super) struct Options {
     pub avatar_max_speed: f32,
     pub avatar_size: f32,
     pub gutter: f32,
+    pub tile_motion: crate::tile_planner::MotionOptions,
     /// Diff fragment speed relative to the default.
     pub fragment_speed: f32,
     pub progress: Progress,
@@ -278,6 +279,7 @@ impl Default for Options {
             avatar_max_speed: 480.0,
             avatar_size: 2.0,
             gutter: 4.0,
+            tile_motion: crate::tile_planner::MotionOptions::default(),
             fragment_speed: 1.0,
             progress: Progress::default(),
             trace: Trace::default(),
@@ -1378,12 +1380,16 @@ impl Simulation {
     }
 
     fn service_lifetime_ticks(&self) -> usize {
-        let lifetime = (DISBAND
-            + tick_seconds()
-            + PULSE_SECONDS
-            + self.state.fragment_pace.flight())
-            / tick_seconds();
-        let lifetime = lifetime.ceil();
+        Self::duration_ticks(
+            DISBAND
+                + tick_seconds()
+                + PULSE_SECONDS
+                + self.state.fragment_pace.flight(),
+        )
+    }
+
+    fn duration_ticks(seconds: f32) -> usize {
+        let lifetime = (seconds / tick_seconds()).ceil();
         assert!(
             lifetime.is_finite()
                 && lifetime >= 0.0
@@ -1402,7 +1408,7 @@ impl Simulation {
         &self,
         samples: crate::layout::packing::Inputs,
         motion_memory: u128,
-        planning_time: Option<std::time::Duration>,
+        options: &Options,
     ) -> anyhow::Result<crate::layout::packing::Packing> {
         let _phase = self.trace.phase(Phase::PlanTiles);
         let services: Vec<_> = self
@@ -1419,10 +1425,14 @@ impl Simulation {
             samples,
             self.repository_exits.clone(),
             self.state.gutter,
-            &services,
-            lifetime,
+            crate::tile_planner::Services {
+                commits: &services,
+                flight: Self::duration_ticks(self.state.fragment_pace.flight()),
+                lifetime,
+            },
             motion_memory,
-            planning_time,
+            options.planning_time,
+            options.tile_motion,
         )
     }
 
@@ -1483,8 +1493,7 @@ impl Simulation {
         self.push_regions(&mut samples, &mut pending, &labels, threads);
         self.trace.add_ticks(&mut self.tick_times);
         self.progress.report(Stage::Tiles, 0, 1);
-        self.packing =
-            self.compile_packing(samples, motion_memory, options.planning_time)?;
+        self.packing = self.compile_packing(samples, motion_memory, options)?;
         let pacing = self.packing.pacing();
         self.schedule = self.schedule.paced(&pacing);
         planning_memory::check(

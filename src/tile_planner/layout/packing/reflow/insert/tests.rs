@@ -102,7 +102,8 @@ fn a_tile_inserts_three_places_up_one_column() {
             Some((3, builder.height() * fraction)),
         );
         Builder::columns(&mut source, &[vec![0, 1, 2, 3]]);
-        let insert = Insert::plan(&source, 3, &[0, 1, 2], 4.0).unwrap();
+        let insert =
+            Insert::plan(&source, 3, &[0, 1, 2], Space::new(4.0, 1.0)).unwrap();
         let mut previous = source.clone();
         for tick in 0..=insert.duration() {
             let (frame, tails) = insert.frame(tick);
@@ -132,7 +133,7 @@ fn inserting_one_passed_tile_crosses_the_bottom_turn() {
     builder.column(&mut source, &[0, 1], 0, builder.field.low.x, middle, None);
     builder.column(&mut source, &[2, 3], 1, middle, builder.field.high.x, None);
     Builder::columns(&mut source, &[vec![0, 1], vec![2, 3]]);
-    let insert = Insert::plan(&source, 1, &[2], 4.0).unwrap();
+    let insert = Insert::plan(&source, 1, &[2], Space::new(4.0, 1.0)).unwrap();
     let mut previous = source.clone();
     for tick in 0..=insert.duration() {
         let (frame, tails) = insert.frame(tick);
@@ -170,7 +171,7 @@ fn cross_column(guest_fraction: f64) {
     let entering = first.iter().find(|(id, _)| *id == 6).unwrap().1;
     assert_eq!(entering.low.x, cells[1].low.x);
     assert_eq!(entering.high.x, cells[1].high.x);
-    let insert = Cross::plan(&source, 4.0).unwrap();
+    let insert = Cross::plan(&source, Space::new(4.0, 1.0)).unwrap();
     let mut previous = source;
     for tick in 0..=insert.duration() {
         let (frame, tails) = insert.frame(tick);
@@ -220,7 +221,7 @@ fn cross_insert_supports_different_column_memberships() {
                 )),
             );
             Builder::columns(&mut source, &[left, right]);
-            let insert = Cross::plan(&source, 4.0).unwrap();
+            let insert = Cross::plan(&source, Space::new(4.0, 1.0)).unwrap();
             let mut previous = source;
             for tick in 0..=insert.duration() {
                 let (frame, tails) = insert.frame(tick);
@@ -246,7 +247,7 @@ fn nine_place_walk_is_one_insert() {
     );
     Builder::columns(&mut source, &[order]);
     let passed: Vec<_> = (0..9).collect();
-    let insert = Insert::plan(&source, 9, &passed, 4.0).unwrap();
+    let insert = Insert::plan(&source, 9, &passed, Space::new(4.0, 1.0)).unwrap();
     let mut previous = source.clone();
     for tick in 0..=insert.duration() {
         let (frame, tails) = insert.frame(tick);
@@ -276,7 +277,7 @@ fn dense_cross_reserves_height_only_at_the_turns() {
     builder.column(&mut source, &left, 0, builder.field.low.x, 0.0, None);
     builder.column(&mut source, &right, 1, 0.0, builder.field.high.x, None);
     Builder::columns(&mut source, &[left, right]);
-    let insert = Cross::plan(&source, 4.0).unwrap();
+    let insert = Cross::plan(&source, Space::new(4.0, 1.0)).unwrap();
     let mut previous = source;
     for tick in 0..=insert.duration() {
         let (frame, tails) = insert.frame(tick);
@@ -305,7 +306,10 @@ fn cross_insert_rejects_a_staggered_column_seam() {
         );
     }
     Builder::columns(&mut source, &[vec![0, 1], vec![2, 3]]);
-    assert!(super::across::Across::plan(&source, 3, &[0, 1, 2], 4.0).is_none());
+    assert!(
+        super::across::Across::plan(&source, 3, &[0, 1, 2], Space::new(4.0, 1.0))
+            .is_none()
+    );
 }
 
 fn assert_cut_velocity(previous: &Layout, frame: &Layout, next: &Layout, tick: usize) {

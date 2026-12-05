@@ -2021,7 +2021,7 @@ fn sync_directory_edges(
         .dirs()
         .filter_map(|(index, dir)| {
             let parent_index = dir.parent?;
-            let detail = pools.lod.edge_detail()[parent_index];
+            let detail = pools.lod.incoming_edge(index, parent_index);
             if !dir.has_landed_file || detail == 0.0 {
                 return None;
             }
@@ -2150,7 +2150,7 @@ fn sync_structure(
             && dir.has_landed_file
             && dir
                 .parent
-                .is_some_and(|parent| pools.lod.edge_detail()[parent] > 0.0);
+                .is_some_and(|parent| pools.lod.incoming_edge(index, parent) > 0.0);
         set_visible(
             world,
             *entity,
@@ -4382,8 +4382,7 @@ mod tests {
         assert!(full >= 2.0);
         assert_eq!(full.to_bits(), width(world, branch).to_bits());
         let (_, leaf) = playback.0.layout().files().next().unwrap();
-        let parent = playback.0.layout().dir(leaf.dir).parent.unwrap();
-        pools.lod.edge_detail[parent] = 0.5;
+        pools.lod.edge_detail[leaf.dir] = 0.5;
         sync_directory_edges(world, &palette, &mut pools, &playback.0);
         assert_eq!(full.to_bits(), width(world, trunk).to_bits());
         assert_eq!((full * 0.5).to_bits(), width(world, branch).to_bits());

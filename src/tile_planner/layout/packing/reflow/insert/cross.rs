@@ -1,3 +1,4 @@
+use super::super::Space;
 use super::super::{Layout, Tile, geometry, swap, transfer};
 use crate::tile_planner::model::framing;
 use glam::Vec2;
@@ -12,6 +13,7 @@ pub(in super::super) struct Cross {
     end_cells: Vec<Tile>,
     field: Tile,
     gap: Vec2,
+    edge_step: f32,
     spans: [usize; 5],
     turn: usize,
     preparation: Option<Box<super::super::construct::Motion>>,
@@ -24,10 +26,9 @@ fn blend(a: Tile, b: Tile, t: f32) -> Tile {
     }
 }
 
-fn advance(a: Tile, b: Tile, tick: usize) -> Tile {
-    let distance =
-        Vec2::splat(crate::tile_planner::model::count(tick) * swap::MAX_EDGE_STEP_PX)
-            / (framing::VIEWPORT * 0.5);
+fn advance(a: Tile, b: Tile, tick: usize, step: f32) -> Tile {
+    let distance = Vec2::splat(crate::tile_planner::model::count(tick) * step)
+        / (framing::VIEWPORT * 0.5);
     Tile {
         low: a.low + (b.low - a.low).clamp(-distance, distance),
         high: a.high + (b.high - a.high).clamp(-distance, distance),
@@ -35,15 +36,15 @@ fn advance(a: Tile, b: Tile, tick: usize) -> Tile {
 }
 
 impl Cross {
-    pub fn plan(source: &Layout, gap: f32) -> Option<Self> {
-        if let Some(motion) = Self::geometry(source, gap) {
+    pub fn plan(source: &Layout, space: Space) -> Option<Self> {
+        if let Some(motion) = Self::geometry(source, space) {
             return Some(motion);
         }
-        Self::uniform_preparation(source, gap)
-            .or_else(|| Self::local_preparation(source, gap))
+        Self::uniform_preparation(source, space)
+            .or_else(|| Self::local_preparation(source, space))
     }
 
-    fn uniform_preparation(source: &Layout, gap: f32) -> Option<Self> {
+    fn uniform_preparation(source: &Layout, space: Space) -> Option<Self> {
         if source.columns.len() != 2 {
             return None;
         }
@@ -55,10 +56,7 @@ impl Cross {
         if members.iter().any(|column| column.len() < 2) {
             return None;
         }
-        let mut builder = super::super::construct::Builder::new(
-            source.clone(),
-            super::super::Space::new(gap, 1.0),
-        );
+        let mut builder = super::super::construct::Builder::new(source.clone(), space);
         builder.field = swap::Rect::from_tile(geometry::gutter_bounds(source)?);
         let destination = builder.cell(members[0][1]);
         let guest = *members[1].last()?;
@@ -78,14 +76,14 @@ impl Cross {
             first.high.x,
             Some((guest, height)),
         );
-        let mut motion = Self::geometry(&aligned, gap)?;
+        let mut motion = Self::geometry(&aligned, space)?;
         builder.resize(aligned);
         motion.preparation = builder.moves.pop().map(Box::new);
         motion.source = source.clone();
         Some(motion)
     }
 
-    fn local_preparation(source: &Layout, gap: f32) -> Option<Self> {
+    fn local_preparation(source: &Layout, space: Space) -> Option<Self> {
         use super::super::construct::Builder;
 
         if source.columns.len() != 2 {
@@ -99,8 +97,7 @@ impl Cross {
         if members.iter().any(|column| column.len() < 3) {
             return None;
         }
-        let mut builder =
-            Builder::new(source.clone(), super::super::Space::new(gap, 1.0));
+        let mut builder = Builder::new(source.clone(), space);
         builder.field = swap::Rect::from_tile(geometry::gutter_bounds(source)?);
         let mut aligned = source.clone();
         let minimum = builder.minimum();
@@ -125,11 +122,11 @@ impl Cross {
                     }
                 })
                 .collect();
-            let spare = high - low - floors.iter().sum::<f64>();
-            if spare < 0.0 {
+            let extra_height = high - low - floors.iter().sum::<f64>();
+            if extra_height < 0.0 {
                 return None;
             }
-            let extra = spare / f64::from(u32::try_from(ids.len()).ok()?);
+            let extra = extra_height / f64::from(u32::try_from(ids.len()).ok()?);
             let mut cursor = if column == 0 { high } else { low };
             for (&id, floor) in ids.iter().zip(floors) {
                 let mut cell = builder.cell(id);
@@ -145,14 +142,15 @@ impl Cross {
                 cursor = next;
             }
         }
-        let mut motion = Self::geometry(&aligned, gap)?;
+        let mut motion = Self::geometry(&aligned, space)?;
         builder.resize(aligned);
         motion.preparation = builder.moves.pop().map(Box::new);
         motion.source = source.clone();
         Some(motion)
     }
 
-    fn geometry(source: &Layout, gap: f32) -> Option<Self> {
+    fn geometry(source: &Layout, space: Space) -> Option<Self> {
+        let gap = space.gap;
         if source.columns.len() != 2
             || source.columns[0].rows.len() < 2
             || source.columns[1].rows.is_empty()
@@ -214,10 +212,7 @@ impl Cross {
             .iter()
             .map(|&id| target.gutters[id].unwrap())
             .collect();
-        let mut builder = super::super::construct::Builder::new(
-            target.clone(),
-            super::super::Space::new(gap, 1.0),
-        );
+        let mut builder = super::super::construct::Builder::new(target.clone(), space);
         builder.field = swap::Rect::from_tile(field);
         builder.column(
             &mut target,
@@ -245,6 +240,7 @@ impl Cross {
             end_cells,
             field,
             gap: padding,
+            edge_step: space.motion.speed.pixels_per_tick(),
             spans: [1; 5],
             turn,
             preparation: None,
@@ -303,8 +299,7 @@ impl Cross {
             .fold(0.0_f32, f32::max);
         let length = head_travel.max(raw_travel);
         let ticks = (length
-            / (super::super::super::timing::REFLOW_LINEAR_FRACTION
-                * swap::MAX_EDGE_STEP_PX))
+            / (super::super::super::timing::REFLOW_LINEAR_FRACTION * self.edge_step))
             .ceil();
         if !ticks.is_finite() || ticks < 0.0 || f64::from(ticks) > f64::from(u32::MAX) {
             return None;
@@ -404,7 +399,7 @@ impl Cross {
             .zip(self.raw(phase, 1.0))
             .map(|((id, from), (other, to))| {
                 assert_eq!(id, other);
-                (id, advance(from, to, tick))
+                (id, advance(from, to, tick, self.edge_step))
             })
             .filter(|(_, cell)| cell.high.cmpgt(cell.low).all())
             .collect()
@@ -451,8 +446,12 @@ impl Cross {
         let mut layout = self.source.clone();
         let mut tails = Vec::new();
         for (local, &id) in self.slots.iter().enumerate() {
-            let head =
-                advance(self.heads[phase][local], self.heads[phase + 1][local], tick);
+            let head = advance(
+                self.heads[phase][local],
+                self.heads[phase + 1][local],
+                tick,
+                self.edge_step,
+            );
             layout.tiles[id] = Some(head);
             layout.gutters[id] = Some(Tile {
                 low: head.low - self.gap,

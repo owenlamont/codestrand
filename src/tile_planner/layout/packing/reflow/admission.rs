@@ -1,0 +1,594 @@
+use super::super::{
+    columns::Column,
+    search::{Budget, Plan, builder_bytes, constructive::held_route},
+    successors,
+    topology::Action,
+};
+use super::{
+    CastPolicy, Event, Layout, Sequence, Space, after_archive_fade, clock::Clock,
+    geometry_is_legal,
+};
+
+pub(super) struct Attempt<'a, 'services> {
+    pub current: &'a Layout,
+    pub target: &'a Layout,
+    pub space: Space,
+    pub clock: &'a Clock<'services>,
+    pub events: &'a [Event],
+    pub ready: usize,
+    pub arrived: usize,
+    pub layout: usize,
+    pub remaining: u128,
+}
+
+pub(super) struct Window {
+    pub counts_at: usize,
+    pub forecast_at: usize,
+    pub source_end: usize,
+    pub next_layout: Option<usize>,
+    pub next_change: Option<usize>,
+}
+
+pub(super) struct Debt {
+    pub forecast: super::overdue::Forecast,
+    first_commit: Vec<Option<usize>>,
+    settled_at: Option<usize>,
+    /// One rejected route for this program, whose space, speed and limits are fixed.
+    ranked: Option<Box<Event>>,
+}
+
+impl Debt {
+    pub fn new(repositories: usize) -> Self {
+        Self {
+            forecast: super::overdue::Forecast::default(),
+            first_commit: vec![None; repositories],
+            settled_at: None,
+            ranked: None,
+        }
+    }
+
+    pub fn prepare_forecast(
+        &mut self,
+        timeline: crate::tile_planner::Timeline<'_>,
+        clock: &Clock<'_>,
+        space: Space,
+        retained: u128,
+        limit: u128,
+    ) -> u128 {
+        if space.motion.max_reorder_lag > 0 && space.motion.pause_ticks > 0 {
+            self.forecast = super::overdue::Forecast::new(
+                timeline,
+                clock.services(),
+                limit.saturating_sub(retained),
+            )
+            .unwrap_or_else(|error| {
+                eprintln!("overdue tile pauses disabled: {error}");
+                super::overdue::Forecast::default()
+            });
+        }
+        self.forecast.bytes()
+    }
+
+    pub fn advance_clock(
+        &mut self,
+        clock: &mut Clock<'_>,
+        ready: usize,
+        events: &[Event],
+        opening: &Layout,
+    ) -> usize {
+        let displayed = clock.displayed();
+        let arrived = clock.advance(ready, events);
+        self.forecast
+            .update(clock.displays_since(displayed), events, opening);
+        self.advance(arrived);
+        arrived
+    }
+
+    pub fn advance(&mut self, arrived: usize) {
+        if self.settled_at.is_some_and(|end| end <= arrived) {
+            self.first_commit.fill(None);
+            self.settled_at = None;
+        }
+    }
+    pub(super) fn first_inversion(
+        &mut self,
+        states: &[(usize, Vec<bool>)],
+        current: &Layout,
+        target: &Layout,
+        space: Space,
+        clock: &Clock<'_>,
+        counts: &impl Fn(usize) -> Vec<f32>,
+    ) -> Option<usize> {
+        if self.first_commit.is_empty() {
+            return None;
+        }
+        let ((tick, _), earlier) =
+            states.split_last().expect("at least the selected state");
+        for (tick, active) in earlier {
+            let previous_target =
+                super::endpoint::select(space, &counts(*tick), active, current);
+            self.observe(current, &previous_target, clock.through(*tick));
+        }
+        self.observe(current, target, clock.through(*tick))
+    }
+
+    fn observe(
+        &mut self,
+        current: &Layout,
+        target: &Layout,
+        through: usize,
+    ) -> Option<usize> {
+        let desired = ranks(
+            target.columns.iter().flat_map(Column::members),
+            current.tiles.len(),
+        );
+        let survivors = current
+            .columns
+            .iter()
+            .flat_map(Column::members)
+            .filter(|&id| target.tiles[id].is_some());
+        let arriving = target
+            .columns
+            .iter()
+            .flat_map(Column::members)
+            .filter(|&id| current.tiles[id].is_none());
+        let kept = ranks(survivors.chain(arriving), current.tiles.len());
+        let mut oldest = None;
+        for ((since, rank), wanted) in
+            self.first_commit.iter_mut().zip(kept).zip(desired)
+        {
+            if rank.is_some() && wanted.is_some() && rank != wanted {
+                let since = *since.get_or_insert(through);
+                oldest = Some(oldest.map_or(since, |old: usize| old.min(since)));
+            } else {
+                *since = None;
+            }
+        }
+        oldest
+    }
+}
+
+pub(super) fn ranks(
+    members: impl Iterator<Item = usize>,
+    repositories: usize,
+) -> Vec<Option<usize>> {
+    let mut ranks = vec![None; repositories];
+    for (rank, id) in members.enumerate() {
+        ranks[id] = Some(rank);
+    }
+    ranks
+}
+
+impl Attempt<'_, '_> {
+    pub fn schedule(&self, plan: Plan, target: Layout, birth: Option<usize>) -> Event {
+        let mut before = self.current.clone();
+        before.allow_title_gap |= target.allow_title_gap;
+        let sequence = Sequence::grouped(before, target, plan.motions, plan.groups);
+        self.schedule_sequence(sequence, birth, plan.primitives)
+    }
+
+    fn schedule_sequence(
+        &self,
+        sequence: Sequence,
+        birth: Option<usize>,
+        primitives: usize,
+    ) -> Event {
+        let casts = if self.space.motion.max_reorder_lag != u32::MAX {
+            CastPolicy::Reserve
+        } else if sequence.resizes_in_place() {
+            CastPolicy::ResizeInPlace
+        } else if sequence.closes_in_place() {
+            CastPolicy::ArchiveInPlace
+        } else {
+            CastPolicy::Reserve
+        };
+        let previous = self.events.last();
+        // A held order can resize while its next exchange is still barred.
+        let earliest = previous
+            .filter(|event| {
+                casts == CastPolicy::ResizeInPlace && self.layout == event.end
+            })
+            .map_or(self.layout, |event| {
+                self.arrived.max(event.start + event.sequence.ticks)
+            });
+        let start = after_archive_fade(
+            &sequence,
+            previous,
+            self.clock
+                .drain(&sequence, earliest, casts == CastPolicy::ArchiveInPlace),
+        );
+        let mut event = Event::scheduled(
+            self.ready,
+            self.arrived,
+            start,
+            sequence,
+            birth,
+            primitives,
+        );
+        event.casts = casts;
+        if let Some(previous) = previous {
+            event.end = event.end.max(previous.end);
+        }
+        event
+    }
+
+    pub(super) fn ranked(
+        &self,
+        debt: &mut Debt,
+        birth: Option<usize>,
+        memory: (u128, u128),
+        budget: super::super::search::Budget,
+    ) -> Result<Option<Event>, crate::tile_planner::Error> {
+        if let Some(saved) = debt.ranked.take()
+            && let Some(event) = self.reuse(*saved, birth)
+        {
+            return Ok(Some(event));
+        }
+        let ranked = super::search_event(
+            self.current,
+            self.target,
+            self.space,
+            memory,
+            self.ready,
+            budget,
+        )?;
+        Ok(ranked.map(|(plan, target)| self.schedule(plan, target, birth)))
+    }
+
+    pub(super) fn reuse(&self, event: Event, birth: Option<usize>) -> Option<Event> {
+        if event.sequence.before != *self.current
+            || event.sequence.after != *self.target
+            || event.cache_bytes() > self.remaining
+        {
+            return None;
+        }
+        Some(self.schedule_sequence(
+            event.sequence,
+            birth,
+            usize::from(event.holds_order),
+        ))
+    }
+
+    fn mandatory(
+        &self,
+        counts: &[f32],
+        retained: u128,
+        birth_ranks: Option<&[f32]>,
+    ) -> Option<Event> {
+        let (held, plan) = held_route(
+            self.current,
+            self.target,
+            self.space,
+            self.remaining.saturating_sub(retained),
+            Some(counts),
+            birth_ranks,
+        )
+        .ok()?;
+        if !geometry_is_legal(&held)
+            || (held.allow_title_gap && !self.target.allow_title_gap)
+        {
+            return None;
+        }
+        Some(self.schedule(plan, held, None))
+    }
+
+    pub(super) fn plan(
+        &self,
+        debt: &mut Debt,
+        since: Option<usize>,
+        birth: Option<usize>,
+        window: &Window,
+        (memory, budget): ((u128, u128), Budget),
+        counts: &impl Fn(usize) -> Vec<f32>,
+    ) -> Result<(Option<Event>, Option<usize>), crate::tile_planner::Error> {
+        let lag = self.space.motion.max_reorder_lag;
+        if lag == 0 {
+            return Ok((self.ranked(debt, birth, memory, budget)?, None));
+        }
+        let current_counts = counts(window.counts_at);
+        if lag == u32::MAX
+            && since.is_some()
+            && self.ready < window.source_end
+            && self.clock.next_service(self.arrived).is_some()
+        {
+            let arriving = self
+                .target
+                .tiles
+                .iter()
+                .zip(&self.current.tiles)
+                .any(|(after, before)| after.is_some() && before.is_none());
+            let ranks = arriving.then(|| counts(window.forecast_at));
+            if let Some((event, retry)) = self.opportunity(
+                &current_counts,
+                ranks.as_deref(),
+                window
+                    .next_layout
+                    .map_or(window.forecast_at, |tick| tick.min(window.forecast_at)),
+                budget,
+                debt,
+            ) {
+                return Ok((
+                    event,
+                    (retry > self.ready).then_some(retry.min(window.source_end)),
+                ));
+            }
+        }
+        let mut ranked = self.ranked(debt, birth, memory, budget)?;
+        let retry = self.choose(
+            &mut ranked,
+            debt,
+            &current_counts,
+            window.next_layout,
+            since,
+            window.next_change,
+        );
+        Ok((ranked, retry))
+    }
+
+    fn independent_move(
+        &self,
+        counts: &[f32],
+        latest: usize,
+        budget: Budget,
+        remaining: u128,
+        debt: &Debt,
+    ) -> Option<(Event, bool)> {
+        let order: Vec<_> = self
+            .current
+            .columns
+            .iter()
+            .flat_map(Column::members)
+            .collect();
+        for from in 1..order.len() {
+            if budget
+                .deadline
+                .is_some_and(|limit| std::time::Instant::now() >= limit)
+            {
+                eprintln!(
+                    "tile pacing event={} decision=defer-independent-move limit=planning-time",
+                    self.ready
+                );
+                break;
+            }
+            let guest = order[from];
+            if counts[order[from - 1]] >= counts[guest] {
+                continue;
+            }
+            let to = order[..from]
+                .iter()
+                .rposition(|&id| counts[id] >= counts[guest])
+                .map_or(0, |position| position + 1);
+            for action in [
+                Action::Insert { from, to },
+                Action::Swap(order[from - 1], guest),
+            ] {
+                let Some(step) = successors::construct(
+                    self.current,
+                    self.target,
+                    self.space,
+                    action,
+                ) else {
+                    continue;
+                };
+                if builder_bytes(&step) > remaining || !geometry_is_legal(&step.current)
+                {
+                    continue;
+                }
+                let sequence =
+                    Sequence::new(self.current.clone(), step.current, step.moves);
+                let mut event = self.schedule_sequence(sequence, None, 1);
+                let can_pause = self.can_pause(&event, debt);
+                let start = if can_pause {
+                    event.start
+                } else if let Some(start) =
+                    self.clock
+                        .service_window(event.start, &event.sequence, latest)
+                {
+                    start
+                } else {
+                    continue;
+                };
+                event.end += start - event.start;
+                event.start = start;
+                if event.cache_bytes() > remaining {
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    event.independent = true;
+                }
+                return Some((event, can_pause));
+            }
+        }
+        None
+    }
+
+    fn can_pause(&self, event: &Event, debt: &Debt) -> bool {
+        if debt.forecast.is_empty() {
+            return false;
+        }
+        let (delay, completed) = self.clock.cost(event);
+        delay > 0
+            && delay <= self.space.motion.pause_ticks
+            && debt.forecast.corrects(
+                &event.sequence,
+                self.clock.displayed(),
+                completed,
+                self.space.motion,
+            )
+    }
+
+    fn opportunity(
+        &self,
+        counts: &[f32],
+        birth_ranks: Option<&[f32]>,
+        latest: usize,
+        budget: Budget,
+        debt: &mut Debt,
+    ) -> Option<(Option<Event>, usize)> {
+        let cached = debt.ranked.as_ref().map_or(0, |event| event.cache_bytes());
+        let held = self.mandatory(counts, cached, birth_ranks)?;
+        let keeps_members = held.sequence.before.same_membership(&held.sequence.after);
+        let (event, retry) = if !keeps_members || self.layout > self.arrived {
+            let retry = self.layout.max(held.end);
+            (held, retry)
+        } else {
+            let remaining = self.remaining.saturating_sub(cached + held.cache_bytes());
+            match self.independent_move(counts, latest, budget, remaining, debt) {
+                Some((step, can_pause)) if step.start == self.arrived || can_pause => {
+                    let end = step.end;
+                    (step, end)
+                }
+                Some((step, _)) => (held, step.start),
+                None => {
+                    let retry = debt
+                        .forecast
+                        .next_overdue(self.current, self.clock, self.space.motion)
+                        .map_or(latest, |tick| latest.min(tick));
+                    (held, self.arrived + retry.saturating_sub(self.ready).max(1))
+                }
+            }
+        };
+        let changed = event.sequence.before != event.sequence.after;
+        if changed {
+            debt.ranked = None;
+        }
+        Some((
+            changed.then_some(event),
+            self.ready + retry.saturating_sub(self.arrived),
+        ))
+    }
+
+    fn defer(&self, event: &mut Option<Event>, debt: &mut Debt, mandatory: Event) {
+        if mandatory.sequence.after != *self.current {
+            *event = Some(mandatory);
+            return;
+        }
+        let available = self.remaining.saturating_sub(
+            self.clock.record_growth_bytes() + mandatory.sequence.heap_bytes(),
+        );
+        debt.ranked = event
+            .take()
+            .filter(|ranked| ranked.cache_bytes() <= available)
+            .map(Box::new);
+    }
+
+    pub fn choose(
+        &self,
+        event: &mut Option<Event>,
+        debt: &mut Debt,
+        counts: &[f32],
+        next: Option<usize>,
+        since: Option<usize>,
+        next_change: Option<usize>,
+    ) -> Option<usize> {
+        debt.settled_at = None;
+        let discretionary = event.as_ref().is_some_and(|event| {
+            event.sequence.motions.iter().any(|motion| {
+                !matches!(
+                    motion.motion,
+                    super::super::construct::Motion::Resize { .. }
+                )
+            })
+        });
+        if since.is_none() && !discretionary {
+            return None;
+        }
+        let age = since.map_or(0, |since| self.clock.displayed().saturating_sub(since));
+        let deadline = since.and_then(|since| {
+            self.clock
+                .deadline(since, self.space.motion.max_reorder_lag as usize)
+        });
+        let mut retry = None;
+        let decision = match event.as_ref() {
+            Some(ranked) if ranked.sequence.after.columns == self.target.columns => {
+                if deadline.is_some_and(|tick| self.ready >= tick) {
+                    Decision::Forced
+                } else if self.can_pause(ranked, debt) {
+                    Decision::Routine
+                } else if let Some(mandatory) =
+                    self.mandatory(counts, ranked.sequence.heap_bytes(), None)
+                {
+                    retry = self.clock.retry_after_conflict(
+                        self.events,
+                        ranked,
+                        &mandatory,
+                        next,
+                        if self.space.motion.max_reorder_lag == u32::MAX {
+                            ranked.start + ranked.sequence.ticks
+                        } else {
+                            ranked.end
+                        },
+                    );
+                    if retry.is_some() {
+                        self.defer(event, debt, mandatory);
+                    }
+                    Decision::Routine
+                } else {
+                    Decision::Routine
+                }
+            }
+            _ => {
+                retry = next_change
+                    .into_iter()
+                    .chain(deadline.filter(|tick| *tick > self.ready))
+                    .min();
+                Decision::BoundedSearchMiss
+            }
+        };
+        if let Some((name, limit)) = decision.diagnostic() {
+            eprintln!(
+                "tile pacing event={} age={age} decision={name} limit={limit}",
+                self.ready
+            );
+        }
+        if let Some(retry) = retry {
+            Some(
+                deadline
+                    .filter(|tick| *tick > self.ready)
+                    .map_or(retry, |tick| retry.min(tick)),
+            )
+        } else {
+            debt.settled_at = event
+                .as_ref()
+                .map(|event| event.start + event.sequence.ticks);
+            None
+        }
+    }
+}
+
+enum Decision {
+    Routine,
+    Forced,
+    BoundedSearchMiss,
+}
+
+impl Decision {
+    fn diagnostic(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Routine => None,
+            Self::Forced => Some(("forced", "max_reorder_lag")),
+            Self::BoundedSearchMiss => {
+                Some(("bounded_search_miss", "ranked_route_work"))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Decision;
+
+    #[test]
+    fn only_forced_and_bounded_search_decisions_have_diagnostics() {
+        assert_eq!(Decision::Routine.diagnostic(), None);
+        assert_eq!(
+            Decision::Forced.diagnostic(),
+            Some(("forced", "max_reorder_lag"))
+        );
+        assert_eq!(
+            Decision::BoundedSearchMiss.diagnostic(),
+            Some(("bounded_search_miss", "ranked_route_work"))
+        );
+    }
+}

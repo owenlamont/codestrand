@@ -179,7 +179,7 @@ impl Worker<'_> {
             return Ok(());
         }
         self.check(buffer_bytes(path))?;
-        let bound = estimate(current, self.goal);
+        let bound = estimate(current, self.goal, self.space);
         let count = path.len();
         if count + bound.0 > self.threshold {
             self.outcome.next = self.outcome.next.min(count + bound.0);
@@ -517,7 +517,7 @@ fn search(
     let threads = 8_usize.min(root_actions.len()).max(1);
     let worker_limit = (limit - root_bytes) / threads as u128;
     let table_limit = (TABLE_BYTES / threads as u128).min(worker_limit / 2);
-    let mut threshold = estimate(before, goal).0;
+    let mut threshold = estimate(before, goal, space).0;
     let mut progress = Progress {
         expanded: 0,
         peak: root_bytes,

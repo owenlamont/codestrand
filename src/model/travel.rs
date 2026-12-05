@@ -2009,7 +2009,6 @@ mod tests {
     #[test]
     fn a_slower_fragment_speed_holds_the_trip_until_the_last_fragment_lands() {
         let mut events = Vec::new();
-        // The second tile is born before the trip's release and still reflows at it.
         for (index, (repository, day)) in
             [(0, 0), (1, 1), (1, 6)].into_iter().enumerate()
         {
@@ -2022,7 +2021,7 @@ mod tests {
             crate::repositories::namespace(&mut history, repository);
             events.extend(history);
         }
-        let departures = [1.0, 0.5].map(|scale| {
+        let releases = [1.0, 0.5].map(|scale| {
             let options = super::super::Options {
                 seconds_per_day: 1.0,
                 max_idle_seconds: 30.0,
@@ -2049,9 +2048,9 @@ mod tests {
             let route = routes.iter().find(|route| route.author == 0).unwrap();
             assert!(!route.fade);
             assert!(route.departure >= first.release);
-            route.departure - first.tick
+            first.release - first.tick
         });
-        assert!(departures[1] > departures[0], "{departures:?}");
+        assert!(releases[1] > releases[0], "{releases:?}");
     }
     #[test]
     fn faded_contributor_returns_from_the_moved_gutter() {

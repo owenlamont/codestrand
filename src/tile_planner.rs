@@ -15,6 +15,8 @@ mod tests;
 pub(crate) mod diagnostics;
 
 pub use layout::packing::reflow::Layout;
+#[cfg(test)]
+pub(crate) use layout::packing::reflow::motion_checks::verify as verify_cover;
 pub use layout::packing::reflow::paced::Program as MotionPlan;
 pub use layout::packing::{Space, Tile};
 pub use model::RepositoryExit;
@@ -43,6 +45,33 @@ pub struct Service {
 pub struct Services<'a> {
     pub commits: &'a [Service],
     pub lifetime: usize,
+    pub flight: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeSpeed(pub f32);
+
+impl Default for EdgeSpeed {
+    fn default() -> Self {
+        Self(1.0)
+    }
+}
+
+const MAX_EDGE_STEP_PX: f32 = 12.0;
+
+impl EdgeSpeed {
+    pub fn pixels_per_tick(self) -> f32 {
+        MAX_EDGE_STEP_PX * self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MotionOptions {
+    pub speed: EdgeSpeed,
+    pub max_reorder_lag: u32,
+    pub overdue_commits: usize,
+    pub stable_commits: u64,
+    pub pause_ticks: usize,
 }
 
 pub struct Planned {
@@ -106,7 +135,15 @@ pub fn plan_with_services(
     planning_time: Option<std::time::Duration>,
     services: Services<'_>,
 ) -> Result<Planned, Error> {
-    plan_with_head_sizes(timeline, gutter, memory_limit, planning_time, services, &[])
+    plan_with_head_sizes(
+        timeline,
+        gutter,
+        memory_limit,
+        planning_time,
+        services,
+        &[],
+        MotionOptions::default(),
+    )
 }
 
 pub fn plan_with_head_sizes(
@@ -116,6 +153,7 @@ pub fn plan_with_head_sizes(
     planning_time: Option<std::time::Duration>,
     services: Services<'_>,
     minimum_heads: &[glam::Vec2],
+    motion: MotionOptions,
 ) -> Result<Planned, Error> {
     #[cfg(test)]
     if diagnostics::record(timeline, gutter) {
@@ -128,5 +166,6 @@ pub fn plan_with_head_sizes(
         planning_time,
         services,
         minimum_heads,
+        motion,
     )
 }

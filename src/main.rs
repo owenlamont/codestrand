@@ -275,6 +275,26 @@ struct Source {
     #[arg(long, default_value_t = 4.0, value_parser = gutter_pixels)]
     gutter: f32,
 
+    /// Maximum displayed commits to defer a tile reorder (0–4294967295, both inclusive).
+    /// Zero reorders eagerly. At 4294967295 there is no forced deadline. At a finite deadline, commits to moving tiles wait while in-flight rays
+    /// land and the tiles move. Other tiles can still serve commits in order.
+    /// The deadline is best effort when the planning limit prevents a ranked route.
+    #[arg(long, default_value_t = u32::MAX, value_name = "COMMITS")]
+    max_reorder_lag: u32,
+    /// Maximum contributor pause per overdue tile move, in seconds (0–86400 inclusive). Below 1/60 s no pause is allowed.
+    #[arg(long, default_value_t = 0.0, value_parser = reorder_pause, value_name = "SECONDS")]
+    max_overdue_tile_pause: f64,
+    /// A tile becomes overdue after more than this many commits outside one ideal rank range (0–4294967295 inclusive).
+    #[arg(long, default_value_t = 1, value_name = "COMMITS", value_parser = clap::value_parser!(u64).range(0..=4_294_967_295))]
+    overdue_tile_commits: u64,
+    /// Commits the target rank must hold after moving (1–18446744073709551615 inclusive).
+    /// Must exceed --overdue-tile-commits. Defaults to four times its value (normally 4). Supply a positive minimum for a zero threshold.
+    #[arg(long, value_name = "COMMITS")]
+    min_stable_rank_commits: Option<u64>,
+    /// Tile edge speed relative to 12 reference pixels per tick (0.25–2, both inclusive).
+    #[arg(long, default_value_t = 1.0, value_parser = tile_motion_speed, value_name = "FACTOR")]
+    tile_motion_speed: f32,
+
     /// File heat half-life in canonical playback seconds.
     #[arg(long, default_value_t = 3.0, value_parser = positive_seconds)]
     heat_half_life: f32,
@@ -284,6 +304,33 @@ struct Source {
 }
 
 impl Source {
+    fn tile_motion(&self) -> anyhow::Result<tile_planner::MotionOptions> {
+        let overdue = self.overdue_tile_commits;
+        let stable = self.min_stable_rank_commits.unwrap_or(4 * overdue);
+        if self.min_stable_rank_commits.is_none() && overdue == 0 {
+            anyhow::bail!(
+                "--min-stable-rank-commits defaults to four times --overdue-tile-commits (4 × 0 = 0); supply a positive minimum"
+            );
+        }
+        anyhow::ensure!(
+            stable > overdue,
+            "--min-stable-rank-commits {stable} must exceed --overdue-tile-commits {overdue}"
+        );
+        Ok(tile_planner::MotionOptions {
+            stable_commits: stable,
+            speed: tile_planner::EdgeSpeed(self.tile_motion_speed),
+            max_reorder_lag: self.max_reorder_lag,
+            overdue_commits: usize::try_from(overdue)
+                .expect("bounded commit threshold"),
+            pause_ticks: std::time::Duration::from_secs_f64(
+                (self.max_overdue_tile_pause * 60.0).floor(),
+            )
+            .as_secs()
+            .try_into()
+            .expect("bounded pause"),
+        })
+    }
+
     /// Imports the selected range of every repository, led by the boundary events that
     /// settle the state before it, and returns where the selection lies and what the
     /// import left unread.
@@ -487,6 +534,7 @@ impl Source {
         progress: &Progress,
         available_memory: u64,
     ) -> anyhow::Result<(model::Simulation, String)> {
+        let tile_motion = self.tile_motion()?;
         let paths = self.repositories()?;
         let file = self.repositories_file.as_deref();
         let repositories = if self.config.is_some()
@@ -555,6 +603,7 @@ impl Source {
                 / model::framing::WORLD_UNITS_PER_REFERENCE_PIXEL,
             avatar_size: self.avatar_scale,
             gutter: self.gutter,
+            tile_motion,
             fragment_speed: self.fragment_speed,
             progress: progress.clone(),
             trace: self.trace.clone(),
@@ -915,6 +964,14 @@ fn directory_collapsing(value: &str) -> Result<bool, &'static str> {
     }
 }
 
+fn reorder_pause(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|s| (0.0..=86400.0).contains(s))
+        .ok_or_else(|| "expected seconds between 0 and 86400 inclusive".to_owned())
+}
+
 fn positive_seconds(value: &str) -> Result<f32, String> {
     match value.parse::<f32>() {
         Ok(seconds) if (0.01..=86_400.0).contains(&seconds) => Ok(seconds),
@@ -943,6 +1000,10 @@ fn avatar_speed(value: &str) -> Result<f32, String> {
 
 fn avatar_size(value: &str) -> Result<f32, String> {
     between(value, 0.5, 2.0, "avatar scale")
+}
+
+fn tile_motion_speed(value: &str) -> Result<f32, String> {
+    between(value, 0.25, 2.0, "tile motion speed")
 }
 
 fn fragment_speed(value: &str) -> Result<f32, String> {

@@ -330,10 +330,10 @@ impl Packing {
             inputs,
             exits,
             gutter_scale,
-            &[],
-            0,
+            tile_planner::Services::default(),
             2 * 1024 * 1024 * 1024,
             None,
+            tile_planner::MotionOptions::default(),
         )
     }
 
@@ -341,10 +341,10 @@ impl Packing {
         inputs: Inputs,
         exits: Arc<[Option<crate::model::RepositoryExit>]>,
         gutter_scale: f32,
-        services: &[tile_planner::Service],
-        service_lifetime: usize,
+        services: tile_planner::Services,
         memory_limit: u128,
         planning_time: Option<std::time::Duration>,
+        motion: tile_planner::MotionOptions,
     ) -> anyhow::Result<Self> {
         let Inputs {
             labels,
@@ -392,11 +392,9 @@ impl Packing {
             gutter_scale,
             memory_limit,
             planning_time,
-            tile_planner::Services {
-                commits: services,
-                lifetime: service_lifetime,
-            },
+            services,
             &minimum_heads,
+            motion,
         )?;
         let growth = planned.growth;
         let program = planned.plan;
@@ -469,6 +467,13 @@ impl Packing {
     ) -> Option<(Vec<RepositoryRegion>, Vec<Vec2>, Vec<f32>)> {
         self.sample_rows(tiles, content, births, true, |index| {
             repositories.is_none_or(|selected| selected.contains(&index))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn independent_move_at(&self, tick: u64) -> bool {
+        self.lifecycle.as_ref().is_some_and(|plan| {
+            plan.independent_move_at(usize::try_from(tick).expect("bounded tick"))
         })
     }
 
@@ -638,6 +643,18 @@ impl Packing {
 
     pub(crate) fn field(&self) -> Tile {
         self.space().field(0.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_tile_cover(&self) -> anyhow::Result<()> {
+        let plan = self.lifecycle.as_ref().expect("nonempty packing schedule");
+        tile_planner::verify_cover(
+            plan,
+            plan.field(),
+            self.gutter_scale,
+            0,
+            plan.last_tick(),
+        )
     }
 
     #[cfg(test)]

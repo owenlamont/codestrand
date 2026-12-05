@@ -845,6 +845,7 @@ mod tests {
                     repository: 3,
                 }],
                 lifetime: 158,
+                flight: 55,
             },
         )
         .unwrap()
