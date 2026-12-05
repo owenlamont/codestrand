@@ -3,8 +3,8 @@ use bevy::{
     prelude::*,
     ui::Checked,
     ui_widgets::{
-        Checkbox, RadioButton, RadioGroup, Slider, SliderPrecision, SliderRange,
-        SliderStep, SliderThumb, SliderValue, TrackClick, ValueChange, observe,
+        RadioButton, RadioGroup, Slider, SliderPrecision, SliderRange, SliderStep,
+        SliderThumb, SliderValue, TrackClick, ValueChange, observe,
     },
 };
 use clap::ValueEnum;
@@ -20,7 +20,6 @@ pub(in crate::scene) struct RequestedTheme(pub(in crate::scene) ThemeName);
 pub(super) enum Choice {
     Theme(ThemeName),
     Caption(Style),
-    Collapse,
 }
 
 #[derive(Component)]
@@ -54,19 +53,6 @@ pub(super) fn page() -> impl Bundle {
                     (name.get_name().to_owned(), Choice::Caption(style))
                 })),
                 observe(choose),
-            )),
-            Spawn((
-                Checkbox,
-                Choice::Collapse,
-                Hovered::default(),
-                Node {
-                    align_self: AlignSelf::FlexStart,
-                    padding: UiRect::all(px(6)),
-                    ..default()
-                },
-                BackgroundColor(IDLE),
-                children![label("Collapse small directories", 16.0)],
-                observe(collapse),
             )),
         )),
     )
@@ -169,21 +155,7 @@ fn choose(
     match choices.get(change.value) {
         Ok(Choice::Theme(name)) => commands.insert_resource(RequestedTheme(*name)),
         Ok(Choice::Caption(style)) => playback.0.caption_style = *style,
-        Ok(Choice::Collapse) | Err(_) => {}
-    }
-}
-
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Bevy passes observer parameters by value"
-)]
-fn collapse(
-    change: On<ValueChange<bool>>,
-    settings: Res<Settings>,
-    mut playback: ResMut<Playback>,
-) {
-    if settings.open {
-        playback.0.collapse_directories = change.value;
+        Err(_) => {}
     }
 }
 
@@ -227,7 +199,6 @@ pub(super) fn show(
         let chosen = match choice {
             Choice::Theme(name) => *name == simulation.theme().name,
             Choice::Caption(style) => *style == simulation.caption_style,
-            Choice::Collapse => simulation.collapse_directories,
         };
         if chosen != checked {
             if chosen {

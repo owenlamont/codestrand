@@ -94,7 +94,6 @@ _SHOTS: Final = (
             "--max-idle-seconds=0.03",
             "--contributor-inactivity-days=14",
             "--start-date=2016-02-25",
-            "--collapse-directories=off",
         ),
         first_frame=34,
         frames=96,

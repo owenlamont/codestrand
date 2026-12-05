@@ -5,6 +5,11 @@ All notable changes to Codestrand are documented here, following
 
 ## Unreleased
 
+### Changed
+
+- Preview and export draw the full directory hierarchy at every zoom. Remove
+  `--collapse-directories` from commands and `collapse-directories` from config files.
+
 ## v0.3.1 - 2026-11-24
 
 ### Fixed

@@ -56,7 +56,6 @@ fn widgets_edit_the_live_simulation() {
     let mut app = app(true);
     let phosphor = choice(&mut app, Choice::Theme(ThemeName::Phosphor));
     let chip = choice(&mut app, Choice::Caption(Style::Chip));
-    let collapse = choice(&mut app, Choice::Collapse);
     let speed = slider(&mut app);
     for (source, value) in
         [(group(&app, phosphor), phosphor), (group(&app, chip), chip)]
@@ -68,11 +67,6 @@ fn widgets_edit_the_live_simulation() {
         });
     }
     app.world_mut().trigger(ValueChange {
-        source: collapse,
-        value: true,
-        is_final: true,
-    });
-    app.world_mut().trigger(ValueChange {
         source: speed,
         value: 2.2_f32,
         is_final: false,
@@ -83,7 +77,6 @@ fn widgets_edit_the_live_simulation() {
         ThemeName::Phosphor
     );
     assert_eq!(simulation(&app).caption_style, Style::Chip);
-    assert!(simulation(&app).collapse_directories);
     assert_eq!(simulation(&app).playback_multiplier(), 4.0);
 }
 
@@ -91,19 +84,12 @@ fn widgets_edit_the_live_simulation() {
 fn closed_settings_ignore_widget_changes() {
     let mut app = app(false);
     let speed = slider(&mut app);
-    let collapse = choice(&mut app, Choice::Collapse);
     app.world_mut().trigger(ValueChange {
         source: speed,
         value: 3.0_f32,
         is_final: true,
     });
-    app.world_mut().trigger(ValueChange {
-        source: collapse,
-        value: true,
-        is_final: true,
-    });
     assert_eq!(simulation(&app).playback_multiplier(), 1.0);
-    assert!(!simulation(&app).collapse_directories);
 }
 
 #[test]
@@ -121,7 +107,6 @@ fn widgets_show_changes_made_with_keys() {
         (Choice::Caption(Style::Chip), true),
         (Choice::Caption(Style::Bar), false),
         (Choice::Theme(ThemeName::Neon), true),
-        (Choice::Collapse, false),
     ] {
         let entity = choice(&mut app, wanted);
         assert_eq!(app.world().get::<Checked>(entity).is_some(), checked);

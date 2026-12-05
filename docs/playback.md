@@ -96,10 +96,8 @@ Held mouse buttons move at the WASD speed along world Y, independent of pitch.
 Descending stops at floor clearance. The left click that
 captures the mouse cannot move the camera until released and pressed again.
 
-F10 settings have two tabs. Playback changes the theme, live speed, caption style and
-directory collapsing while playback continues, matching the `,` `.` `[` `]` keys and the
-`--theme`, `--caption-style` and `--collapse-directories` options. Export uses only the
-command-line options.
+F10 settings have two tabs. Playback changes the theme, live speed and caption style
+while playback continues. Export uses the command-line options.
 
 The Display tab has a scrollable preset list with a draggable scrollbar. Monitor native
 is first; other choices are grouped by aspect ratio, then ascending pixel size.
@@ -560,25 +558,9 @@ including edges to parent directories. Commit timing stays the same.
 
 ## Overview detail
 
-Preview and export draw the full file and directory hierarchy by default.
-Use `--collapse-directories on` to aggregate the smallest subtrees.
-
-Small subtrees containing multiple files collapse into folder glyphs below a two-pixel screen
-footprint. Zooming in expands the subtree at three pixels; the gap prevents
-flicker near the boundary. Each touch expands the affected subtree and
-its ancestors for 2.5 playback seconds, independently of heat. Files and folders scale
-between the two views over 0.3 real seconds in preview and 0.3 playback seconds in export.
-Footprints use physical pixels and a bounding circle to stay stable during orbit.
-
-Collapsed folders have the theme's file-glyph footprint at the directory's scale,
-centred on the directory and raised clear of file surfaces. Folders shrink with the
-repository instead of growing to a minimum screen size.
-
-Aggregation changes rendering only. Every directory and file keeps the same
-simulation and position at every zoom, including export. Directory landmarks rank by
-subtree size, with at most four extra top-level labels beyond the usual twenty.
-Labels inside fully collapsed subtrees and overlapping directory labels are omitted
-to keep the overview readable.
+Preview and export draw the full file and directory hierarchy at every zoom.
+Directory landmarks rank by subtree size, with up to four extra top-level labels.
+Overlapping directory labels are omitted.
 
 In repository playback, sampled added lines descend from the contributor; removed
 lines rise from the file and smoothly fade to transparent. The camera-facing snippet
@@ -613,7 +595,6 @@ oblique shots readable while the overview keeps plain fragments.
 Text holds full contrast through the first three quarters of the fragment's alpha
 fade, then fades out with the backing.
 Overlapping snippets may overlap freely without collision or viewport-edge hiding.
-Files inside collapsed subtrees show no sample text; LOD keeps its fragment behaviour.
 
 Samples come from actual changed lines: up to three per file and twelve per commit,
 preferring lines of 16–60 bytes, inclusive. Lines over 72 bytes before trimming,

@@ -66,8 +66,7 @@ planning` line with how long it has waited.
 Set `RUST_LOG=info` to see graphics adapter details.
 
 Diff snippets appear in close views, including scripted camera paths. Their text stays
-14–20 logical pixels high (inclusive); the twelve-sample limit and collapsed-directory
-hiding still apply. Snippets may overlap.
+14–20 logical pixels high (inclusive), with at most twelve samples. Snippets may overlap.
 
 Moving translucent surfaces overlap using their current positions. Halos and glyphs
 can look different from older builds.

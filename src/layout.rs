@@ -203,7 +203,6 @@ pub(super) struct Dir {
     pub files: usize,
     children: usize,
     pub live: bool,
-    pub touch_age: f32,
     pub arrival: Option<DirectoryArrival>,
     pub(super) has_landed_file: bool,
     reserve: f32,
@@ -213,7 +212,7 @@ impl Dir {
     fn replay_bytes(&self) -> u128 {
         let (path, slots) = retained_fields!(self, Self {
             path, slots; local_position, scale, stretch, repository, parent, depth, position, files,
-            children, live, touch_age, reserve, arrival, has_landed_file,
+            children, live, reserve, arrival, has_landed_file,
         });
         path.capacity() as u128 + buffer_bytes::<Option<u64>>(slots.capacity())
     }
@@ -232,7 +231,6 @@ impl Dir {
             files: 0,
             children: 0,
             live: true,
-            touch_age: f32::INFINITY,
             arrival: None,
             has_landed_file: false,
             reserve: 0.4,
@@ -575,7 +573,6 @@ impl Layout {
             file.delay = delay;
             file.author = author;
             file.activity = 1.0;
-            self.dirs[file.dir].touch_age = 0.0;
             self.fading.insert(id);
             return id;
         }
@@ -583,7 +580,6 @@ impl Layout {
             parent_path(path),
             Some(DirectoryArrival::new(author, delay, self.revision)),
         );
-        self.dirs[dir].touch_age = 0.0;
         let slot = self.claim_slot(dir);
         let id = self.next_id;
         self.next_id += 1;
@@ -622,7 +618,6 @@ impl Layout {
                 let file = self.files.get_mut(&id).expect("indexed files exist");
                 file.author = author;
                 file.activity = 1.0;
-                self.dirs[file.dir].touch_age = 0.0;
                 id
             }
             None => self.add(path, crate::model::tick_seconds(), author),
@@ -667,7 +662,6 @@ impl Layout {
         self.fading.insert(id);
         file.author = author;
         file.activity = 1.0;
-        self.dirs[file.dir].touch_age = 0.0;
         Some(id)
     }
 
@@ -683,7 +677,6 @@ impl Layout {
             self.files.remove(&previous);
             self.fading.remove(&previous);
         }
-        self.dirs[self.files[&id].dir].touch_age = 0.0;
         let dir = self.ensure_dir(
             parent_path(to),
             Some(DirectoryArrival::new(author, delay, self.revision)),
@@ -703,7 +696,6 @@ impl Layout {
         file.set_slot(slot);
         file.author = author;
         file.activity = 1.0;
-        self.dirs[file.dir].touch_age = 0.0;
         if file.state == Presence::Leaving {
             file.restore(author, self.revision);
             if file.state == Presence::Arriving {
@@ -784,13 +776,12 @@ impl Layout {
     /// file once.
     pub(super) fn begin_tick(&mut self, dt: f32, half_life: f32, files: FileMotion) {
         let placed = std::mem::take(&mut self.placed);
-        for dir in &mut self.dirs {
-            if placed {
+        if placed {
+            for dir in &mut self.dirs {
                 dir.position = dir.local_position;
                 dir.scale = 1.0;
                 dir.stretch = Vec2::ONE;
             }
-            dir.touch_age += dt;
         }
         match files {
             FileMotion::Hold => return,
@@ -821,7 +812,6 @@ impl Layout {
     pub(super) fn settle(&mut self, steps: u32, dt: f32) {
         self.revision += 1;
         for dir in &mut self.dirs {
-            dir.touch_age = f32::INFINITY;
             dir.arrival = None;
         }
         for file in self.files.values_mut() {
