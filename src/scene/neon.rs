@@ -180,18 +180,7 @@ impl Screen {
         }
     }
 
-    pub fn region_projection(
-        self,
-        region: &crate::layout::RepositoryRegion,
-    ) -> (f32, f32, f32) {
-        let (low, high) = region.tile.map_or((region.low, region.high), |tile| {
-            let [a, _, b, _] = tile.ground();
-            (a.min(b), a.max(b))
-        });
-        self.tile_projection(low, high)
-    }
-
-    fn tile_projection(self, low: Vec2, high: Vec2) -> (f32, f32, f32) {
+    pub fn tile_projection(self, low: Vec2, high: Vec2) -> (f32, f32) {
         let corners = [
             low,
             Vec2::new(high.x, low.y),
@@ -202,7 +191,7 @@ impl Screen {
         let Some((polygon, len)) =
             super::names::clip_quad(corners, &super::names::CLIP_PLANES)
         else {
-            return (0.0, 0.0, 0.0);
+            return (0.0, 0.0);
         };
         let mut nearest = f32::INFINITY;
         let mut pixels = [Vec2::ZERO; super::names::MAX_CLIPPED_VERTICES];
@@ -213,21 +202,20 @@ impl Screen {
         (
             self.clip.row(1).truncate().length() * self.half_viewport.y / nearest,
             minimum_width(&pixels[..len]),
-            pixels[1..len]
-                .windows(2)
-                .map(|pair| {
-                    (pair[0] - pixels[0]).perp_dot(pair[1] - pixels[0]).abs() * 0.5
-                })
-                .sum(),
         )
     }
 
-    fn clipped_segment(self, from: Vec3, to: Vec3) -> Option<[Vec4; 2]> {
-        let [mut a, mut b] = [from, to].map(|point| self.clip * point.extend(1.0));
+    pub fn ribbon_floor(self, from: Vec3, to: Vec3, rise: f32, height: f32) -> f32 {
+        // The vertex shader draws at local y = 0.5 above the raised edge transform.
+        let surface = Vec3::Y * (rise + 0.5 * height);
+        let normal = Vec3::Y.cross(to - from).normalize_or_zero();
+        let across = self.clip * normal.extend(0.0);
+        let [mut a, mut b] =
+            [from, to].map(|point| self.clip * (point + surface).extend(1.0));
         for plane in super::names::CLIP_PLANES {
             let (da, db) = (plane.dot(a), plane.dot(b));
             if da < 0.0 && db < 0.0 {
-                return None;
+                return 0.0;
             }
             if (da < 0.0) != (db < 0.0) {
                 let intersection = a.lerp(b, da / (da - db));
@@ -238,25 +226,6 @@ impl Screen {
                 }
             }
         }
-        Some([a, b])
-    }
-
-    pub fn edge_length(self, from: Vec2, to: Vec2) -> f32 {
-        self.clipped_segment(super::ground(from), super::ground(to))
-            .map_or(0.0, |ends| {
-                let [a, b] = ends.map(|p| p.xy() / p.w * self.half_viewport);
-                a.distance(b)
-            })
-    }
-
-    pub fn ribbon_floor(self, from: Vec3, to: Vec3, rise: f32, height: f32) -> f32 {
-        // The vertex shader draws at local y = 0.5 above the raised edge transform.
-        let surface = Vec3::Y * (rise + 0.5 * height);
-        let normal = Vec3::Y.cross(to - from).normalize_or_zero();
-        let across = self.clip * normal.extend(0.0);
-        let Some([a, b]) = self.clipped_segment(from + surface, to + surface) else {
-            return 0.0;
-        };
         let ndc = |v: Vec4| v.truncate().truncate() / v.w;
         let tangent = ((ndc(b) - ndc(a)) * self.half_viewport).normalize_or_zero();
         // Perspective derivative perpendicular to the projected centreline, at its far end.
