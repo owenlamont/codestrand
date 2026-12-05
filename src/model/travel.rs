@@ -1568,25 +1568,21 @@ pub(super) fn join_gutter(
     source: Option<crate::layout::packing::Tile>,
     cells: &[Rect],
     step: f32,
-) -> (Vec2, Option<Vec2>) {
+) -> Option<(Vec2, Option<Vec2>)> {
     let entrance = if on_network(from, cells) {
         from
-    } else if let Some(tile) = source {
-        gutter_entrance(from, field_rect(tile), cells)
     } else {
-        return (from, None);
+        gutter_entrance(from, field_rect(source?), cells)
     };
-    let Ok(path) = Router::default().route(entrance, target, cells) else {
-        return (from, None);
-    };
+    let path = Router::default().route(entrance, target, cells).ok()?;
     let next = std::iter::once(entrance)
         .chain(path)
         .find(|point| point.distance_squared(from) > 0.00001)
         .unwrap_or(target);
-    (
+    Some((
         from.move_towards(next, step),
         (next == entrance).then_some(entrance),
-    )
+    ))
 }
 
 impl Router {

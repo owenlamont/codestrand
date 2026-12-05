@@ -541,19 +541,25 @@ impl Avatar {
             })
     }
 
-    fn recovery_dock(
+    fn recovery_step(
         &self,
         repository: usize,
         gutter: Option<crate::layout::packing::Tile>,
         radius: f32,
         reach: f32,
-    ) -> Option<Vec2> {
+        join: impl FnOnce(Vec3, Vec2) -> Option<Vec3>,
+    ) -> Option<Vec3> {
         let slot = self.slot.as_ref()?;
+        let distance = self.position.distance(slot.world());
         let displaced = gutter.is_some() && !self.beside_gutter(gutter, radius);
-        ((repository != self.repository || displaced)
-            && self.presence > 0.0
-            && self.position.distance(slot.world()) > reach)
-            .then(|| slot.centre())
+        if self.presence <= 0.0
+            || !(displaced && distance > 1e-4
+                || repository != self.repository && distance > reach)
+        {
+            return None;
+        }
+        join(self.position, slot.centre())
+            .or_else(|| (distance > reach).then_some(self.position))
     }
 
     fn travel_point(
@@ -2926,9 +2932,9 @@ impl State {
                     self.layout.repositories[repository].gutter,
                     cells,
                     self.avatar_max_speed * dt,
-                );
+                )?;
                 gutter_entry = entry;
-                slots::world(point)
+                Some(slots::world(point))
             };
             let travel = plan.sample(index, self.tick);
             let planned = travel.map(|(point, _)| {
@@ -2941,13 +2947,11 @@ impl State {
                 {
                     return target;
                 }
-                join(avatar.position, point)
+                join(avatar.position, point).unwrap_or(avatar.position)
             });
             let gutter = self.layout.repositories[avatar.repository].gutter;
             let route = avatar.travel_point(planned, self.tick, gutter).or_else(|| {
-                avatar
-                    .recovery_dock(repository, gutter, radius, reach)
-                    .map(|dock| join(avatar.position, dock))
+                avatar.recovery_step(repository, gutter, radius, reach, join)
             });
             avatar.gutter_entry = gutter_entry;
             let (target, offset) =

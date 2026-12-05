@@ -712,6 +712,57 @@ mod tests {
     }
 
     #[test]
+    fn a_returning_author_inside_settle_reach_keeps_walking_to_its_tile() {
+        let mut sim = crowded_first_seat();
+        let tile = sim.state.layout.repositories[0].gutter.unwrap();
+        let corner = travel::field_rect(tile).min;
+        let reach = sim.state.settle_reach();
+        let avatar = &mut sim.state.avatars[0];
+        let seat = corner + Vec2::Y * 2.0;
+        let slot = avatar.slot.as_mut().unwrap();
+        slot.point = seat;
+        slot.offset = Vec2::ZERO;
+        avatar.position = slots::world(corner - Vec2::Y * 2.0);
+        avatar.travelling = true;
+
+        assert!(avatar.position.distance(slots::world(seat)) < reach);
+        let next = avatar.recovery_step(0, Some(tile), 4.0, reach, |_, dock| {
+            assert_eq!(dock, seat);
+            Some(slots::world(corner))
+        });
+        assert_eq!(next, Some(slots::world(corner)));
+    }
+
+    #[test]
+    fn a_nearby_seat_can_be_reached_across_a_gap_in_the_gutter_network() {
+        let mut sim = crowded_first_seat();
+        let state = &mut *sim.state;
+        state.avatars.truncate(1);
+        let corner =
+            travel::field_rect(state.layout.repositories[0].gutter.unwrap()).min;
+        let avatar = &mut state.avatars[0];
+        let seat = corner + Vec2::splat(3.0);
+        let slot = avatar.slot.as_mut().unwrap();
+        slot.point = seat;
+        slot.offset = Vec2::ZERO;
+        let start = slots::world(corner - Vec2::splat(3.0));
+        avatar.position = start;
+        avatar.travelling = true;
+        avatar.transmitting = false;
+
+        state.advance_avatars(
+            super::super::tick_time(state.tick),
+            super::super::tick_seconds(),
+            &sim.travel,
+            false,
+        );
+        assert!(
+            state.avatars[0].position.distance(slots::world(seat))
+                < start.distance(slots::world(seat))
+        );
+    }
+
+    #[test]
     fn a_walking_author_reaches_the_gutter_before_casting_at_a_corner() {
         let mut sim = crowded_first_seat();
         let tile = sim.state.layout.repositories[0].gutter.unwrap();
