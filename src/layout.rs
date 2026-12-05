@@ -105,14 +105,9 @@ impl File {
     }
 
     pub(super) fn draw_scale(&self, dir: &Dir) -> f32 {
-        let size = match self.state {
-            Presence::Present => self.visible_presence(dir),
-            Presence::Arriving => return dir.scale * (0.15 + 0.85 * self.presence),
-            Presence::Leaving | Presence::Recovering => dir.scale,
-        };
         let room = (dir.radius() - dir.offset_without_stretch(self.position).length())
             .max(0.0);
-        size.min(room / 0.39)
+        (1.25 * dir.scale).min(room / 0.39)
     }
 
     fn restore(&mut self, author: usize, revision: u64) {
@@ -1039,6 +1034,23 @@ mod tests {
         file.position = file.local_position * dir.stretch;
         assert!(file.position.length() > dir.radius());
         assert!(file.draw_scale(dir) > 0.99);
+    }
+
+    #[test]
+    fn a_file_flies_at_its_landed_size() {
+        let mut layout = Layout::empty();
+        let id = layout.add("tree/file", 0.0, 0);
+        let file = layout.files.get_mut(&id).unwrap();
+        let dir = &layout.dirs[file.dir];
+        file.state = Presence::Present;
+        file.presence = 1.0;
+        let landed = file.draw_scale(dir);
+        assert!(landed > 0.0);
+        for state in [Presence::Arriving, Presence::Recovering, Presence::Leaving] {
+            file.state = state;
+            file.presence = 0.5;
+            assert_eq!(file.draw_scale(dir), landed);
+        }
     }
 
     #[test]

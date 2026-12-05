@@ -43,11 +43,23 @@ fn export_lod_crosses_threshold_using_the_rendered_camera_pose() {
         );
     let radius = (high - low).length() * 0.5;
     let focus = ground((low + high) * 0.5);
-    for pixels in [31.0, 41.0] {
+    for (pixels, height, collapsed) in
+        [(1.9, 720, true), (1.9, 2160, false), (31.0, 720, false)]
+    {
         let mut world = World::new();
         let distance = radius * 720.0 / (pixels * (model::framing::FOV * 0.5).tan());
         world.spawn((
             SceneCamera,
+            Camera {
+                computed: bevy::camera::ComputedCameraValues {
+                    target_info: Some(bevy::camera::RenderTargetInfo {
+                        physical_size: UVec2::new(height * 16 / 9, height),
+                        scale_factor: 1.0,
+                    }),
+                    ..default()
+                },
+                ..default()
+            },
             Transform::from_translation(focus + Vec3::Y * distance)
                 .looking_at(focus, Vec3::NEG_Z),
             Projection::Perspective(PerspectiveProjection {
@@ -57,7 +69,7 @@ fn export_lod_crosses_threshold_using_the_rendered_camera_pose() {
         ));
         let mut pools = Pools::default();
         sync_lod(&mut world, &mut pools, &sim);
-        assert_eq!(!pools.lod.glyphs.is_empty(), pixels < 32.0);
+        assert_eq!(!pools.lod.glyphs.is_empty(), collapsed);
     }
 }
 

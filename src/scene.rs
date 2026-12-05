@@ -455,14 +455,12 @@ pub(super) fn reset_scene_pools(world: &mut World) {
 
 #[derive(PartialEq)]
 struct SyncStamp {
-    screen: Option<neon::Screen>,
     seconds: model::Time,
     ray_view: Option<model::RayView>,
     theme: crate::theme::ThemeName,
     collapse: bool,
     rate: u32,
     detail: Vec<f32>,
-    edge_detail: Vec<f32>,
     glyph: Vec<f32>,
     size: Vec<f32>,
     glyphs: Vec<usize>,
@@ -470,13 +468,11 @@ struct SyncStamp {
 
 impl SyncStamp {
     fn matches(&self, simulation: &Simulation, lod: &lod::Lod) -> bool {
-        self.screen == lod.screen
-            && self.seconds == simulation.seconds()
+        self.seconds == simulation.seconds()
             && self.ray_view == simulation.ray_view()
             && self.theme == simulation.theme().name
             && self.collapse == simulation.collapse_directories
             && self.rate == simulation.playback_multiplier().to_bits()
-            && self.edge_detail == lod.edge_detail
             && self.detail == lod.detail
             && self.glyph == lod.glyph
             && self.size == lod.size
@@ -485,14 +481,12 @@ impl SyncStamp {
 
     fn new(simulation: &Simulation, lod: &lod::Lod) -> Self {
         Self {
-            screen: lod.screen,
             seconds: simulation.seconds(),
             ray_view: simulation.ray_view(),
             theme: simulation.theme().name,
             collapse: simulation.collapse_directories,
             rate: simulation.playback_multiplier().to_bits(),
             detail: lod.detail.clone(),
-            edge_detail: lod.edge_detail.clone(),
             glyph: lod.glyph.clone(),
             size: lod.size.clone(),
             glyphs: lod.glyphs.clone(),
@@ -1582,7 +1576,12 @@ fn sync_lod(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
         eye = pose.translation;
         focus = eye + *pose.forward();
     }
-    let height = 720.0;
+    let height = world
+        .query_filtered::<&Camera, With<SceneCamera>>()
+        .single(world)
+        .ok()
+        .and_then(Camera::physical_viewport_size)
+        .map_or(model::framing::VIEWPORT.y, |size| size.as_vec2().y);
     let fov = world
         .query_filtered::<&Projection, With<SceneCamera>>()
         .iter(world)
@@ -1616,7 +1615,6 @@ fn sync_lod(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
     } else {
         pools.lod.disable(layout);
     }
-    pools.lod.screen = None;
     if let Ok((camera, transform, projection)) = world
         .query_filtered::<(&Camera, &Transform, &Projection), With<SceneCamera>>()
         .single(world)
@@ -1627,26 +1625,8 @@ fn sync_lod(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
                 * simulation.field_space().transform().to_matrix(),
             viewport: reference_viewport(camera),
         };
-        if simulation.theme().name == crate::theme::ThemeName::Neon {
-            pools.lod.screen = Some(neon::Screen {
-                clip: view.clip_from_world,
-                half_viewport: camera
-                    .physical_viewport_size()
-                    .map_or(view.viewport, UVec2::as_vec2)
-                    * 0.5,
-            });
-        }
         pools.names.sample(simulation, &view);
         pools.lod.expand_names(layout, &pools.names.targets);
-    }
-    if let Some(screen) = pools.lod.screen {
-        pools.glyph_scale.sample(simulation);
-        pools.lod.fade_subpixel(
-            layout,
-            &pools.glyph_scale,
-            simulation.theme().glyph_transform().scale.x,
-            screen,
-        );
     }
 }
 
@@ -2007,7 +1987,8 @@ fn sync_directory_edges(
     let layout = simulation.layout();
     let field_scale = simulation.field_space().scale();
     let neon = simulation.theme().name == crate::theme::ThemeName::Neon;
-    let mut tile_widths: Vec<_> = if neon {
+    let glyph_diameter = simulation.theme().file_glyph_transform.scale.x;
+    let tile_widths: Vec<_> = if neon {
         layout
             .repositories
             .iter()
@@ -2021,7 +2002,7 @@ fn sync_directory_edges(
         .dirs()
         .filter_map(|(index, dir)| {
             let parent_index = dir.parent?;
-            let detail = pools.lod.incoming_edge(index, parent_index);
+            let detail = pools.lod.detail[parent_index];
             if !dir.has_landed_file || detail == 0.0 {
                 return None;
             }
@@ -2030,19 +2011,8 @@ fn sync_directory_edges(
                 palette.directory_edge_height(pools.hues.slots[index], dir.depth);
             let from = ground(parent.position) + Vec3::Y * (height - 0.05);
             let to = ground(dir.position) + Vec3::Y * (height - 0.05);
-            let width_factor = if neon {
-                if let Some(screen) = pools.lod.screen {
-                    let rise = simulation.repository_effect(dir.repository).2;
-                    let floor = screen.ribbon_floor(
-                        from,
-                        to,
-                        rise,
-                        simulation.theme().directory_edge_height,
-                    );
-                    tile_widths[dir.repository] =
-                        tile_widths[dir.repository].max(floor);
-                }
-                detail
+            let width = if neon {
+                tile_widths[dir.repository].min(glyph_diameter * dir.scale) * detail
             } else {
                 standard_edge_width(simulation, pools, dir, field_scale) * detail
             };
@@ -2050,7 +2020,7 @@ fn sync_directory_edges(
                 from,
                 to,
                 (pools.hues.slots[index], dir.depth),
-                width_factor,
+                width,
                 dir.repository,
             ))
         })
@@ -2073,18 +2043,13 @@ fn sync_directory_edges(
     for (entity, (from, to, (slot, depth), width, repository)) in
         pool.iter().zip(&edges)
     {
-        let width = if neon {
-            tile_widths[*repository] * width
-        } else {
-            *width
-        };
         let (grey, alpha, rise) = simulation.repository_effect(*repository);
         if let Some(mut transform) = world.get_mut::<Transform>(*entity) {
             transform.set_if_neq(edge_transform(
                 *from,
                 *to,
                 rise,
-                width,
+                *width,
                 simulation.theme().directory_edge_height,
                 neon,
             ));
@@ -2150,7 +2115,7 @@ fn sync_structure(
             && dir.has_landed_file
             && dir
                 .parent
-                .is_some_and(|parent| pools.lod.incoming_edge(index, parent) > 0.0);
+                .is_some_and(|parent| pools.lod.detail[parent] > 0.0);
         set_visible(
             world,
             *entity,
@@ -4343,7 +4308,18 @@ mod tests {
                             .0,
                         pools.neon_materials[dir.repository]
                     );
-                    assert!(world.get::<Transform>(edge).unwrap().scale.x >= nominal);
+                    let glyph_width = world
+                        .resource::<Playback>()
+                        .0
+                        .theme()
+                        .file_glyph_transform
+                        .scale
+                        .x
+                        * dir.scale;
+                    assert_eq!(
+                        world.get::<Transform>(edge).unwrap().scale.x,
+                        nominal.min(glyph_width)
+                    );
                 }
                 for (&entity, (_, dir)) in pools.directories.iter().zip(layout.dirs()) {
                     assert_eq!(
@@ -4351,7 +4327,6 @@ mod tests {
                         dir.parent.is_some()
                     );
                 }
-                check_tile_width_during_collapse(&mut world);
                 assert!(saw_flight);
                 return;
             }
@@ -4359,33 +4334,6 @@ mod tests {
             assert_eq!(rendered_edges, 0, "frame {frame}");
         }
         panic!("the file never landed");
-    }
-
-    fn check_tile_width_during_collapse(world: &mut World) {
-        let playback = world.remove_resource::<Playback>().unwrap();
-        let palette = world.remove_resource::<Palette>().unwrap();
-        let mut pools = world.remove_resource::<Pools>().unwrap();
-        // Force the screen floor to dominate and foreshorten the two branches differently.
-        let target = world.get::<Transform>(pools.edges[0]).unwrap().translation;
-        pools.lod.screen = Some(neon::Screen::perspective(
-            target + Vec3::new(8.0, 9.0, 14.0),
-            target,
-            1.2,
-            Vec2::ONE,
-        ));
-        sync_directory_edges(world, &palette, &mut pools, &playback.0);
-        let [trunk, branch] = pools.edges[..] else {
-            panic!("expected a trunk and branch")
-        };
-        let width = |world: &World, edge| world.get::<Transform>(edge).unwrap().scale.x;
-        let full = width(world, trunk);
-        assert!(full >= 2.0);
-        assert_eq!(full.to_bits(), width(world, branch).to_bits());
-        let (_, leaf) = playback.0.layout().files().next().unwrap();
-        pools.lod.edge_detail[leaf.dir] = 0.5;
-        sync_directory_edges(world, &palette, &mut pools, &playback.0);
-        assert_eq!(full.to_bits(), width(world, trunk).to_bits());
-        assert_eq!((full * 0.5).to_bits(), width(world, branch).to_bits());
     }
 
     #[test]
@@ -6229,7 +6177,7 @@ mod tests {
         sync_lod(&mut world, &mut pools, &simulation);
         sync_files(&mut world, &palette, &mut pools, &simulation);
         assert_eq!(pools.files.len(), simulation.layout().files().count());
-        world.insert_resource(PreviewCamera::new((Vec3::ZERO, 200.0)));
+        world.insert_resource(PreviewCamera::new((Vec3::ZERO, 4000.0)));
         world
             .resource_mut::<Time<Real>>()
             .advance_by(std::time::Duration::from_secs(1));

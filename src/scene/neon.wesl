@@ -28,8 +28,10 @@ fn vertex(input: Vertex) -> Ribbon {
 fn fragment(in: Ribbon) -> @location(0) vec4<f32> {
     // Distance to the finite segment gives its body, joints and tips the same profile.
     let d = length(vec2(in.point.x, max(abs(in.point.y) - in.half_length, 0.0)));
-    let aa = min(0.5 * fwidth(d), 0.5);
-    let core = 1.0 - smoothstep(0.5 - aa, 0.5 + max(aa, 0.0001), d);
+    // Integrate the core across one pixel, including when both sides fit inside it.
+    let pixel = max(select(fwidth(d), fwidth(in.point.x), abs(in.point.y) < in.half_length), 0.0001);
+    let overlap = min(0.5, d + 0.5 * pixel) - max(-0.5, d - 0.5 * pixel);
+    let core = clamp(overlap / pixel, 0.0, 1.0);
     let halo = 0.44 * pow(clamp((2.2 - d) / 1.7, 0.0, 1.0), 2.0);
     return vec4(tint.rgb * tint.a * mix(halo, 1.0, core), 1.0);
 }
