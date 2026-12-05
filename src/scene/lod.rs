@@ -318,6 +318,23 @@ mod tests {
             assert_eq!(lod.glyph, lod.edge_detail);
             assert_eq!(lod.detail[..2], [1.0; 2]);
             assert_eq!(lod.detail[2..].iter().all(|&weight| weight < 1.0), fades);
+
+            let visibility = lod.edge_detail.clone();
+            tile.settle(240, 1.0 / 60.0);
+            lod.sample(&tile, 0.0, view(1.0));
+            lod.sample(&tile, TRANSITION_SECONDS * 0.5, view(10000.0));
+            let hub = 1;
+            assert_eq!(lod.detail[hub], 0.5);
+            lod.fade_subpixel(&tile, &default(), 1000.0, screen);
+            assert_eq!(lod.edge_detail[hub], visibility[hub]);
+            assert_eq!(lod.detail[hub], 0.5 * visibility[hub]);
+            assert_eq!(lod.glyph[hub], 0.5 * visibility[hub]);
+            for (index, dir) in tile.dirs().filter(|(_, dir)| dir.parent == Some(hub)) {
+                assert_eq!(
+                    lod.incoming_edge(index, dir.parent.unwrap()),
+                    0.5 * visibility[index]
+                );
+            }
         }
     }
 
