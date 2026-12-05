@@ -3594,7 +3594,7 @@ mod tests {
                     Color::srgb_u8(0x17, 0x43, 0xac).with_alpha(0.30)
                 }
                 crate::theme::ThemeName::Outrun => {
-                    Color::srgb_u8(0x19, 0xef, 0xff).with_alpha(0.30)
+                    Color::srgb_u8(0x01, 0xfa, 0xef).with_alpha(0.30)
                 }
                 _ => theme.glass[1].base_color.with_alpha(0.055),
             };

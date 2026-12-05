@@ -164,14 +164,14 @@ const NEON_TINTS: [u32; 11] = [
 // Synthwave hues ordered so consecutive repositories stay apart under deuteranopia,
 // protanopia and tritanopia simulation.
 const OUTRUN_TINTS: [u32; 8] = [
-    0x00f1_3a8a,
-    0x0019_efff,
+    0x00fb_4f94,
+    0x0001_faef,
     0x00a7_15bb,
     0x00ff_9199,
     0x00b4_4ffc,
-    0x00f4_7a19,
-    0x0012_21ff,
-    0x00ff_c72b,
+    0x001e_dab9,
+    0x00dd_0c31,
+    0x000e_0bff,
 ];
 
 pub(crate) fn neon_tint(index: usize) -> Color {
