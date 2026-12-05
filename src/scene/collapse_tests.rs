@@ -21,6 +21,7 @@ fn export_lod_crosses_threshold_using_the_rendered_camera_pose() {
         &Theme::neon(),
         &crate::contributors::Mappings::default(),
     );
+    sim.collapse_directories = true;
     sim.advance_to(600, 60);
     let (low, high) = sim
         .layout()
@@ -74,10 +75,10 @@ fn export_lod_crosses_threshold_using_the_rendered_camera_pose() {
 }
 
 #[test]
-fn collapsing_option_defaults_on_and_accepts_only_on_or_off() {
+fn collapsing_option_defaults_off_and_accepts_only_on_or_off() {
     for command in [vec!["preview"], vec!["export", "unused"]] {
         for (flags, expected) in [
-            (vec![], true),
+            (vec![], false),
             (vec!["--collapse-directories", "on"], true),
             (vec!["--collapse-directories", "off"], false),
         ] {

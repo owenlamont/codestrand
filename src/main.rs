@@ -232,7 +232,7 @@ struct Source {
     #[arg(long)]
     no_diff_samples: bool,
     /// Collapse small directory subtrees into file-sized folder icons (on|off).
-    #[arg(long, action = clap::ArgAction::Set, default_value = "on", value_parser = directory_collapsing)]
+    #[arg(long, action = clap::ArgAction::Set, default_value = "off", value_parser = directory_collapsing)]
     collapse_directories: bool,
     /// Contributor TOML file; defaults to the Codestrand user configuration directory.
     #[arg(long)]

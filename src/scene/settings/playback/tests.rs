@@ -69,7 +69,7 @@ fn widgets_edit_the_live_simulation() {
     }
     app.world_mut().trigger(ValueChange {
         source: collapse,
-        value: false,
+        value: true,
         is_final: true,
     });
     app.world_mut().trigger(ValueChange {
@@ -83,7 +83,7 @@ fn widgets_edit_the_live_simulation() {
         ThemeName::Phosphor
     );
     assert_eq!(simulation(&app).caption_style, Style::Chip);
-    assert!(!simulation(&app).collapse_directories);
+    assert!(simulation(&app).collapse_directories);
     assert_eq!(simulation(&app).playback_multiplier(), 4.0);
 }
 
@@ -99,11 +99,11 @@ fn closed_settings_ignore_widget_changes() {
     });
     app.world_mut().trigger(ValueChange {
         source: collapse,
-        value: false,
+        value: true,
         is_final: true,
     });
     assert_eq!(simulation(&app).playback_multiplier(), 1.0);
-    assert!(simulation(&app).collapse_directories);
+    assert!(!simulation(&app).collapse_directories);
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn widgets_show_changes_made_with_keys() {
         (Choice::Caption(Style::Chip), true),
         (Choice::Caption(Style::Bar), false),
         (Choice::Theme(ThemeName::Neon), true),
-        (Choice::Collapse, true),
+        (Choice::Collapse, false),
     ] {
         let entity = choice(&mut app, wanted);
         assert_eq!(app.world().get::<Checked>(entity).is_some(), checked);

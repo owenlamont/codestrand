@@ -560,11 +560,8 @@ including edges to parent directories. Commit timing stays the same.
 
 ## Overview detail
 
-Directory collapsing is on by default. Use `--collapse-directories off` in preview
-or export to keep every file and directory visible at every zoom. Drawing every file
-can reduce frame rate in large repositories. `--collapse-directories on` restores
-aggregation. The option affects rendering only; file identity, layout and playback
-remain unchanged.
+Preview and export draw the full file and directory hierarchy by default.
+Use `--collapse-directories on` to aggregate the smallest subtrees.
 
 Small subtrees containing multiple files collapse into folder glyphs below a two-pixel screen
 footprint. Zooming in expands the subtree at three pixels; the gap prevents

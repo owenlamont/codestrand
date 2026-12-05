@@ -130,8 +130,10 @@ fn hidden_halo_stays_untouched_and_updates_when_glowing() {
 
 #[test]
 fn unchanged_file_and_structure_transforms_do_not_change() {
-    let (mut world, palette, mut pools, simulation) =
+    let (mut world, palette, mut pools, mut simulation) =
         fixture(vec![Event::at(0, vec![added("src/main.rs")])]);
+    simulation.collapse_directories = true;
+    sync_lod(&mut world, &mut pools, &simulation);
     pools.lod.glyphs = vec![0];
     pools.lod.glyph[0] = 1.0;
     sync_structure(&mut world, &palette, &mut pools, &simulation);

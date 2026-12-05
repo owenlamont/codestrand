@@ -6137,7 +6137,7 @@ mod tests {
     #[test]
     fn collapsed_files_restore_visibility_after_zoom_and_theme_switch() {
         let events = crate::timeline::synthetic();
-        let simulation = Simulation::new(
+        let mut simulation = Simulation::new(
             events.clone(),
             &model::Options {
                 start: events.len(),
@@ -6146,6 +6146,7 @@ mod tests {
             &Theme::neon(),
             &crate::contributors::Mappings::default(),
         );
+        simulation.collapse_directories = true;
         let mut world = World::new();
         world.init_resource::<Assets<Mesh>>();
         world.init_resource::<Assets<Image>>();

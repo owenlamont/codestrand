@@ -1320,7 +1320,7 @@ impl Simulation {
             packing: crate::layout::packing::Packing::default(),
             envelopes: Vec::new(),
             repository_boundary: crate::repositories::Boundary::default(),
-            collapse_directories: true,
+            collapse_directories: false,
             diff_text_distance: 1.0,
             events: events.range(start..end),
             offset: start,
