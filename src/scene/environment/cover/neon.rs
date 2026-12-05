@@ -7,9 +7,9 @@ struct RibbonWitness;
 struct OverlappingRibbon;
 
 #[derive(Resource, Default)]
-struct Samples(Arc<Mutex<BTreeMap<u32, [UVec2; 9]>>>);
+struct Samples(Arc<Mutex<BTreeMap<u32, [UVec2; 10]>>>);
 
-const FLOOR: [u8; 3] = [71, 6, 59];
+const FLOOR: [u8; 3] = [71, 0, 59];
 
 fn spawn_witness(world: &mut World) {
     let palette = world.resource::<crate::scene::Palette>();
@@ -52,6 +52,21 @@ fn spawn_witness(world: &mut World) {
                 .with_scale(Vec3::new(width, 0.01, 8.0 + 4.4 * width)),
         ));
     }
+    for width in [0.08, 0.16] {
+        let mut tip = world.spawn((
+            RibbonWitness,
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(material.clone()),
+            Transform::from_xyz(-13.0, 0.0, -7.0).with_scale(Vec3::new(
+                width,
+                0.01,
+                4.4 * width,
+            )),
+        ));
+        if width > 0.08 {
+            tip.insert(OverlappingRibbon);
+        }
+    }
     let joint = Vec3::Z * 4.0;
     let tip = joint + Vec3::new(-8.0, 0.0, 6.0);
     world.spawn((
@@ -75,14 +90,16 @@ fn isolate_ribbon(world: &mut World) {
         spawn_witness(world);
     }
     let joined = world.resource::<Frame>().index % 2 == 1;
-    *world
+    for mut visibility in world
         .query_filtered::<&mut Visibility, With<OverlappingRibbon>>()
-        .single_mut(world)
-        .unwrap() = if joined {
-        Visibility::Visible
-    } else {
-        Visibility::Hidden
-    };
+        .iter_mut(world)
+    {
+        *visibility = if joined {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
     for mut visibility in world.query_filtered::<&mut Visibility,
         (Without<RibbonWitness>, Or<(With<Mesh3d>, With<Node>)>)>().iter_mut(world) {
         *visibility = Visibility::Hidden;
@@ -102,6 +119,7 @@ fn isolate_ribbon(world: &mut World) {
             (0.0, 4.0),
             (-5.6, 8.2),
             (2.6, 5.5),
+            (-13.0, -7.0),
         ]
         .map(|(x, z)| {
             camera
@@ -117,6 +135,18 @@ fn isolate_ribbon(world: &mut World) {
             .unwrap()
             .insert(frame, samples);
     }
+}
+
+fn tip_energy(image: &image::RgbImage, tip: UVec2) -> f32 {
+    let floor = Color::srgb_u8(0, FLOOR[1], 0).to_linear().green;
+    let mut energy = 0.0;
+    for y in tip.y - 3..=tip.y + 3 {
+        for x in tip.x - 3..=tip.x + 3 {
+            let green = image.get_pixel(x, y)[1];
+            energy += (Color::srgb_u8(0, green, 0).to_linear().green - floor).max(0.0);
+        }
+    }
+    energy
 }
 
 #[test]
@@ -150,13 +180,20 @@ fn oblique_camera_keeps_neon_core_halo_and_floor_distinct() {
         let image = image::open(directory.join(format!("frame-{frame:05}.png")))
             .unwrap()
             .to_rgb8();
-        let [core, halo, floor, _, _, thin, joint, arm, overlap] =
+        let [core, halo, floor, _, _, thin, joint, arm, overlap, _] =
             points.map(|p| image.get_pixel(p.x, p.y).0);
         if frame % 2 == 1 {
             let single =
                 image::open(directory.join(format!("frame-{:05}.png", frame - 1)))
                     .unwrap()
                     .to_rgb8();
+            // Doubling a subpixel tip's diameter quadruples the area emitting light.
+            let small = tip_energy(&single, points[9]);
+            let large = tip_energy(&image, points[9]);
+            assert!(
+                small > 0.0 && (2.5..=6.0).contains(&(large / small)),
+                "frame {frame}: tip energy {small} -> {large}"
+            );
             let p = points[8];
             let isolated = single.get_pixel(p.x, p.y).0;
             assert!(

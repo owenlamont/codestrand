@@ -456,8 +456,8 @@ within their boundaries. The ground patterns and beam dashes are steady. Switchi
 Neon assigns each repository one of eleven fixed tints. Directory edges share a
 brighter shade of the tile colour and a steady halo. Dense trees have thinner cores to
 separate neighbouring branches. Zooming scales the entire tree together.
-Rounded joins keep the same brightness as isolated edges. When glyphs are visible,
-a square marks the tile root or a directory awaiting its first edge.
+Rounded joins keep the same brightness as isolated edges. A square marks the tile root or
+a directory awaiting its first edge.
 
 ## File heat
 

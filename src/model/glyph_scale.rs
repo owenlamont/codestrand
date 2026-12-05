@@ -125,6 +125,16 @@ impl GlyphScale {
         }
     }
 
+    pub(crate) fn edge_width(
+        &self,
+        repository: usize,
+        scale: f32,
+        glyph_diameter: f32,
+        tile_width: f32,
+    ) -> f32 {
+        tile_width.min(glyph_diameter * self.scale(repository, scale))
+    }
+
     #[cfg(test)]
     pub(super) fn overview_width(&self, scale: f32) -> f32 {
         scale / (self.eye_height - self.glyph_height * scale)
@@ -148,6 +158,22 @@ fn file_weighted_median(scales: &mut [(f32, usize)]) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_outlier_edges_use_the_same_cap_as_files() {
+        let settled = Repository {
+            visible: true,
+            ..Default::default()
+        };
+        let glyphs = GlyphScale {
+            repositories: vec![settled, settled],
+            maximum: 2.0,
+            ..Default::default()
+        };
+        assert_eq!(glyphs.edge_width(0, 1.0, 0.25, 1.0), 0.25);
+        assert_eq!(glyphs.edge_width(1, 8.0, 0.25, 1.0), 0.5);
+        assert_eq!(glyphs.edge_width(1, 8.0, 0.25, 0.1), 0.1);
+    }
 
     #[test]
     fn a_small_outlier_does_not_anchor_the_band() {

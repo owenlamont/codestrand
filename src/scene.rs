@@ -1881,7 +1881,12 @@ fn sync_directory_edges(
             let from = ground(parent.position) + Vec3::Y * (height - 0.05);
             let to = ground(dir.position) + Vec3::Y * (height - 0.05);
             let width = if neon {
-                tile_widths[dir.repository].min(glyph_diameter * dir.scale)
+                pools.glyph_scale.edge_width(
+                    dir.repository,
+                    dir.scale,
+                    glyph_diameter,
+                    tile_widths[dir.repository],
+                )
             } else {
                 standard_edge_width(simulation, pools, dir, field_scale)
             };
