@@ -364,7 +364,6 @@ impl Simulation {
             packing: self.packing.for_playback(),
             envelopes: self.envelopes.clone(),
             repository_boundary: self.repository_boundary,
-            collapse_directories: self.collapse_directories,
             diff_text_distance: self.diff_text_distance,
             events,
             offset: self.offset,

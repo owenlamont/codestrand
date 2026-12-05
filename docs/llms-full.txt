@@ -372,10 +372,8 @@ Held mouse buttons move at the WASD speed along world Y, independent of pitch.
 Descending stops at floor clearance. The left click that
 captures the mouse cannot move the camera until released and pressed again.
 
-F10 settings have two tabs. Playback changes the theme, live speed, caption style and
-directory collapsing while playback continues, matching the `,` `.` `[` `]` keys and the
-`--theme`, `--caption-style` and `--collapse-directories` options. Export uses only the
-command-line options.
+F10 settings have two tabs. Playback changes the theme, live speed and caption style
+while playback continues. Export uses the command-line options.
 
 The Display tab has a scrollable preset list with a draggable scrollbar. Monitor native
 is first; other choices are grouped by aspect ratio, then ascending pixel size.
@@ -456,14 +454,8 @@ within their boundaries. The ground patterns and beam dashes are steady. Switchi
 `,` and `.` preserves playback and file positions.
 
 Neon assigns each repository one of eleven fixed tints. Directory edges share a
-brighter shade of the tile colour and a steady halo. All directory depths share one
-core width. Larger tiles have slightly wider edges. The camera keeps visible cores at
-least two pixels wide before collapse fades them. Only the part of an edge inside the
-view sets this minimum. File glyphs disappear when their diameter falls below one
-physical pixel across the visible part of the tile. Directory edges and their glyphs
-disappear together when the visible tile is under 16 physical pixels across.
-In tiles under 32 pixels across, short spokes fade with their contents when their
-combined widths exceed a full turn around a junction.
+brighter shade of the tile colour and a steady halo. Dense trees have thinner cores to
+separate neighbouring branches. Zooming scales the entire tree together.
 Rounded joins keep the same brightness as isolated edges. When glyphs are visible,
 a square marks the tile root or a directory awaiting its first edge.
 
@@ -842,28 +834,9 @@ including edges to parent directories. Commit timing stays the same.
 
 ## Overview detail
 
-Directory collapsing is on by default. Use `--collapse-directories off` in preview
-or export to keep every file and directory visible at every zoom. Drawing every file
-can reduce frame rate in large repositories. `--collapse-directories on` restores
-aggregation. The option affects rendering only; file identity, layout and playback
-remain unchanged.
-
-Small subtrees containing multiple files collapse into folder glyphs below a 32-pixel screen
-footprint. Zooming in expands the subtree above 40 pixels; the gap prevents
-flicker near the boundary. Each touch expands the affected subtree and
-its ancestors for 2.5 playback seconds, independently of heat. Files and folders scale
-between the two views over 0.3 real seconds in preview and 0.3 playback seconds in export.
-Footprints use logical pixels and a bounding circle to stay stable during orbit.
-
-Collapsed folders have the theme's file-glyph footprint at the directory's scale,
-centred on the directory and raised clear of file surfaces. Folders shrink with the
-repository instead of growing to a minimum screen size.
-
-Aggregation changes rendering only. Every directory and file keeps the same
-simulation and position at every zoom, including export. Directory landmarks rank by
-subtree size, with at most four extra top-level labels beyond the usual twenty.
-Labels inside fully collapsed subtrees and overlapping directory labels are omitted
-to keep the overview readable.
+Preview and export draw the full file and directory hierarchy at every zoom.
+Directory landmarks rank by subtree size, with up to four extra top-level labels.
+Overlapping directory labels are omitted.
 
 In repository playback, sampled added lines descend from the contributor; removed
 lines rise from the file and smoothly fade to transparent. The camera-facing snippet
@@ -898,7 +871,6 @@ oblique shots readable while the overview keeps plain fragments.
 Text holds full contrast through the first three quarters of the fragment's alpha
 fade, then fades out with the backing.
 Overlapping snippets may overlap freely without collision or viewport-edge hiding.
-Files inside collapsed subtrees show no sample text; LOD keeps its fragment behaviour.
 
 Samples come from actual changed lines: up to three per file and twelve per commit,
 preferring lines of 16–60 bytes, inclusive. Lines over 72 bytes before trimming,
@@ -988,8 +960,7 @@ planning` line with how long it has waited.
 Set `RUST_LOG=info` to see graphics adapter details.
 
 Diff snippets appear in close views, including scripted camera paths. Their text stays
-14–20 logical pixels high (inclusive); the twelve-sample limit and collapsed-directory
-hiding still apply. Snippets may overlap.
+14–20 logical pixels high (inclusive), with at most twelve samples. Snippets may overlap.
 
 Moving translucent surfaces overlap using their current positions. Halos and glyphs
 can look different from older builds.

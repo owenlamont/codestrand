@@ -59,7 +59,7 @@ impl ProjectedQuad {
 }
 
 // Four corners, six frustum planes and up to four inset pane edges.
-pub(super) const MAX_CLIPPED_VERTICES: usize = 14;
+const MAX_CLIPPED_VERTICES: usize = 14;
 
 pub(super) fn project_quad(
     corners: [Vec4; 4],
@@ -76,7 +76,7 @@ pub(super) fn project_quad(
     Some(ProjectedQuad { points, len })
 }
 
-pub(super) fn clip_quad(
+fn clip_quad(
     corners: [Vec4; 4],
     planes: &[Vec4],
 ) -> Option<([Vec4; MAX_CLIPPED_VERTICES], usize)> {

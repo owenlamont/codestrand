@@ -591,7 +591,7 @@ pub(super) fn walk_contact_pairs(
 impl Audit {
     pub(crate) fn observe(&mut self, sim: &Simulation) {
         let labels: Vec<_> = sim
-            .labels_for_detail(|_| true)
+            .labels()
             .into_iter()
             .filter(|label| label.opacity > 0.001 && !label.text.is_empty())
             .map(|label| (label_bounds(sim, &label), label.text))

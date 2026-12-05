@@ -7,13 +7,12 @@ fn fixture(options: &model::Options) -> World {
         path: "src/second.rs".into(),
         ..default()
     });
-    let mut simulation = Simulation::new(
+    let simulation = Simulation::new(
         events,
         options,
         &Theme::neon(),
         &crate::contributors::Mappings::default(),
     );
-    simulation.collapse_directories = false;
     let mut world = World::new();
     world.insert_resource(Playback(simulation));
     world.insert_resource(SceneTarget(Handle::<Image>::default().into()));
@@ -65,9 +64,8 @@ fn static_theme_switch_restyles_files() {
 }
 
 #[test]
-fn static_lod_change_runs_sync() {
+fn zoom_keeps_file_geometry_visible() {
     let mut world = fixture(&model::Options::default());
-    world.resource_mut::<Playback>().0.collapse_directories = true;
     world.resource_mut::<Frame>().index = 300;
     let view = world.resource::<Playback>().0.world_view();
     world.insert_resource(PreviewCamera::new(view));
@@ -93,7 +91,7 @@ fn static_lod_change_runs_sync() {
         .resource_mut::<Time<Real>>()
         .advance_by(std::time::Duration::from_secs(1));
     animate(&mut world);
-    assert_eq!(world.get::<Visibility>(file), Some(&Visibility::Hidden));
+    assert_eq!(world.get::<Visibility>(file), Some(&Visibility::Inherited));
 }
 
 #[test]

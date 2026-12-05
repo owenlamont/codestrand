@@ -308,7 +308,7 @@ impl Simulation {
         ) = retained_fields!(self, Simulation {
             file_ids, first_arrivals, finals, departures, repository_ends, caption_plan,
             packing, envelopes, schedule, clock, births, initial, state, theme, travel;
-            repository_exits, caption_style, repository_boundary, collapse_directories, ray_view,
+            repository_exits, caption_style, repository_boundary, ray_view,
             diff_text_distance, events, offset, unread_before,
             total, playback_multiplier, heat_half_life, visuals, progress, trace,
             tick_times, window, boundaries, windowed, stream, ready_end,
@@ -414,7 +414,6 @@ impl Simulation {
         next.playback_multiplier = self.playback_multiplier;
         next.caption_style = self.caption_style;
         next.repository_boundary = self.repository_boundary;
-        next.collapse_directories = self.collapse_directories;
         next.diff_text_distance = self.diff_text_distance;
         next.stream = Some(stream.clone());
         *self = next;
@@ -944,7 +943,6 @@ pub(crate) mod tests {
             sim.theme().name,
             sim.caption_style,
             sim.repository_boundary,
-            sim.collapse_directories,
             sim.diff_text_distance,
             sim.playback_multiplier(),
         );
@@ -976,8 +974,8 @@ pub(crate) mod tests {
         let file = heated.layout().files().next().unwrap().0;
         heated.state.layout.heat(file, 1.0);
         assert_ne!(rendered_frame(&heated), expected, "file heat");
-        sim.collapse_directories = !sim.collapse_directories;
-        assert_ne!(rendered_frame(&sim), expected, "directory presentation");
+        sim.caption_style = crate::model::caption::Style::Chip;
+        assert_ne!(rendered_frame(&sim), expected, "caption style");
     }
 
     #[test]

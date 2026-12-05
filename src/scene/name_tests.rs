@@ -258,7 +258,7 @@ fn view(rotation: Quat) -> names::View {
 fn collect(sim: &Simulation, view: &names::View) -> Vec<(model::Label, Vec2, f32)> {
     let mut names = names::Names::default();
     names.sample(sim, view);
-    sim.labels_with_names(|_| true, &names.targets)
+    sim.labels_with_names(&names.targets)
         .into_iter()
         .chain(names.labels)
         .map(|label| {

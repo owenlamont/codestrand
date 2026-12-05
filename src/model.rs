@@ -361,7 +361,6 @@ fn attach_samples<'a>(
     fragments: impl Iterator<Item = Fragment>,
     mut samples: impl Iterator<Item = &'a crate::diff_samples::Sample>,
     remaining: &mut usize,
-    detail: f32,
 ) -> Vec<Fragment> {
     fragments
         .map(|mut fragment| {
@@ -369,7 +368,6 @@ fn attach_samples<'a>(
                 && let Some(sample) = samples.next()
             {
                 fragment.sample = Some(sample.clone());
-                fragment.sample_detail = detail;
                 *remaining -= 1;
             }
             fragment
@@ -380,7 +378,6 @@ fn attach_samples<'a>(
 #[cfg_attr(test, derive(Debug))]
 pub(super) struct DiffLine {
     pub fragment: usize,
-    pub detail: f32,
     pub position: Vec3,
     pub scale: f32,
     pub sample: crate::diff_samples::Sample,
@@ -689,7 +686,6 @@ pub(super) struct Fragment {
     beam: Option<(usize, Target)>,
     pub position: Vec3,
     pub rising: bool,
-    pub sample_detail: f32,
     pub alpha: f32,
     pub scale: f32,
     pub sample: Option<crate::diff_samples::Sample>,
@@ -801,7 +797,6 @@ pub(super) struct Simulation {
     packing: crate::layout::packing::Packing,
     envelopes: Vec<slots::Envelope>,
     pub repository_boundary: crate::repositories::Boundary,
-    pub(super) collapse_directories: bool,
     pub(super) diff_text_distance: f32,
     events: windows::Events,
     offset: usize,
@@ -1320,7 +1315,6 @@ impl Simulation {
             packing: crate::layout::packing::Packing::default(),
             envelopes: Vec::new(),
             repository_boundary: crate::repositories::Boundary::default(),
-            collapse_directories: true,
             diff_text_distance: 1.0,
             events: events.range(start..end),
             offset: start,
@@ -1733,12 +1727,10 @@ impl Simulation {
         Some((beam, position, progress))
     }
 
-    pub(super) fn file_arrival_beams(
-        &self,
-    ) -> impl Iterator<Item = (usize, Beam)> + '_ {
-        self.layout().arriving_files().filter_map(|(id, file)| {
-            self.file_arrival_ray(id, file).map(|beam| (file.dir, beam))
-        })
+    pub(super) fn file_arrival_beams(&self) -> impl Iterator<Item = Beam> + '_ {
+        self.layout()
+            .arriving_files()
+            .filter_map(|(id, file)| self.file_arrival_ray(id, file))
     }
 
     fn file_arrival_ray(&self, id: u64, file: &crate::layout::File) -> Option<Beam> {
@@ -2044,7 +2036,7 @@ impl Simulation {
         if self.visuals == Visuals::All {
             self.update_display_activity(now, dt);
             let texts: Vec<_> = self
-                .labels_for_detail(|_| true)
+                .labels()
                 .iter()
                 .filter(|l| l.kind != LabelKind::Avatar)
                 .filter_map(|label| self.state.overlay_label_bounds(label))
@@ -2493,15 +2485,7 @@ impl Simulation {
         !crosses
     }
 
-    #[cfg(test)]
     pub(super) fn fragments(&self) -> Vec<Fragment> {
-        self.fragments_for_detail(|_| 1.0)
-    }
-
-    pub(super) fn fragments_for_detail(
-        &self,
-        detail: impl Fn(usize) -> f32,
-    ) -> Vec<Fragment> {
         let now = self.seconds();
         let mut fragments = Vec::new();
         let mut newest = BTreeMap::new();
@@ -2521,16 +2505,10 @@ impl Simulation {
                 let Some((from, to)) = self.visible_ray(pulse, target) else {
                     continue;
                 };
-                let sample_detail = match target {
-                    Target::File(id) => {
-                        self.layout().file(id).map_or(0.0, |file| detail(file.dir))
-                    }
-                    Target::Dir(_) => 0.0,
-                };
                 let current = match target {
                     Target::File(id) => {
                         *newest.entry(id).or_insert(pulse_index) == pulse_index
-                            && sample_detail > 0.0
+                            && self.layout().file(id).is_some()
                     }
                     Target::Dir(_) => false,
                 };
@@ -2546,7 +2524,6 @@ impl Simulation {
                         ),
                         pulse.samples_for(target, rising).filter(|_| current),
                         &mut remaining,
-                        sample_detail,
                     ));
                 }
             }
@@ -2554,22 +2531,13 @@ impl Simulation {
         fragments
     }
 
-    #[cfg(test)]
     pub(super) fn diff_lines(&self) -> Vec<DiffLine> {
-        self.diff_lines_for_detail(|_| 1.0)
-    }
-
-    pub(super) fn diff_lines_for_detail(
-        &self,
-        detail: impl Fn(usize) -> f32,
-    ) -> Vec<DiffLine> {
-        self.fragments_for_detail(detail)
+        self.fragments()
             .into_iter()
             .enumerate()
             .filter_map(|(index, fragment)| {
                 Some(DiffLine {
                     fragment: index,
-                    detail: fragment.sample_detail,
                     position: fragment.position,
                     scale: fragment.scale * self.scale().sqrt(),
                     sample: fragment.sample?,
@@ -2579,9 +2547,8 @@ impl Simulation {
             .collect()
     }
 
-    #[cfg(test)]
     pub(super) fn labels(&self) -> Vec<Label> {
-        self.labels_for_detail(|_| true)
+        self.labels_with_names(&std::collections::BTreeSet::new())
     }
 
     /// Elides a detail label to its tile's overview width at the reference resolution.
@@ -2601,16 +2568,9 @@ impl Simulation {
         (names::elide(&text, fits), scale)
     }
 
-    pub(super) fn labels_for_detail(
-        &self,
-        visible: impl Fn(usize) -> bool,
-    ) -> Vec<Label> {
-        self.labels_with_names(visible, &std::collections::BTreeSet::new())
-    }
-
     pub(super) fn labels_with_names(
         &self,
-        visible: impl Fn(usize) -> bool,
+
         permanent: &std::collections::BTreeSet<Target>,
     ) -> Vec<Label> {
         let layout = &self.state.layout;
@@ -2627,9 +2587,7 @@ impl Simulation {
         let mut dirs: Vec<_> = layout
             .dirs()
             .filter(|(index, dir)| {
-                dir.depth > 0
-                    && visible(*index)
-                    && !permanent.contains(&Target::Dir(*index))
+                dir.depth > 0 && !permanent.contains(&Target::Dir(*index))
             })
             .collect();
         dirs.sort_by_key(|&(index, dir)| {
@@ -3884,7 +3842,6 @@ fn diff_fragments(
             beam: None,
             position,
             rising,
-            sample_detail: 1.0,
             alpha: if rising {
                 let birth = (phase / 0.08).min(1.0);
                 envelope * birth * birth * (3.0 - 2.0 * birth) * (1.0 - phase).powi(2)
@@ -4201,11 +4158,7 @@ mod tests {
             let (focus, distance) = sim.planner_view();
             sim.set_ray_view(super::RayView::new(focus - normal * distance, normal));
             let circle = sim.groups().first().map(|ring| (ring.1, ring.2));
-            for beam in sim
-                .beams()
-                .into_iter()
-                .chain(sim.file_arrival_beams().map(|(_, beam)| beam))
-            {
+            for beam in sim.beams().into_iter().chain(sim.file_arrival_beams()) {
                 let solo = sim.seconds() >= sim.schedule.starts[1];
                 if solo {
                     solo_rays += 1;
@@ -4529,7 +4482,7 @@ mod tests {
                 let (centre, rim) = simulation.state.visible_ring(lead).unwrap();
                 assert_eq!(simulation.state.avatars[lead].ring_presence, 1.0);
                 assert_eq!(rim, *radius.get_or_insert(rim), "frame {frame}");
-                for (_, beam) in simulation.file_arrival_beams() {
+                for beam in simulation.file_arrival_beams() {
                     let spoke = beam.from - centre;
                     assert!(spoke.dot(normal).abs() < 1e-4);
                     assert!((spoke.length() - rim).abs() < 1e-4);
@@ -5364,9 +5317,9 @@ mod tests {
         );
         let file = simulation.layout().file(id).unwrap();
         let (position, _, alpha) = simulation.file_effect(id, file);
-        let (_, beam) = simulation
+        let beam = simulation
             .file_arrival_beams()
-            .find(|(_, beam)| beam.target == super::Target::Dir(directory))
+            .find(|beam| beam.target == super::Target::Dir(directory))
             .unwrap();
         assert!(alpha <= 0.0, "delayed arrival had alpha {alpha}");
         assert!(position.distance(beam.from) < 0.0001);
@@ -5615,15 +5568,6 @@ mod tests {
             &crate::contributors::Mappings::default(),
         );
         sim.advance_to(45, 60);
-        let hidden_dir = sim.layout().files().next().unwrap().1.dir;
-        assert!(
-            sim.diff_lines_for_detail(|dir| if dir == hidden_dir { 0.0 } else { 1.0 })
-                .is_empty()
-        );
-        assert_eq!(sim.diff_lines_for_detail(|_| 1.0).len(), 1);
-        let plain = sim.fragments_for_detail(|_| 0.0);
-        assert!(!plain.is_empty());
-        assert!(plain.iter().all(|fragment| fragment.sample.is_none()));
         let line = sim.diff_lines().pop().unwrap();
         assert!(line.alpha > 0.0 && line.alpha <= 1.0);
         assert!(sim.fragments().iter().any(|fragment| {
@@ -6731,13 +6675,6 @@ mod tests {
                 .count(),
             DIR_LABELS + 4
         );
-        let visible = sim.labels_for_detail(|index| index == 1);
-        let landmarks: Vec<_> = visible
-            .iter()
-            .filter(|label| label.kind == LabelKind::Landmark)
-            .collect();
-        assert_eq!(landmarks.len(), 1);
-        assert_eq!(landmarks[0].text, "d0/");
     }
 
     #[test]
