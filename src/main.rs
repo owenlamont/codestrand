@@ -279,16 +279,16 @@ struct Source {
     /// Zero reorders eagerly. At the limit, commits to moving tiles wait while in-flight rays
     /// land and the tiles move. Other tiles can still serve commits in order.
     /// The deadline is best effort when the planning limit prevents a ranked route.
-    #[arg(long, default_value_t = 0, value_name = "COMMITS")]
+    #[arg(long, default_value_t = u32::MAX, value_name = "COMMITS")]
     max_reorder_lag: u32,
     /// Maximum contributor pause per overdue tile move, in seconds (0-86400 inclusive).
-    #[arg(long, default_value_t = 0.0, value_parser = reorder_pause)]
+    #[arg(long, default_value_t = 2.0, value_parser = reorder_pause)]
     max_overdue_tile_pause: f64,
     /// A tile becomes overdue after more than this many commits outside one ideal rank range.
-    #[arg(long, default_value_t = 25, value_name = "COMMITS")]
+    #[arg(long, default_value_t = 1, value_name = "COMMITS")]
     overdue_tile_commits: u32,
     /// Commits the target rank must hold after moving (inclusive minimum).
-    /// Must exceed --overdue-tile-commits. Defaults to four times its value. Supply a positive minimum for a zero threshold.
+    /// Must exceed --overdue-tile-commits. Defaults to four times its value (normally 4). Supply a positive minimum for a zero threshold.
     #[arg(long, value_name = "COMMITS")]
     min_stable_rank_commits: Option<u64>,
     /// Tile edge speed relative to 12 reference pixels per tick (0.25–2, both inclusive).

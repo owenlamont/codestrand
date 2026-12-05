@@ -46,6 +46,22 @@ fn error(command: &[&str], config: &Path) -> String {
 }
 
 #[test]
+fn tile_pacing_defaults_and_stability_horizon() {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = config(scratch.path(), "");
+    let motion = preview(&file, &[]).tile_motion().unwrap();
+    assert_eq!(motion.max_reorder_lag, u32::MAX);
+    assert_eq!(motion.pause_ticks, 120);
+    assert_eq!(motion.overdue_commits, 1);
+    assert_eq!(motion.stable_commits, 4);
+
+    let motion = preview(&file, &["--overdue-tile-commits", "25"])
+        .tile_motion()
+        .unwrap();
+    assert_eq!(motion.stable_commits, 100);
+}
+
+#[test]
 fn tile_pacing_config_uses_the_shared_preview_and_export_bounds() {
     let scratch = tempfile::tempdir().unwrap();
     for (lag, speed) in [(0_u32, 0.25_f32), (u32::MAX, 2.0)] {

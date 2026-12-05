@@ -113,7 +113,7 @@ until a repository or commit arrives. Births and tile motions leave no uncovered
 non-gutter area; whole-playback checks allow only floating-point rounding tolerance.
 Cover counts heads and tails.
 
-By default, settled tiles sit in columns in descending area, largest at the top left.
+Tiles aim for descending area in columns, largest at the top left.
 With positive reorder lag they may hold order while commits run. Shares follow
 live-file counts within rank 2 and the title floors; the two-tile solver minimises the
 worst relative deviation. Rank 4 is best effort, never a reason to refuse. The generated
