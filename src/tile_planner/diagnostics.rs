@@ -48,7 +48,7 @@ thread_local! {
 
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
-    live_files: Vec<Vec<f32>>,
+    live_items: Vec<Vec<f32>>,
     births: Vec<(usize, usize)>,
     archives: Vec<Option<RepositoryExit>>,
     gutter: f32,
@@ -64,7 +64,7 @@ pub(crate) fn record(timeline: Timeline<'_>, gutter: f32) -> bool {
         return false;
     }
     let snapshot = Snapshot {
-        live_files: timeline.live_files.to_vec(),
+        live_items: timeline.live_items.to_vec(),
         births: timeline.births.to_vec(),
         archives: timeline.archives.to_vec(),
         gutter,
@@ -131,7 +131,7 @@ pub(crate) fn replay(directory: &Path, _verify: bool) -> anyhow::Result<()> {
     let planning = Instant::now();
     let planned = super::plan(
         Timeline {
-            live_files: &saved.live_files,
+            live_items: &saved.live_items,
             births: &saved.births,
             archives: &saved.archives,
         },
@@ -157,12 +157,12 @@ pub(crate) fn replay(directory: &Path, _verify: bool) -> anyhow::Result<()> {
         &planned.plan,
         planned.plan.field(),
         saved.gutter,
-        &saved.live_files,
+        &saved.live_items,
     )?;
     let timing = super::layout::packing::reflow::motion_checks::history_timing(
         &planned.plan,
         Timeline {
-            live_files: &saved.live_files,
+            live_items: &saved.live_items,
             births: &saved.births,
             archives: &saved.archives,
         },

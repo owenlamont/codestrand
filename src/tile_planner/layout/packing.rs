@@ -131,7 +131,7 @@ pub(crate) fn plan(
         .any(|pair| pair[0].tick > pair[1].tick)
         || services.commits.iter().any(|service| {
             service.repository >= repositories
-                || service.tick >= timeline.live_files.len()
+                || service.tick >= timeline.live_items.len()
         })
     {
         return Err(Error::InvalidTimeline(
@@ -143,9 +143,9 @@ pub(crate) fn plan(
             "gutter must be between zero and twenty pixels",
         ));
     }
-    if timeline.live_files.is_empty()
+    if timeline.live_items.is_empty()
         || timeline.archives.len() != repositories
-        || timeline.live_files.iter().any(|row| {
+        || timeline.live_items.iter().any(|row| {
             row.len() != repositories
                 || row.iter().any(|count| !count.is_finite() || *count < 0.0)
         })
@@ -154,7 +154,7 @@ pub(crate) fn plan(
             "count rows and lifecycle entries must match",
         ));
     }
-    let ticks = timeline.live_files.len();
+    let ticks = timeline.live_items.len();
     if timeline.births.iter().any(|&(start, end)| {
         (start, end) != (usize::MAX, usize::MAX) && (start > end || end >= ticks)
     }) || timeline.archives.iter().flatten().any(|exit| {
@@ -166,7 +166,7 @@ pub(crate) fn plan(
         ));
     }
     let peak = timeline
-        .live_files
+        .live_items
         .iter()
         .map(|row| row.iter().sum::<f32>())
         .fold(1.0, f32::max);

@@ -371,7 +371,7 @@ impl Packing {
         let minimum_heads = crate::scene::minimum_title_sizes(&labels);
         let planned = tile_planner::plan_with_head_sizes(
             tile_planner::Timeline {
-                live_files: &items,
+                live_items: &items,
                 births: &windows,
                 archives: &archives,
             },

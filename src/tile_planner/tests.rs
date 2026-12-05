@@ -15,7 +15,7 @@ fn title_floor_fallback_preserves_motion_and_recovers() {
     for budget in [std::time::Duration::ZERO, std::time::Duration::from_secs(5)] {
         let plan = super::plan_with_head_sizes(
             Timeline {
-                live_files: &counts,
+                live_items: &counts,
                 births: &[(0, 0); 3],
                 archives: &[None; 3],
             },
@@ -51,7 +51,7 @@ fn same_tick_services_keep_their_individual_waits() {
     });
     let result = super::plan_with_services(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0); 6],
             archives: &[None; 6],
         },
@@ -84,7 +84,7 @@ fn zero_improvement_time_keeps_a_legal_baseline() {
     });
     let result = super::plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0); 5],
             archives: &archives,
         },
@@ -107,7 +107,7 @@ fn a_repository_reopening_an_empty_field_covers_it_immediately() {
     }
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0), (700, 790)],
             archives: &[
                 Some(RepositoryExit {
@@ -146,7 +146,7 @@ fn staggered_births_honour_individual_presentation_clocks() {
     }
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &births,
             archives: &[None; 4],
         },
@@ -178,7 +178,7 @@ fn the_first_birth_does_not_open_a_never_born_repository() {
     let counts = vec![vec![0.0, 1.0]; 121];
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(usize::MAX, usize::MAX), (30, 120)],
             archives: &[None; 2],
         },
@@ -203,7 +203,7 @@ fn point_lifecycle_intervals_still_arrive_and_depart() {
     let counts = vec![vec![1.0; 2]; 301];
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0), (30, 30)],
             archives: &[
                 None,
@@ -232,7 +232,7 @@ fn a_second_repository_is_visible_before_its_first_service() {
     }
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0), (88, 178)],
             archives: &[None, None],
         },
@@ -248,7 +248,7 @@ fn a_second_repository_is_visible_before_its_first_service() {
 
 fn audit_case(planned: &Planned, timeline: Timeline<'_>) -> anyhow::Result<()> {
     let field = planned.plan.field();
-    checks::hard(&planned.plan, field, 4.0, timeline.live_files.len())
+    checks::hard(&planned.plan, field, 4.0, timeline.live_items.len())
 }
 
 #[test]
@@ -290,7 +290,7 @@ fn assert_produced(timeline: Timeline<'_>) {
                 &planned.plan,
                 planned.plan.field(),
                 4.0,
-                timeline.live_files,
+                timeline.live_items,
             )
             .unwrap();
             eprintln!(
@@ -309,7 +309,7 @@ fn overlapping_archives_cannot_remove_the_later_repository_early() {
     counts[480..600].fill(vec![66.0, 0.0, 36.0, 101.0]);
     counts[600..].fill(vec![66.0, 0.0, 0.0, 101.0]);
     assert_produced(Timeline {
-        live_files: &counts,
+        live_items: &counts,
         births: &[(0, 0); 4],
         archives: &[
             None,
@@ -332,7 +332,7 @@ fn an_empty_new_tile_cannot_create_a_transfer_without_a_destination() {
     counts[120..240].fill(vec![18.0, 99.0]);
     counts[240..360].fill(vec![58.0, 99.0]);
     assert_produced(Timeline {
-        live_files: &counts,
+        live_items: &counts,
         births: &[(120, 210), (0, 0)],
         archives: &[None; 2],
     });
@@ -344,7 +344,7 @@ fn a_pending_archive_does_not_skip_the_settle_deadline() {
     counts[120..600].fill(vec![18.0, 35.0, 336.0]);
     counts[600..].fill(vec![18.0, 0.0, 336.0]);
     assert_produced(Timeline {
-        live_files: &counts,
+        live_items: &counts,
         births: &[(0, 0); 3],
         archives: &[
             None,
@@ -363,7 +363,7 @@ fn simultaneous_archives_leave_an_empty_field() {
     counts[540..].fill(vec![0.0; 4]);
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0); 4],
             archives: &[Some(RepositoryExit {
                 start: 300,
@@ -390,7 +390,7 @@ fn simultaneous_births_keep_the_field_empty_until_they_arrive() {
     counts[120..].fill(vec![1.0; 4]);
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(120, 210); 4],
             archives: &[None; 4],
         },
@@ -422,7 +422,7 @@ fn a_populated_birth_reaches_settled_entitlement() {
     counts[120..].fill(vec![1.0, 13.0, 6.0]);
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0), (120, 210), (0, 0)],
             archives: &[None; 3],
         },
@@ -438,7 +438,7 @@ fn a_short_birth_can_settle_after_arriving() {
     counts[30..].fill(vec![2.0, 39.0]);
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0), (0, 39)],
             archives: &[None; 2],
         },
@@ -454,7 +454,7 @@ fn a_static_field_uses_geometry_constrained_entitlement() {
     let counts = vec![vec![68.0, 1.0, 52.0, 93.0, 36.0, 191.0]];
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0); 6],
             archives: &[None; 6],
         },
@@ -469,7 +469,7 @@ fn partition_floors_survive_coordinate_rounding() {
     let counts = vec![vec![392.0, 241.0, 201.0, 160.0, 9.0, 348.0]];
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0); 6],
             archives: &[None; 6],
         },
@@ -490,7 +490,7 @@ fn density_adjustments_cannot_drift_past_the_settle_backstop() {
     }
     match plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0); 4],
             archives: &[None; 4],
         },
@@ -528,7 +528,7 @@ fn an_archive_following_a_deletion_cannot_delay_the_backstop() {
     ];
     match plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0); 5],
             archives: &archives,
         },
@@ -547,7 +547,7 @@ fn populating_a_skeleton_keeps_swap_tails_disjoint() {
     counts[240..].fill(vec![5.0, 25.0]);
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0), (120, 210)],
             archives: &[None; 2],
         },
@@ -565,7 +565,7 @@ proptest! {
         let counts = vec![vec![1.0; repositories]];
         let births = vec![(0, 0); repositories];
         let archives = vec![None; repositories];
-        let planned = plan(Timeline { live_files: &counts, births: &births, archives: &archives }, 4.0)?;
+        let planned = plan(Timeline { live_items: &counts, births: &births, archives: &archives }, 4.0)?;
         checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).map_err(|error| TestCaseError::fail(error.to_string()))?;
     }
 }
@@ -578,11 +578,11 @@ proptest! {
         let live = vec![counts.iter().map(|&count| f32::from(count)).collect()];
         let births = vec![(0, 0); counts.len()];
         let archives = vec![None; counts.len()];
-        let planned = match plan(Timeline { live_files: &live, births: &births, archives: &archives }, 4.0) {
+        let planned = match plan(Timeline { live_items: &live, births: &births, archives: &archives }, 4.0) {
             Ok(planned) => planned,
             Err(error) => return Err(TestCaseError::fail(error.to_string())),
         };
-        audit_case(&planned, Timeline { live_files: &live, births: &births, archives: &archives }).map_err(|error| TestCaseError::fail(error.to_string()))?;
+        audit_case(&planned, Timeline { live_items: &live, births: &births, archives: &archives }).map_err(|error| TestCaseError::fail(error.to_string()))?;
     }
 
 }
@@ -645,7 +645,7 @@ impl History {
 
     fn timeline(&self) -> Timeline<'_> {
         Timeline {
-            live_files: &self.counts,
+            live_items: &self.counts,
             births: &self.births,
             archives: &self.archives,
         }
@@ -672,7 +672,7 @@ proptest! {
         };
         let repository = usize::from(visit) % initial.len();
         let end = timeline.archives[repository]
-            .map_or(timeline.live_files.len(), |exit| usize::try_from(exit.start).unwrap());
+            .map_or(timeline.live_items.len(), |exit| usize::try_from(exit.start).unwrap());
         let commits: Vec<_> = (1..end)
             .step_by(10)
             .map(|tick| super::Service { tick, repository })
@@ -700,7 +700,7 @@ proptest! {
             previous = frame;
         }
         let end = planned.plan.source_tick(planned.plan.last_tick());
-        prop_assert_eq!(end, timeline.live_files.len() - 1);
+        prop_assert_eq!(end, timeline.live_items.len() - 1);
     }
 
     #[test]
@@ -784,7 +784,7 @@ fn an_archive_arriving_mid_motion_keeps_cover() {
     };
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0); 5],
             archives: &[exit(240), None, None, None, exit(120)],
         },
@@ -813,7 +813,7 @@ fn an_archived_tile_collapses_away_from_the_neighbour_above_it() {
     });
     let planned = plan(
         Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0); 11],
             archives: &archives,
         },

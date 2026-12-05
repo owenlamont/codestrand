@@ -117,9 +117,8 @@ Tiles aim for descending area in columns, largest at the top left.
 With positive reorder lag they may hold order while commits run. Shares follow
 live file and directory counts within rank 2 and the title floors; the two-tile solver
 minimises the worst relative deviation. Rank 4 is best effort, never a reason to refuse.
-The generated
-check of ranks 4 and 5 is currently ignored. Coverage is live files × glyph width² ÷
-tile area. Layouts never reserve space for a lifetime peak.
+The generated check of ranks 4 and 5 is currently ignored. Coverage is live files ×
+glyph width² ÷ tile area. Layouts never reserve space for a lifetime peak.
 
 Every valid count timeline produces a playable schedule. Each layout event builds a
 legal route first, then improves it within `--max-planning-time`. Log each limit hit

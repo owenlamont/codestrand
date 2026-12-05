@@ -75,13 +75,13 @@ impl Forecast {
             .births
             .iter()
             .enumerate()
-            .map(|(id, &(start, _))| start == 0 && timeline.live_files[0][id] > 0.0)
+            .map(|(id, &(start, _))| start == 0 && timeline.live_items[0][id] > 0.0)
             .collect();
         let mut order = Vec::with_capacity(seen.len());
         let mut bytes = forecast.bytes() + working;
         for (commit, service) in commits.iter().enumerate() {
             seen[service.repository] = true;
-            let counts = &timeline.live_files[service.tick];
+            let counts = &timeline.live_items[service.tick];
             order.clear();
             order.extend((0..counts.len()).filter(|&id| {
                 seen[id]
@@ -246,7 +246,7 @@ mod tests {
     fn visible_newborn_and_archiving_tiles_do_not_displace_live_ranks() {
         let counts = [vec![3.0, 0.0, 2.0], vec![3.0, 1.0, 2.0]];
         let timeline = Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0), (1, 1), (0, 0)],
             archives: &[Some(RepositoryExit { start: 1, end: 2 }), None, None],
         };
@@ -274,7 +274,7 @@ mod tests {
         use crate::tile_planner::Services;
         let counts = [vec![1.0], vec![2.0]];
         let timeline = Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0)],
             archives: &[None],
         };
@@ -297,7 +297,7 @@ mod tests {
             vec![3.0, 3.0, 1.0],
         ];
         let timeline = Timeline {
-            live_files: &counts,
+            live_items: &counts,
             births: &[(0, 0); 3],
             archives: &[None, None, Some(RepositoryExit { start: 3, end: 4 })],
         };

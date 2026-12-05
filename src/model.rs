@@ -549,12 +549,13 @@ impl Avatar {
         reach: f32,
         join: impl FnOnce(Vec3, Vec2) -> Option<Vec3>,
     ) -> Option<Vec3> {
+        const AT_SEAT: f32 = 1e-4;
         let slot = self.slot.as_ref()?;
         let distance = self.position.distance(slot.world());
         let displaced = gutter.is_some() && !self.beside_gutter(gutter, radius);
         if self.presence <= 0.0
-            || !(displaced && distance > 1e-4
-                || repository != self.repository && distance > reach)
+            || !((displaced && distance > AT_SEAT)
+                || (repository != self.repository && distance > reach))
         {
             return None;
         }
@@ -4636,7 +4637,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parked_author_checks_dock_speed_before_adding_its_seat_offset() {
+    fn a_parked_author_rejects_a_dock_step_just_over_its_speed() {
         let mut sim = Simulation::two_synthetic_repositories();
         sim.advance_to(75, 60);
         let avatar = &mut sim.state.avatars[0];

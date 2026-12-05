@@ -30,7 +30,7 @@ pub(crate) use layout::packing::{MIN_TILE_SIDE_PX, minimum_tile_span};
 
 #[derive(Clone, Copy)]
 pub struct Timeline<'a> {
-    pub live_files: &'a [Vec<f32>],
+    pub live_items: &'a [Vec<f32>],
     pub births: &'a [(usize, usize)],
     pub archives: &'a [Option<RepositoryExit>],
 }
