@@ -200,7 +200,7 @@ struct Audit {
     glyph_scale: crate::model::glyph_scale::GlyphScale,
     glyph_ratios: Vec<(f32, u64, usize, usize)>,
     glyph_exemption_ticks: Vec<u64>,
-    file_counts: Vec<(usize, u64)>,
+    item_counts: Vec<(usize, u64)>,
 }
 
 pub(super) fn replay(
@@ -487,38 +487,42 @@ impl Audit {
                 self.report.worst_glyph_at = (tick, minimum.1, maximum.1);
             }
         }
-        self.measure_layout(sim, &files, &bounds, &glyph_area);
+        let mut items = files;
+        for (_, dir) in layout.dirs().filter(|(_, dir)| dir.live) {
+            items[dir.repository] += 1;
+        }
+        self.measure_layout(sim, &items, &bounds, &glyph_area);
     }
 
     fn measure_layout(
         &mut self,
         sim: &Simulation,
-        files: &[usize],
+        items: &[usize],
         bounds: &[(Vec2, Vec2)],
         glyph_area: &[f32],
     ) {
         let tick = sim.state.tick;
         let settle = Time::seconds(glyph_scale::GLYPH_RATIO_GRACE).ticks(true);
         let regions = &sim.layout().repositories;
-        self.file_counts.resize(regions.len(), (0, tick));
-        let (area, total_files) = regions
+        self.item_counts.resize(regions.len(), (0, tick));
+        let (area, total_items) = regions
             .iter()
-            .zip(files)
+            .zip(items)
             .filter_map(|(region, &count)| {
                 (count > 0)
                     .then_some(region.tile)
                     .flatten()
                     .map(|tile| (tile.area(), count))
             })
-            .fold((0.0, 0), |(area, files), (a, n)| (area + a, files + n));
+            .fold((0.0, 0), |(area, items), (a, n)| (area + a, items + n));
         let field =
             geometric_floor::bounds(regions.iter().filter_map(|region| region.tile));
         let mut least_fill = (f32::INFINITY, 0);
         let mut best_fill = (0.0, 0);
         let mut least_coverage = (f32::INFINITY, 0);
         let mut best_coverage = 0.0_f32;
-        for (repo, (region, &count)) in regions.iter().zip(files).enumerate() {
-            let (previous, changed) = &mut self.file_counts[repo];
+        for (repo, (region, &count)) in regions.iter().zip(items).enumerate() {
+            let (previous, changed) = &mut self.item_counts[repo];
             if *previous != count {
                 (*previous, *changed) = (count, tick);
             }
@@ -528,7 +532,7 @@ impl Audit {
                 continue;
             }
             let ideal =
-                area * crate::model::count(count) / crate::model::count(total_files);
+                area * crate::model::count(count) / crate::model::count(total_items);
             let floor = geometric_floor::minimum_area(tile, field);
             let error = (tile.area() / ideal.max(floor) - 1.0).abs();
             record_maximum(&mut self.report.worst_density, error, tick, repo);

@@ -99,7 +99,7 @@ thresholds.
 | 1 | Full cover apart from gutters, disjoint tiles and connected gutters | Hard |
 | 2 | Settled tiles at most 5:1 wide or 2:1 tall; every side at least 16 px | Hard |
 | 3 | Crossing-free directory edges that keep their separation geometry | Hard |
-| 4 | Settled area per live file within ±20% of the mean, floor-clamped | Target |
+| 4 | Settled area per live file or dir within ±20% of mean, floor-clamped | Target |
 | 5 | Glyph coverage within about 2.5× across tiles above their floor | Hard |
 | 6 | Largest glyphs the tile allows, with bounded look-ahead growth | Target |
 | 7 | Glyph width at most 2× the file-weighted median | Soft |
@@ -115,8 +115,9 @@ Cover counts heads and tails.
 
 Tiles aim for descending area in columns, largest at the top left.
 With positive reorder lag they may hold order while commits run. Shares follow
-live-file counts within rank 2 and the title floors; the two-tile solver minimises the
-worst relative deviation. Rank 4 is best effort, never a reason to refuse. The generated
+live file and directory counts within rank 2 and the title floors; the two-tile solver
+minimises the worst relative deviation. Rank 4 is best effort, never a reason to refuse.
+The generated
 check of ranks 4 and 5 is currently ignored. Coverage is live files × glyph width² ÷
 tile area. Layouts never reserve space for a lifetime peak.
 

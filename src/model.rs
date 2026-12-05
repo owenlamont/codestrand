@@ -1367,8 +1367,8 @@ impl Simulation {
                 .map(|sample| sample.regions(labels, geometry))
                 .collect()
         });
-        for (regions, files) in regions {
-            samples.push_with_files(regions, files);
+        for row in regions {
+            samples.push(row);
         }
         pending.clear();
     }

@@ -353,7 +353,7 @@ macOS discovers installed fonts through CoreText and Library/Fonts directories.
 | `,` / `.` | Previous or next theme |
 | W / S | Move forward / backward along camera aim; release contributor follow |
 | A / D | Strafe left / right horizontally relative to yaw; release contributor follow |
-| Right drag (released) | Orbit with world-Y yaw and pitch clamped to ±90° |
+| Right drag (released) | Orbit with world-Y yaw and pitch clamped to Â±90Â° |
 | Scroll wheel | Zoom; scroll the preset list when over the Display tab |
 | Tab | Follow or cycle visible contributors |
 | Space | Restore the fit-to-scene camera over half a second |
@@ -377,14 +377,14 @@ while playback continues. Export uses the command-line options.
 
 The Display tab has a scrollable preset list with a draggable scrollbar. Monitor native
 is first; other choices are grouped by aspect ratio, then ascending pixel size.
-Ratios use conventional display names: 3440×1440 is labelled 21:9.
+Ratios use conventional display names: 3440Ã—1440 is labelled 21:9.
 
 | Aspect | Presets (physical pixels) |
 | --- | --- |
-| 16:9 | 1280×720, 1600×900, 1920×1080, 2560×1440, 3840×2160 |
-| 16:10 | 1280×800, 1920×1200, 2560×1600 |
-| 21:9 | 2560×1080, 3440×1440, 3840×1600 |
-| 32:9 | 3840×1080, 5120×1440 |
+| 16:9 | 1280Ã—720, 1600Ã—900, 1920Ã—1080, 2560Ã—1440, 3840Ã—2160 |
+| 16:10 | 1280Ã—800, 1920Ã—1200, 2560Ã—1600 |
+| 21:9 | 2560Ã—1080, 3440Ã—1440, 3840Ã—1600 |
+| 32:9 | 3840Ã—1080, 5120Ã—1440 |
 
 Choices exceeding either dimension of the current monitor are greyed out with a reason
 and cannot be selected. Windowed choices resize the window after restoring normal
@@ -400,7 +400,7 @@ settings are open; mouse wheel input over the panel scrolls instead of zooming.
 The default camera looks straight down at the centre of the repository tile area.
 Repository tiles fit inside a fixed rectangle in world coordinates. Preview stores
 yaw and pitch explicitly, with no roll. Yaw rotates about world Y. Pitch rotates
-about the camera's local right axis and clamps to −90° through +90°, inclusive.
+about the camera's local right axis and clamps to âˆ’90Â° through +90Â°, inclusive.
 The camera can look exactly straight down or up. Yaw still rotates the view at either
 pole.
 Camera up never opposes world up. The eye stays at least 1.2 world units above the plane,
@@ -416,7 +416,7 @@ and follow orbit use the same yaw and pitch limits. At the floor, free orbit tur
 the eye instead of crossing the plane; zoom slides along the floor.
 Follow shortens its orbit radius at the floor while keeping its aim on the contributor.
 Space smoothly raises the eye and restores the
-overhead view with yaw 0°, pitch −90° and camera up pointing toward −Z.
+overhead view with yaw 0Â°, pitch âˆ’90Â° and camera up pointing toward âˆ’Z.
 
 Export defaults to the overhead perspective camera at explicit frame times;
 [scripted paths](https://codestrand.pages.dev/export/#scripted-camera) can override the view. Default
@@ -536,7 +536,7 @@ The first commit enlarges the contributor avatar, settling over 1.2 playback sec
 New files and directories descend from the contributor along a visible ray to their
 place in the tree. Deleted files grey, rise and fade over 1.2 seconds.
 
-`--contributor-inactivity-days` accepts 1–36,500 calendar days, inclusive. At the
+`--contributor-inactivity-days` accepts 1â€“36,500 calendar days, inclusive. At the
 default of 60 days without a commit across the combined history, Codestrand assumes
 the contributor has left and releases their berth. An avatar still visible greys
 and fades over 1.2 playback seconds. Another commit revives the same contributor.
@@ -565,9 +565,9 @@ Live repositories share a fixed field. When the layout needs more room, tiles, f
 gutters and contributors shrink together. The overview and fixed camera paths keep
 comparable framing across collections. Fly in during preview to see smaller details.
 The top wordmark and bottom caption reserve their own strips in the overview.
-Shared gutters separate neighbouring tiles, with no contributor band. Each tile's weight
-comes from its live file count; empty active repositories weigh as one file. Columns
-and aspect limits also affect each tile's area.
+Shared gutters separate neighbouring tiles, with no contributor band.
+Each live file and directory, including the root, counts once toward tile weight.
+Columns and aspect limits also affect each tile's area.
 
 History advances while tiles move. The first commit needing a moving tile's final
 position or size waits for it to settle; later commits remain in order. Outstanding
@@ -596,7 +596,7 @@ If none are active, the first repository has a lead-in tile.
 New tiles use a nominal 1.5 seconds of lead-in and settle before their first commit.
 Growth can overlap for nearby arrivals. Commits retain their order.
 
-Shared boundaries move to balance area against live file counts. When counts change
+Shared boundaries move to balance area against tile weights. When weights change
 the size order, tiles swap places, transfer between columns or insert into a new
 position. A moving tile keeps its files and title in a rectangular head, and a tail in
 the tile's background colour covers the ground it is leaving. Tile edges move at up to
@@ -608,7 +608,7 @@ fade and closure, only gutters show the background. Tiles stay disjoint during e
 rank (0 through 4294967295 inclusive). The default, 4294967295, has no forced deadline.
 Set it to 0 for eager reordering. With positive lag, a reorder can use a gap in
 activity. If it would delay a commit, tiles can keep their order while their areas
-follow the file counts. At a finite deadline, a reorder reserves the tiles it moves.
+follow the tile weights. At a finite deadline, a reorder reserves the tiles it moves.
 Rays already in flight to those tiles land first. Commits to other tiles can continue
 in order until a commit needs a moving tile. That commit waits for the move to finish.
 The deadline is best effort when the planner cannot find a ranked route within its limit.
@@ -626,7 +626,7 @@ Use `--max-overdue-tile-pause` to allow a contributor pause per reorder (0 throu
 86400 seconds inclusive, default 0). Budgets below 1/60 second allow no pause.
 A tile qualifies after **more than**
 `--overdue-tile-commits` consecutive commits outside the same ideal rank range
-(0 through 4294967295 inclusive, default 1). Repositories tied by live-file count can
+(0 through 4294967295 inclusive, default 1). Repositories tied by weight can
 occupy any rank in their tie. Births and archives accrue no debt. The move must put
 the tile in range for
 **at least** `--min-stable-rank-commits` further commits after it finishes. The
@@ -643,8 +643,8 @@ Settled tiles are at most five times as wide as tall and at most twice as tall a
 inclusive, and every side is at least 16 reference pixels. A title keeps at least four
 pixels of letter height, which sets a wider minimum for tiles with long names. If no
 layout fits every title, playback continues and the title returns when it fits.
-`--gutter` sets spacing in 1280×720 reference pixels. The default is `4` and the
-range is `0`–`20`, inclusive. Tiles touch at `0`. The camera fits the whole field.
+`--gutter` sets spacing in 1280Ã—720 reference pixels. The default is `4` and the
+range is `0`â€“`20`, inclusive. Tiles touch at `0`. The camera fits the whole field.
 Contributor names prefer clear space outside the file and directory layout, with a
 small margin. Names may overlap content at tile edges when space is tight.
 Different content shapes can leave space inside a uniformly fitted tile.
@@ -873,7 +873,7 @@ fade, then fades out with the backing.
 Overlapping snippets may overlap freely without collision or viewport-edge hiding.
 
 Samples come from actual changed lines: up to three per file and twelve per commit,
-preferring lines of 16–60 bytes, inclusive. Lines over 72 bytes before trimming,
+preferring lines of 16â€“60 bytes, inclusive. Lines over 72 bytes before trimming,
 non-ASCII text, controls and trivial lines are omitted. Binary files and submodules
 have no samples.
 Selection is deterministic; crowded commits use path order to spend the budget.

@@ -72,10 +72,9 @@ impl RegionSample {
         &self,
         labels: &[String],
         geometry: crate::theme::Geometry,
-    ) -> (Vec<RepositoryRegion>, Vec<f32>) {
+    ) -> Vec<RepositoryRegion> {
         let mut supports = vec![[f32::NEG_INFINITY; 8]; labels.len()];
         let mut counts = vec![0_u32; labels.len()];
-        let mut files = vec![0_u32; labels.len()];
         for dir in self.dirs.iter().filter(|dir| dir.live) {
             counts[dir.repository] = counts[dir.repository].saturating_add(1);
             super::outline::include(
@@ -92,7 +91,6 @@ impl RegionSample {
             let dir = &self.dirs[file.dir];
             if file.counted {
                 counts[dir.repository] = counts[dir.repository].saturating_add(1);
-                files[dir.repository] = files[dir.repository].saturating_add(1);
             }
             let presence = super::visible_presence(
                 file.presence,
@@ -111,7 +109,7 @@ impl RegionSample {
                 }
             }
         }
-        let regions = labels
+        labels
             .iter()
             .enumerate()
             .map(|(repository, label)| {
@@ -122,7 +120,11 @@ impl RegionSample {
                     low,
                     high,
                     live: self.live[repository],
-                    items: crate::model::count_u32(counts[repository]),
+                    items: if self.live[repository] {
+                        crate::model::count_u32(counts[repository])
+                    } else {
+                        0.0
+                    },
                     tile: None,
                     gutter: None,
                     outline,
@@ -131,11 +133,7 @@ impl RegionSample {
                     stretch: Vec2::ONE,
                 }
             })
-            .collect();
-        (
-            regions,
-            files.into_iter().map(crate::model::count_u32).collect(),
-        )
+            .collect()
     }
 }
 
@@ -387,6 +385,18 @@ mod tests {
         }
         crate::repositories::namespace(&mut events, index);
         events
+    }
+
+    #[test]
+    fn tile_weight_counts_the_root_and_each_live_file_and_directory() {
+        let mut layout = Layout::planned_paths(&["src/main.rs"], 0);
+        layout.add("src/main.rs", 0.0, 0);
+        for (live, expected) in [(false, 0.0), (true, 3.0)] {
+            let regions = layout
+                .region_sample(&[live])
+                .regions(&["repo".to_owned()], Theme::neon().geometry());
+            assert_eq!(regions[0].items, expected);
+        }
     }
 
     fn snapshot(simulation: &Simulation) -> Vec<(u64, String, Vec2)> {
