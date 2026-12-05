@@ -186,8 +186,10 @@ least two pixels wide before collapse fades them. Only the part of an edge insid
 view sets this minimum. File glyphs disappear when their diameter falls below one
 physical pixel across the visible part of the tile. Directory edges disappear when
 the visible tile measures less than 16 physical pixels across its narrowest direction.
-Rounded joins keep the same brightness as isolated edges. When glyphs are visible,
-a square marks the tile root or a directory awaiting its first edge.
+With directory collapse enabled, dense tiles fade their deepest branches first.
+When a tile above the cutoff has no discernible branch, a square marks its root.
+Rounded joins keep the same brightness as isolated edges. A directory awaiting its
+first edge also appears as a square while its glyph is visible.
 
 ## File heat
 

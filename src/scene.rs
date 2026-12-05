@@ -1600,6 +1600,29 @@ fn sync_lod(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
     } else {
         simulation.seconds()
     };
+    let view = world
+        .query_filtered::<(&Camera, &Transform, &Projection), With<SceneCamera>>()
+        .single(world)
+        .ok()
+        .map(|(camera, transform, projection)| {
+            let view = names::View {
+                clip_from_world: projection.get_clip_from_view()
+                    * transform.to_matrix().inverse()
+                    * simulation.field_space().transform().to_matrix(),
+                viewport: reference_viewport(camera),
+            };
+            let screen = (simulation.theme().name == crate::theme::ThemeName::Neon)
+                .then(|| neon::Screen {
+                    clip: view.clip_from_world,
+                    half_viewport: camera
+                        .physical_viewport_size()
+                        .map_or(view.viewport, UVec2::as_vec2)
+                        * 0.5,
+                });
+            (view, screen)
+        });
+    pools.lod.screen = view.as_ref().and_then(|(_, screen)| *screen);
+
     if simulation.collapse_directories {
         let field = simulation.field_space();
         pools.lod.sample_clocks(
@@ -1612,30 +1635,12 @@ fn sync_lod(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
                 height,
                 fov,
             },
+            field.scale(),
         );
     } else {
         pools.lod.disable(layout);
     }
-    pools.lod.screen = None;
-    if let Ok((camera, transform, projection)) = world
-        .query_filtered::<(&Camera, &Transform, &Projection), With<SceneCamera>>()
-        .single(world)
-    {
-        let view = names::View {
-            clip_from_world: projection.get_clip_from_view()
-                * transform.to_matrix().inverse()
-                * simulation.field_space().transform().to_matrix(),
-            viewport: reference_viewport(camera),
-        };
-        if simulation.theme().name == crate::theme::ThemeName::Neon {
-            pools.lod.screen = Some(neon::Screen {
-                clip: view.clip_from_world,
-                half_viewport: camera
-                    .physical_viewport_size()
-                    .map_or(view.viewport, UVec2::as_vec2)
-                    * 0.5,
-            });
-        }
+    if let Some((view, _)) = view {
         pools.names.sample(simulation, &view);
         pools.lod.expand_names(layout, &pools.names.targets);
     }
@@ -2021,7 +2026,7 @@ fn sync_directory_edges(
         .dirs()
         .filter_map(|(index, dir)| {
             let parent_index = dir.parent?;
-            let detail = pools.lod.edge_detail()[parent_index];
+            let detail = pools.lod.incoming_edge(index, parent_index);
             if !dir.has_landed_file || detail == 0.0 {
                 return None;
             }
@@ -2121,28 +2126,34 @@ fn sync_structure(
         &palette.edge,
     );
     for (entity, &(index, dir)) in pool.iter().zip(&dirs) {
-        set_directory_mesh_and_material(
-            world,
-            *entity,
-            palette,
-            pools.hues.slots[index],
-            dir.depth,
-        );
+        let slot = pools.hues.slots[index];
+        set_mesh(world, *entity, palette.directory_cube(slot, dir.depth));
+        let mut material = palette.directory(slot, dir.depth);
         let (grey, alpha, rise) = simulation.repository_effect(dir.repository);
         let detail = pools.lod.detail[index];
+        let mut node_scale = dir.scale * detail;
+        if dir.parent.is_none()
+            && let Some(&width) = pools.lod.root_width.get(dir.repository)
+            && width > 0.0
+        {
+            node_scale =
+                node_scale.max(width / simulation.theme().directory_node_scale.x);
+            material = palette.directory(dir.repository, 1);
+        }
+        set_material(world, *entity, material);
         let target = ground(dir.position).with_y(rise - 0.05);
         let pose = directory_arrival_position(
             simulation,
             &mut pools.directory_arrival_beams,
             index,
             target,
-            detail > 0.0,
+            node_scale > 0.0,
         );
         if let Some((position, size)) = pose
             && let Some(mut transform) = world.get_mut::<Transform>(*entity)
         {
             transform.set_if_neq(Transform::from_translation(position).with_scale(
-                simulation.theme().directory_node_scale * detail * dir.scale * size,
+                simulation.theme().directory_node_scale * node_scale * size,
             ));
         }
         let represented_by_edge = simulation.theme().name
@@ -2150,11 +2161,11 @@ fn sync_structure(
             && dir.has_landed_file
             && dir
                 .parent
-                .is_some_and(|parent| pools.lod.edge_detail()[parent] > 0.0);
+                .is_some_and(|parent| pools.lod.incoming_edge(index, parent) > 0.0);
         set_visible(
             world,
             *entity,
-            detail > 0.0 && pose.is_some() && !represented_by_edge,
+            node_scale > 0.0 && pose.is_some() && !represented_by_edge,
         );
         fade(world, *entity, grey, alpha);
     }
@@ -4382,8 +4393,7 @@ mod tests {
         assert!(full >= 2.0);
         assert_eq!(full.to_bits(), width(world, branch).to_bits());
         let (_, leaf) = playback.0.layout().files().next().unwrap();
-        let parent = playback.0.layout().dir(leaf.dir).parent.unwrap();
-        pools.lod.edge_detail[parent] = 0.5;
+        pools.lod.edge_detail[leaf.dir] = 0.5;
         sync_directory_edges(world, &palette, &mut pools, &playback.0);
         assert_eq!(full.to_bits(), width(world, trunk).to_bits());
         assert_eq!((full * 0.5).to_bits(), width(world, branch).to_bits());
