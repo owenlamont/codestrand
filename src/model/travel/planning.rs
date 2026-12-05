@@ -30,11 +30,19 @@ impl Capture {
     }
 
     fn departure_point(&self, trip: &Trip, tick: u64, speed: f32) -> Option<Vec2> {
-        let Some(waiting) = self.waiting_position(trip, tick.saturating_sub(1)) else {
-            return self
-                .pose(trip.author, tick)
-                .filter(|pose| pose.seated)
-                .map(|pose| pose.point);
+        let waiting = if let Some(waiting) =
+            self.waiting_position(trip, tick.saturating_sub(1))
+        {
+            waiting
+        } else {
+            let pose = self.pose(trip.author, tick)?;
+            if pose.seated {
+                return Some(pose.point);
+            }
+            if trip.kind != TripKind::Relocation {
+                return None;
+            }
+            self.pose(trip.author, tick.saturating_sub(1))?.actual
         };
         let cells = super::network(self.row(tick).iter().flatten().copied());
         if super::on_network(waiting, &cells) {
@@ -275,7 +283,13 @@ fn moving_route(
         .or_else(|| {
             capture
                 .pose(trip.author, trip.departure.saturating_sub(1))
-                .map(|pose| pose.point)
+                .map(|pose| {
+                    if trip.kind == TripKind::Relocation && !pose.seated {
+                        pose.actual
+                    } else {
+                        pose.point
+                    }
+                })
         })?;
     if peak > speed + 0.05 || track.first()?.distance(previous) * 60.0 > speed + 0.05 {
         return None;
@@ -868,7 +882,7 @@ pub(super) fn align_arrivals<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Plan, Service, Statistics, slots::Dock};
+    use super::super::{Plan, Service, slots::Dock};
     use super::*;
 
     #[test]
@@ -1228,6 +1242,31 @@ mod tests {
     }
 
     #[test]
+    fn a_displaced_contributor_can_relocate_from_its_actual_gutter() {
+        let mut capture = fixture();
+        let (mut planned, _) =
+            trips(&capture, 480.0, crate::model::BotTravel::Walk, true);
+        let trip = &mut planned[0];
+        trip.kind = TripKind::Relocation;
+        let origin = Vec2::new(-100.0, 25.0);
+        for pose in &mut capture.poses[trip.author] {
+            pose.seated = false;
+            pose.actual = origin;
+        }
+        let route = timed_approach(
+            &capture,
+            trip,
+            last_release(&capture, trip),
+            480.0,
+            &mut Router::default(),
+            None,
+        )
+        .expect("the observed gutter can start a speed-certified route");
+        assert_eq!(route.source, origin);
+        assert!(!route.route.is_empty());
+    }
+
+    #[test]
     fn a_relocation_that_reaches_the_same_berth_needs_no_walk() {
         let capture = fixture();
         let (mut planned, _) =
@@ -1285,6 +1324,7 @@ mod tests {
                 .map(|author| {
                     (0..=460)
                         .map(|tick| Pose {
+                            actual: Vec2::ZERO,
                             tick,
                             point: Vec2::new(
                                 if author == 0 && tick < 400 {
@@ -1333,12 +1373,7 @@ mod tests {
         assert!(trips[0].route.duration + ticks_duration(70) > ticks_duration(90));
         let plan = Plan {
             trips,
-            docks: std::collections::BTreeMap::new(),
-            replanning: false,
-            frozen: 0,
-            occupancy: std::collections::BTreeMap::new(),
-            unreached_docks: std::collections::BTreeMap::new(),
-            stats: Statistics::default(),
+            ..Plan::default()
         };
         assert!(plan.sample(0, 69).is_none());
         assert!(plan.walking(0, 90));
@@ -1356,12 +1391,7 @@ mod tests {
         let (trips, _) = trips(&capture, 480.0, crate::model::BotTravel::Walk, true);
         let plan = Plan {
             trips,
-            docks: std::collections::BTreeMap::new(),
-            replanning: false,
-            frozen: 0,
-            occupancy: std::collections::BTreeMap::new(),
-            unreached_docks: std::collections::BTreeMap::new(),
-            stats: Statistics::default(),
+            ..Plan::default()
         };
         assert!(!plan.travelling(0, 90));
         assert!(plan.sample(0, 90).is_none());
@@ -1387,12 +1417,7 @@ mod tests {
         let (trips, _) = trips(&capture, 480.0, crate::model::BotTravel::Walk, true);
         let expected = Plan {
             trips,
-            docks: std::collections::BTreeMap::new(),
-            replanning: false,
-            frozen: 0,
-            occupancy: std::collections::BTreeMap::new(),
-            unreached_docks: std::collections::BTreeMap::new(),
-            stats: Statistics::default(),
+            ..Plan::default()
         }
         .report(crate::model::framing::FieldSpace::IDENTITY);
         for pose in &mut capture.poses[1] {
@@ -1404,12 +1429,7 @@ mod tests {
             expected,
             Plan {
                 trips,
-                docks: std::collections::BTreeMap::new(),
-                replanning: false,
-                frozen: 0,
-                occupancy: std::collections::BTreeMap::new(),
-                unreached_docks: std::collections::BTreeMap::new(),
-                stats: Statistics::default()
+                ..Plan::default()
             }
             .report(crate::model::framing::FieldSpace::IDENTITY)
         );
@@ -1424,12 +1444,7 @@ mod tests {
         assert_eq!(trips[0].departure, 13);
         let plan = Plan {
             trips,
-            docks: std::collections::BTreeMap::new(),
-            replanning: false,
-            frozen: 0,
-            occupancy: std::collections::BTreeMap::new(),
-            unreached_docks: std::collections::BTreeMap::new(),
-            stats: Statistics::default(),
+            ..Plan::default()
         };
         assert!(!plan.travelling(0, 11));
         assert!(!plan.travelling(0, 12));

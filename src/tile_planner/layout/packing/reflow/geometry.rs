@@ -77,12 +77,43 @@ pub(super) fn fills_field(layout: &Layout, field: Tile) -> bool {
                 && tile.high.cmple(field.high + tolerance).all()
                 && tile.low.cmple(tile.high).all()
         })
-        && super::compatible(&layout.gutters, &layout.gutters)
+        && layout.gutters.iter().enumerate().all(|(i, cell)| {
+            cell.is_none_or(|a| {
+                layout.gutters[..i]
+                    .iter()
+                    .flatten()
+                    .all(|&b| !super::sequence::overlap(a, b))
+            })
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_rows_allow_roundoff_at_the_shared_seam() {
+        let field = Tile {
+            low: Vec2::ZERO,
+            high: Vec2::ONE,
+        };
+        let seam = 0.204_376_43_f32;
+        let row = |low, high| {
+            Some(Tile {
+                low: Vec2::new(0.0, low),
+                high: Vec2::new(1.0, high),
+            })
+        };
+        let mut layout = Layout {
+            gutters: vec![row(0.0, seam.next_up()), row(seam, 1.0)],
+            ..Layout::default()
+        };
+        assert!(fills_field(&layout, field));
+
+        // Equal areas can conceal a gap at the top and an overlap at the seam.
+        layout.gutters[1] = row(seam - 0.01, 0.99);
+        assert!(!fills_field(&layout, field));
+    }
 
     #[test]
     fn settled_glass_uses_configured_gutters_and_detects_missing_geometry() {

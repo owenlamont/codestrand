@@ -107,6 +107,13 @@ impl RegionSample {
                         0.0,
                     );
                 }
+            } else {
+                // A gliding file remains a ray target outside its destination directory.
+                super::outline::include(
+                    &mut supports[dir.repository],
+                    file.position,
+                    0.0,
+                );
             }
         }
         labels
@@ -397,6 +404,19 @@ mod tests {
                 .regions(&["repo".to_owned()], Theme::neon().geometry());
             assert_eq!(regions[0].items, expected);
         }
+    }
+
+    #[test]
+    fn planned_outline_contains_a_gliding_file_before_its_glyph_is_visible() {
+        let mut layout = Layout::planned_paths(&["relocated/file.rs"], 0);
+        layout.add("relocated/file.rs", 0.0, 0);
+        let mut sample = layout.region_sample(&[true]);
+        // The file is still at its old position when its destination directory fits.
+        let old_position = Vec2::new(0.0, 20.0);
+        sample.files[0].presence = 1.0;
+        sample.files[0].position = old_position;
+        let regions = sample.regions(&["repo".to_owned()], Theme::neon().geometry());
+        assert!(regions[0].high.y >= old_position.y);
     }
 
     fn snapshot(simulation: &Simulation) -> Vec<(u64, String, Vec2)> {

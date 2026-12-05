@@ -272,7 +272,7 @@ fn envelope(a: Tile, b: Tile) -> Tile {
     }
 }
 
-fn overlap(a: Tile, b: Tile) -> bool {
+pub(super) fn overlap(a: Tile, b: Tile) -> bool {
     (a.high.min(b.high) - a.low.max(b.low)).min_element() > 1e-6
 }
 

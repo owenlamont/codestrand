@@ -329,6 +329,8 @@ fn pinned_seats(state: &State, plan: &travel::Plan) -> Vec<bool> {
         .enumerate()
         .map(|(index, avatar)| {
             avatar.transmitting
+                || avatar.travelling
+                    && super::tick_time(state.tick) <= avatar.arrivals_land
                 || state.casting_ring_seat(index).is_some()
                     && !plan.travelling(index, state.tick)
         })
@@ -707,6 +709,38 @@ mod tests {
         newcomer.projection_scale = slots::projection_scale(newcomer.position);
         state.avatars.push(newcomer);
         sim
+    }
+
+    #[test]
+    fn a_walking_author_reaches_the_gutter_before_casting_at_a_corner() {
+        let mut sim = crowded_first_seat();
+        let tile = sim.state.layout.repositories[0].gutter.unwrap();
+        let corner = travel::field_rect(tile).min;
+        let avatar = &mut sim.state.avatars[0];
+        avatar.travelling = true;
+        avatar.position = slots::world(corner - Vec2::splat(2.0));
+        assert!(!avatar.beside_gutter(Some(tile), 4.0));
+        avatar.position = slots::world(corner);
+        assert!(avatar.beside_gutter(Some(tile), 4.0));
+    }
+
+    #[test]
+    fn a_parked_contributor_yields_to_a_walker_returning_to_cast() {
+        let mut sim = crowded_first_seat();
+        let now = sim.seconds();
+        let state = &mut *sim.state;
+        let position = state.avatars[0].position;
+        state.avatars[0].transmitting = false;
+        let caster = &mut state.avatars[1];
+        caster.travelling = true;
+        caster.presence = 1.0;
+        caster.arrivals_land = now + super::super::ARRIVAL_SECONDS;
+        caster.position = position;
+        let previous = [Some(position), Some(position + Vec3::X * 0.5)];
+
+        clear_seat_transitions(state, &travel::Plan::default(), &previous, 0.5);
+        assert_eq!(state.avatars[1].position, position);
+        assert_ne!(state.avatars[0].position, position);
     }
 
     #[test]

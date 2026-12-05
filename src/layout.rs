@@ -668,7 +668,7 @@ impl Layout {
     /// Keeps the file's identity and current position while it glides to its new slot.
     pub(super) fn rename(&mut self, from: &str, to: &str, author: usize) -> u64 {
         self.revision += 1;
-        let delay = crate::model::tick_seconds();
+        let delay = crate::model::ADD_DELAY;
         let Some(id) = self.file_index.remove(from) else {
             return self.add(to, delay, author);
         };
@@ -1079,6 +1079,19 @@ mod tests {
         assert_eq!(layout.files[&kept].slot_offset, spiral(1));
         assert_eq!(layout.rename("target/moved", "target/renamed", 0), kept);
         assert_eq!(layout.files[&kept].slot_offset, spiral(1));
+    }
+
+    #[test]
+    fn a_rename_into_a_new_directory_leaves_time_to_start_its_ray() {
+        let mut layout = Layout::planned_paths(&["file.rs", "relocated/file.rs"], 0);
+        let id = layout.add("file.rs", 0.0, 0);
+        layout.settle(60, DT);
+        layout.rename("file.rs", "relocated/file.rs", 0);
+        layout.step(DT);
+        let dir = layout.dir(layout.file(id).unwrap().dir);
+        let arrival = dir.arrival.unwrap();
+        assert_eq!(arrival.progress, 0.0);
+        assert!(arrival.delay > 0.0);
     }
 
     #[test]
