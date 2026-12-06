@@ -2303,8 +2303,9 @@ impl State {
     pub(super) fn avatar_label(&self, avatar: &super::Avatar) -> super::Label {
         let fade = 2.0 * avatar.settled - 1.0;
         if let Some(name) = &avatar.name_visibility.placement {
-            let point = avatar.leaving_name.filter(|_| fade < 0.0);
-            let shown = if point.is_some() {
+            // A name leaving its old place fades out as it was shown there.
+            let leaving = avatar.leaving_name.as_ref().filter(|_| fade < 0.0);
+            let shown = if leaving.is_some() {
                 -fade
             } else {
                 fade.max(0.0)
@@ -2314,10 +2315,10 @@ impl State {
                 / (framing::DISTANCE - MIN_AVATAR_HEIGHT);
             return super::Label {
                 repository: None,
-                position: world(point.unwrap_or(name.point) * reference) + focus,
-                text: name.text.clone(),
+                position: world(leaving.unwrap_or(name).point * reference) + focus,
+                text: leaving.unwrap_or(name).text.clone(),
                 kind: super::LabelKind::Avatar,
-                scale: name.scale,
+                scale: leaving.unwrap_or(name).scale,
                 opacity: avatar.name_visibility.opacity * avatar.presence * shown,
                 priority: avatar.activity,
             };

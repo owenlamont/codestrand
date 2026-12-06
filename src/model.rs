@@ -463,7 +463,7 @@ pub(super) struct Avatar {
     settled: f32,
     /// Where the name stood when a walk to a seat began; it fades out there over the
     /// walk's first half while the name at the seat fades in over the second.
-    leaving_name: Option<Vec2>,
+    leaving_name: Option<names::Placement>,
     /// The seat offset last parked at, whose change starts a settle.
     seat: Vec2,
     travelling: bool,
@@ -627,7 +627,7 @@ impl Avatar {
                 .flatten();
             if seated && self.presence > 0.0 && distance > 1e-4 && distance < reach {
                 self.settle = Some((self.position, now));
-                self.leaving_name = before.map(|name| name.point);
+                self.leaving_name = before;
             }
             let seat = match self.settle {
                 Some((from, begun)) if now - begun < SETTLE_SECONDS => {

@@ -70,13 +70,15 @@ impl Avatar {
             dock_walk,
             ring_arrivals,
             pending_arrivals,
+            leaving_name,
         ) = retained_fields!(self, Avatar {
-            key, name, display_name, touched, name_visibility, slot, dock_walk, ring_arrivals, pending_arrivals;
+            key, name, display_name, touched, name_visibility, slot, dock_walk, ring_arrivals, pending_arrivals,
+            leaving_name;
             expires, arrived, lifecycle_scale, grey, display_until, display_opacity, portrait, position, target, repository,
             last_transfer_revision, arrivals_land, body_arrivals_land, last_active, presence, slot_presence, projection_scale,
             activity, commit,
             dock_since, gutter_entry, slot_origin, group, dismissed, ring_presence,
-            ring_capacity, casting_ring, settle, settled, leaving_name, seat, travelling, transmitting,
+            ring_capacity, casting_ring, settle, settled, seat, travelling, transmitting,
         });
         let (placement,) = retained_fields!(name_visibility, Visibility {
             placement; joint_exhausted, joint_clear, opacity, visible, full_clear_since,
@@ -90,6 +92,9 @@ impl Avatar {
                 pending_arrivals.capacity(),
             )
             + placement.as_ref().map_or(0, names::Placement::replay_bytes)
+            + leaving_name
+                .as_ref()
+                .map_or(0, names::Placement::replay_bytes)
             + slot.as_ref().map_or(0, slots::Placement::replay_bytes)
             + dock_walk
                 .as_ref()

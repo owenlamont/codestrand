@@ -1488,3 +1488,49 @@ fn a_transmitting_author_away_from_its_dock_stays_inside_the_view() {
     let (events, labels, options) = history.scenario(Some(&variation));
     replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
 }
+
+/// At 32.58 s a contributor takes a new seat; its old name fades at its old place with
+/// the old text and scale, not the new placement's wider ones, which ran 31 px off the
+/// right edge of the view.
+#[test]
+fn a_leaving_name_fades_with_the_text_and_scale_it_had() {
+    let history = History {
+        repositories: 9,
+        files_per_repo: 3,
+        skew: Skew::ChangingRank,
+        archive: 1,
+        shared_contributor: false,
+        writes: vec![1, 5, 7, 4, 7, 9, 6, 2, 0, 5, 5, 1, 5, 1, 3, 2, 5, 10, 8],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 7,
+            max_depth: 4,
+            suffix_offset: 9,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 6,
+            seconds_per_day: 0.35,
+            max_idle_seconds: 0.25,
+            avatar_max_speed: 480.0,
+            avatar_size: 2.0,
+            gutter: 4.0,
+            fragment_speed: 0.75,
+            bot_travel: BotTravel::Fade,
+            uncapped_walk: true,
+            shared_bot: true,
+        },
+        names: Names {
+            labels: vec!["Repository".into()],
+            segments: (0..16).map(|i| format!("s{i}")).collect(),
+            authors: (0..12)
+                .map(|i| format!("Contributor named at length {i:02}"))
+                .collect(),
+        },
+        simultaneous_births: false,
+        window_seconds: Some(3.5),
+        max_reorder_lag: 0,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+}
