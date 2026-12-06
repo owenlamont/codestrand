@@ -256,6 +256,16 @@ fn seat_offset(seat: u8, capacity: u8, edge: u8, radius: f32) -> Vec2 {
     ring_offset(capacity, edge, radius) + seat_around(seat, capacity, edge, radius)
 }
 
+/// How far a caster away from its dock moves with its own spot on a tile whose
+/// gutter changes from `before` to `after`.
+pub(super) fn spot_carry(position: Vec3, before: Tile, after: Tile) -> Vec3 {
+    let spot = field_point(position);
+    let size = ((before.high - before.low) * HALF).max(Vec2::splat(1e-6));
+    let relative = (spot - before.low * HALF) / size;
+    let carried = after.low * HALF + relative * (after.high - after.low) * HALF;
+    world(carried) - world(spot)
+}
+
 pub(super) fn world(point: Vec2) -> Vec3 {
     ground(framing::field_to_world(point / HALF)) + Vec3::Y * MIN_AVATAR_HEIGHT
 }

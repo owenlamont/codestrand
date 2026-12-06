@@ -2851,19 +2851,18 @@ impl State {
             };
             let from = slot.dock.on_network(before);
             let to = slot.dock.on_network(after);
-            let anchored = avatar.transmitting
-                || carried_seat.is_some()
-                || avatar.position.distance_squared(slot.world()) < 1e-8;
+            let docked = avatar.position.distance_squared(slot.world()) < 1e-8;
             slot.point += to - from;
-            if anchored {
+            if docked || avatar.transmitting || carried_seat.is_some() {
                 let maximum = self.avatar_max_speed
                     * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
                     * tick_seconds();
-                avatar.follow_dock(
-                    slots::world(to) - slots::world(from),
-                    maximum,
-                    carried_seat,
-                );
+                let translation = if docked || carried_seat.is_some() {
+                    slots::world(to) - slots::world(from)
+                } else {
+                    slots::spot_carry(avatar.position, before, after)
+                };
+                avatar.follow_dock(translation, maximum, carried_seat);
             }
         }
     }

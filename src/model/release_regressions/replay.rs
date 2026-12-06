@@ -134,6 +134,9 @@ struct ContributorFrame {
     position: Vec3,
     presence: f32,
     dock: Option<(slots::Dock, Vec3)>,
+    /// Whether the contributor sits on its dock rather than casting away from it.
+    docked: bool,
+    gutter: Option<crate::layout::packing::Tile>,
     carry: Carry,
     travelling: bool,
     fading_lifecycle: bool,
@@ -157,6 +160,11 @@ impl ContributorFrame {
             dock: dock
                 .zip(gutter)
                 .map(|(dock, tile)| (dock, slots::world(dock.on_network(tile)))),
+            docked: ring_dock.is_some()
+                || avatar.slot.as_ref().is_some_and(|slot| {
+                    avatar.position.distance_squared(slot.world()) < 1e-8
+                }),
+            gutter,
             carry: if ring_dock.is_some() {
                 Carry::Ring
             } else if avatar.transmitting
@@ -840,13 +848,17 @@ impl Audit {
                         "tick {tick}: {name} lost their casting dock"
                     )));
                 };
+                let carried = match before.gutter.zip(after.gutter) {
+                    Some((old, new)) if !before.docked => {
+                        slots::spot_carry(before.position, old, new)
+                    }
+                    _ => anchor - old_anchor,
+                };
                 prop_assert!(
                     before.repository == after.repository
                         && old_dock == dock
                         && after.presence >= before.presence - 1e-5
-                        && (after.position - before.position)
-                            .distance(anchor - old_anchor)
-                            < 1e-4,
+                        && (after.position - before.position).distance(carried) < 1e-4,
                     "tick {}: {} moved or faded while casting in repo {}",
                     tick,
                     name,
@@ -865,8 +877,13 @@ impl Audit {
                             && before.carry != Carry::None
                             && !sim.travel.travelling(author, tick)
                     })
-                    .map_or(Vec3::ZERO, |((dock, anchor), tile)| {
-                        slots::world(dock.on_network(tile)) - anchor
+                    .map_or(Vec3::ZERO, |((dock, anchor), tile)| match before.gutter {
+                        Some(old)
+                            if before.carry == Carry::Casting && !before.docked =>
+                        {
+                            slots::spot_carry(before.position, old, tile)
+                        }
+                        _ => slots::world(dock.on_network(tile)) - anchor,
                     });
                 if before.carry == Carry::Parked && carried.length() > cap {
                     carried = Vec3::ZERO;

@@ -1444,12 +1444,11 @@ fn an_envelope_replays_the_walk_in_that_delays_its_arrivals() {
     replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
 }
 
-/// Commit 13's author transmits from the bottom-left corner, 43 units from its dock on
-/// the left tile's right edge; at 24.37 s that edge moves 0.78 left and the author is
-/// carried with it, 2 px past the left edge of the view.
+/// Commit 13's author casts from the bottom-left corner, 43 units from its dock on the
+/// left tile's right edge; when that edge moves 0.78 left at 24.37 s, the author keeps
+/// its own spot rather than following the dock 2 px out of view.
 #[test]
-#[ignore = "a transmitting author away from its dock follows the dock out of view"]
-fn a_transmitting_author_away_from_its_dock_stays_inside_the_view() {
+fn a_caster_away_from_its_dock_keeps_its_own_spot_on_the_tile() {
     let history = History {
         repositories: 2,
         files_per_repo: 3,
