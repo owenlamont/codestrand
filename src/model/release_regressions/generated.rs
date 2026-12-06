@@ -1433,8 +1433,52 @@ fn an_envelope_replays_the_walk_in_that_delays_its_arrivals() {
         },
         names: Names {
             labels: vec!["Repository".into()],
-            segments: vec!["src".into(), "lib".into(), "docs".into()],
+            segments: (0..16).map(|i| format!("s{i}")).collect(),
             authors: vec!["Ann".into(), "Bo".into(), "Cy".into()],
+        },
+        simultaneous_births: false,
+        window_seconds: Some(3.5),
+        max_reorder_lag: 0,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+}
+
+/// Commit 13's author waits in a two-seat party at its own slot, 2 px past the left
+/// edge of the view, at 24.37 s.
+#[test]
+#[ignore = "a party member parked at its own slot clips the left edge of the view"]
+fn a_parked_party_member_stays_inside_the_view() {
+    let history = History {
+        repositories: 2,
+        files_per_repo: 3,
+        skew: Skew::ChangingRank,
+        archive: 0,
+        shared_contributor: false,
+        writes: vec![0, 0, 0, 0, 0, 5, 0, 0, 2, 0, 0, 4],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 7,
+            max_depth: 4,
+            suffix_offset: 9,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 6,
+            seconds_per_day: 0.35,
+            max_idle_seconds: 0.25,
+            avatar_max_speed: 480.0,
+            avatar_size: 2.0,
+            gutter: 4.0,
+            fragment_speed: 0.75,
+            bot_travel: BotTravel::Fade,
+            uncapped_walk: true,
+            shared_bot: true,
+        },
+        names: Names {
+            labels: vec!["Repository".into()],
+            segments: (0..16).map(|i| format!("s{i}")).collect(),
+            authors: (0..12).map(|i| format!("Author {i}")).collect(),
         },
         simultaneous_births: false,
         window_seconds: Some(3.5),

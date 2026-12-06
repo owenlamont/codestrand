@@ -4,10 +4,10 @@ pub(super) fn scale(active: usize) -> f32 {
     (1.0 / (1.0 + super::count(active.saturating_sub(3)) * 0.035).sqrt()).max(0.72)
 }
 
-/// `text` cut to at most `limit` display columns, ending in `…`, without splitting a
-/// grapheme cluster.
 use crate::display_name::columns;
 
+/// `text` cut to at most `limit` display columns, ending in `…`, without splitting a
+/// grapheme cluster.
 pub(super) fn elide(text: &str, limit: usize) -> String {
     if columns(text) <= limit {
         return text.to_owned();

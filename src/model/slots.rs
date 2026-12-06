@@ -456,8 +456,9 @@ impl Simulation {
         Ok(shown)
     }
 
-    /// Commits whose pulse playback shows after its envelope's last sample,
-    /// or whose walk-in differs from the one the envelope replay used.
+    /// Commits whose pulse playback shows after its envelope's last sample, or whose
+    /// walk-in differs from the one the envelope replay used while the commit still
+    /// samples less than the rest of playback.
     pub(super) fn uncovered(&self, shown: &Shown) -> Vec<usize> {
         (0..shown.alive.len())
             .filter(|&commit| {
@@ -466,8 +467,13 @@ impl Simulation {
                     .get(commit)
                     .copied()
                     .unwrap_or(f32::NAN);
+                let bounded = self
+                    .pulse_until
+                    .get(commit)
+                    .is_none_or(|until| until.is_finite());
                 shown.alive[commit] > self.envelope_sampled[commit]
-                    || (shown.prelude[commit].is_finite()
+                    || (bounded
+                        && shown.prelude[commit].is_finite()
                         && (replayed.is_nan()
                             || (shown.prelude[commit] - replayed).abs() > 1e-6))
             })
