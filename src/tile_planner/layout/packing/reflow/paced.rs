@@ -158,6 +158,19 @@ impl Event {
     }
 }
 
+impl Event {
+    /// Whether this event, started by `tick`, swaps `repository` in an exchange there.
+    fn exchanges(&self, tick: usize, repository: usize) -> bool {
+        tick < self.end
+            && self.sequence.motions.iter().any(|motion| {
+                motion.start <= tick - self.start
+                    && tick - self.start < motion.end
+                    && motion.members.contains(&repository)
+                    && matches!(motion.motion, super::construct::Motion::Exchange(_))
+            })
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static EVENTS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1126,18 +1139,20 @@ impl Program {
     }
 
     pub fn exchanges(&self, tick: usize, repository: usize) -> bool {
-        self.reaching(tick).any(|event| {
-            tick < event.end
-                && event.sequence.motions.iter().any(|motion| {
-                    motion.start <= tick - event.start
-                        && tick - event.start < motion.end
-                        && motion.members.contains(&repository)
-                        && matches!(
-                            motion.motion,
-                            super::construct::Motion::Exchange(_)
-                        )
-                })
-        })
+        self.reaching(tick)
+            .any(|event| event.exchanges(tick, repository))
+    }
+
+    /// Whether `shifting` and `exchanges` match a scan of every event at `tick`.
+    #[cfg(test)]
+    pub(crate) fn lookups_match_scan(&self, tick: usize) -> bool {
+        let started = || self.events.0.iter().filter(|event| event.start <= tick);
+        let shifting = started().any(|event| tick < event.start + event.sequence.ticks);
+        shifting == self.shifting(tick)
+            && (0..self.opening.tiles.len()).all(|repository| {
+                started().any(|event| event.exchanges(tick, repository))
+                    == self.exchanges(tick, repository)
+            })
     }
 
     pub fn motion_intervals(&self) -> impl Iterator<Item = (usize, usize)> {

@@ -522,6 +522,14 @@ impl Packing {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn lookups_match_scan(&self, tick: u64) -> bool {
+        self.lifecycle.as_ref().is_none_or(|program| {
+            program
+                .lookups_match_scan(usize::try_from(tick).expect("bounded layout tick"))
+        })
+    }
+
     pub(crate) fn reflowing(&self, tick: u64) -> bool {
         let tick = usize::try_from(tick).expect("bounded shift tick");
         self.lifecycle

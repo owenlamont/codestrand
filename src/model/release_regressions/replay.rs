@@ -383,6 +383,11 @@ impl Audit {
     ) -> TestCaseResult {
         let tick = sim.state.tick;
         self.report.ticks = u32::try_from(tick).unwrap();
+        prop_assert!(
+            sim.packing.lookups_match_scan(sim.clock.rows(tick).0),
+            "tick {}: tile event lookups differ from a scan of every event",
+            tick
+        );
         prop_assert_eq!(
             sim.state.next_event,
             sim.schedule.applied(tick),
