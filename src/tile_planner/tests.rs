@@ -279,14 +279,17 @@ pub(super) fn configuration() -> proptest::test_runner::Config {
     }
 }
 
+/// Most repositories a generated count timeline has, growing with `PROPTEST_CASES`.
 fn repositories() -> usize {
-    let limit = std::env::var("CODESTRAND_TILE_REPOSITORIES")
-        .map_or(4, |value| value.parse().expect("integer repository rung"));
-    assert!(
-        matches!(limit, 4 | 8 | 16 | 32 | 64 | 128 | 256),
-        "unsupported repository rung"
-    );
-    limit
+    super::property_size(32, 4, 64)
+}
+
+/// Tile counts the two-row timelines draw from, reaching 256 at high case counts.
+fn two_row_tiles() -> Vec<usize> {
+    let most = super::property_size(32, 64, 256);
+    std::iter::successors(Some(4_usize), |&count| Some(count * 2))
+        .take_while(|&count| count <= most)
+        .collect()
 }
 
 fn assert_produced(timeline: Timeline<'_>) {
@@ -687,7 +690,7 @@ fn count_cases() -> impl Strategy<Value = CountCase> {
                 visit,
                 instant,
             }),
-        2 => prop::sample::select(vec![4_usize, 8, 16, 32, 64])
+        2 => prop::sample::select(two_row_tiles())
             .prop_flat_map(|count| {
                 (prop::collection::vec(1_u16..100, 2 * count), Just(count))
             })

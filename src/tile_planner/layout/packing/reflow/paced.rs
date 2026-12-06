@@ -3015,18 +3015,6 @@ pub(crate) mod tests {
         audited_jump(&rows);
     }
 
-    proptest! {
-        #![proptest_config(proptest::test_runner::Config { timeout: 10_000, ..crate::tile_planner::property_config(2) })]
-        #[test]
-        #[ignore = "diagnostic above the routine 64-tile scale"]
-        fn never_refuse_128(seed in prop::collection::vec(1u16..100, 256)) {
-            let rows: Vec<Vec<f32>> = seed.as_chunks::<128>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
-            let plan = Program::compile(Timeline { live_items: &rows, births: &[(0, 0); 128], archives: &[None; 128] }, Space::new(4.0, 1.0));
-            eprintln!("128 repositories worst construction {:?}", plan.worst_planning);
-            for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
-        }
-    }
-
     fn audit_256_weights(weights: &[u16]) {
         let rows: Vec<Vec<_>> = weights
             .as_chunks::<256>()
@@ -3049,18 +3037,6 @@ pub(crate) mod tests {
         );
         for event in &plan.events {
             event.sequence.audit(space);
-        }
-    }
-
-    proptest! {
-        #![proptest_config(proptest::test_runner::Config {
-            cases: crate::tile_planner::property_config(2).cases,
-            ..crate::tile_planner::tests::configuration()
-        })]
-        #[test]
-        #[ignore = "diagnostic above the routine 64-tile scale"]
-        fn never_refuse_256(seed in prop::collection::vec(1u16..100, 512)) {
-            audit_256_weights(&seed);
         }
     }
 
