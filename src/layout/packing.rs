@@ -384,9 +384,13 @@ impl Packing {
         )?;
         let growth = planned.growth;
         let program = planned.plan;
+        let cost = program.search_cost;
         eprintln!(
-            "tile planning worst_event_ms={:.3}",
-            program.worst_planning.as_secs_f64() * 1000.0
+            "tile planning worst_event_ms={:.3} searches={} expanded={} limit_hits={}",
+            program.worst_planning.as_secs_f64() * 1000.0,
+            cost.searches,
+            cost.expanded,
+            cost.limit_hits
         );
         items.truncate(regions.len());
         let samples = samples(items, &windows, &births, order[0], &exits);

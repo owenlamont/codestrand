@@ -222,6 +222,7 @@ pub struct Program {
     archive_fades: Vec<Option<(usize, usize)>>,
     pub source_end: usize,
     pub worst_planning: Duration,
+    pub search_cost: super::search::SearchCost,
     pacing: crate::tile_planner::Pacing,
     #[cfg(test)]
     space: Space,
@@ -845,6 +846,7 @@ impl Program {
             archive_fades: Vec::new(),
             source_end: timeline.live_items.len() - 1,
             worst_planning: Duration::ZERO,
+            search_cost: super::search::SearchCost::default(),
             pacing: crate::tile_planner::Pacing::default(),
             #[cfg(test)]
             space,
@@ -965,6 +967,7 @@ impl Program {
                 event.retain(events, &mut retained, memory_limit, ready)?;
             }
         }
+        self.search_cost = debt.search;
         retained -= debt.forecast.bytes();
         drop(debt);
         self.finish_pacing(clock, retained, memory_limit)
@@ -1374,6 +1377,38 @@ mod tests {
                 assert_eq!(pacing.service_tick(0, 1000), 1000);
             }
         }
+    }
+
+    /// Eight repositories whose sizes reverse after the opening, with a two-tick lag.
+    fn reversal() -> Program {
+        let opening: Vec<f32> = (1..=8_u8).rev().map(f32::from).collect();
+        let reversed: Vec<f32> = opening.iter().rev().copied().collect();
+        let mut rows = vec![reversed; 12];
+        rows[0] = opening;
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = 2;
+        Program::compile(
+            Timeline {
+                live_items: &rows,
+                births: &[(0, 0); 8],
+                archives: &[None; 8],
+            },
+            space,
+        )
+    }
+
+    #[test]
+    fn search_cost_is_the_same_on_one_thread_and_many() {
+        let cost = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| reversal().search_cost)
+        };
+        let serial = cost(1);
+        assert!(serial.expanded > 0);
+        assert_eq!(serial, cost(8));
     }
 
     fn four_tile_reorder(lag: u32, recover: bool, targets: &[usize]) -> Program {
