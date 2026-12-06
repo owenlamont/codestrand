@@ -373,6 +373,8 @@ impl Simulation {
             caption_plan: self.caption_plan.clone(),
             packing: self.packing.for_playback(),
             envelopes: self.envelopes.clone(),
+            pulse_until: self.pulse_until.clone(),
+            envelope_sampled: self.envelope_sampled.clone(),
             repository_boundary: self.repository_boundary,
             diff_text_distance: self.diff_text_distance,
             events,

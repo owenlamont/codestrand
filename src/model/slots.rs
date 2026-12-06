@@ -375,6 +375,89 @@ fn short_name(name: &str, scale: f32, tile_width: f32) -> String {
     text
 }
 
+/// The targets one commit's pulse casts to, kept while playback still shows it after
+/// the layout-only replay has dropped the pulse.
+#[derive(Clone)]
+struct Service {
+    commit: usize,
+    repository: usize,
+    touched: Vec<u64>,
+    targets: Vec<Target>,
+}
+
+impl Service {
+    fn of(pulse: &super::Pulse) -> Self {
+        Self {
+            commit: pulse.commit,
+            repository: pulse.repository,
+            touched: pulse.touched.clone(),
+            targets: pulse.targets.iter().map(|&(target, ..)| target).collect(),
+        }
+    }
+}
+
+/// Rounds of measuring playback pulse lifetimes and re-planning envelopes before the
+/// commits whose pulses still outlive their envelopes sample to the end of playback.
+const PULSE_COVER_ROUNDS: usize = 3;
+
+impl Simulation {
+    /// When playback with moving avatars last shows each commit's pulse. A walk-in
+    /// before casting, or a wait for an arrival source, keeps a pulse beyond the window
+    /// the layout-only envelope replay sees.
+    fn pulse_lifetimes(&mut self) -> anyhow::Result<Vec<super::Time>> {
+        self.restart();
+        let mode = std::mem::replace(&mut self.visuals, super::Visuals::Seating);
+        let mut alive = vec![super::Time::NEG_INFINITY; self.events.len()];
+        for frame in 0..=super::frames_for(self.duration(), 60)? {
+            self.advance_to(frame, 60);
+            let now = super::tick_time(self.state.tick);
+            for pulse in &self.state.pulses {
+                alive[pulse.commit] = alive[pulse.commit].max(now);
+            }
+        }
+        self.visuals = mode;
+        self.restart();
+        Ok(alive)
+    }
+
+    /// Re-plans envelopes until every pulse playback shows was sampled on every tick it
+    /// is shown; commits still short after a few rounds sample to the end of playback.
+    pub(super) fn cover_playback_pulses(&mut self) -> anyhow::Result<()> {
+        let _phase = self.trace.phase(super::trace::Phase::AvatarEnvelopes);
+        for _ in 0..PULSE_COVER_ROUNDS {
+            let alive = self.pulse_lifetimes()?;
+            let late: Vec<_> = (0..alive.len())
+                .filter(|&commit| alive[commit] > self.envelope_sampled[commit])
+                .collect();
+            if late.is_empty() {
+                return Ok(());
+            }
+            self.pulse_until
+                .resize(self.events.len(), super::Time::NEG_INFINITY);
+            for commit in late {
+                self.pulse_until[commit] = alive[commit] + super::tick_seconds();
+            }
+            self.plan_avatar_envelopes(None);
+        }
+        let alive = self.pulse_lifetimes()?;
+        let late: Vec<_> = (0..alive.len())
+            .filter(|&commit| alive[commit] > self.envelope_sampled[commit])
+            .collect();
+        if late.is_empty() {
+            return Ok(());
+        }
+        eprintln!(
+            "avatar envelopes sample {} commits to the end of playback after {PULSE_COVER_ROUNDS} rounds",
+            late.len()
+        );
+        for commit in late {
+            self.pulse_until[commit] = super::Time::INFINITY;
+        }
+        self.plan_avatar_envelopes(None);
+        Ok(())
+    }
+}
+
 fn place_point(
     point: Vec3,
     region: &crate::layout::RepositoryRegion,
@@ -432,35 +515,61 @@ impl Simulation {
         self.restart();
         self.trace
             .count_replay(u64::from(frames).saturating_sub(self.state.tick));
+        let until = std::mem::take(&mut self.pulse_until);
+        let mut sampled = vec![super::Time::NEG_INFINITY; self.events.len()];
+        let mut lingering = std::collections::BTreeMap::new();
         for _ in self.state.tick..u64::from(frames) {
             let files = self.file_motion(crate::layout::FileMotion::Glide);
             self.tick_local_layout(files);
             let now = super::tick_time(self.state.tick);
             self.state.pulses.retain(|p| now < p.end);
-            if self.state.pulses.is_empty() {
+            for pulse in &self.state.pulses {
+                if until.get(pulse.commit).is_some_and(|&last| now < last) {
+                    lingering.insert(pulse.commit, Service::of(pulse));
+                }
+            }
+            lingering.retain(|&commit, _| now < until[commit]);
+            let services: Vec<_> = self
+                .state
+                .pulses
+                .iter()
+                .map(Service::of)
+                .chain(
+                    lingering
+                        .values()
+                        .filter(|service| {
+                            !self
+                                .state
+                                .pulses
+                                .iter()
+                                .any(|p| p.commit == service.commit)
+                        })
+                        .cloned(),
+                )
+                .collect();
+            if services.is_empty() {
                 continue;
             }
-            let mut needed: Vec<_> =
-                self.state.pulses.iter().map(|p| p.repository).collect();
+            let mut needed: Vec<_> = services.iter().map(|s| s.repository).collect();
             needed.sort_unstable();
             needed.dedup();
             let (regions, origins, scales) = self
                 .packing_sample(self.state.tick, Some(&needed))
                 .expect("planned repository samples");
-            for pulse in &self.state.pulses {
-                let Some(tile) = regions[pulse.repository].tile else {
+            for service in &services {
+                let Some(tile) = regions[service.repository].tile else {
                     continue;
                 };
-                let origin = origins[pulse.repository];
+                let origin = origins[service.repository];
                 let transform = |point| {
                     place_point(
                         point,
-                        &regions[pulse.repository],
-                        scales[pulse.repository],
+                        &regions[service.repository],
+                        scales[service.repository],
                         origin,
                     )
                 };
-                let mut points: Vec<_> = pulse
+                let mut points: Vec<_> = service
                     .touched
                     .iter()
                     .filter_map(|&id| self.state.point(Target::File(id)))
@@ -468,15 +577,18 @@ impl Simulation {
                     .collect();
                 let touched = points.len();
                 points.extend(
-                    pulse
+                    service
                         .targets
                         .iter()
-                        .filter_map(|&(target, ..)| self.state.point(target))
+                        .filter_map(|&target| self.state.point(target))
                         .map(transform),
                 );
-                envelopes[pulse.commit].include_service(&mut points, touched, tile);
+                envelopes[service.commit].include_service(&mut points, touched, tile);
+                sampled[service.commit] = now;
             }
         }
+        self.pulse_until = until;
+        self.envelope_sampled = sampled;
         self.trace.add_ticks(&mut self.tick_times);
         self.envelopes = envelopes;
         self.plan_ray_runs();
@@ -3048,7 +3160,13 @@ mod tests {
     }
 
     fn validate_envelopes(sim: &Simulation) {
+        let now = crate::model::tick_time(sim.state.tick);
         for pulse in &sim.state.pulses {
+            assert!(
+                sim.windowed || now <= sim.envelope_sampled[pulse.commit],
+                "commit {}'s pulse shows at {now:?}, after its envelope's last sample",
+                pulse.commit
+            );
             let Some(tile) = sim.layout().repositories[pulse.repository].tile else {
                 continue;
             };
@@ -3668,6 +3786,13 @@ mod tests {
         ) {
             keep_tiles_and_slots(staggered(count, gap_days));
         }
+    }
+
+    /// A walk-in before casting keeps commit 165's pulse 0.88 s past the layout-only
+    /// replay, so its envelope must sample those ticks too.
+    #[test]
+    fn fourteen_staggered_repositories_keep_ray_targets_inside_their_envelopes() {
+        keep_tiles_and_slots(staggered(14, 3));
     }
 
     fn keep_tiles_and_slots(mut sim: Simulation) {

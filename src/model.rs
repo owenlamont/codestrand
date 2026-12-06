@@ -852,6 +852,11 @@ pub(super) struct Simulation {
     caption_plan: Vec<caption::Transition>,
     packing: crate::layout::packing::Packing,
     envelopes: Vec<slots::Envelope>,
+    /// Per commit, when playback with moving avatars last shows its pulse, so the
+    /// layout-only envelope replay keeps sampling its targets that long.
+    pulse_until: Vec<Time>,
+    /// Per commit, the last replay tick its envelope sampled.
+    envelope_sampled: Vec<Time>,
     pub repository_boundary: crate::repositories::Boundary,
     pub(super) diff_text_distance: f32,
     events: windows::Events,
@@ -1155,6 +1160,7 @@ impl Simulation {
         simulation.align_travel_arrivals();
         simulation.repair_walk_departures(options, &padding);
         simulation.measure_cast_end()?;
+        simulation.cover_playback_pulses()?;
         {
             let _phase = trace.phase(Phase::Caption);
             simulation.caption_plan =
@@ -1382,6 +1388,8 @@ impl Simulation {
             caption_plan: Vec::new(),
             packing: crate::layout::packing::Packing::default(),
             envelopes: Vec::new(),
+            pulse_until: Vec::new(),
+            envelope_sampled: Vec::new(),
             repository_boundary: crate::repositories::Boundary::default(),
             diff_text_distance: 1.0,
             events: events.range(start..end),
