@@ -308,6 +308,8 @@ struct Pulse {
     targets: Vec<(Target, f32, u32, u32)>,
     aggregated: bool,
     samples: Vec<(u64, crate::diff_samples::Sample)>,
+    /// Seconds the author walked in before casting.
+    prelude: f32,
 }
 
 impl Pulse {
@@ -857,6 +859,13 @@ pub(super) struct Simulation {
     pulse_until: Vec<Time>,
     /// Per commit, the last replay tick its envelope sampled.
     envelope_sampled: Vec<Time>,
+    /// Per commit, the walk-in playback with moving avatars gives it, or NaN; the
+    /// layout-only envelope replay delays that commit's arrivals by as much.
+    walk_in: Vec<f32>,
+    /// `walk_in` while the envelope replay runs, and empty otherwise.
+    prelude_override: Vec<f32>,
+    /// Per commit, the walk-in the latest envelope replay showing it used, or NaN.
+    envelope_preludes: Vec<f32>,
     pub repository_boundary: crate::repositories::Boundary,
     pub(super) diff_text_distance: f32,
     events: windows::Events,
@@ -1390,6 +1399,9 @@ impl Simulation {
             envelopes: Vec::new(),
             pulse_until: Vec::new(),
             envelope_sampled: Vec::new(),
+            walk_in: Vec::new(),
+            prelude_override: Vec::new(),
+            envelope_preludes: Vec::new(),
             repository_boundary: crate::repositories::Boundary::default(),
             diff_text_distance: 1.0,
             events: events.range(start..end),
@@ -2025,7 +2037,13 @@ impl Simulation {
                 break;
             };
             let behind = state.left_behind(event);
-            let cast_end = state.begin(event, start, &mut self.file_ids, &self.travel);
+            let planned = self
+                .prelude_override
+                .get(state.next_event)
+                .copied()
+                .filter(|prelude| prelude.is_finite());
+            let cast_end =
+                state.begin(event, start, (&mut self.file_ids, &self.travel), planned);
             if self.visuals != Visuals::None {
                 state.cast_end = state.cast_end.max(cast_end);
                 self.travel.cast_end = self.travel.cast_end.max(cast_end);
@@ -3308,12 +3326,14 @@ impl State {
 
     /// Applies the event's changes for its author and gathers every participant into
     /// one group, whose single pulse belongs to the author.
+    /// Starts `event`'s pulse; `planned_prelude`, when given, replaces the walk-in the
+    /// author's live position would set.
     fn begin(
         &mut self,
         event: &Event,
         start: Time,
-        file_ids: &mut HashMap<String, FileIdentity>,
-        travel: &travel::Plan,
+        (file_ids, travel): (&mut HashMap<String, FileIdentity>, &travel::Plan),
+        planned_prelude: Option<f32>,
     ) -> Time {
         let participants = self.participants(event, start);
         let author = participants[0];
@@ -3330,7 +3350,7 @@ impl State {
                 0.0
             };
         let approach = self.return_to_cast_seconds(event.repository, author, travel);
-        let prelude = prelude.max(approach);
+        let prelude = planned_prelude.unwrap_or(prelude.max(approach));
         let arrival_revision = self.layout.revision();
         let mut touched = BTreeMap::new();
         let mut samples = Vec::new();
@@ -3404,6 +3424,7 @@ impl State {
             targets,
             aggregated,
             samples,
+            prelude,
         });
         self.capacities = self.compute_capacities();
         if approach > 0.0 {

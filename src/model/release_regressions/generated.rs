@@ -1400,3 +1400,46 @@ fn a_frozen_envelope_covers_its_targets_after_the_window_boundary() {
     )
     .unwrap();
 }
+
+/// On a 3.5-second window, commit 10's author walks in before casting, which delays its
+/// arrivals; the envelope replay, whose avatars do not move, must delay them as much.
+#[test]
+fn an_envelope_replays_the_walk_in_that_delays_its_arrivals() {
+    let history = History {
+        repositories: 2,
+        files_per_repo: 2,
+        skew: Skew::Balanced,
+        archive: 0,
+        shared_contributor: false,
+        writes: vec![0; 9],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 4,
+            max_depth: 4,
+            suffix_offset: 9,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 6,
+            seconds_per_day: 0.35,
+            max_idle_seconds: 0.25,
+            avatar_max_speed: 480.0,
+            avatar_size: 2.0,
+            gutter: 4.0,
+            fragment_speed: 0.75,
+            bot_travel: BotTravel::Fade,
+            uncapped_walk: true,
+            shared_bot: true,
+        },
+        names: Names {
+            labels: vec!["Repository".into()],
+            segments: vec!["src".into(), "lib".into(), "docs".into()],
+            authors: vec!["Ann".into(), "Bo".into(), "Cy".into()],
+        },
+        simultaneous_births: false,
+        window_seconds: Some(3.5),
+        max_reorder_lag: 0,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+}

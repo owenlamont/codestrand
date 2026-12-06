@@ -41,16 +41,16 @@ impl Simulation {
         self.replan_display_aspects();
     }
 
-    /// Replays the window to its boundary, returning the boundary tick and when each
-    /// commit's pulse was last shown.
+    /// Replays the window to its boundary, returning the boundary tick and how each
+    /// commit's pulse was shown.
     fn checkpoint_replay(
         &mut self,
         begin: u64,
         end: Time,
         complete: bool,
-    ) -> anyhow::Result<(u64, Vec<Time>)> {
+    ) -> anyhow::Result<(u64, super::slots::Shown)> {
         let _phase = self.trace.phase(Phase::CheckpointReplay);
-        let mut alive = vec![Time::NEG_INFINITY; self.events.len()];
+        let mut shown = super::slots::Shown::new(self.events.len());
         let mut boundary = if complete {
             self.end_tick()
         } else {
@@ -67,10 +67,7 @@ impl Simulation {
                     boundary,
                 );
                 self.advance_to(frame, 60);
-                let now = super::tick_time(self.state.tick);
-                for pulse in &self.state.pulses {
-                    alive[pulse.commit] = alive[pulse.commit].max(now);
-                }
+                shown.observe(&self.state);
             }
             let final_tick = if complete { self.end_tick() } else { boundary };
             if final_tick <= boundary {
@@ -80,7 +77,7 @@ impl Simulation {
             boundary = final_tick;
         }
         self.trace.add_ticks(&mut self.tick_times);
-        Ok((boundary, alive))
+        Ok((boundary, shown))
     }
 
     fn finish_window(&mut self, end: Time, complete: bool) -> anyhow::Result<u64> {
@@ -98,10 +95,8 @@ impl Simulation {
         let boundary = loop {
             self.restart();
             self.travel.cast_end = self.state.cast_end;
-            let (boundary, alive) = self.checkpoint_replay(begin, end, complete)?;
-            let late: Vec<_> = (self.travel.frozen..alive.len())
-                .filter(|&commit| alive[commit] > self.envelope_sampled[commit])
-                .collect();
+            let (boundary, shown) = self.checkpoint_replay(begin, end, complete)?;
+            let late = self.uncovered(&shown);
             if late.is_empty() {
                 break boundary;
             }
@@ -111,7 +106,7 @@ impl Simulation {
                 "avatar envelopes still miss {} pulses after sampling to the end",
                 late.len()
             );
-            self.widen_envelopes(&late, &alive, rounds);
+            self.widen_envelopes(&late, &shown, rounds);
             self.plan_avatar_envelopes(None);
         };
         let clock = &self.clock;
@@ -407,6 +402,9 @@ impl Simulation {
             envelopes: self.envelopes.clone(),
             pulse_until: self.pulse_until.clone(),
             envelope_sampled: self.envelope_sampled.clone(),
+            walk_in: self.walk_in.clone(),
+            prelude_override: Vec::new(),
+            envelope_preludes: self.envelope_preludes.clone(),
             repository_boundary: self.repository_boundary,
             diff_text_distance: self.diff_text_distance,
             events,

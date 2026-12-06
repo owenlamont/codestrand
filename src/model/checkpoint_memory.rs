@@ -119,7 +119,7 @@ impl Pulse {
     fn replay_bytes(&self) -> u128 {
         let (touched, targets, samples) = retained_fields!(self, Pulse {
             touched, targets, samples; commit, repository, start, end, author, aggregated,
-            group, source, arrival_revisions, arrivals_land,
+            group, source, arrival_revisions, arrivals_land, prelude,
         });
         buffer_bytes::<u64>(touched.capacity())
             + buffer_bytes::<(super::Target, f32, u32, u32)>(targets.capacity())

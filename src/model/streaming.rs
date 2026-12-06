@@ -300,6 +300,9 @@ impl Simulation {
             envelopes,
             pulse_until,
             envelope_sampled,
+            walk_in,
+            prelude_override,
+            envelope_preludes,
             schedule,
             clock,
             births,
@@ -309,7 +312,8 @@ impl Simulation {
             travel,
         ) = retained_fields!(self, Simulation {
             file_ids, first_arrivals, finals, departures, repository_ends, caption_plan,
-            packing, envelopes, pulse_until, envelope_sampled, schedule, clock, births,
+            packing, envelopes, pulse_until, envelope_sampled, walk_in, prelude_override,
+            envelope_preludes, schedule, clock, births,
             initial, state, theme, travel;
             repository_exits, caption_style, repository_boundary, ray_view,
             diff_text_distance, events, offset, unread_before,
@@ -351,6 +355,9 @@ impl Simulation {
             + buffer_bytes::<super::slots::Envelope>(envelopes.capacity())
             + buffer_bytes::<Time>(pulse_until.capacity())
             + buffer_bytes::<Time>(envelope_sampled.capacity())
+            + buffer_bytes::<f32>(walk_in.capacity())
+            + buffer_bytes::<f32>(prelude_override.capacity())
+            + buffer_bytes::<f32>(envelope_preludes.capacity())
             + rays
             + schedule.replay_bytes()
             + clock.replay_bytes()
