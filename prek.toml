@@ -77,11 +77,11 @@ hooks = [
     pass_filenames = false,
   },
   {
-    id = "gpu-profile",
-    name = "nextest gpu profile selects every graphics-adapter test",
-    entry = "uv run --script scripts/check_gpu_profile.py",
+    id = "gpu-profile-tests",
+    name = "GPU profile check tests",
+    entry = "uv run --script tests/test_check_gpu_profile.py",
     language = "system",
-    files = '(\.rs$|^\.config/nextest\.toml$|^scripts/check_gpu_profile\.py$)',
+    files = '^(scripts/check_gpu_profile\.py|tests/test_check_gpu_profile\.py)$',
     pass_filenames = false,
   },
   {

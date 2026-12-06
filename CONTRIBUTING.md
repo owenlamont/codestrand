@@ -36,7 +36,7 @@ cargo nextest run --locked --profile gpu --run-ignored only
 ```
 
 The `gpu` profile in `.config/nextest.toml` selects every adapter test that needs no
-local fixture, and a prek hook keeps it complete. Tests whose ignore reason names a
+local fixture, and CI checks it selects every one. Tests whose ignore reason names a
 fixture read it from the environment variables in that reason.
 
 CI runs the CPU tests on Linux, macOS and Windows, and a separate Ubuntu job runs the

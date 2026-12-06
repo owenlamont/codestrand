@@ -1,7 +1,7 @@
 # Graphics-adapter tests, which CI's CPU jobs cannot run:
 #   cargo nextest run --locked --profile gpu --run-ignored only
 # Adapter tests whose ignore reason names a fixture need local input and stay out.
-# scripts/check_gpu_profile.py keeps this filter equal to that set.
+# CI runs scripts/check_gpu_profile.py to keep this filter equal to that set.
 [profile.gpu]
 default-filter = """
 binary(render_export)
