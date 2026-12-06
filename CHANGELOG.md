@@ -17,6 +17,9 @@ All notable changes to Codestrand are documented here, following
   and each frame's cost no longer grows with the remaining history. A 1080p BeeWare
   export from 2020-09-01 to the end of history rises from 1.8 to 31 frames per second.
   ([PR #278](https://github.com/owenlamont/codestrand/pull/278))
+- Preview and export no longer read every planned tile motion on each frame to find
+  exchanging tiles, so that cost also stays flat as the remaining history grows.
+  ([PR #279](https://github.com/owenlamont/codestrand/pull/279))
 
 ## v0.3.1 - 2026-11-24
 
