@@ -395,7 +395,7 @@ fn footprint_distance(offset: Vec2, radii: Vec2) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn representative_glyph_widths(
@@ -483,6 +483,27 @@ mod tests {
         initial: [usize; 4],
         steady_edits: bool,
     ) -> Simulation {
+        let (events, names, options) =
+            glyph_settling_scenario(settled, initial, steady_edits);
+        Simulation::with_repositories(
+            events,
+            &options,
+            &crate::theme::Theme::neon(),
+            &crate::contributors::Mappings::default(),
+            &names,
+        )
+    }
+
+    /// Four repositories that start at `initial` files and settle at `settled`.
+    pub(in crate::model) fn glyph_settling_scenario(
+        settled: [usize; 4],
+        initial: [usize; 4],
+        steady_edits: bool,
+    ) -> (
+        Vec<crate::timeline::Event>,
+        Vec<String>,
+        crate::model::Options,
+    ) {
         let names: Vec<_> = (0..4).map(|repo| format!("Repository {repo}")).collect();
         let histories = settled
             .into_iter()
@@ -492,17 +513,12 @@ mod tests {
                 glyph_settling_history(repo, files, initial, steady_edits)
             })
             .collect();
-        Simulation::with_repositories(
-            crate::repositories::merge(histories),
-            &crate::model::Options {
-                seconds_per_day: 1.0,
-                max_idle_seconds: 20.0,
-                ..Default::default()
-            },
-            &crate::theme::Theme::neon(),
-            &crate::contributors::Mappings::default(),
-            &names,
-        )
+        let options = crate::model::Options {
+            seconds_per_day: 1.0,
+            max_idle_seconds: 20.0,
+            ..Default::default()
+        };
+        (crate::repositories::merge(histories), names, options)
     }
 
     #[test]
@@ -520,14 +536,16 @@ mod tests {
         );
     }
 
-    fn incomparable_glyphs(
-        mut simulation: Simulation,
+    /// A frame in the last two seconds where a repository's file glyphs are under
+    /// 8 px or more than 25% from the mean of repositories that settle at `counts`.
+    pub(in crate::model) fn incomparable_glyphs(
+        simulation: &mut Simulation,
         counts: &[usize; 4],
     ) -> Option<(u32, Vec<f32>)> {
         let last = simulation.frames(60).unwrap();
         (last - 120..=last).find_map(|frame| {
             simulation.advance_to(frame, 60);
-            let widths = representative_glyph_widths(&simulation, counts);
+            let widths = representative_glyph_widths(simulation, counts);
             let mean = widths.iter().sum::<f32>() / crate::model::count(widths.len());
             widths
                 .iter()
@@ -541,16 +559,16 @@ mod tests {
     #[test]
     fn a_late_exchange_preserves_comparable_file_glyph_sizes() {
         let counts = [32; 4];
-        let simulation = glyph_settling_simulation(counts, [64, 32, 32, 32], true);
-        let violation = incomparable_glyphs(simulation, &counts);
+        let mut simulation = glyph_settling_simulation(counts, [64, 32, 32, 32], true);
+        let violation = incomparable_glyphs(&mut simulation, &counts);
         assert!(violation.is_none(), "file glyph widths: {violation:?}");
     }
 
     #[test]
     fn equal_repositories_recover_glyph_sizes_after_a_threefold_deletion() {
         let counts = [24; 4];
-        let simulation = glyph_settling_simulation(counts, [24, 24, 72, 24], false);
-        let violation = incomparable_glyphs(simulation, &counts);
+        let mut simulation = glyph_settling_simulation(counts, [24, 24, 72, 24], false);
+        let violation = incomparable_glyphs(&mut simulation, &counts);
         assert!(violation.is_none(), "file glyph widths: {violation:?}");
     }
 
@@ -558,29 +576,9 @@ mod tests {
     fn equal_repositories_recover_glyph_sizes_after_a_twofold_deletion() {
         let counts = [24; 4];
         for initial in [[24, 48, 24, 24], [24, 24, 48, 24]] {
-            let simulation = glyph_settling_simulation(counts, initial, false);
-            let violation = incomparable_glyphs(simulation, &counts);
+            let mut simulation = glyph_settling_simulation(counts, initial, false);
+            let violation = incomparable_glyphs(&mut simulation, &counts);
             assert!(violation.is_none(), "file glyph widths: {violation:?}");
-        }
-    }
-
-    proptest::proptest! {
-        #![proptest_config(crate::tile_planner::property_config(16))]
-
-        #[test]
-        fn comparable_repositories_settle_to_comparable_file_glyph_sizes(
-            files_per_group in 6_usize..=10,
-            deleted_from in 0_usize..4,
-            multiplier in 2_usize..=3,
-            steady_edits in proptest::bool::ANY,
-        ) {
-            let files = 4 * files_per_group;
-            let counts = [files; 4];
-            let mut initial = counts;
-            initial[deleted_from] *= multiplier;
-            let simulation = glyph_settling_simulation(counts, initial, steady_edits);
-            let violation = incomparable_glyphs(simulation, &counts);
-            proptest::prop_assert!(violation.is_none(), "file glyph widths: {:?}", violation);
         }
     }
 

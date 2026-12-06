@@ -3807,18 +3807,6 @@ pub(super) mod tests {
         validate(&mut sim);
     }
 
-    proptest::proptest! {
-        #![proptest_config(crate::tile_planner::property_config(4))]
-
-        #[test]
-        fn staggered_repositories_keep_tiles_and_slots_over_whole_playback(
-            count in 2..=crate::tile_planner::property_size(4, 6, 30),
-            gap_days in 1..=5_i64,
-        ) {
-            keep_tiles_and_slots(staggered(count, gap_days));
-        }
-    }
-
     /// A walk-in before casting keeps commit 165's pulse 0.88 s past the layout-only
     /// replay, so its envelope must sample those ticks too.
     #[test]

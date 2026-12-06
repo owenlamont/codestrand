@@ -1,5 +1,5 @@
 use super::{
-    replay::{Fault, Replay, TickLimit, replay},
+    replay::{Fault, Replay, TickLimit, replay, replay_checked},
     *,
 };
 use proptest::{
@@ -950,6 +950,58 @@ fn exchanges_preserve_generated_writes() {
     );
 }
 
+#[derive(Debug)]
+enum Case {
+    History(History, Variation),
+    /// Four repositories that settle at `counts` files after one held `initial`, whose
+    /// file glyphs must then be comparable.
+    GlyphSettling {
+        counts: [usize; 4],
+        initial: [usize; 4],
+        steady_edits: bool,
+    },
+}
+
+impl Case {
+    fn scenario(&self) -> (Vec<Event>, Vec<String>, Options, Option<[usize; 4]>) {
+        match self {
+            Self::History(history, variation) => {
+                let (events, labels, options) = history.scenario(Some(variation));
+                (events, labels, options, None)
+            }
+            Self::GlyphSettling {
+                counts,
+                initial,
+                steady_edits,
+            } => {
+                let (events, labels, options) =
+                    crate::model::quality::tests::glyph_settling_scenario(
+                        *counts,
+                        *initial,
+                        *steady_edits,
+                    );
+                (events, labels, options, Some(*counts))
+            }
+        }
+    }
+}
+
+fn glyph_settling() -> impl Strategy<Value = Case> {
+    let size = |short, full| crate::tile_planner::property_size(4, short, full);
+    (6..=size(10, 40), 0_usize..4, 2_usize..=3, any::<bool>()).prop_map(
+        |(files_per_group, deleted_from, multiplier, steady_edits)| {
+            let counts = [4 * files_per_group; 4];
+            let mut initial = counts;
+            initial[deleted_from] *= multiplier;
+            Case::GlyphSettling {
+                counts,
+                initial,
+                steady_edits,
+            }
+        },
+    )
+}
+
 /// Every invariant the replay audit checks, on every tick of generated histories whose
 /// repositories, commits, tree depth and names grow with `PROPTEST_CASES`.
 #[test]
@@ -965,9 +1017,16 @@ fn generated_histories_keep_every_playback_invariant() {
         6..=size(12, 400),
     );
     let largest = std::cell::Cell::new([0_usize; 4]);
+    let settling = std::cell::Cell::new(0);
+    let cases = prop_oneof![
+        1 => (histories, variations())
+            .prop_map(|(history, variation)| Case::History(history, variation)),
+        1 => glyph_settling(),
+    ];
     TestRunner::new(config)
-        .run(&(histories, variations()), |(history, variation)| {
-            let (events, labels, options) = history.scenario(Some(&variation));
+        .run(&cases, |case| {
+            let (events, labels, options, settled) = case.scenario();
+            settling.set(settling.get() + usize::from(settled.is_some()));
             let depth = events
                 .iter()
                 .flat_map(|event| &event.changes)
@@ -981,20 +1040,22 @@ fn generated_histories_keep_every_playback_invariant() {
                 .unwrap_or(0);
             let reached = [labels.len(), events.len(), depth, name];
             largest.set(std::array::from_fn(|i| largest.get()[i].max(reached[i])));
-            replay(
-                events,
-                &labels,
-                &options,
-                TickLimit::WithoutCommit(12_000),
-                Fault::None,
-            )?
+            let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+            replay_checked(events, &labels, &options, limit, |sim| {
+                let violation = settled.and_then(|counts| {
+                    crate::model::quality::tests::incomparable_glyphs(sim, &counts)
+                });
+                prop_assert!(violation.is_none(), "file glyph widths: {violation:?}");
+                Ok(())
+            })?
             .check_glyph_exemptions()
         })
         .unwrap_or_else(|error| panic!("generated playback seed {seed:?}: {error}"));
     let [repositories, commits, depth, name] = largest.get();
     println!(
         "Largest generated history: {repositories} repositories, {commits} commits, \
-         path depth {depth}, label {name} characters"
+         path depth {depth}, label {name} characters; {} glyph-settling cases",
+        settling.get()
     );
 }
 

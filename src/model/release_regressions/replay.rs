@@ -224,6 +224,17 @@ pub(super) fn replay(
     tick_limit: impl Into<TickLimit>,
     fault: Fault,
 ) -> Result<Replay, TestCaseError> {
+    replay_checked(events, labels, options, (tick_limit, fault), |_| Ok(()))
+}
+
+/// [`replay`], then `check` on the same planned simulation at the end of playback.
+pub(super) fn replay_checked(
+    events: Vec<Event>,
+    labels: &[String],
+    options: &Options,
+    (tick_limit, fault): (impl Into<TickLimit>, Fault),
+    check: impl FnOnce(&mut Simulation) -> TestCaseResult,
+) -> Result<Replay, TestCaseError> {
     const FPS: u16 = 60;
     let started = Instant::now();
     let mut sim = Simulation::try_with_repositories(
@@ -316,7 +327,9 @@ pub(super) fn replay(
                 "settled glass does not fill its field around the gutters: {:?}",
                 audit.report
             );
-            return Ok(audit.finish(&mut sim));
+            let report = audit.finish(&mut sim);
+            check(&mut sim)?;
+            return Ok(report);
         }
     }
     Err(TestCaseError::fail(format!(
