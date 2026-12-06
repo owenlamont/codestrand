@@ -579,8 +579,15 @@ impl Simulation {
             return;
         }
         let mut envelopes = vec![Envelope::default(); self.events.len()];
-        let frames = super::frames_for(self.duration(), 60)
-            .expect("validated playback frame bound");
+        // A pulse playback shows past this plan's duration is sampled until it ends.
+        let shown_until = self
+            .pulse_until
+            .iter()
+            .copied()
+            .filter(|until| until.is_finite())
+            .fold(self.duration(), super::Time::max);
+        let frames =
+            super::frames_for(shown_until, 60).expect("validated playback frame bound");
         let frozen: Vec<_> = self
             .envelopes
             .iter()

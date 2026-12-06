@@ -1534,3 +1534,56 @@ fn a_leaving_name_fades_with_the_text_and_scale_it_had() {
     let (events, labels, options) = history.scenario(Some(&variation));
     replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
 }
+
+/// On an 8-second window, the last commit's pulse shows until 73.28 s, past the
+/// duration its window plans to; its envelope replay must sample it until it ends.
+#[test]
+fn a_pulse_shown_past_the_plan_duration_is_sampled_until_it_ends() {
+    let history = History {
+        repositories: 8,
+        files_per_repo: 1,
+        skew: Skew::ChangingRank,
+        archive: 2,
+        shared_contributor: true,
+        writes: vec![
+            9, 1, 8, 8, 1, 2, 8, 2, 0, 9, 1, 8, 1, 1, 4, 4, 9, 1, 7, 6, 9, 9, 3, 7, 7,
+            1, 5,
+        ],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 9,
+            max_depth: 8,
+            suffix_offset: 0,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 4,
+            seconds_per_day: 0.35,
+            max_idle_seconds: 0.5,
+            avatar_max_speed: 360.0,
+            avatar_size: 0.5,
+            gutter: 12.0,
+            fragment_speed: 0.75,
+            bot_travel: BotTravel::Walk,
+            uncapped_walk: false,
+            shared_bot: false,
+        },
+        names: Names {
+            labels: vec!["Repository".into()],
+            segments: (0..16).map(|i| format!("s{i}")).collect(),
+            authors: (0..32).map(|i| format!("Author {i}")).collect(),
+        },
+        simultaneous_births: true,
+        window_seconds: Some(8.0),
+        max_reorder_lag: 2,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    replay(
+        events,
+        &labels,
+        &options,
+        TickLimit::WithoutCommit(12_000),
+        Fault::None,
+    )
+    .unwrap();
+}
