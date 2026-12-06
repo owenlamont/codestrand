@@ -1588,12 +1588,12 @@ fn a_pulse_shown_past_the_plan_duration_is_sampled_until_it_ends() {
     .unwrap();
 }
 
-/// Author 0 walks with no travel plan from tick 3700 to 3772, straight across the
-/// field at about 6 px per tick; its route then starts 25 px ahead of it, and catching
-/// up cuts tile 1's interior at tick 3786.
+/// From tick 3690 to 3772 author 0 has no route and follows its commit 28 seat while
+/// its tile moves; the route planned from tick 3772 starts 25 px from where that left
+/// it, and catching up cuts tile 1's interior at tick 3786.
 #[test]
-#[ignore = "an author walks between routes with no plan, off the gutter network"]
-fn an_author_between_routes_keeps_to_the_gutters() {
+#[ignore = "a route starts away from an author its moving seat carried"]
+fn a_route_starts_where_a_moving_seat_left_its_author() {
     let history = History {
         repositories: 8,
         files_per_repo: 1,
