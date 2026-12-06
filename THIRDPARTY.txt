@@ -4,8 +4,8 @@ Generated from Cargo.lock with cargo-about 0.9.3; includes all target platforms.
 ================================================================================
 Apache License 2.0 (Apache-2.0)
 Used by:
-  winx 0.36.4
-  Source: https://crates.io/api/v1/crates/winx/0.36.4/download
+  winx 0.36.5
+  Source: https://crates.io/api/v1/crates/winx/0.36.5/download
 
 
                                  Apache License
@@ -1780,8 +1780,8 @@ Used by:
   Source: https://crates.io/api/v1/crates/ab_glyph_rasterizer/0.1.10/download
   accesskit_winit 0.33.2
   Source: https://crates.io/api/v1/crates/accesskit_winit/0.33.2/download
-  blake3 1.8.8
-  Source: https://crates.io/api/v1/crates/blake3/1.8.8/download
+  blake3 1.8.9
+  Source: https://crates.io/api/v1/crates/blake3/1.8.9/download
   owned_ttf_parser 0.25.1
   Source: https://crates.io/api/v1/crates/owned_ttf_parser/0.25.1/download
   spirv 0.4.0+sdk-1.4.341.0
@@ -1899,68 +1899,6 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ================================================================================
 BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
 Used by:
-  encoding_rs 0.8.44
-  Source: https://crates.io/api/v1/crates/encoding_rs/0.8.44/download
-
-// Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-// 1. Redistributions of source code must retain the above copyright notice, this
-//    list of conditions and the following disclaimer.
-//
-// 2. Redistributions in binary form must reproduce the above copyright notice,
-//    this list of conditions and the following disclaimer in the documentation
-//    and/or other materials provided with the distribution.
-//
-// 3. Neither the name of the copyright holder nor the names of its
-//    contributors may be used to endorse or promote products derived from
-//    this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-/// The PUA code points special-cased in the GB18030 encoder.
-pub(crate) static GB18030_2022_OVERRIDE_PUA: [u16; 18] = [
-    0xE78D, 0xE78E, 0xE78F, 0xE790, 0xE791, 0xE792, 0xE793, 0xE794, 0xE795, 0xE796, 0xE81E, 0xE826,
-    0xE82B, 0xE82C, 0xE832, 0xE843, 0xE854, 0xE864,
-];
-
-/// The bytes corresponding to the PUA code points special-cased in the GB18030 encoder.
-pub(crate) static GB18030_2022_OVERRIDE_BYTES: [[u8; 2]; 18] = [
-    [0xA6, 0xD9],
-    [0xA6, 0xDA],
-    [0xA6, 0xDB],
-    [0xA6, 0xDC],
-    [0xA6, 0xDD],
-    [0xA6, 0xDE],
-    [0xA6, 0xDF],
-    [0xA6, 0xEC],
-    [0xA6, 0xED],
-    [0xA6, 0xF3],
-    [0xFE, 0x59],
-    [0xFE, 0x61],
-    [0xFE, 0x66],
-    [0xFE, 0x67],
-    [0xFE, 0x6D],
-    [0xFE, 0x7E],
-    [0xFE, 0x90],
-    [0xFE, 0xA0],
-];
-
-
-================================================================================
-BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
-Used by:
   tiny-skia-path 0.11.4
   Source: https://crates.io/api/v1/crates/tiny-skia-path/0.11.4/download
   tiny-skia-path 0.12.0
@@ -2037,40 +1975,6 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-
-================================================================================
-BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
-Used by:
-  encoding_rs 0.8.44
-  Source: https://crates.io/api/v1/crates/encoding_rs/0.8.44/download
-
-Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its
-   contributors may be used to endorse or promote products derived from
-   this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ================================================================================
@@ -2950,8 +2854,8 @@ MIT License (MIT)
 Used by:
   atomic-waker 1.1.2
   Source: https://crates.io/api/v1/crates/atomic-waker/1.1.2/download
-  futures-lite 2.6.1
-  Source: https://crates.io/api/v1/crates/futures-lite/2.6.1/download
+  futures-lite 2.7.0
+  Source: https://crates.io/api/v1/crates/futures-lite/2.7.0/download
 
 ===============================================================================
 
@@ -2974,6 +2878,41 @@ limitations under the License.
 
 Copyright (c) 2016 Alex Crichton
 Copyright (c) 2017 The Tokio Authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+Used by:
+  rayon-core 1.13.0
+  Source: https://crates.io/api/v1/crates/rayon-core/1.13.0/download
+  rayon 1.12.0
+  Source: https://crates.io/api/v1/crates/rayon/1.12.0/download
+
+Copyright (c) 2010 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -3081,14 +3020,14 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  cc 1.12.0
-  Source: https://crates.io/api/v1/crates/cc/1.12.0/download
+  cc 1.13.0
+  Source: https://crates.io/api/v1/crates/cc/1.13.0/download
   cfg-if 1.0.5
   Source: https://crates.io/api/v1/crates/cfg-if/1.0.5/download
   filetime 0.2.30
   Source: https://crates.io/api/v1/crates/filetime/0.2.30/download
-  find-msvc-tools 0.1.16
-  Source: https://crates.io/api/v1/crates/find-msvc-tools/0.1.16/download
+  find-msvc-tools 0.1.17
+  Source: https://crates.io/api/v1/crates/find-msvc-tools/0.1.17/download
   jobserver 0.1.35
   Source: https://crates.io/api/v1/crates/jobserver/0.1.35/download
   js-sys 0.3.107
@@ -3099,6 +3038,8 @@ Used by:
   Source: https://crates.io/api/v1/crates/pkg-config/0.3.34/download
   scoped-tls 1.0.1
   Source: https://crates.io/api/v1/crates/scoped-tls/1.0.1/download
+  wait-timeout 0.2.1
+  Source: https://crates.io/api/v1/crates/wait-timeout/0.2.1/download
   wasm-bindgen-futures 0.4.80
   Source: https://crates.io/api/v1/crates/wasm-bindgen-futures/0.4.80/download
   wasm-bindgen-macro-support 0.2.130
@@ -3593,6 +3534,33 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
+  quick-error 1.2.3
+  Source: https://crates.io/api/v1/crates/quick-error/1.2.3/download
+
+Copyright (c) 2015 The quick-error Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+Used by:
   jni-sys 0.3.1
   Source: https://crates.io/api/v1/crates/jni-sys/0.3.1/download
   jni-sys 0.4.1
@@ -3900,6 +3868,8 @@ MIT License (MIT)
 Used by:
   proptest 1.12.0
   Source: https://crates.io/api/v1/crates/proptest/1.12.0/download
+  rusty-fork 0.3.1
+  Source: https://crates.io/api/v1/crates/rusty-fork/0.3.1/download
 
 Copyright (c) 2016 FullContact, Inc
 
@@ -3966,8 +3936,8 @@ MIT License (MIT)
 Used by:
   rustls-native-certs 0.8.5
   Source: https://crates.io/api/v1/crates/rustls-native-certs/0.8.5/download
-  rustls 0.23.46
-  Source: https://crates.io/api/v1/crates/rustls/0.23.46/download
+  rustls 0.23.48
+  Source: https://crates.io/api/v1/crates/rustls/0.23.48/download
 
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -4205,8 +4175,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  sha2 0.11.2
-  Source: https://crates.io/api/v1/crates/sha2/0.11.2/download
+  sha2 0.11.3
+  Source: https://crates.io/api/v1/crates/sha2/0.11.3/download
 
 Copyright (c) 2016-2026 The RustCrypto Project Developers
 Copyright (c) 2016 Artyom Pavlov
@@ -4274,8 +4244,6 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  heapless 0.8.0
-  Source: https://crates.io/api/v1/crates/heapless/0.8.0/download
   heapless 0.9.4
   Source: https://crates.io/api/v1/crates/heapless/0.9.4/download
 
@@ -4575,8 +4543,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  http 1.5.0
-  Source: https://crates.io/api/v1/crates/http/1.5.0/download
+  http 1.6.0
+  Source: https://crates.io/api/v1/crates/http/1.6.0/download
 
 Copyright (c) 2017 http-rs authors
 
@@ -4774,12 +4742,12 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  logos-codegen 0.16.1
-  Source: https://crates.io/api/v1/crates/logos-codegen/0.16.1/download
-  logos-derive 0.16.1
-  Source: https://crates.io/api/v1/crates/logos-derive/0.16.1/download
-  logos 0.16.1
-  Source: https://crates.io/api/v1/crates/logos/0.16.1/download
+  logos-codegen 0.16.2
+  Source: https://crates.io/api/v1/crates/logos-codegen/0.16.2/download
+  logos-derive 0.16.2
+  Source: https://crates.io/api/v1/crates/logos-derive/0.16.2/download
+  logos 0.16.2
+  Source: https://crates.io/api/v1/crates/logos/0.16.2/download
 
 Copyright (c) 2018 Maciej Hirsz <maciej.hirsz@gmail.com>
 
@@ -4908,8 +4876,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  ahash 0.8.15
-  Source: https://crates.io/api/v1/crates/ahash/0.8.15/download
+  ahash 0.8.16
+  Source: https://crates.io/api/v1/crates/ahash/0.8.16/download
 
 Copyright (c) 2018 Tom Kaitchuck
 
@@ -6269,16 +6237,16 @@ MIT License (MIT)
 Used by:
   annotate-snippets 0.12.18
   Source: https://crates.io/api/v1/crates/annotate-snippets/0.12.18/download
-  anstream 1.0.0
-  Source: https://crates.io/api/v1/crates/anstream/1.0.0/download
-  anstyle-parse 1.0.0
-  Source: https://crates.io/api/v1/crates/anstyle-parse/1.0.0/download
-  anstyle-query 1.1.5
-  Source: https://crates.io/api/v1/crates/anstyle-query/1.1.5/download
-  anstyle-wincon 3.0.11
-  Source: https://crates.io/api/v1/crates/anstyle-wincon/3.0.11/download
-  anstyle 1.0.14
-  Source: https://crates.io/api/v1/crates/anstyle/1.0.14/download
+  anstream 1.0.1
+  Source: https://crates.io/api/v1/crates/anstream/1.0.1/download
+  anstyle-parse 1.0.1
+  Source: https://crates.io/api/v1/crates/anstyle-parse/1.0.1/download
+  anstyle-query 1.1.6
+  Source: https://crates.io/api/v1/crates/anstyle-query/1.1.6/download
+  anstyle-wincon 3.0.12
+  Source: https://crates.io/api/v1/crates/anstyle-wincon/3.0.12/download
+  anstyle 1.0.15
+  Source: https://crates.io/api/v1/crates/anstyle/1.0.15/download
   clap 4.6.10
   Source: https://crates.io/api/v1/crates/clap/4.6.10/download
   clap_builder 4.6.10
@@ -6287,8 +6255,8 @@ Used by:
   Source: https://crates.io/api/v1/crates/clap_derive/4.6.9/download
   clap_lex 1.1.2
   Source: https://crates.io/api/v1/crates/clap_lex/1.1.2/download
-  colorchoice 1.0.5
-  Source: https://crates.io/api/v1/crates/colorchoice/1.0.5/download
+  colorchoice 1.0.6
+  Source: https://crates.io/api/v1/crates/colorchoice/1.0.6/download
   is_terminal_polyfill 1.70.2
   Source: https://crates.io/api/v1/crates/is_terminal_polyfill/1.70.2/download
   once_cell_polyfill 1.70.2
@@ -6631,8 +6599,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  parlance 0.1.1
-  Source: https://crates.io/api/v1/crates/parlance/0.1.1/download
+  parlance 0.1.2
+  Source: https://crates.io/api/v1/crates/parlance/0.1.2/download
   parley 0.11.1
   Source: https://crates.io/api/v1/crates/parley/0.11.1/download
   parley_data 0.11.1
@@ -6668,8 +6636,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  ureq-proto 0.7.1
-  Source: https://crates.io/api/v1/crates/ureq-proto/0.7.1/download
+  ureq-proto 0.7.2
+  Source: https://crates.io/api/v1/crates/ureq-proto/0.7.2/download
 
 Copyright 2022 Martin Algesten
 
@@ -6752,10 +6720,6 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  encoding_rs 0.8.44
-  Source: https://crates.io/api/v1/crates/encoding_rs/0.8.44/download
-  multiversion_no_op 1.0.0
-  Source: https://crates.io/api/v1/crates/multiversion_no_op/1.0.0/download
   utf8_iter 1.1.0
   Source: https://crates.io/api/v1/crates/utf8_iter/1.1.0/download
   utf_types 1.0.0
@@ -6897,35 +6861,6 @@ MIT License
 
 Copyright (c) 2018 Jesse A. Tov
 Copyright 2026 Nick Mathewson
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-================================================================================
-MIT License (MIT)
-Used by:
-  faster-hex 0.10.1
-  Source: https://crates.io/api/v1/crates/faster-hex/0.10.1/download
-
-MIT License
-
-Copyright (c) 2018 Nervos Foundation
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -7210,8 +7145,8 @@ SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  xcursor 0.3.11
-  Source: https://crates.io/api/v1/crates/xcursor/0.3.11/download
+  xcursor 0.3.12
+  Source: https://crates.io/api/v1/crates/xcursor/0.3.12/download
 
 MIT License
 
@@ -7708,6 +7643,8 @@ Used by:
   Source: https://crates.io/api/v1/crates/windows-implement/0.60.2/download
   windows-interface 0.59.3
   Source: https://crates.io/api/v1/crates/windows-interface/0.59.3/download
+  windows-link 0.101.0
+  Source: https://crates.io/api/v1/crates/windows-link/0.101.0/download
   windows-link 0.2.1
   Source: https://crates.io/api/v1/crates/windows-link/0.2.1/download
   windows-numerics 0.3.1
@@ -7716,54 +7653,36 @@ Used by:
   Source: https://crates.io/api/v1/crates/windows-result/0.4.1/download
   windows-strings 0.5.1
   Source: https://crates.io/api/v1/crates/windows-strings/0.5.1/download
+  windows-sys 0.101.0
+  Source: https://crates.io/api/v1/crates/windows-sys/0.101.0/download
   windows-sys 0.52.0
   Source: https://crates.io/api/v1/crates/windows-sys/0.52.0/download
   windows-sys 0.59.0
   Source: https://crates.io/api/v1/crates/windows-sys/0.59.0/download
-  windows-sys 0.60.2
-  Source: https://crates.io/api/v1/crates/windows-sys/0.60.2/download
   windows-sys 0.61.2
   Source: https://crates.io/api/v1/crates/windows-sys/0.61.2/download
   windows-targets 0.52.6
   Source: https://crates.io/api/v1/crates/windows-targets/0.52.6/download
-  windows-targets 0.53.5
-  Source: https://crates.io/api/v1/crates/windows-targets/0.53.5/download
   windows-threading 0.2.1
   Source: https://crates.io/api/v1/crates/windows-threading/0.2.1/download
   windows 0.62.2
   Source: https://crates.io/api/v1/crates/windows/0.62.2/download
   windows_aarch64_gnullvm 0.52.6
   Source: https://crates.io/api/v1/crates/windows_aarch64_gnullvm/0.52.6/download
-  windows_aarch64_gnullvm 0.53.1
-  Source: https://crates.io/api/v1/crates/windows_aarch64_gnullvm/0.53.1/download
   windows_aarch64_msvc 0.52.6
   Source: https://crates.io/api/v1/crates/windows_aarch64_msvc/0.52.6/download
-  windows_aarch64_msvc 0.53.1
-  Source: https://crates.io/api/v1/crates/windows_aarch64_msvc/0.53.1/download
   windows_i686_gnu 0.52.6
   Source: https://crates.io/api/v1/crates/windows_i686_gnu/0.52.6/download
-  windows_i686_gnu 0.53.1
-  Source: https://crates.io/api/v1/crates/windows_i686_gnu/0.53.1/download
   windows_i686_gnullvm 0.52.6
   Source: https://crates.io/api/v1/crates/windows_i686_gnullvm/0.52.6/download
-  windows_i686_gnullvm 0.53.1
-  Source: https://crates.io/api/v1/crates/windows_i686_gnullvm/0.53.1/download
   windows_i686_msvc 0.52.6
   Source: https://crates.io/api/v1/crates/windows_i686_msvc/0.52.6/download
-  windows_i686_msvc 0.53.1
-  Source: https://crates.io/api/v1/crates/windows_i686_msvc/0.53.1/download
   windows_x86_64_gnu 0.52.6
   Source: https://crates.io/api/v1/crates/windows_x86_64_gnu/0.52.6/download
-  windows_x86_64_gnu 0.53.1
-  Source: https://crates.io/api/v1/crates/windows_x86_64_gnu/0.53.1/download
   windows_x86_64_gnullvm 0.52.6
   Source: https://crates.io/api/v1/crates/windows_x86_64_gnullvm/0.52.6/download
-  windows_x86_64_gnullvm 0.53.1
-  Source: https://crates.io/api/v1/crates/windows_x86_64_gnullvm/0.53.1/download
   windows_x86_64_msvc 0.52.6
   Source: https://crates.io/api/v1/crates/windows_x86_64_msvc/0.52.6/download
-  windows_x86_64_msvc 0.53.1
-  Source: https://crates.io/api/v1/crates/windows_x86_64_msvc/0.53.1/download
 
 MIT License
 
@@ -8264,8 +8183,8 @@ OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  rustc-hash 2.1.3
-  Source: https://crates.io/api/v1/crates/rustc-hash/2.1.3/download
+  rustc-hash 2.1.4
+  Source: https://crates.io/api/v1/crates/rustc-hash/2.1.4/download
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -8304,14 +8223,14 @@ Used by:
   Source: https://crates.io/api/v1/crates/async-channel/2.5.0/download
   async-executor 1.14.1
   Source: https://crates.io/api/v1/crates/async-executor/1.14.1/download
-  async-fs 2.2.0
-  Source: https://crates.io/api/v1/crates/async-fs/2.2.0/download
+  async-fs 2.3.0
+  Source: https://crates.io/api/v1/crates/async-fs/2.3.0/download
   async-io 2.6.0
   Source: https://crates.io/api/v1/crates/async-io/2.6.0/download
   async-lock 3.5.0
   Source: https://crates.io/api/v1/crates/async-lock/3.5.0/download
-  async-task 4.7.1
-  Source: https://crates.io/api/v1/crates/async-task/4.7.1/download
+  async-task 4.8.0
+  Source: https://crates.io/api/v1/crates/async-task/4.8.0/download
   atomic-waker 1.1.2
   Source: https://crates.io/api/v1/crates/atomic-waker/1.1.2/download
   blocking 1.7.0
@@ -8324,8 +8243,8 @@ Used by:
   Source: https://crates.io/api/v1/crates/cap-std/4.0.3/download
   concurrent-queue 2.5.0
   Source: https://crates.io/api/v1/crates/concurrent-queue/2.5.0/download
-  ctrlc 3.5.3
-  Source: https://crates.io/api/v1/crates/ctrlc/3.5.3/download
+  ctrlc 3.5.4
+  Source: https://crates.io/api/v1/crates/ctrlc/3.5.4/download
   displaydoc 0.2.7
   Source: https://crates.io/api/v1/crates/displaydoc/0.2.7/download
   erased-serde 0.4.11
@@ -8336,10 +8255,10 @@ Used by:
   Source: https://crates.io/api/v1/crates/event-listener/5.4.2/download
   fastrand 2.5.0
   Source: https://crates.io/api/v1/crates/fastrand/2.5.0/download
-  fs-set-times 0.20.3
-  Source: https://crates.io/api/v1/crates/fs-set-times/0.20.3/download
-  futures-lite 2.6.1
-  Source: https://crates.io/api/v1/crates/futures-lite/2.6.1/download
+  fs-set-times 0.20.4
+  Source: https://crates.io/api/v1/crates/fs-set-times/0.20.4/download
+  futures-lite 2.7.0
+  Source: https://crates.io/api/v1/crates/futures-lite/2.7.0/download
   glam 0.33.12
   Source: https://crates.io/api/v1/crates/glam/0.33.12/download
   hermit-abi 0.5.3
@@ -8348,12 +8267,12 @@ Used by:
   Source: https://crates.io/api/v1/crates/hexasphere/19.0.0/download
   inventory 0.3.25
   Source: https://crates.io/api/v1/crates/inventory/0.3.25/download
-  io-extras 0.19.0
-  Source: https://crates.io/api/v1/crates/io-extras/0.19.0/download
+  io-extras 0.19.1
+  Source: https://crates.io/api/v1/crates/io-extras/0.19.1/download
   io-lifetimes 2.0.4
   Source: https://crates.io/api/v1/crates/io-lifetimes/2.0.4/download
-  io-lifetimes 3.0.1
-  Source: https://crates.io/api/v1/crates/io-lifetimes/3.0.1/download
+  io-lifetimes 3.0.2
+  Source: https://crates.io/api/v1/crates/io-lifetimes/3.0.2/download
   itoa 1.0.19
   Source: https://crates.io/api/v1/crates/itoa/1.0.19/download
   lazy_static 1.5.1
@@ -8386,14 +8305,14 @@ Used by:
   Source: https://crates.io/api/v1/crates/parking/2.2.1/download
   pin-project-internal 1.2.0
   Source: https://crates.io/api/v1/crates/pin-project-internal/1.2.0/download
-  pin-project-lite 0.2.18
-  Source: https://crates.io/api/v1/crates/pin-project-lite/0.2.18/download
+  pin-project-lite 0.2.19
+  Source: https://crates.io/api/v1/crates/pin-project-lite/0.2.19/download
   pin-project 1.2.0
   Source: https://crates.io/api/v1/crates/pin-project/1.2.0/download
   piper 0.2.5
   Source: https://crates.io/api/v1/crates/piper/0.2.5/download
-  polling 3.11.0
-  Source: https://crates.io/api/v1/crates/polling/3.11.0/download
+  polling 3.12.0
+  Source: https://crates.io/api/v1/crates/polling/3.12.0/download
   portable-atomic-util 0.2.8
   Source: https://crates.io/api/v1/crates/portable-atomic-util/0.2.8/download
   portable-atomic 1.15.0
@@ -8542,100 +8461,102 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  gix-actor 0.44.1
-  Source: https://crates.io/api/v1/crates/gix-actor/0.44.1/download
-  gix-attributes 0.37.1
-  Source: https://crates.io/api/v1/crates/gix-attributes/0.37.1/download
+  gix-actor 0.45.0
+  Source: https://crates.io/api/v1/crates/gix-actor/0.45.0/download
+  gix-attributes 0.38.0
+  Source: https://crates.io/api/v1/crates/gix-attributes/0.38.0/download
   gix-bitmap 0.6.2
   Source: https://crates.io/api/v1/crates/gix-bitmap/0.6.2/download
   gix-chunk 0.10.2
   Source: https://crates.io/api/v1/crates/gix-chunk/0.10.2/download
   gix-command 0.12.2
   Source: https://crates.io/api/v1/crates/gix-command/0.12.2/download
-  gix-commitgraph 0.42.0
-  Source: https://crates.io/api/v1/crates/gix-commitgraph/0.42.0/download
+  gix-commitgraph 0.43.0
+  Source: https://crates.io/api/v1/crates/gix-commitgraph/0.43.0/download
   gix-config-value 0.21.2
   Source: https://crates.io/api/v1/crates/gix-config-value/0.21.2/download
-  gix-config 0.62.2
-  Source: https://crates.io/api/v1/crates/gix-config/0.62.2/download
-  gix-date 0.18.1
-  Source: https://crates.io/api/v1/crates/gix-date/0.18.1/download
-  gix-diff 0.70.0
-  Source: https://crates.io/api/v1/crates/gix-diff/0.70.0/download
-  gix-discover 0.57.1
-  Source: https://crates.io/api/v1/crates/gix-discover/0.57.1/download
+  gix-config 0.63.0
+  Source: https://crates.io/api/v1/crates/gix-config/0.63.0/download
+  gix-date 0.19.0
+  Source: https://crates.io/api/v1/crates/gix-date/0.19.0/download
+  gix-diff 0.71.0
+  Source: https://crates.io/api/v1/crates/gix-diff/0.71.0/download
+  gix-discover 0.58.0
+  Source: https://crates.io/api/v1/crates/gix-discover/0.58.0/download
+  gix-encoding 0.1.0
+  Source: https://crates.io/api/v1/crates/gix-encoding/0.1.0/download
   gix-error 0.5.3
   Source: https://crates.io/api/v1/crates/gix-error/0.5.3/download
-  gix-filter 0.36.1
-  Source: https://crates.io/api/v1/crates/gix-filter/0.36.1/download
-  gix-fs 0.24.1
-  Source: https://crates.io/api/v1/crates/gix-fs/0.24.1/download
-  gix-glob 0.29.1
-  Source: https://crates.io/api/v1/crates/gix-glob/0.29.1/download
-  gix-hash 0.28.1
-  Source: https://crates.io/api/v1/crates/gix-hash/0.28.1/download
-  gix-hashtable 0.18.1
-  Source: https://crates.io/api/v1/crates/gix-hashtable/0.18.1/download
-  gix-ignore 0.24.1
-  Source: https://crates.io/api/v1/crates/gix-ignore/0.24.1/download
-  gix-index 0.58.0
-  Source: https://crates.io/api/v1/crates/gix-index/0.58.0/download
-  gix-lock 26.0.1
-  Source: https://crates.io/api/v1/crates/gix-lock/26.0.1/download
+  gix-filter 0.37.0
+  Source: https://crates.io/api/v1/crates/gix-filter/0.37.0/download
+  gix-fs 1.0.0
+  Source: https://crates.io/api/v1/crates/gix-fs/1.0.0/download
+  gix-glob 0.30.0
+  Source: https://crates.io/api/v1/crates/gix-glob/0.30.0/download
+  gix-hash 0.29.0
+  Source: https://crates.io/api/v1/crates/gix-hash/0.29.0/download
+  gix-hashtable 0.19.0
+  Source: https://crates.io/api/v1/crates/gix-hashtable/0.19.0/download
+  gix-ignore 0.25.0
+  Source: https://crates.io/api/v1/crates/gix-ignore/0.25.0/download
+  gix-index 0.59.0
+  Source: https://crates.io/api/v1/crates/gix-index/0.59.0/download
+  gix-lock 27.0.0
+  Source: https://crates.io/api/v1/crates/gix-lock/27.0.0/download
   gix-macros 0.2.2
   Source: https://crates.io/api/v1/crates/gix-macros/0.2.2/download
-  gix-object 0.66.1
-  Source: https://crates.io/api/v1/crates/gix-object/0.66.1/download
-  gix-odb 0.87.0
-  Source: https://crates.io/api/v1/crates/gix-odb/0.87.0/download
-  gix-pack 0.77.0
-  Source: https://crates.io/api/v1/crates/gix-pack/0.77.0/download
+  gix-object 0.67.0
+  Source: https://crates.io/api/v1/crates/gix-object/0.67.0/download
+  gix-odb 0.88.0
+  Source: https://crates.io/api/v1/crates/gix-odb/0.88.0/download
+  gix-pack 0.78.0
+  Source: https://crates.io/api/v1/crates/gix-pack/0.78.0/download
   gix-packetline 0.24.2
   Source: https://crates.io/api/v1/crates/gix-packetline/0.24.2/download
   gix-parallel 0.50.2
   Source: https://crates.io/api/v1/crates/gix-parallel/0.50.2/download
   gix-path 0.14.2
   Source: https://crates.io/api/v1/crates/gix-path/0.14.2/download
-  gix-pathspec 0.22.1
-  Source: https://crates.io/api/v1/crates/gix-pathspec/0.22.1/download
-  gix-protocol 0.68.0
-  Source: https://crates.io/api/v1/crates/gix-protocol/0.68.0/download
+  gix-pathspec 0.23.0
+  Source: https://crates.io/api/v1/crates/gix-pathspec/0.23.0/download
+  gix-protocol 0.69.0
+  Source: https://crates.io/api/v1/crates/gix-protocol/0.69.0/download
   gix-quote 0.10.2
   Source: https://crates.io/api/v1/crates/gix-quote/0.10.2/download
-  gix-ref 0.69.1
-  Source: https://crates.io/api/v1/crates/gix-ref/0.69.1/download
-  gix-refspec 0.47.1
-  Source: https://crates.io/api/v1/crates/gix-refspec/0.47.1/download
-  gix-revision 0.52.0
-  Source: https://crates.io/api/v1/crates/gix-revision/0.52.0/download
-  gix-revwalk 0.38.0
-  Source: https://crates.io/api/v1/crates/gix-revwalk/0.38.0/download
-  gix-sec 0.16.1
-  Source: https://crates.io/api/v1/crates/gix-sec/0.16.1/download
-  gix-shallow 0.15.1
-  Source: https://crates.io/api/v1/crates/gix-shallow/0.15.1/download
-  gix-submodule 0.36.1
-  Source: https://crates.io/api/v1/crates/gix-submodule/0.36.1/download
-  gix-tempfile 26.0.1
-  Source: https://crates.io/api/v1/crates/gix-tempfile/26.0.1/download
+  gix-ref 0.70.0
+  Source: https://crates.io/api/v1/crates/gix-ref/0.70.0/download
+  gix-refspec 0.48.0
+  Source: https://crates.io/api/v1/crates/gix-refspec/0.48.0/download
+  gix-revision 0.53.0
+  Source: https://crates.io/api/v1/crates/gix-revision/0.53.0/download
+  gix-revwalk 0.39.0
+  Source: https://crates.io/api/v1/crates/gix-revwalk/0.39.0/download
+  gix-sec 0.17.0
+  Source: https://crates.io/api/v1/crates/gix-sec/0.17.0/download
+  gix-shallow 0.16.0
+  Source: https://crates.io/api/v1/crates/gix-shallow/0.16.0/download
+  gix-submodule 0.37.0
+  Source: https://crates.io/api/v1/crates/gix-submodule/0.37.0/download
+  gix-tempfile 27.0.0
+  Source: https://crates.io/api/v1/crates/gix-tempfile/27.0.0/download
   gix-trace 0.3.2
   Source: https://crates.io/api/v1/crates/gix-trace/0.3.2/download
-  gix-transport 0.62.0
-  Source: https://crates.io/api/v1/crates/gix-transport/0.62.0/download
-  gix-traverse 0.64.0
-  Source: https://crates.io/api/v1/crates/gix-traverse/0.64.0/download
-  gix-url 0.40.1
-  Source: https://crates.io/api/v1/crates/gix-url/0.40.1/download
+  gix-transport 0.63.0
+  Source: https://crates.io/api/v1/crates/gix-transport/0.63.0/download
+  gix-traverse 0.65.0
+  Source: https://crates.io/api/v1/crates/gix-traverse/0.65.0/download
+  gix-url 0.41.0
+  Source: https://crates.io/api/v1/crates/gix-url/0.41.0/download
   gix-utils 0.5.3
   Source: https://crates.io/api/v1/crates/gix-utils/0.5.3/download
   gix-validate 0.13.2
   Source: https://crates.io/api/v1/crates/gix-validate/0.13.2/download
-  gix-worktree 0.59.0
-  Source: https://crates.io/api/v1/crates/gix-worktree/0.59.0/download
+  gix-worktree 0.60.0
+  Source: https://crates.io/api/v1/crates/gix-worktree/0.60.0/download
   gix-zlib 0.4.1
   Source: https://crates.io/api/v1/crates/gix-zlib/0.4.1/download
-  gix 0.90.0
-  Source: https://crates.io/api/v1/crates/gix/0.90.0/download
+  gix 0.91.0
+  Source: https://crates.io/api/v1/crates/gix/0.91.0/download
   raw-window-metal 1.1.0
   Source: https://crates.io/api/v1/crates/raw-window-metal/1.1.0/download
   siphasher 1.0.4
@@ -8731,8 +8652,8 @@ SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  android_system_properties 0.1.6
-  Source: https://crates.io/api/v1/crates/android_system_properties/0.1.6/download
+  android_system_properties 0.1.7
+  Source: https://crates.io/api/v1/crates/android_system_properties/0.1.7/download
 
 The MIT License (MIT)
 
@@ -8849,18 +8770,18 @@ Used by:
   Source: https://crates.io/api/v1/crates/aho-corasick/1.1.5/download
   byteorder-lite 0.1.0
   Source: https://crates.io/api/v1/crates/byteorder-lite/0.1.0/download
-  byteorder 1.5.0
-  Source: https://crates.io/api/v1/crates/byteorder/1.5.0/download
-  jiff-core 0.1.8
-  Source: https://crates.io/api/v1/crates/jiff-core/0.1.8/download
-  jiff-tzdb-platform 0.1.3
-  Source: https://crates.io/api/v1/crates/jiff-tzdb-platform/0.1.3/download
-  jiff-tzdb 0.1.10
-  Source: https://crates.io/api/v1/crates/jiff-tzdb/0.1.10/download
-  jiff 0.2.46
-  Source: https://crates.io/api/v1/crates/jiff/0.2.46/download
-  memchr 2.8.3
-  Source: https://crates.io/api/v1/crates/memchr/2.8.3/download
+  byteorder 1.5.1
+  Source: https://crates.io/api/v1/crates/byteorder/1.5.1/download
+  jiff-core 1.1.0
+  Source: https://crates.io/api/v1/crates/jiff-core/1.1.0/download
+  jiff-tzdb-platform 1.0.0
+  Source: https://crates.io/api/v1/crates/jiff-tzdb-platform/1.0.0/download
+  jiff-tzdb 1.0.0
+  Source: https://crates.io/api/v1/crates/jiff-tzdb/1.0.0/download
+  jiff 1.1.0
+  Source: https://crates.io/api/v1/crates/jiff/1.1.0/download
+  memchr 2.8.4
+  Source: https://crates.io/api/v1/crates/memchr/2.8.4/download
   walkdir 2.5.1
   Source: https://crates.io/api/v1/crates/walkdir/2.5.1/download
 
