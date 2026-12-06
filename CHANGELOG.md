@@ -13,6 +13,9 @@ All notable changes to Codestrand are documented here, following
   edges in a brighter shade of that tint. Every theme now draws directory edges at
   Neon's width, and no theme draws directory node markers, including the tile root.
   ([PR #277](https://github.com/owenlamont/codestrand/pull/277))
+- Export overlaps GPU rendering and FFmpeg encoding with simulating the next frame,
+  raising 1080p video export from 50 to 84 frames per second on a year of BeeWare.
+  ([PR #278](https://github.com/owenlamont/codestrand/pull/278))
 
 ## v0.3.1 - 2026-11-24
 

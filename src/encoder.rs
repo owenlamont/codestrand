@@ -481,7 +481,8 @@ fn main() {
             .start(30, crate::resolution::Resolution::default())
             .unwrap()
             .unwrap();
-        encoder.write(vec![1, 2, 3, 255, 4, 5, 6, 255]).unwrap();
+        encoder.write(vec![1, 2, 3, 255]).unwrap();
+        encoder.write(vec![4, 5, 6, 255]).unwrap();
         encoder.finish().unwrap();
         assert_eq!(std::fs::read(&output).unwrap(), [1, 2, 3, 4, 5, 6]);
         assert!(
