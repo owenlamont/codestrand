@@ -782,6 +782,13 @@ impl Audit {
                 );
             }
         }
+        prop_assert!(
+            sim.ray_leaves_its_avatar(beam),
+            "tick {}: the ray to {} leaves neither {}'s disc nor a ring they cast from",
+            tick,
+            target,
+            avatar.name,
+        );
         Ok(())
     }
 

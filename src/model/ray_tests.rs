@@ -1,21 +1,15 @@
 use bevy::math::Vec2;
-use proptest::prelude::{Just, Strategy};
 
 use super::{Beam, BotTravel, Mappings, Options, Simulation, Target, Theme, TravelCap};
 use crate::timeline::{FileChange, Identity, synthetic};
 
 fn rapid_repositories(count: usize) -> Simulation {
-    let rapid = (0..count).step_by(2).chain((0..count).rev().step_by(2));
-    rapid_writes(count, rapid.collect())
-}
-
-/// One seed commit per repository, then one shared author writes to `rapid` in order.
-fn rapid_writes(count: usize, rapid: Vec<usize>) -> Simulation {
     let seed = 0..count;
+    let rapid = (0..count).step_by(2).chain((0..count).rev().step_by(2));
     let event = synthetic().remove(0);
     let events = seed
         .map(|repo| (repo, true))
-        .chain(rapid.into_iter().map(|repo| (repo, false)))
+        .chain(rapid.map(|repo| (repo, false)))
         .enumerate()
         .map(|(index, (repo, seed))| {
             let mut event = event.clone();
@@ -361,22 +355,36 @@ fn commit_pulse_waits_for_the_displayed_contributor_to_reach_the_gutter() {
     assert!(simulation.beams().is_empty());
 }
 
-proptest::proptest! {
-    #![proptest_config(crate::tile_planner::property_config(4))]
-
-    #[test]
-    fn visible_rays_stay_local_over_whole_playback(
-        (count, rapid) in (2..=crate::tile_planner::property_size(4, 8, 48)).prop_flat_map(|count| {
-            (Just(count), proptest::collection::vec(0..count, count..=2 * count))
-        }),
-    ) {
-        let mut simulation = rapid_writes(count, rapid);
-        let last_frame = simulation.frames(60).unwrap();
-        simulation.audit_visible_rays(last_frame).unwrap();
-    }
-}
-
 impl Simulation {
+    /// Whether `beam` starts at its author's centre, on the author's disc rim, or on the
+    /// rim of a ring the author casts from.
+    pub(super) fn ray_leaves_its_avatar(&self, beam: Beam) -> bool {
+        let avatar = &self.avatars()[beam.author];
+        let radius = self.state.geometry.avatar_radius
+            * self.scale()
+            * self.avatar_disc_scale()
+            * avatar.projection_scale
+            * avatar.lifecycle_scale
+            * avatar.presence;
+        let mut rings = self
+            .state
+            .pulses
+            .iter()
+            .filter(|pulse| pulse.author == beam.author)
+            .filter_map(|pulse| pulse.source)
+            .chain(
+                avatar
+                    .ring_arrivals
+                    .iter()
+                    .map(|flight| super::RaySource::Ring(flight.lead)),
+            )
+            .filter_map(|source| self.state.ray_source_ring(source));
+        beam.from == avatar.position
+            || (beam.from.distance(avatar.position) - radius).abs() < 0.001
+            || rings
+                .any(|(centre, rim)| (beam.from.distance(centre) - rim).abs() < 0.001)
+    }
+
     pub(crate) fn audit_visible_rays(
         &mut self,
         last_frame: u32,
@@ -427,35 +435,7 @@ impl Simulation {
                 {
                     detached.get_or_insert((frame, beam.author, repository));
                 }
-                let radius = simulation.state.geometry.avatar_radius
-                    * simulation.scale()
-                    * simulation.avatar_disc_scale()
-                    * avatar.projection_scale
-                    * avatar.lifecycle_scale
-                    * avatar.presence;
-                let sources = simulation
-                    .state
-                    .pulses
-                    .iter()
-                    .filter(|pulse| pulse.author == beam.author)
-                    .filter_map(|pulse| pulse.source)
-                    .chain(
-                        avatar
-                            .ring_arrivals
-                            .iter()
-                            .map(|flight| super::RaySource::Ring(flight.lead)),
-                    );
-                assert!(
-                    beam.from == avatar.position
-                        || (beam.from.distance(avatar.position) - radius).abs() < 0.001
-                        || sources
-                            .filter_map(|source| simulation
-                                .state
-                                .ray_source_ring(source))
-                            .any(|(centre, rim)| (beam.from.distance(centre) - rim)
-                                .abs()
-                                < 0.001)
-                );
+                assert!(simulation.ray_leaves_its_avatar(beam));
             }
         }
         assert!(observed > 0);
