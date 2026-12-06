@@ -175,13 +175,17 @@ type EventIter<'a> = std::slice::Iter<'a, Event>;
 
 impl Events {
     pub(super) fn iter(&self) -> EventIter<'_> {
+        self.iter_before(self.0.len())
+    }
+
+    /// The first `end` events.
+    fn iter_before(&self, end: usize) -> EventIter<'_> {
         #[cfg(test)]
-        return self
-            .0
+        return self.0[..end]
             .iter()
             .inspect(|_| EVENTS_VISITED.set(EVENTS_VISITED.get() + 1));
         #[cfg(not(test))]
-        self.0.iter()
+        self.0[..end].iter()
     }
 }
 
@@ -220,6 +224,9 @@ pub struct Program {
     pub(super) events: Events,
     /// Fade interval of each repository's first archive, read once per file per frame.
     archive_fades: Vec<Option<(usize, usize)>>,
+    /// The last tick that any event up to each index still covers, so a lookup at a
+    /// tick walks back only over events that can be in progress there.
+    reach: Vec<usize>,
     pub source_end: usize,
     pub worst_planning: Duration,
     pub search_cost: super::search::SearchCost,
@@ -587,6 +594,7 @@ impl Program {
             + self.pacing.retained_bytes()
             + super::buffer_bytes(&self.events)
             + super::buffer_bytes(&self.archive_fades)
+            + super::buffer_bytes(&self.reach)
             + self
                 .events
                 .iter()
@@ -844,6 +852,7 @@ impl Program {
             opening,
             events: Events::default(),
             archive_fades: Vec::new(),
+            reach: Vec::new(),
             source_end: timeline.live_items.len() - 1,
             worst_planning: Duration::ZERO,
             search_cost: super::search::SearchCost::default(),
@@ -980,20 +989,25 @@ impl Program {
         memory_limit: u128,
     ) -> Result<(), crate::tile_planner::Error> {
         let pacing = clock.finish(self.source_end, &self.events);
-        debug_assert!(
-            self.events
-                .windows(2)
-                .all(|pair| pair[0].end <= pair[1].start),
-            "latest_started needs events that never overlap"
-        );
         self.archive_fades = (0..self.opening.tiles.len())
             .map(|repository| self.archive_fade_interval(repository))
+            .collect();
+        self.reach = self
+            .events
+            .iter()
+            .scan(0, |reach, event| {
+                *reach = (*reach)
+                    .max(event.end)
+                    .max(event.start + event.sequence.ticks);
+                Some(*reach)
+            })
             .collect();
         check_memory(
             self.source_end,
             retained
                 + super::buffer_bytes(&self.events)
                 + super::buffer_bytes(&self.archive_fades)
+                + super::buffer_bytes(&self.reach)
                 + pacing.retained_bytes(),
             memory_limit,
         )?;
@@ -1009,8 +1023,7 @@ impl Program {
         self.pacing.source_tick(layout)
     }
 
-    /// The last event started by `tick`, the only one that can be in progress there:
-    /// each event starts at or after the previous one's end.
+    /// The last event started by `tick`, whose sequence draws the layout there.
     fn latest_started(&self, tick: usize) -> Option<&Event> {
         let index = self.events.partition_point(|event| event.start <= tick);
         index.checked_sub(1).map(|index| &self.events[index])
@@ -1097,13 +1110,24 @@ impl Program {
             .map_or_else(Vec::new, |event| event.sequence.trails(tick - event.start))
     }
 
+    /// Events started by `tick` that may still run there, latest first.
+    fn reaching(&self, tick: usize) -> impl Iterator<Item = &Event> {
+        let started = self.events.partition_point(|event| event.start <= tick);
+        self.events
+            .iter_before(started)
+            .zip(&self.reach[..started])
+            .rev()
+            .take_while(move |&(_, &reach)| tick < reach)
+            .map(|(event, _)| event)
+    }
+
     pub fn shifting(&self, tick: usize) -> bool {
-        self.latest_started(tick)
-            .is_some_and(|event| tick < event.start + event.sequence.ticks)
+        self.reaching(tick)
+            .any(|event| tick < event.start + event.sequence.ticks)
     }
 
     pub fn exchanges(&self, tick: usize, repository: usize) -> bool {
-        self.latest_started(tick).is_some_and(|event| {
+        self.reaching(tick).any(|event| {
             tick < event.end
                 && event.sequence.motions.iter().any(|motion| {
                     motion.start <= tick - event.start
