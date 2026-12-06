@@ -1629,6 +1629,11 @@ impl Simulation {
         frames_for_ticks(self.end_tick(), fps)
     }
 
+    #[cfg(test)]
+    pub(super) fn tile_motions(&self) -> usize {
+        self.packing.rebalances().count()
+    }
+
     pub(super) fn repository_effect(&self, repository: usize) -> (f32, f32, f32) {
         let end = self
             .repository_ends

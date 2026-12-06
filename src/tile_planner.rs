@@ -18,6 +18,8 @@ pub use layout::packing::reflow::Layout;
 #[cfg(test)]
 pub(crate) use layout::packing::reflow::motion_checks::verify as verify_cover;
 pub use layout::packing::reflow::paced::Program as MotionPlan;
+#[cfg(test)]
+pub(crate) use layout::packing::reflow::paced::events_visited;
 pub use layout::packing::{Space, Tile};
 pub use model::RepositoryExit;
 pub use pacing::Pacing;

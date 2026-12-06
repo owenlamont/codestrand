@@ -158,10 +158,66 @@ impl Event {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static EVENTS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Planned tile events in start order. Under test, `iter` counts the events it
+/// yields, so a test can show that per-frame reads never scan the remaining history.
+#[derive(Debug, Default)]
+pub(super) struct Events(Vec<Event>);
+
+#[cfg(test)]
+type EventIter<'a> = std::iter::Inspect<std::slice::Iter<'a, Event>, fn(&&Event)>;
+#[cfg(not(test))]
+type EventIter<'a> = std::slice::Iter<'a, Event>;
+
+impl Events {
+    pub(super) fn iter(&self) -> EventIter<'_> {
+        #[cfg(test)]
+        return self
+            .0
+            .iter()
+            .inspect(|_| EVENTS_VISITED.set(EVENTS_VISITED.get() + 1));
+        #[cfg(not(test))]
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Events {
+    type Item = &'a Event;
+    type IntoIter = EventIter<'a>;
+
+    fn into_iter(self) -> EventIter<'a> {
+        self.iter()
+    }
+}
+
+impl std::ops::Deref for Events {
+    type Target = Vec<Event>;
+
+    fn deref(&self) -> &Vec<Event> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Events {
+    fn deref_mut(&mut self) -> &mut Vec<Event> {
+        &mut self.0
+    }
+}
+
+/// Events yielded by `Events::iter` on this thread so far.
+#[cfg(test)]
+pub(crate) fn events_visited() -> usize {
+    EVENTS_VISITED.get()
+}
+
 #[derive(Debug)]
 pub struct Program {
     opening: Layout,
-    pub(super) events: Vec<Event>,
+    pub(super) events: Events,
     /// Fade interval of each repository's first archive, read once per file per frame.
     archive_fades: Vec<Option<(usize, usize)>>,
     pub source_end: usize,
@@ -785,7 +841,7 @@ impl Program {
             opening_layout(space, &counts(0), &active(timeline, 0), minimum_heads);
         let mut program = Self {
             opening,
-            events: Vec::new(),
+            events: Events::default(),
             archive_fades: Vec::new(),
             source_end: timeline.live_items.len() - 1,
             worst_planning: Duration::ZERO,
@@ -921,6 +977,12 @@ impl Program {
         memory_limit: u128,
     ) -> Result<(), crate::tile_planner::Error> {
         let pacing = clock.finish(self.source_end, &self.events);
+        debug_assert!(
+            self.events
+                .windows(2)
+                .all(|pair| pair[0].end <= pair[1].start),
+            "latest_started needs events that never overlap"
+        );
         self.archive_fades = (0..self.opening.tiles.len())
             .map(|repository| self.archive_fade_interval(repository))
             .collect();
@@ -944,14 +1006,17 @@ impl Program {
         self.pacing.source_tick(layout)
     }
 
-    pub fn sample(&self, tick: usize) -> Layout {
+    /// The last event started by `tick`, the only one that can be in progress there:
+    /// each event starts at or after the previous one's end.
+    fn latest_started(&self, tick: usize) -> Option<&Event> {
         let index = self.events.partition_point(|event| event.start <= tick);
-        index.checked_sub(1).map_or_else(
+        index.checked_sub(1).map(|index| &self.events[index])
+    }
+
+    pub fn sample(&self, tick: usize) -> Layout {
+        self.latest_started(tick).map_or_else(
             || self.opening.clone(),
-            |index| {
-                let event = &self.events[index];
-                event.sequence.sample(tick - event.start)
-            },
+            |event| event.sequence.sample(tick - event.start),
         )
     }
 
@@ -1025,23 +1090,18 @@ impl Program {
     }
 
     pub fn trails(&self, tick: usize) -> Vec<(usize, super::Tile)> {
-        let index = self.events.partition_point(|event| event.start <= tick);
-        index.checked_sub(1).map_or_else(Vec::new, |index| {
-            let event = &self.events[index];
-            event.sequence.trails(tick - event.start)
-        })
+        self.latest_started(tick)
+            .map_or_else(Vec::new, |event| event.sequence.trails(tick - event.start))
     }
 
     pub fn shifting(&self, tick: usize) -> bool {
-        self.events.iter().any(|event| {
-            event.start <= tick && tick < event.start + event.sequence.ticks
-        })
+        self.latest_started(tick)
+            .is_some_and(|event| tick < event.start + event.sequence.ticks)
     }
 
     pub fn exchanges(&self, tick: usize, repository: usize) -> bool {
-        self.events.iter().any(|event| {
-            event.start <= tick
-                && tick < event.end
+        self.latest_started(tick).is_some_and(|event| {
+            tick < event.end
                 && event.sequence.motions.iter().any(|motion| {
                     motion.start <= tick - event.start
                         && tick - event.start < motion.end
