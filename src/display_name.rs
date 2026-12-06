@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::UnicodeWidthChar;
 
 /// Grapheme clusters a repository title shows, ellipsis included.
 pub(crate) const TITLE_GRAPHEMES: usize = 40;
@@ -13,11 +13,12 @@ pub(crate) const FILE_GRAPHEMES: usize = 32;
 /// Grapheme clusters a contributor name shows, ellipsis included.
 pub(crate) const CONTRIBUTOR_GRAPHEMES: usize = 32;
 
-/// Monospace columns `text` takes on screen: two for a wide or emoji grapheme cluster,
-/// one for any other, so CJK and emoji measure about as wide as they draw.
+/// Monospace columns `text` may take on screen: two for each wide or emoji character
+/// and one for any other, combining marks included, which covers a font that draws a
+/// mark or a missing glyph as its own advance.
 pub(crate) fn columns(text: &str) -> usize {
-    text.graphemes(true)
-        .map(|cluster| cluster.width().clamp(1, 2))
+    text.chars()
+        .map(|character| character.width().unwrap_or(0).clamp(1, 2))
         .sum()
 }
 
@@ -116,15 +117,15 @@ mod tests {
     }
 
     #[test]
-    fn wide_and_emoji_clusters_take_two_columns() {
+    fn every_character_takes_a_column_and_wide_ones_two() {
         assert_eq!(columns("漢字"), 4);
-        assert_eq!(columns("👩\u{200d}💻"), 2);
+        assert_eq!(columns("👩\u{200d}💻"), 5);
         assert_eq!(columns("🇦🇺"), 2);
-        assert_eq!(columns("👍🏽"), 2);
-        assert_eq!(columns("e\u{301}"), 1);
+        assert_eq!(columns("👍🏽"), 4);
+        assert_eq!(columns("e\u{301}"), 2);
         let name = "مΩéל 漢ñممלל👩\u{200d}💻aééم字ששéΩΩ לΩΩ👩\u{200d}💻.م_👩\u{200d}💻";
         assert_eq!(clusters(name).len(), 31);
-        assert_eq!(columns(name), 36);
+        assert_eq!(columns(name), 45);
     }
 
     #[test]

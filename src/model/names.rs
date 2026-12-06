@@ -25,8 +25,10 @@ pub(super) fn elide(text: &str, limit: usize) -> String {
     kept
 }
 
+/// A label's box; small-capital themes draw `text` upper-cased, which can lengthen it.
 pub(crate) fn rect(point: Vec2, text: &str, scale: f32, height: f32) -> Rect {
-    let width = 8.0 + 8.6 * super::count(columns(text)) * scale;
+    let shown = columns(text).max(columns(&text.to_uppercase()));
+    let width = 10.0 + 8.6 * super::count(shown) * scale;
     Rect::from_corners(point, point + Vec2::new(width, height * scale + 4.0))
 }
 

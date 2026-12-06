@@ -2670,7 +2670,7 @@ impl Simulation {
             clippy::cast_sign_loss,
             reason = "a whole character count bounded by the tile width"
         )]
-        let fits = ((width - 8.0) / (8.6 * scale)).floor().max(1.0) as usize;
+        let fits = ((width - 10.0) / (8.6 * scale)).floor().max(1.0) as usize;
         (names::elide(&text, fits), scale)
     }
 

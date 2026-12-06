@@ -438,3 +438,119 @@ fn tilted_camera_measures_the_flat_file_footprint() {
         "foreshortened flat glyph should be below the 48px name threshold"
     );
 }
+
+const NAME_PIECES: &[&str] = &[
+    "a",
+    "Z",
+    "W",
+    "m",
+    "7",
+    " ",
+    ".",
+    "-",
+    "_",
+    "é",
+    "ß",
+    "ñ",
+    "e\u{301}",
+    "漢",
+    "字",
+    "🚀",
+    "👩\u{200d}💻",
+    "🇦🇺",
+    "👍🏽",
+    "ש",
+    "ל",
+    "م",
+    "Ω",
+];
+
+/// Drawn width of a label's box at scale 1 with `font`: its laid-out text, 3 px of
+/// padding a side and `border` px of border a side.
+fn drawn_label_width(
+    (fonts, cx): (&Assets<Font>, &mut bevy::text::FontCx),
+    font: &TextFont,
+    text: &str,
+    border: f32,
+) -> f32 {
+    use bevy::text::*;
+    let mut computed = ComputedTextBlock::default();
+    TextPipeline::default()
+        .update_buffer(
+            fonts,
+            [(
+                Entity::PLACEHOLDER,
+                0,
+                TextElement::Text {
+                    text,
+                    font,
+                    color: Color::WHITE,
+                    line_height: LineHeight::default(),
+                    letter_spacing: LetterSpacing::default(),
+                },
+            )]
+            .into_iter(),
+            LineBreak::NoWrap,
+            Justify::Left,
+            TextBounds::UNBOUNDED,
+            1.0,
+            &mut computed,
+            cx,
+            &mut LayoutCx::default(),
+            Vec2::new(1280.0, 720.0),
+            RemSize::default(),
+        )
+        .unwrap();
+    computed.buffer().full_width() + 2.0 * (3.0 + border)
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        failure_persistence: None,
+        ..crate::tile_planner::property_config(16)
+    })]
+
+    /// The label width placement estimates covers the box the text pipeline lays out
+    /// with every bundled font, bevelled border and small capitals, for shown names.
+    #[test]
+    fn estimated_label_width_covers_the_laid_out_label(
+        pieces in proptest::collection::vec(proptest::sample::select(NAME_PIECES), 1..48),
+    ) {
+        let (mut app, _) = font_app(Fonts::Bundled);
+        let world = app.world_mut();
+        let mut fonts = world.remove_resource::<Assets<Font>>().unwrap();
+        let mut cx = world.remove_resource::<bevy::text::FontCx>().unwrap();
+        let plex = fonts.add(Font::from_bytes(
+            include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf").to_vec(),
+        ));
+        let primaries = [
+            Handle::default(),
+            plex.clone(),
+            fonts.add(Font::from_bytes(
+                include_bytes!("../../assets/fonts/ShareTechMono-Regular.ttf").to_vec(),
+            )),
+            fonts.add(Font::from_bytes(
+                include_bytes!("../../assets/fonts/Fraunces[SOFT,WONK,opsz,wght].ttf").to_vec(),
+            )),
+        ];
+        let name = pieces.concat();
+        let shown = crate::display_name::middle_ellipsis(
+            &name,
+            crate::display_name::CONTRIBUTOR_GRAPHEMES,
+        );
+        let estimate = model::label_rect(Vec2::ZERO, &shown, 1.0, 14.0).width();
+        for primary in primaries {
+            let font = TextFont {
+                font: styling::label_font(primary, plex.clone()),
+                ..TextFont::from_font_size(14.0)
+            };
+            for text in [shown.to_string(), shown.to_uppercase()] {
+                let drawn = drawn_label_width((&fonts, &mut cx), &font, &text, 2.0);
+                proptest::prop_assert!(
+                    estimate >= drawn,
+                    "{text:?}: estimate {estimate} < drawn {drawn}"
+                );
+            }
+        }
+    }
+}

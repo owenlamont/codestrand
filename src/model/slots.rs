@@ -390,7 +390,7 @@ pub(super) fn content_obstacles(
 
 fn short_name(name: &str, scale: f32, tile_width: f32) -> String {
     let budget = (tile_width - 24.0).min(112.0);
-    let fits = |characters| 8.0 + 8.6 * count(characters) * scale <= budget;
+    let fits = |characters| 10.0 + 8.6 * count(characters) * scale <= budget;
     if fits(crate::display_name::columns(name)) {
         return name.to_owned();
     }
@@ -2225,7 +2225,7 @@ impl Choice<'_> {
     }
 
     fn width(&self) -> f32 {
-        8.0 + 8.6 * count(crate::display_name::columns(&self.text)) * self.scale
+        10.0 + 8.6 * count(crate::display_name::columns(&self.text)) * self.scale
     }
 
     fn select(&self, previous: Option<Dock>) -> Placement {
