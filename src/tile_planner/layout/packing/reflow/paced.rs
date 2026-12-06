@@ -529,6 +529,7 @@ impl Program {
             + self.opening.heap_bytes()
             + self.pacing.retained_bytes()
             + super::buffer_bytes(&self.events)
+            + super::buffer_bytes(&self.archive_fades)
             + self
                 .events
                 .iter()
@@ -800,9 +801,6 @@ impl Program {
             clock::Clock::new(timeline, services),
             counts,
         )?;
-        program.archive_fades = (0..program.opening.tiles.len())
-            .map(|repository| program.archive_fade_interval(repository))
-            .collect();
         Ok(program)
     }
 
@@ -923,9 +921,15 @@ impl Program {
         memory_limit: u128,
     ) -> Result<(), crate::tile_planner::Error> {
         let pacing = clock.finish(self.source_end, &self.events);
+        self.archive_fades = (0..self.opening.tiles.len())
+            .map(|repository| self.archive_fade_interval(repository))
+            .collect();
         check_memory(
             self.source_end,
-            retained + super::buffer_bytes(&self.events) + pacing.retained_bytes(),
+            retained
+                + super::buffer_bytes(&self.events)
+                + super::buffer_bytes(&self.archive_fades)
+                + pacing.retained_bytes(),
             memory_limit,
         )?;
         self.pacing = pacing;
@@ -1631,6 +1635,28 @@ mod tests {
             event.sequence.audit(space);
         }
     }
+    #[test]
+    fn archive_fade_lookup_is_charged_to_the_planning_budget() {
+        let mut counts = vec![vec![1.0, 1.0]; 11];
+        counts[10][1] = 0.0;
+        let timeline = crate::tile_planner::Timeline {
+            live_items: &counts,
+            births: &[(0, 0), (0, 0)],
+            archives: &[
+                None,
+                Some(crate::tile_planner::RepositoryExit { start: 10, end: 10 }),
+            ],
+        };
+        let space = crate::tile_planner::Space::new(4.0, 1.0);
+        let full = super::Program::compile(timeline, space);
+        assert!(full.archive_fades[1].is_some());
+        let limit = full.retained_bytes();
+        super::Program::compile_with_memory_limit(timeline, space, limit)
+            .expect("the program fits the bytes it reports");
+        super::Program::compile_with_memory_limit(timeline, space, limit - 1)
+            .expect_err("the fade lookup counts towards the limit");
+    }
+
     #[test]
     fn retained_motion_memory_reports_the_event_that_exceeds_the_limit() {
         let mut counts = vec![vec![1.0, 0.0]; 11];
