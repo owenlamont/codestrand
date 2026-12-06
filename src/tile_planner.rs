@@ -43,6 +43,17 @@ pub(crate) fn property_config(default_cases: u32) -> proptest::test_runner::Conf
     }
 }
 
+/// The largest input a property generates: `short` at its `default_cases`, growing with
+/// the square root of the multiple `PROPTEST_CASES` asks for, up to `full` (inclusive).
+#[cfg(test)]
+pub(crate) fn property_size(default_cases: u32, short: usize, full: usize) -> usize {
+    let cases = |count: u32| usize::try_from(count).expect("case counts fit usize");
+    let requested = cases(property_config(default_cases).cases);
+    (short * short * requested / cases(default_cases))
+        .isqrt()
+        .clamp(short, full)
+}
+
 pub(crate) use layout::packing::{MAX_REBALANCE_TILES, timing};
 #[cfg(test)]
 pub(crate) use layout::packing::{MIN_TILE_SIDE_PX, minimum_tile_span};

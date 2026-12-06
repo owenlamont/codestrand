@@ -21,10 +21,12 @@ cargo nextest run --locked --all-targets
 
 Property tests check whole-playback invariants over a few small generated histories
 by default. `PROPTEST_CASES` sets the case count of every property, so a longer local
-run is one variable; 256 cases took about 14 minutes on 16 cores:
+run is one variable. Whole-playback properties also generate larger histories as the
+count rises, up to 30 or 48 repositories at about 100 to 150 cases, so a long run can
+take hours:
 
 ```sh
-PROPTEST_CASES=256 cargo nextest run --locked --all-targets
+PROPTEST_CASES=32 cargo nextest run --locked --all-targets
 ```
 
 CPU tests do not create a renderer. Before any merge, run the graphics-adapter tests

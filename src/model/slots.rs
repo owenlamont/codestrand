@@ -3633,7 +3633,7 @@ mod tests {
 
         #[test]
         fn staggered_repositories_keep_tiles_and_slots_over_whole_playback(
-            count in 2..=6_usize,
+            count in 2..=crate::tile_planner::property_size(4, 6, 30),
             gap_days in 1..=5_i64,
         ) {
             keep_tiles_and_slots(staggered(count, gap_days));

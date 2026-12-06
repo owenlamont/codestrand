@@ -366,7 +366,7 @@ proptest::proptest! {
 
     #[test]
     fn visible_rays_stay_local_over_whole_playback(
-        (count, rapid) in (2..=8_usize).prop_flat_map(|count| {
+        (count, rapid) in (2..=crate::tile_planner::property_size(4, 8, 48)).prop_flat_map(|count| {
             (Just(count), proptest::collection::vec(0..count, count..=2 * count))
         }),
     ) {
