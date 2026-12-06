@@ -291,13 +291,23 @@ jobs:
       - name: Count the base branch's planner instructions
         if: steps.changes.outputs.rust == 'true'
         run: |
-          # The base runs this branch's benchmark, so the first PR adding it has a baseline.
           base="$RUNNER_TEMP/base"
           git worktree add --detach "$base" HEAD^1
-          rm -rf "$base/crates/tile-planner-tests"
-          cp -r crates/tile-planner-tests "$base/crates/tile-planner-tests"
+          crate="$base/crates/tile-planner-tests"
+          if grep -q '^name = "planning"$' "$crate/Cargo.toml"; then
+            # The base keeps its own dependencies; the workload and gungraun come from here.
+            gungraun=$(grep '^gungraun = ' crates/tile-planner-tests/Cargo.toml)
+            sed -i "s/^gungraun = .*/$gungraun/" "$crate/Cargo.toml"
+            cargo update --manifest-path "$crate/Cargo.toml" -p gungraun \
+              --precise "$(echo "$gungraun" | sed 's/^gungraun = "=\(.*\)"$/\1/')"
+            cp crates/tile-planner-tests/benches/planning.rs "$crate/benches/planning.rs"
+          else
+            # The pull request adding the benchmark lends the base its harness.
+            rm -rf "$crate"
+            cp -r crates/tile-planner-tests "$crate"
+          fi
           CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" cargo bench --locked \
-            --manifest-path "$base/crates/tile-planner-tests/Cargo.toml" --bench planning -- \
+            --manifest-path "$crate/Cargo.toml" --bench planning -- \
             --save-baseline=base --home="$RUNNER_TEMP/gungraun"
       - name: Fail on a planner instruction regression
         if: steps.changes.outputs.rust == 'true'
