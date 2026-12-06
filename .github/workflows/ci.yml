@@ -298,8 +298,9 @@ jobs:
             # The base keeps its own dependencies; the workload and gungraun come from here.
             gungraun=$(grep '^gungraun = ' crates/tile-planner-tests/Cargo.toml)
             sed -i "s/^gungraun = .*/$gungraun/" "$crate/Cargo.toml"
+            version=${gungraun#*\"=}
             cargo update --manifest-path "$crate/Cargo.toml" -p gungraun \
-              --precise "$(echo "$gungraun" | sed 's/^gungraun = "=\(.*\)"$/\1/')"
+              --precise "${version%\"}"
             cp crates/tile-planner-tests/benches/planning.rs "$crate/benches/planning.rs"
           else
             # The pull request adding the benchmark lends the base its harness.
