@@ -77,6 +77,14 @@ hooks = [
     pass_filenames = false,
   },
   {
+    id = "gpu-profile",
+    name = "nextest gpu profile selects every graphics-adapter test",
+    entry = "uv run --script scripts/check_gpu_profile.py",
+    language = "system",
+    files = '(\.rs$|^\.config/nextest\.toml$|^scripts/check_gpu_profile\.py$)',
+    pass_filenames = false,
+  },
+  {
     id = "docs-logo",
     name = "Documentation logo matches root asset",
     entry = "bash scripts/check_docs_logo.sh",
