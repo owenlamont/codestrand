@@ -22,7 +22,12 @@ cargo nextest run --locked --all-targets
 Property tests check whole-playback invariants over a few small generated histories
 by default. Setting `PROPTEST_CASES` raises the case count of every property, and the
 generated histories grow with it: more repositories, commits, tree depth and longer
-names. A long run can take hours.
+names. A long run can take hours; 32 cases of the whole-playback property take about
+four minutes:
+
+```sh
+PROPTEST_CASES=32 cargo nextest run --locked -E 'test(generated_histories)'
+```
 
 CPU tests do not create a renderer. Before any merge, run the graphics-adapter tests
 locally; CI's CPU jobs have no adapter. Rendering changes also need a local export and
