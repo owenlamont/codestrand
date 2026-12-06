@@ -32,6 +32,14 @@ pub(super) struct Envelope {
 }
 
 impl Envelope {
+    /// Whether `other`'s samples all lie inside this envelope.
+    fn covers(&self, other: &Self) -> bool {
+        other.samples == 0
+            || self.samples > 0
+                && self.low.cmple(other.low + Vec2::splat(1e-4)).all()
+                && self.high.cmpge(other.high - Vec2::splat(1e-4)).all()
+    }
+
     /// Widens this envelope to cover `other`'s samples too, keeping its own mean and
     /// first rays.
     fn absorb(&mut self, other: &Self) {
@@ -422,10 +430,12 @@ impl Service {
     }
 }
 
-/// When playback last shows each commit's pulse and the walk-in it began with.
+/// When playback last shows each commit's pulse, the walk-in it began with and the
+/// bounds of its targets.
 pub(super) struct Shown {
     alive: Vec<super::Time>,
     prelude: Vec<f32>,
+    targets: Vec<Envelope>,
 }
 
 impl Shown {
@@ -433,6 +443,7 @@ impl Shown {
         Self {
             alive: vec![super::Time::NEG_INFINITY; commits],
             prelude: vec![f32::NAN; commits],
+            targets: vec![Envelope::default(); commits],
         }
     }
 
@@ -441,6 +452,23 @@ impl Shown {
         for pulse in &state.pulses {
             self.alive[pulse.commit] = self.alive[pulse.commit].max(now);
             self.prelude[pulse.commit] = pulse.prelude;
+            let Some(tile) = state.layout.repositories[pulse.repository].tile else {
+                continue;
+            };
+            let points: Vec<_> = pulse
+                .touched
+                .iter()
+                .copied()
+                .map(Target::File)
+                .chain(pulse.targets.iter().map(|&(target, ..)| target))
+                .filter_map(|target| state.point(target))
+                .map(|point| point + Vec3::Y * 0.12)
+                .collect();
+            let projected: Vec<_> =
+                project(view_direction() * framing::DISTANCE, Vec3::ZERO, &points)
+                    .flatten()
+                    .collect();
+            self.targets[pulse.commit].include(&projected, tile);
         }
     }
 }
@@ -448,6 +476,9 @@ impl Shown {
 /// Rounds of measuring playback pulse lifetimes and re-planning envelopes before the
 /// commits whose pulses still outlive their envelopes sample to the end of playback.
 pub(super) const PULSE_COVER_ROUNDS: usize = 3;
+/// Rounds after which the cover stops widening envelopes to the targets playback
+/// showed, and logs the commits still outside.
+pub(super) const PULSE_GIVE_UP_ROUNDS: usize = 4 * PULSE_COVER_ROUNDS;
 
 impl Simulation {
     /// When playback with moving avatars last shows each commit's pulse. A walk-in
@@ -455,7 +486,7 @@ impl Simulation {
     /// the layout-only envelope replay sees.
     fn pulse_lifetimes(&mut self) -> anyhow::Result<Shown> {
         self.restart();
-        let mode = std::mem::replace(&mut self.visuals, super::Visuals::Seating);
+        let mode = std::mem::replace(&mut self.visuals, super::Visuals::All);
         let mut shown = Shown::new(self.events.len());
         for frame in 0..=super::frames_for(self.duration(), 60)? {
             self.advance_to(frame, 60);
@@ -466,9 +497,9 @@ impl Simulation {
         Ok(shown)
     }
 
-    /// Commits whose pulse playback shows after its envelope's last sample, or whose
-    /// walk-in differs from the one the envelope replay used while the commit still
-    /// samples less than the rest of playback.
+    /// Commits whose pulse playback shows after its envelope's last sample or with
+    /// targets outside it, or whose walk-in differs from the one the envelope replay
+    /// used while the commit still samples less than the rest of playback.
     pub(super) fn uncovered(&self, shown: &Shown) -> Vec<usize> {
         (0..shown.alive.len())
             .filter(|&commit| {
@@ -482,17 +513,21 @@ impl Simulation {
                     .get(commit)
                     .is_none_or(|until| until.is_finite());
                 shown.alive[commit] > self.envelope_sampled[commit]
-                    || (bounded
+                    || !self.envelopes[commit].covers(&shown.targets[commit])
+                    || bounded
                         && shown.prelude[commit].is_finite()
                         && (replayed.is_nan()
-                            || (shown.prelude[commit] - replayed).abs() > 1e-6))
+                            || (shown.prelude[commit] - replayed).abs() > 1e-6)
             })
             .collect()
     }
 
     /// Re-plans envelopes until every pulse playback shows was sampled on every tick it
     /// is shown; commits still short after a few rounds sample to the end of playback.
-    pub(super) fn cover_playback_pulses(&mut self) -> anyhow::Result<()> {
+    pub(super) fn cover_playback_pulses(
+        &mut self,
+        settle_rounds: usize,
+    ) -> anyhow::Result<()> {
         let _phase = self.trace.phase(super::trace::Phase::AvatarEnvelopes);
         for rounds in 1.. {
             let shown = self.pulse_lifetimes()?;
@@ -500,36 +535,64 @@ impl Simulation {
             if late.is_empty() {
                 return Ok(());
             }
-            anyhow::ensure!(
-                rounds <= PULSE_COVER_ROUNDS + 1,
-                "avatar envelopes still miss {} pulses after sampling to the end",
-                late.len()
-            );
-            self.widen_envelopes(&late, &shown, rounds);
+            self.ensure_progress(&late, &shown)?;
+            if rounds > PULSE_GIVE_UP_ROUNDS {
+                eprintln!(
+                    "avatar envelopes still miss targets of {} commits after {PULSE_GIVE_UP_ROUNDS} rounds",
+                    late.len()
+                );
+                return Ok(());
+            }
+            self.widen_envelopes(&late, &shown, rounds <= settle_rounds);
             self.plan_avatar_envelopes(None);
         }
         unreachable!("the rounds above return or fail")
     }
 
-    /// Samples each late commit's targets until its pulse was last shown, or to the end
-    /// of playback once `PULSE_COVER_ROUNDS` re-plans have not settled, which it logs.
+    /// Fails when a late commit's pulse outlives sampling to the end of playback,
+    /// which no further round can cover.
+    pub(super) fn ensure_progress(
+        &self,
+        late: &[usize],
+        shown: &Shown,
+    ) -> anyhow::Result<()> {
+        let stuck = late.iter().filter(|&&commit| {
+            self.pulse_until
+                .get(commit)
+                .is_some_and(|until| !until.is_finite())
+                && shown.alive[commit] > self.envelope_sampled[commit]
+        });
+        anyhow::ensure!(
+            stuck.count() == 0,
+            "avatar envelopes still miss pulses after sampling to the end"
+        );
+        Ok(())
+    }
+
+    /// Keeps the targets playback showed in each late commit's envelope, and samples it
+    /// until its pulse was last shown with the walk-in playback gave it; once re-plans
+    /// have not settled, which it logs, samples to the end of playback instead.
     pub(super) fn widen_envelopes(
         &mut self,
         late: &[usize],
         shown: &Shown,
-        rounds: usize,
+        settled: bool,
     ) {
         let alive = &shown.alive;
         self.pulse_until
             .resize(self.events.len(), super::Time::NEG_INFINITY);
         self.walk_in.resize(self.events.len(), f32::NAN);
+        self.shown_targets
+            .resize(self.events.len(), Envelope::default());
         for &commit in late {
-            self.walk_in[commit] = shown.prelude[commit];
+            self.shown_targets[commit].absorb(&shown.targets[commit]);
+            if settled {
+                self.walk_in[commit] = shown.prelude[commit];
+            }
         }
-        let settled = rounds <= PULSE_COVER_ROUNDS;
         if !settled {
             eprintln!(
-                "avatar envelopes sample {} commits to the end of playback after {PULSE_COVER_ROUNDS} rounds",
+                "avatar envelopes sample {} commits to the end of playback",
                 late.len()
             );
         }
@@ -673,6 +736,9 @@ impl Simulation {
         self.envelopes = envelopes;
         self.plan_ray_runs();
         self.keep_frozen(frozen, sampled);
+        for (envelope, shown) in self.envelopes.iter_mut().zip(&self.shown_targets) {
+            envelope.absorb(shown);
+        }
         self.restart();
     }
 
@@ -3316,6 +3382,7 @@ pub(super) mod tests {
         let mut envelopes = vec![Envelope::default(); sim.events.len()];
         let frames = crate::model::frames_for(sim.duration(), 60)
             .expect("validated playback frame bound");
+        sim.prelude_override.clone_from(&sim.walk_in);
         for _ in 0..frames {
             sim.tick_layout();
             let now = crate::model::tick_time(sim.state.tick);
@@ -3354,8 +3421,12 @@ pub(super) mod tests {
                 }
             }
         }
+        sim.prelude_override.clear();
         sim.envelopes = envelopes;
         sim.plan_ray_runs();
+        for (envelope, shown) in sim.envelopes.iter_mut().zip(&sim.shown_targets) {
+            envelope.absorb(shown);
+        }
         sim.state = super::super::SharedState(sim.initial.clone());
     }
     #[test]
@@ -3911,6 +3982,17 @@ pub(super) mod tests {
 
     /// A walk-in before casting keeps commit 165's pulse 0.88 s past the layout-only
     /// replay, so its envelope must sample those ticks too.
+    /// Every commit's envelope is replayed with a 30-second walk-in playback never
+    /// uses, so no round settles; the fallback keeps the targets playback showed.
+    #[test]
+    fn unsettled_walk_ins_keep_the_targets_playback_showed() {
+        let mut sim = staggered(4, 3);
+        sim.walk_in = vec![30.0; sim.events.len()];
+        sim.plan_avatar_envelopes(None);
+        sim.cover_playback_pulses(0).unwrap();
+        validate(&mut sim);
+    }
+
     #[test]
     fn fourteen_staggered_repositories_keep_ray_targets_inside_their_envelopes() {
         keep_tiles_and_slots(staggered(14, 3));

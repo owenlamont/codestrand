@@ -101,12 +101,20 @@ impl Simulation {
                 break boundary;
             }
             rounds += 1;
-            anyhow::ensure!(
-                rounds <= super::slots::PULSE_COVER_ROUNDS + 1,
-                "avatar envelopes still miss {} pulses after sampling to the end",
-                late.len()
+            self.ensure_progress(&late, &shown)?;
+            if rounds > super::slots::PULSE_GIVE_UP_ROUNDS {
+                eprintln!(
+                    "avatar envelopes still miss targets of {} commits after {} rounds",
+                    late.len(),
+                    super::slots::PULSE_GIVE_UP_ROUNDS
+                );
+                break boundary;
+            }
+            self.widen_envelopes(
+                &late,
+                &shown,
+                rounds <= super::slots::PULSE_COVER_ROUNDS,
             );
-            self.widen_envelopes(&late, &shown, rounds);
             self.plan_avatar_envelopes(None);
         };
         let clock = &self.clock;
@@ -405,6 +413,7 @@ impl Simulation {
             walk_in: self.walk_in.clone(),
             prelude_override: Vec::new(),
             envelope_preludes: self.envelope_preludes.clone(),
+            shown_targets: self.shown_targets.clone(),
             repository_boundary: self.repository_boundary,
             diff_text_distance: self.diff_text_distance,
             events,

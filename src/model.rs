@@ -866,6 +866,9 @@ pub(super) struct Simulation {
     prelude_override: Vec<f32>,
     /// Per commit, the walk-in the latest envelope replay showing it used, or NaN.
     envelope_preludes: Vec<f32>,
+    /// Per commit, the target bounds a cover round saw playback show outside its
+    /// envelope, kept in its envelope from then on.
+    shown_targets: Vec<slots::Envelope>,
     pub repository_boundary: crate::repositories::Boundary,
     pub(super) diff_text_distance: f32,
     events: windows::Events,
@@ -1169,7 +1172,7 @@ impl Simulation {
         simulation.align_travel_arrivals();
         simulation.repair_walk_departures(options, &padding);
         simulation.measure_cast_end()?;
-        simulation.cover_playback_pulses()?;
+        simulation.cover_playback_pulses(slots::PULSE_COVER_ROUNDS)?;
         {
             let _phase = trace.phase(Phase::Caption);
             simulation.caption_plan =
@@ -1402,6 +1405,7 @@ impl Simulation {
             walk_in: Vec::new(),
             prelude_override: Vec::new(),
             envelope_preludes: Vec::new(),
+            shown_targets: Vec::new(),
             repository_boundary: crate::repositories::Boundary::default(),
             diff_text_distance: 1.0,
             events: events.range(start..end),
