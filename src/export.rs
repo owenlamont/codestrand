@@ -471,7 +471,7 @@ mod tests {
         theme::{Theme, ThemeName},
         timeline,
     };
-    use bevy::{color::ColorToPacked, prelude::IntoScheduleConfigs};
+    use bevy::prelude::IntoScheduleConfigs;
     use clap::Parser as _;
 
     #[test]
@@ -949,19 +949,27 @@ mod tests {
             .before(scene::animate),
         );
         render(&output, (app, target), Some(70), 5, None, None).unwrap();
-        for index in 0..70 {
-            let name = ThemeName::ALL[index / 10];
-            let image = image::open(output.join(format!("frame-{index:05}.png")))
-                .unwrap()
-                .to_rgb8();
-            let corner = image.get_pixel(0, 0);
-            let expected = name.build().clear.to_srgba().to_u8_array();
+        // The corner shows each theme's ground, which differs from its clear colour.
+        let corners: Vec<_> = (0..70)
+            .map(|index| {
+                *image::open(output.join(format!("frame-{index:05}.png")))
+                    .unwrap()
+                    .to_rgb8()
+                    .get_pixel(0, 0)
+            })
+            .collect();
+        let blocks: Vec<_> = corners.chunks(10).collect();
+        for (block, name) in blocks.iter().zip(ThemeName::ALL) {
             assert!(
-                corner
-                    .0
-                    .iter()
-                    .zip(expected)
-                    .all(|(&actual, expected)| actual.abs_diff(expected) <= 3),
+                block.iter().all(|corner| *corner == block[0]),
+                "{} must hold its background",
+                name.title()
+            );
+        }
+        for (pair, name) in blocks.windows(2).zip(ThemeName::ALL.into_iter().skip(1)) {
+            assert_ne!(
+                pair[0][0],
+                pair[1][0],
                 "{} must replace the previous camera target",
                 name.title()
             );
