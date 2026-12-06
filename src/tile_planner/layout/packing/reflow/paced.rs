@@ -178,7 +178,6 @@ impl Events {
         self.iter_before(self.0.len())
     }
 
-    /// The first `end` events.
     fn iter_before(&self, end: usize) -> EventIter<'_> {
         #[cfg(test)]
         return self.0[..end]
