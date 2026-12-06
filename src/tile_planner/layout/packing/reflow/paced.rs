@@ -1518,10 +1518,8 @@ mod tests {
 
     proptest! {
         #![proptest_config(proptest::test_runner::Config {
-            cases: 16,
             timeout: 5_000,
-            failure_persistence: None,
-            ..Default::default()
+            ..crate::tile_planner::property_config(16)
         })]
 
         #[test]
@@ -3004,7 +3002,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 8, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { timeout: 10_000, ..crate::tile_planner::property_config(8) })]
         #[test]
         fn never_refuse_small_ladder(seed in prop::collection::vec(1u16..100, 32)) {
             for repositories in [4, 8, 16] {
@@ -3029,7 +3027,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { timeout: 10_000, ..crate::tile_planner::property_config(2) })]
         #[test]
         fn never_refuse_32(seed in prop::collection::vec(1u16..100, 64)) {
             let rows: Vec<Vec<f32>> = seed.as_chunks::<32>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
@@ -3040,7 +3038,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { timeout: 10_000, ..crate::tile_planner::property_config(2) })]
         #[test]
         fn never_refuse_64(seed in prop::collection::vec(1u16..100, 128)) {
             let rows: Vec<Vec<f32>> = seed.as_chunks::<64>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
@@ -3051,7 +3049,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { timeout: 10_000, ..crate::tile_planner::property_config(2) })]
         #[test]
         #[ignore = "diagnostic above the routine 64-tile scale"]
         fn never_refuse_128(seed in prop::collection::vec(1u16..100, 256)) {
@@ -3089,7 +3087,8 @@ mod tests {
 
     proptest! {
         #![proptest_config(proptest::test_runner::Config {
-            cases: 2, ..crate::tile_planner::tests::configuration()
+            cases: crate::tile_planner::property_config(2).cases,
+            ..crate::tile_planner::tests::configuration()
         })]
         #[test]
         #[ignore = "diagnostic above the routine 64-tile scale"]
@@ -3104,7 +3103,6 @@ mod tests {
         use proptest::test_runner::{Config, RngSeed, TestRunner};
 
         let config = Config {
-            cases: 8,
             rng_seed: RngSeed::Fixed(271_000),
             test_name: Some(concat!(
                 module_path!(),

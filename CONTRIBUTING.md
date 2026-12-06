@@ -19,6 +19,14 @@ prek run --all-files
 cargo nextest run --locked --all-targets
 ```
 
+Property tests check whole-playback invariants over a few small generated histories
+by default. `PROPTEST_CASES` sets the case count of every property, so a longer local
+run is one variable:
+
+```sh
+PROPTEST_CASES=256 cargo nextest run --locked --all-targets
+```
+
 CPU tests do not create a renderer. Before any merge, run the graphics-adapter tests
 locally; CI's CPU jobs have no adapter. Rendering changes also need a local export and
 visual inspection.

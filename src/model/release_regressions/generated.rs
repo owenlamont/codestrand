@@ -527,22 +527,15 @@ fn histories(
 }
 
 fn property_config(default_cases: u32) -> Config {
-    let defaults = Config::default();
-    let cases = if std::env::var_os("PROPTEST_CASES").is_some() {
-        defaults.cases
-    } else {
-        default_cases
-    };
-    let seed = match defaults.rng_seed {
+    let config = crate::tile_planner::property_config(default_cases);
+    let seed = match config.rng_seed {
         RngSeed::Random => RngSeed::Fixed(234),
         seed @ RngSeed::Fixed(_) => seed,
     };
     Config {
-        cases,
-        max_shrink_iters: defaults.max_shrink_iters.min(64),
-        failure_persistence: None,
+        max_shrink_iters: config.max_shrink_iters.min(64),
         rng_seed: seed,
-        ..defaults
+        ..config
     }
 }
 

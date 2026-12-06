@@ -26,6 +26,23 @@ pub use pacing::Pacing;
 
 pub const REPOSITORY_FADE_TICKS: u64 = 150;
 
+/// Proptest settings for an invariant property: `default_cases` generated cases, or
+/// the count in `PROPTEST_CASES` when set, and no regression files.
+#[cfg(test)]
+pub(crate) fn property_config(default_cases: u32) -> proptest::test_runner::Config {
+    let defaults = proptest::test_runner::Config::default();
+    let cases = if std::env::var_os("PROPTEST_CASES").is_some() {
+        defaults.cases
+    } else {
+        default_cases
+    };
+    proptest::test_runner::Config {
+        cases,
+        failure_persistence: None,
+        ..defaults
+    }
+}
+
 pub(crate) use layout::packing::{MAX_REBALANCE_TILES, timing};
 #[cfg(test)]
 pub(crate) use layout::packing::{MIN_TILE_SIDE_PX, minimum_tile_span};
