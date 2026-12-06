@@ -11,6 +11,9 @@ use std::{
 use anyhow::{Context, bail};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Frames handed to the stdin writer and not yet acknowledged, so encoding overlaps
+/// rendering without letting memory grow when `FFmpeg` falls behind.
+const MAX_QUEUED_FRAMES: usize = 4;
 const STDERR_LIMIT: usize = 65_536;
 const INSTALL: &str = "install FFmpeg (Windows: winget install Gyan.FFmpeg; macOS: brew install ffmpeg; Linux: your distribution's ffmpeg package), or set --ffmpeg / CODESTRAND_FFMPEG; PNG export still works without --video";
 
@@ -73,7 +76,7 @@ impl Options {
         probe.args(input_args(fps, &resolution.to_string()));
         probe.args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "null", "-"]);
         let mut encoder = Encoder::spawn(&mut probe)?;
-        let frame = usize::from(resolution.width) * usize::from(resolution.height) * 3;
+        let frame = usize::from(resolution.width) * usize::from(resolution.height) * 4;
         encoder
             .write(vec![0; frame])
             .and_then(|()| encoder.finish())
@@ -160,6 +163,8 @@ pub(super) struct Encoder {
     output: Option<PathBuf>,
     input: Option<Sender<Vec<u8>>>,
     written: Receiver<std::io::Result<()>>,
+    queued: usize,
+    timeout: Duration,
     stderr: Receiver<std::io::Result<Vec<u8>>>,
 }
 
@@ -176,8 +181,17 @@ impl Encoder {
         let (input, frames) = mpsc::channel::<Vec<u8>>();
         let (ack, written) = mpsc::channel();
         thread::spawn(move || {
+            let mut rgb = Vec::new();
             for frame in frames {
-                let result = stdin.write_all(&frame);
+                rgb.clear();
+                rgb.extend(
+                    frame
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .flat_map(|pixel| &pixel[..3]),
+                );
+                let result = stdin.write_all(&rgb);
                 let failed = result.is_err();
                 if ack.send(result).is_err() || failed {
                     break;
@@ -193,25 +207,15 @@ impl Encoder {
             output: None,
             input: Some(input),
             written,
+            queued: 0,
+            timeout: TIMEOUT,
             stderr: diagnostics,
         })
     }
 
+    /// Queues one tightly packed RGBA8 frame; `FFmpeg` receives it as rgb24.
     pub(super) fn write(&mut self, frame: Vec<u8>) -> anyhow::Result<()> {
-        let delivered = self
-            .input
-            .as_ref()
-            .context("FFmpeg input is closed")?
-            .send(frame);
-        let result = match delivered {
-            Ok(()) => self
-                .written
-                .recv_timeout(TIMEOUT)
-                .context("FFmpeg frame delivery timed out or disconnected")
-                .and_then(|result| result.context("write frame to FFmpeg")),
-            Err(error) => Err(anyhow::anyhow!(error)),
-        };
-        if let Err(error) = result {
+        if let Err(error) = self.queue(frame) {
             let finish = self.finish();
             bail!(
                 "{error:#}; {}",
@@ -222,6 +226,36 @@ impl Encoder {
             );
         }
         Ok(())
+    }
+
+    fn queue(&mut self, frame: Vec<u8>) -> anyhow::Result<()> {
+        while self.queued > 0 {
+            match self.written.try_recv() {
+                Ok(result) => self.acknowledge(result)?,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    bail!("FFmpeg frame writer stopped")
+                }
+            }
+        }
+        self.input
+            .as_ref()
+            .context("FFmpeg input is closed")?
+            .send(frame)?;
+        self.queued += 1;
+        if self.queued > MAX_QUEUED_FRAMES {
+            let result = self
+                .written
+                .recv_timeout(self.timeout)
+                .context("FFmpeg frame delivery timed out or disconnected")?;
+            self.acknowledge(result)?;
+        }
+        Ok(())
+    }
+
+    fn acknowledge(&mut self, result: std::io::Result<()>) -> anyhow::Result<()> {
+        self.queued -= 1;
+        result.context("write frame to FFmpeg")
     }
 
     pub(super) fn finish(&mut self) -> anyhow::Result<()> {
@@ -244,6 +278,15 @@ impl Encoder {
             status.with_context(|| format!("FFmpeg did not finish: {diagnostic}"))?;
         if !status.success() {
             bail!("FFmpeg exited with {status}: {diagnostic}");
+        }
+        // A successful exit can still leave queued frames unread, as when a custom
+        // argument limits the frame count.
+        while self.queued > 0 {
+            let result = self
+                .written
+                .recv_timeout(Duration::from_secs(2))
+                .context("FFmpeg exited before reading every frame")?;
+            self.acknowledge(result)?;
         }
         Ok(())
     }
@@ -438,9 +481,9 @@ fn main() {
             .start(30, crate::resolution::Resolution::default())
             .unwrap()
             .unwrap();
-        encoder.write(vec![1, 2, 3, 4]).unwrap();
+        encoder.write(vec![1, 2, 3, 255, 4, 5, 6, 255]).unwrap();
         encoder.finish().unwrap();
-        assert_eq!(std::fs::read(&output).unwrap(), [1, 2, 3, 4]);
+        assert_eq!(std::fs::read(&output).unwrap(), [1, 2, 3, 4, 5, 6]);
         assert!(
             options
                 .check(30, crate::resolution::Resolution::default())
@@ -452,11 +495,8 @@ fn main() {
         let mut failing = command(&binary);
         failing.arg("fail");
         let mut encoder = Encoder::spawn(&mut failing).unwrap();
-        let error = encoder.write(vec![0; 2_000_000]).unwrap_err();
-        assert!(format!("{error:#}").contains("deliberate encoder failure"));
-        let mut failing = command(&binary);
-        failing.arg("fail");
-        let error = Encoder::spawn(&mut failing).unwrap().finish().unwrap_err();
+        encoder.write(vec![0; 2_000_000]).unwrap();
+        let error = encoder.finish().unwrap_err();
         assert!(format!("{error:#}").contains("deliberate encoder failure"));
         let mut stalled = command(&binary);
         stalled.arg("stall");
@@ -481,6 +521,21 @@ fn main() {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn stalled_encoder_queues_a_bounded_number_of_frames() {
+        let (_scratch, binary) = fake_ffmpeg();
+        let mut stalled = command(&binary);
+        stalled.arg("stall");
+        let mut encoder = Encoder::spawn(&mut stalled).unwrap();
+        encoder.timeout = Duration::from_millis(200);
+        // Each frame outgrows the pipe buffer, so the unread first one blocks the writer.
+        for _ in 0..MAX_QUEUED_FRAMES {
+            encoder.queue(vec![0; 1 << 20]).unwrap();
+        }
+        let error = encoder.queue(vec![0; 1 << 20]).unwrap_err();
+        assert!(format!("{error:#}").contains("timed out"));
     }
 
     #[test]

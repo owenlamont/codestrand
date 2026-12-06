@@ -14,9 +14,9 @@ use bevy::{
     prelude::{App, Handle, Image, InheritedVisibility, On, Text},
     render::{
         RenderApp,
-        render_resource::{PipelineCache, PollType},
+        render_resource::{PipelineCache, PollType, TextureFormat},
         renderer::RenderDevice,
-        view::screenshot::{Screenshot, ScreenshotCaptured},
+        view::screenshot::{Screenshot, ScreenshotCaptured, trigger_screenshots},
     },
     text::{ComputedTextBlock, TextLayoutInfo},
 };
@@ -96,7 +96,7 @@ pub(super) fn render(
                 &mut captures,
                 index,
                 waiting,
-                update,
+                collect,
                 &mut write,
                 |app| wait_for_plan(app, &mut report, index, fps),
             )?;
@@ -111,7 +111,7 @@ pub(super) fn render(
                 &mut previous_camera,
                 (index, fps),
             ) {
-                captures.finish(index, || update(&mut app), &mut write)?;
+                captures.finish(index, || collect(&mut app), &mut write)?;
                 return Err(error);
             }
             app.world_mut().resource_mut::<scene::Frame>().index = index;
@@ -133,7 +133,7 @@ pub(super) fn render(
                 writeln!(writer)?;
             }
             while captures.pending.len() >= MAX_PENDING_CAPTURES {
-                update(&mut app)?;
+                collect(&mut app)?;
                 captures.write_ready(&mut write)?;
             }
             report_progress(
@@ -145,7 +145,7 @@ pub(super) fn render(
             );
             index += 1;
         }
-        captures.finish(index, || update(&mut app), &mut write)?;
+        captures.finish(index, || collect(&mut app), &mut write)?;
         Ok(())
     })();
     let png_result = png.map_or(Ok(()), png::Writer::finish);
@@ -286,6 +286,7 @@ fn initialize(app: &mut App, target: &Handle<Image>) -> anyhow::Result<()> {
 
     loop {
         update(app)?;
+        wait_for_gpu(app)?;
         if started.elapsed() > WAIT_LIMIT {
             bail!("text and rendering pipelines were not ready within 30 seconds");
         }
@@ -306,15 +307,14 @@ fn write_frame(
     if let Some(png) = png {
         return png.write(directory.join(format!("frame-{index:05}.png")), image);
     }
-    let pixels = image
-        .try_into_dynamic()
-        .context("convert captured frame")?
-        .to_rgb8();
+    anyhow::ensure!(
+        image.texture_descriptor.format == TextureFormat::Rgba8UnormSrgb,
+        "captured frame {index} is not RGBA8"
+    );
     encoder
         .as_mut()
         .expect("video encoder exists when the PNG worker is absent")
-        .write(pixels.into_raw())?;
-    Ok(())
+        .write(image.data.context("captured frame has no pixels")?)
 }
 
 fn validate_target(app: &App, target: &Handle<Image>) -> anyhow::Result<()> {
@@ -429,12 +429,29 @@ impl Captures {
     }
 }
 
+/// Runs one frame without waiting for the GPU, so the next frame's simulation
+/// overlaps this frame's rendering.
 fn update(app: &mut App) -> anyhow::Result<()> {
     app.update();
     anyhow::ensure!(
         !scene::font_atlas_limit_exceeded(app.world()),
         "export stopped at the font atlas page limit"
     );
+    Ok(())
+}
+
+/// Delivers finished captures without rendering another frame.
+///
+/// Waiting maps the submitted readbacks, whose copies finish on the async compute pool.
+fn collect(app: &mut App) -> anyhow::Result<()> {
+    wait_for_gpu(app)?;
+    thread::yield_now();
+    app.world_mut()
+        .run_system_cached(trigger_screenshots)
+        .context("deliver captured frames")
+}
+
+fn wait_for_gpu(app: &App) -> anyhow::Result<()> {
     app.world()
         .resource::<RenderDevice>()
         .wgpu_device()
