@@ -245,3 +245,55 @@ jobs:
       - name: Run tile planner tests without Bevy or Git
         if: steps.changes.outputs.rust == 'true' && runner.os == 'Linux'
         run: cargo nextest run --locked --manifest-path crates/tile-planner-tests/Cargo.toml --lib
+
+  planner-instructions:
+    name: Planner instruction counts
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Classify Rust inputs
+        id: changes
+        run: |
+          rust=$(bash scripts/ci_rust.sh)
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+      - name: Install Valgrind
+        if: steps.changes.outputs.rust == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y valgrind
+      - name: Install pinned Rust toolchain
+        if: steps.changes.outputs.rust == 'true'
+        run: rustup show
+      - name: Restore Cargo cache
+        if: steps.changes.outputs.rust == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: planner-instructions
+          workspaces: crates/tile-planner-tests -> ../../target
+      - name: Install gungraun-runner
+        if: steps.changes.outputs.rust == 'true'
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+        with:
+          tool: gungraun-runner@0.20.1
+      - name: Count the base branch's planner instructions
+        if: steps.changes.outputs.rust == 'true'
+        run: |
+          # The base runs this branch's benchmark, so the first PR adding it has a baseline.
+          base="$RUNNER_TEMP/base"
+          git worktree add --detach "$base" HEAD^1
+          rm -rf "$base/crates/tile-planner-tests"
+          cp -r crates/tile-planner-tests "$base/crates/tile-planner-tests"
+          cargo bench --locked --manifest-path "$base/crates/tile-planner-tests/Cargo.toml" \
+            --bench planning -- --save-baseline=base
+      - name: Fail on a planner instruction regression
+        if: steps.changes.outputs.rust == 'true'
+        run: |
+          cargo bench --locked --manifest-path crates/tile-planner-tests/Cargo.toml \
+            --bench planning -- --baseline=base --callgrind-limits='ir=2%'
