@@ -511,7 +511,7 @@ impl Simulation {
                 let bounded = self
                     .pulse_until
                     .get(commit)
-                    .is_none_or(|until| until.is_finite());
+                    .is_none_or(|&until| until != super::Time::INFINITY);
                 shown.alive[commit] > self.envelope_sampled[commit]
                     || !self.envelopes[commit].covers(&shown.targets[commit])
                     || bounded
@@ -559,7 +559,7 @@ impl Simulation {
         let stuck = late.iter().filter(|&&commit| {
             self.pulse_until
                 .get(commit)
-                .is_some_and(|until| !until.is_finite())
+                .is_some_and(|&until| until == super::Time::INFINITY)
                 && shown.alive[commit] > self.envelope_sampled[commit]
         });
         anyhow::ensure!(
@@ -585,6 +585,8 @@ impl Simulation {
         self.shown_targets
             .resize(self.events.len(), Envelope::default());
         for &commit in late {
+            self.replay_until =
+                self.replay_until.max(alive[commit] + super::tick_seconds());
             self.shown_targets[commit].absorb(&shown.targets[commit]);
             if settled {
                 self.walk_in[commit] = shown.prelude[commit];
@@ -653,12 +655,7 @@ impl Simulation {
         }
         let mut envelopes = vec![Envelope::default(); self.events.len()];
         // A pulse playback shows past this plan's duration is sampled until it ends.
-        let shown_until = self
-            .pulse_until
-            .iter()
-            .copied()
-            .filter(|until| until.is_finite())
-            .fold(self.duration(), super::Time::max);
+        let shown_until = self.duration().max(self.replay_until);
         let frames =
             super::frames_for(shown_until, 60).expect("validated playback frame bound");
         let frozen: Vec<_> = self

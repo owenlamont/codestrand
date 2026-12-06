@@ -316,7 +316,7 @@ impl Simulation {
             packing, envelopes, pulse_until, envelope_sampled, walk_in, prelude_override,
             envelope_preludes, shown_targets, schedule, clock, births,
             initial, state, theme, travel;
-            repository_exits, caption_style, repository_boundary, ray_view,
+            repository_exits, caption_style, repository_boundary, ray_view, replay_until,
             diff_text_distance, events, offset, unread_before,
             total, playback_multiplier, heat_half_life, visuals, progress, trace,
             tick_times, window, boundaries, windowed, stream, ready_end,

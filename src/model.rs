@@ -558,7 +558,6 @@ impl Avatar {
 
     fn recovery_step(
         &self,
-        repository: usize,
         gutter: Option<crate::layout::packing::Tile>,
         radius: f32,
         reach: f32,
@@ -569,8 +568,7 @@ impl Avatar {
         let distance = self.position.distance(slot.world());
         let displaced = gutter.is_some() && !self.beside_gutter(gutter, radius);
         if self.presence <= 0.0
-            || !((displaced && distance > AT_SEAT)
-                || (repository != self.repository && distance > reach))
+            || !((displaced && distance > AT_SEAT) || distance > reach)
         {
             return None;
         }
@@ -869,6 +867,8 @@ pub(super) struct Simulation {
     /// Per commit, the target bounds a cover round saw playback show outside its
     /// envelope, kept in its envelope from then on.
     shown_targets: Vec<slots::Envelope>,
+    /// The latest time a cover round saw a pulse shown, which envelope replays reach.
+    replay_until: Time,
     pub repository_boundary: crate::repositories::Boundary,
     pub(super) diff_text_distance: f32,
     events: windows::Events,
@@ -1406,6 +1406,7 @@ impl Simulation {
             prelude_override: Vec::new(),
             envelope_preludes: Vec::new(),
             shown_targets: Vec::new(),
+            replay_until: Time::ZERO,
             repository_boundary: crate::repositories::Boundary::default(),
             diff_text_distance: 1.0,
             events: events.range(start..end),
@@ -2999,9 +3000,9 @@ impl State {
                 join(avatar.position, point).unwrap_or(avatar.position)
             });
             let gutter = self.layout.repositories[avatar.repository].gutter;
-            let route = avatar.travel_point(planned, self.tick, gutter).or_else(|| {
-                avatar.recovery_step(repository, gutter, radius, reach, join)
-            });
+            let route = avatar
+                .travel_point(planned, self.tick, gutter)
+                .or_else(|| avatar.recovery_step(gutter, radius, reach, join));
             avatar.gutter_entry = gutter_entry;
             let (target, offset) =
                 avatar.seat_target(|| plan.approaching_departure(index, self.tick));

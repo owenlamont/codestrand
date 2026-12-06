@@ -1587,12 +1587,10 @@ fn a_pulse_shown_past_the_plan_duration_is_sampled_until_it_ends() {
     .unwrap();
 }
 
-/// From tick 3690 to 3772 author 0 has no route and follows its commit 28 seat while
-/// its tile moves; the route planned from tick 3772 starts 25 px from where that left
-/// it, and catching up cuts tile 1's interior at tick 3786.
+/// From tick 3690, author 0's seat moves with its tile faster than the author may walk;
+/// left behind, the author must catch up along the gutters, not straight across tile 1.
 #[test]
-#[ignore = "a route starts away from an author its moving seat carried"]
-fn a_route_starts_where_a_moving_seat_left_its_author() {
+fn an_author_left_behind_by_its_seat_catches_up_along_the_gutters() {
     let history = History {
         repositories: 8,
         files_per_repo: 1,

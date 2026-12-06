@@ -414,6 +414,7 @@ impl Simulation {
             prelude_override: Vec::new(),
             envelope_preludes: self.envelope_preludes.clone(),
             shown_targets: self.shown_targets.clone(),
+            replay_until: self.replay_until,
             repository_boundary: self.repository_boundary,
             diff_text_distance: self.diff_text_distance,
             events,

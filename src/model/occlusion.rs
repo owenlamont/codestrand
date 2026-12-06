@@ -726,7 +726,7 @@ mod tests {
         avatar.travelling = true;
 
         assert!(avatar.position.distance(slots::world(seat)) < reach);
-        let next = avatar.recovery_step(0, Some(tile), 4.0, reach, |_, dock| {
+        let next = avatar.recovery_step(Some(tile), 4.0, reach, |_, dock| {
             assert_eq!(dock, seat);
             Some(slots::world(corner))
         });
