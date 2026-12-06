@@ -253,7 +253,7 @@ fn arrivals_keep_their_ray_during_contributor_transfers() {
                 .arrival
                 .and_then(|arrival| arrival.flight)
                 .map_or(1.0, |_| super::ARRIVAL_FLIGHT);
-            if let Some((beam, _, progress)) = simulation.directory_arrival(index, to)
+            if let Some((beam, progress)) = simulation.directory_arrival(index, to)
                 && progress > 0.0
                 && progress < flight_end
             {
@@ -325,7 +325,7 @@ fn a_new_directory_waits_for_a_contributor_fading_in() {
             if !directory.path.ends_with("/new") {
                 continue;
             }
-            if let Some((beam, _, progress)) =
+            if let Some((beam, progress)) =
                 simulation.directory_arrival(index, super::ground(directory.position))
                 && progress > 0.0
                 && progress < 1.0

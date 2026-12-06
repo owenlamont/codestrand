@@ -177,11 +177,12 @@ Outrun uses a magenta grid, and Blueprint uses a drafting grid. Tiles cover the 
 within their boundaries. The ground patterns and beam dashes are steady. Switching with
 `,` and `.` preserves playback and file positions.
 
-Neon assigns each repository one of eleven fixed tints. Directory edges share a
-brighter shade of the tile colour and a steady halo. Dense trees have thinner cores to
-separate neighbouring branches. Zooming scales the entire tree together.
-Rounded joins keep the same brightness as isolated edges. A square marks the tile root or
-a directory awaiting its first edge.
+Neon gives each repository one of eleven fixed tints, and Outrun one of eight synthwave
+hues. In both, directory edges share a brighter shade of the tile colour and a steady
+halo. Every theme draws directory edges at the same width. Dense trees have thinner
+cores to separate neighbouring branches. Zooming scales the entire tree together.
+Rounded joins keep the same brightness as isolated edges. Directories appear only as
+edges: no theme draws a marker at a directory, including the tile root.
 
 ## File heat
 

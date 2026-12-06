@@ -16,7 +16,12 @@ fn spawn_witness(world: &mut World) {
     let mesh = palette.neon_ribbon.clone();
     let material = world
         .resource_mut::<Assets<crate::scene::neon::RibbonMaterial>>()
-        .add(crate::scene::neon::RibbonMaterial::for_tile(0, 0.0, 1.0));
+        .add(crate::scene::neon::RibbonMaterial::new(
+            crate::theme::neon_tint(0),
+            true,
+            0.0,
+            1.0,
+        ));
     let floor_mesh = world
         .resource_mut::<Assets<Mesh>>()
         .add(Plane3d::default().mesh().size(1000.0, 1000.0));

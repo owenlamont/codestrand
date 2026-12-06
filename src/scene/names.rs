@@ -266,10 +266,13 @@ impl Names {
                 || file.name().to_owned(),
             );
         }
-        for (index, dir) in layout.dirs().filter(|(_, dir)| dir.depth > 0) {
+        for (index, dir) in layout
+            .dirs()
+            .filter(|(_, dir)| dir.depth > 0 && dir.has_landed_file)
+        {
             let (_, opacity, rise) = simulation.repository_effect(dir.repository);
             let center = super::ground(dir.position) + Vec3::Y * (rise - 0.05);
-            let half = theme.directory_node_scale * dir.scale * 0.5;
+            let half = theme.directory_label_box * dir.scale * 0.5;
             if opacity <= 0.001 || broad.rejects(center, half.length()) {
                 continue;
             }

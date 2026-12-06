@@ -134,13 +134,7 @@ fn unchanged_file_and_structure_transforms_do_not_change() {
         fixture(vec![Event::at(0, vec![added("src/main.rs")])]);
     sync_names(&mut world, &mut pools, &simulation);
     sync_structure(&mut world, &palette, &mut pools, &simulation);
-    let entities: Vec<_> = pools
-        .files
-        .values()
-        .chain(&pools.directories)
-        .chain(&pools.edges)
-        .copied()
-        .collect();
+    let entities: Vec<_> = pools.files.values().chain(&pools.edges).copied().collect();
     world.clear_trackers();
     sync_names(&mut world, &mut pools, &simulation);
     sync_files(&mut world, &palette, &mut pools, &simulation);

@@ -9,6 +9,10 @@ All notable changes to Codestrand are documented here, following
 
 - Preview and export draw the full directory hierarchy at every zoom. Remove
   `--collapse-directories` from commands and `collapse-directories` from config files.
+- Outrun gives each repository tile its own synthwave tint and draws its directory
+  edges in a brighter shade of that tint. Every theme now draws directory edges at
+  Neon's width, and no theme draws directory node markers, including the tile root.
+  ([PR #277](https://github.com/owenlamont/codestrand/pull/277))
 
 ## v0.3.1 - 2026-11-24
 

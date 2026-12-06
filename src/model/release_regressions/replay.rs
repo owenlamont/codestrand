@@ -689,7 +689,7 @@ impl Audit {
         for (directory, dir) in layout.dirs() {
             let to = ground(dir.position)
                 + Vec3::Y * sim.repository_effect(dir.repository).2;
-            if let Some((beam, _, progress)) = sim.directory_arrival(directory, to)
+            if let Some((beam, progress)) = sim.directory_arrival(directory, to)
                 && progress > 0.0
                 && progress < ARRIVAL_FLIGHT
             {
