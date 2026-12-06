@@ -3189,17 +3189,40 @@ mod tests {
 
     fn validate(sim: &mut Simulation) {
         let frames = crate::model::frames_for(sim.duration(), 60).unwrap();
-        let mut moving = diagnostics::MovingBeams::default();
-        let mut checkpoints = Vec::new();
-        let mut previous_commit = usize::MAX;
+        let mut audit = SlotAudit::default();
         for frame in 0..=frames {
             sim.advance_to(frame, 60);
+            audit.observe(sim, frame);
+        }
+        audit.finish(sim, frames);
+    }
+
+    /// Slot, beam and envelope checks on each frame of a playback, then a rewind that
+    /// must reproduce every slot snapshot taken at a commit.
+    pub(in crate::model) struct SlotAudit {
+        moving: diagnostics::MovingBeams,
+        checkpoints: Vec<(u32, serde_json::Value)>,
+        previous_commit: usize,
+    }
+
+    impl Default for SlotAudit {
+        fn default() -> Self {
+            Self {
+                moving: diagnostics::MovingBeams::default(),
+                checkpoints: Vec::new(),
+                previous_commit: usize::MAX,
+            }
+        }
+    }
+
+    impl SlotAudit {
+        pub(in crate::model) fn observe(&mut self, sim: &Simulation, frame: u32) {
             super::super::nitpicks::assert_labels_and_beams(sim);
-            moving.observe(sim);
+            self.moving.observe(sim);
             validate_envelopes(sim);
-            if sim.commit() != previous_commit {
-                checkpoints.push((frame, snapshot(sim)));
-                previous_commit = sim.commit();
+            if sim.commit() != self.previous_commit {
+                self.checkpoints.push((frame, snapshot(sim)));
+                self.previous_commit = sim.commit();
             }
             let obstacles = tile_obstacles(&sim.state);
             assert_traveller_presence(sim, frame);
@@ -3242,25 +3265,32 @@ mod tests {
                 }
             }
         }
-        assert_eq!(sim.state.slot_records.len(), sim.events.len());
-        let first = report(&sim.state);
-        sim.advance_to(0, 60);
-        for (frame, expected) in checkpoints {
-            sim.advance_to(frame, 60);
-            assert_eq!(
-                snapshot(sim),
-                expected,
-                "rewound slot state at frame {frame}"
-            );
+
+        /// Rewinds a global plan to each commit's snapshot; a windowed plan streams
+        /// forward only, so it skips the rewind.
+        pub(in crate::model) fn finish(self, sim: &mut Simulation, frames: u32) {
+            assert_eq!(sim.state.slot_records.len(), sim.events.len());
+            let first = report(&sim.state);
+            if !sim.windowed {
+                sim.advance_to(0, 60);
+                for (frame, expected) in self.checkpoints {
+                    sim.advance_to(frame, 60);
+                    assert_eq!(
+                        snapshot(sim),
+                        expected,
+                        "rewound slot state at frame {frame}"
+                    );
+                }
+                sim.advance_to(frames, 60);
+                assert_eq!(first, report(&sim.state));
+            }
+            let summary = serde_json::json!({"avatar_slots":first,"moving_beams":self.moving,"travel":sim.travel.report(sim.field_space()),"duration":sim.duration().lossy_secs_f32()});
+            if let Ok(path) = std::env::var("CODESTRAND_SLOT_DIAGNOSTIC") {
+                std::fs::write(path, serde_json::to_vec_pretty(&summary).unwrap())
+                    .unwrap();
+            }
+            self.moving.assert_clear(sim.travel.stats.max_speed);
         }
-        sim.advance_to(frames, 60);
-        assert_eq!(first, report(&sim.state));
-        let summary = serde_json::json!({"avatar_slots":first,"moving_beams":moving,"travel":sim.travel.report(sim.field_space()),"duration":sim.duration().lossy_secs_f32()});
-        if let Ok(path) = std::env::var("CODESTRAND_SLOT_DIAGNOSTIC") {
-            std::fs::write(path, serde_json::to_vec_pretty(&summary).unwrap()).unwrap();
-        }
-        eprintln!("SLOT_SUMMARY {summary}");
-        moving.assert_clear(sim.travel.stats.max_speed);
     }
 
     /// The parked members of a pulse's group.

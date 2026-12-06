@@ -278,24 +278,34 @@ pub(crate) fn run(
 }
 
 /// Tiles stay disjoint, uncropped and inside the field on every frame of a whole
-/// playback, and rewinding replays the final layout.
+/// playback, and rewinding a global plan replays the final layout.
 #[cfg(test)]
 pub(super) fn assert_tiles_fill_every_live_tick_and_replay(
     simulation: &mut Simulation,
 ) {
     let frames = super::frames_for(simulation.duration(), 60).unwrap();
-    let rotations: Vec<_> = simulation
-        .layout()
-        .repositories
-        .iter()
-        .map(|r| r.rotated)
-        .collect();
+    let mut audit = TileAudit::default();
     for frame in 0..=frames {
         simulation.advance_to(frame, 60);
+        audit.observe(simulation, frame);
+    }
+    TileAudit::finish(simulation, frames);
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct TileAudit {
+    rotations: Option<Vec<bool>>,
+}
+
+#[cfg(test)]
+impl TileAudit {
+    pub(super) fn observe(&mut self, simulation: &Simulation, frame: u32) {
         let regions = &simulation.layout().repositories;
+        let rotated: Vec<_> = regions.iter().map(|r| r.rotated).collect();
         assert_eq!(
-            regions.iter().map(|r| r.rotated).collect::<Vec<_>>(),
-            rotations
+            &rotated,
+            self.rotations.get_or_insert_with(|| rotated.clone())
         );
         let tiles: Vec<_> = regions.iter().filter_map(|r| r.tile).collect();
         assert!(!tiles.is_empty(), "blank lead-in at frame {frame}");
@@ -339,22 +349,29 @@ pub(super) fn assert_tiles_fill_every_live_tick_and_replay(
             }
         }
     }
-    assert_eq!(simulation.state.slot_records.len(), simulation.events.len());
-    let snapshot = serde_json::to_vec(&measure(
-        simulation.layout(),
-        simulation.packing.overview_growth(),
-    ))
-    .unwrap();
-    simulation.advance_to(0, 60);
-    simulation.advance_to(frames, 60);
-    assert_eq!(
-        snapshot,
-        serde_json::to_vec(&measure(
+
+    /// A windowed plan streams forward only, so only a global plan is rewound.
+    pub(super) fn finish(simulation: &mut Simulation, frames: u32) {
+        assert_eq!(simulation.state.slot_records.len(), simulation.events.len());
+        if simulation.windowed {
+            return;
+        }
+        let snapshot = serde_json::to_vec(&measure(
             simulation.layout(),
-            simulation.packing.overview_growth()
+            simulation.packing.overview_growth(),
         ))
-        .unwrap()
-    );
+        .unwrap();
+        simulation.advance_to(0, 60);
+        simulation.advance_to(frames, 60);
+        assert_eq!(
+            snapshot,
+            serde_json::to_vec(&measure(
+                simulation.layout(),
+                simulation.packing.overview_growth()
+            ))
+            .unwrap()
+        );
+    }
 }
 
 #[cfg(test)]
