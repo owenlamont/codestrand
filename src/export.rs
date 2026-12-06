@@ -14,9 +14,9 @@ use bevy::{
     prelude::{App, Handle, Image, InheritedVisibility, On, Text},
     render::{
         RenderApp,
-        render_resource::{PipelineCache, PollType},
+        render_resource::{PipelineCache, PollType, TextureFormat},
         renderer::RenderDevice,
-        view::screenshot::{Screenshot, ScreenshotCaptured},
+        view::screenshot::{Screenshot, ScreenshotCaptured, trigger_screenshots},
     },
     text::{ComputedTextBlock, TextLayoutInfo},
 };
@@ -96,7 +96,7 @@ pub(super) fn render(
                 &mut captures,
                 index,
                 waiting,
-                update,
+                collect,
                 &mut write,
                 |app| wait_for_plan(app, &mut report, index, fps),
             )?;
@@ -111,7 +111,7 @@ pub(super) fn render(
                 &mut previous_camera,
                 (index, fps),
             ) {
-                captures.finish(index, || update(&mut app), &mut write)?;
+                captures.finish(index, || collect(&mut app), &mut write)?;
                 return Err(error);
             }
             app.world_mut().resource_mut::<scene::Frame>().index = index;
@@ -133,7 +133,7 @@ pub(super) fn render(
                 writeln!(writer)?;
             }
             while captures.pending.len() >= MAX_PENDING_CAPTURES {
-                update(&mut app)?;
+                collect(&mut app)?;
                 captures.write_ready(&mut write)?;
             }
             report_progress(
@@ -145,7 +145,7 @@ pub(super) fn render(
             );
             index += 1;
         }
-        captures.finish(index, || update(&mut app), &mut write)?;
+        captures.finish(index, || collect(&mut app), &mut write)?;
         Ok(())
     })();
     let png_result = png.map_or(Ok(()), png::Writer::finish);
@@ -286,6 +286,7 @@ fn initialize(app: &mut App, target: &Handle<Image>) -> anyhow::Result<()> {
 
     loop {
         update(app)?;
+        wait_for_gpu(app)?;
         if started.elapsed() > WAIT_LIMIT {
             bail!("text and rendering pipelines were not ready within 30 seconds");
         }
@@ -306,15 +307,14 @@ fn write_frame(
     if let Some(png) = png {
         return png.write(directory.join(format!("frame-{index:05}.png")), image);
     }
-    let pixels = image
-        .try_into_dynamic()
-        .context("convert captured frame")?
-        .to_rgb8();
+    anyhow::ensure!(
+        image.texture_descriptor.format == TextureFormat::Rgba8UnormSrgb,
+        "captured frame {index} is not RGBA8"
+    );
     encoder
         .as_mut()
         .expect("video encoder exists when the PNG worker is absent")
-        .write(pixels.into_raw())?;
-    Ok(())
+        .write(image.data.context("captured frame has no pixels")?)
 }
 
 fn validate_target(app: &App, target: &Handle<Image>) -> anyhow::Result<()> {
@@ -429,12 +429,29 @@ impl Captures {
     }
 }
 
+/// Runs one frame without waiting for the GPU, so the next frame's simulation
+/// overlaps this frame's rendering.
 fn update(app: &mut App) -> anyhow::Result<()> {
     app.update();
     anyhow::ensure!(
         !scene::font_atlas_limit_exceeded(app.world()),
         "export stopped at the font atlas page limit"
     );
+    Ok(())
+}
+
+/// Delivers finished captures without rendering another frame.
+///
+/// Waiting maps the submitted readbacks, whose copies finish on the async compute pool.
+fn collect(app: &mut App) -> anyhow::Result<()> {
+    wait_for_gpu(app)?;
+    thread::yield_now();
+    app.world_mut()
+        .run_system_cached(trigger_screenshots)
+        .context("deliver captured frames")
+}
+
+fn wait_for_gpu(app: &App) -> anyhow::Result<()> {
     app.world()
         .resource::<RenderDevice>()
         .wgpu_device()
@@ -454,7 +471,7 @@ mod tests {
         theme::{Theme, ThemeName},
         timeline,
     };
-    use bevy::{color::ColorToPacked, prelude::IntoScheduleConfigs};
+    use bevy::prelude::IntoScheduleConfigs;
     use clap::Parser as _;
 
     #[test]
@@ -901,23 +918,44 @@ mod tests {
                 contributor.portrait = Some(portrait.clone());
             }
         }
-        let simulation = crate::model::Simulation::new(
-            events,
-            &model::Options {
-                start: 4,
-                seconds_per_day: 2.0,
-                max_idle_seconds: 2.0,
-                ..Default::default()
-            },
-            &Theme::neon(),
-            &contributors::Mappings::default(),
-        );
-        let (mut app, target) = scene::headless(
-            simulation,
-            "Live theme switch / portrait fixture".to_owned(),
-            5,
-            crate::resolution::Resolution::default(),
-        );
+        let fixture = |name: ThemeName| {
+            let mut simulation = crate::model::Simulation::new(
+                events.clone(),
+                &model::Options {
+                    start: 4,
+                    seconds_per_day: 2.0,
+                    max_idle_seconds: 2.0,
+                    ..Default::default()
+                },
+                &Theme::neon(),
+                &contributors::Mappings::default(),
+            );
+            simulation.set_theme(name.build());
+            scene::headless(
+                simulation,
+                "Live theme switch / portrait fixture".to_owned(),
+                5,
+                crate::resolution::Resolution::default(),
+            )
+        };
+        let corner = |directory: &Path, index: u32| {
+            *image::open(directory.join(format!("frame-{index:05}.png")))
+                .unwrap()
+                .to_rgb8()
+                .get_pixel(0, 0)
+        };
+        // The corner shows each theme's ground, so a theme rendered from the start
+        // is the reference for the frames switched to it.
+        let references: Vec<_> = ThemeName::ALL
+            .into_iter()
+            .map(|name| {
+                let directory = scratch.path().join(name.title());
+                prepare(&directory).unwrap();
+                render(&directory, fixture(name), Some(1), 5, None, None).unwrap();
+                corner(&directory, 0)
+            })
+            .collect();
+        let (mut app, target) = fixture(ThemeName::Neon);
         app.add_systems(
             bevy::prelude::Update,
             (|world: &mut bevy::prelude::World| {
@@ -933,20 +971,12 @@ mod tests {
         );
         render(&output, (app, target), Some(70), 5, None, None).unwrap();
         for index in 0..70 {
-            let name = ThemeName::ALL[index / 10];
-            let image = image::open(output.join(format!("frame-{index:05}.png")))
-                .unwrap()
-                .to_rgb8();
-            let corner = image.get_pixel(0, 0);
-            let expected = name.build().clear.to_srgba().to_u8_array();
-            assert!(
-                corner
-                    .0
-                    .iter()
-                    .zip(expected)
-                    .all(|(&actual, expected)| actual.abs_diff(expected) <= 3),
-                "{} must replace the previous camera target",
-                name.title()
+            let theme = usize::try_from(index / 10).unwrap();
+            assert_eq!(
+                corner(&output, index),
+                references[theme],
+                "{} must replace the previous camera target at frame {index}",
+                ThemeName::ALL[theme].title()
             );
         }
     }

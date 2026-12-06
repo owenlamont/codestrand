@@ -162,6 +162,8 @@ impl Event {
 pub struct Program {
     opening: Layout,
     pub(super) events: Vec<Event>,
+    /// Fade interval of each repository's first archive, read once per file per frame.
+    archive_fades: Vec<Option<(usize, usize)>>,
     pub source_end: usize,
     pub worst_planning: Duration,
     pacing: crate::tile_planner::Pacing,
@@ -527,6 +529,7 @@ impl Program {
             + self.opening.heap_bytes()
             + self.pacing.retained_bytes()
             + super::buffer_bytes(&self.events)
+            + super::buffer_bytes(&self.archive_fades)
             + self
                 .events
                 .iter()
@@ -783,6 +786,7 @@ impl Program {
         let mut program = Self {
             opening,
             events: Vec::new(),
+            archive_fades: Vec::new(),
             source_end: timeline.live_items.len() - 1,
             worst_planning: Duration::ZERO,
             pacing: crate::tile_planner::Pacing::default(),
@@ -917,9 +921,15 @@ impl Program {
         memory_limit: u128,
     ) -> Result<(), crate::tile_planner::Error> {
         let pacing = clock.finish(self.source_end, &self.events);
+        self.archive_fades = (0..self.opening.tiles.len())
+            .map(|repository| self.archive_fade_interval(repository))
+            .collect();
         check_memory(
             self.source_end,
-            retained + super::buffer_bytes(&self.events) + pacing.retained_bytes(),
+            retained
+                + super::buffer_bytes(&self.events)
+                + super::buffer_bytes(&self.archive_fades)
+                + pacing.retained_bytes(),
             memory_limit,
         )?;
         self.pacing = pacing;
@@ -967,7 +977,7 @@ impl Program {
             "field": [self.field().low.x, self.field().low.y, self.field().high.x, self.field().high.y],
             "heads": bounds(&self.sample(tick)),
             "archive_fades": (0..self.opening.tiles.len()).filter_map(|repository| {
-                self.archive_fade_interval(repository).map(|(start, end)| [repository, start, end])
+                self.archive_fades[repository].map(|(start, end)| [repository, start, end])
             }).collect::<Vec<_>>(),
             "archive_regions": self.events.iter().filter(|event| {
                 event.start.saturating_sub(usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS).expect("bounded fade")) <= tick
@@ -1078,7 +1088,7 @@ impl Program {
             .collect()
     }
     pub fn archive_fade(&self, tick: usize, repository: usize) -> Option<f32> {
-        let (start, end) = self.archive_fade_interval(repository)?;
+        let (start, end) = self.archive_fades.get(repository).copied().flatten()?;
         Some(super::timing::progress(
             tick.saturating_sub(start),
             end - start,
@@ -1625,6 +1635,28 @@ mod tests {
             event.sequence.audit(space);
         }
     }
+    #[test]
+    fn archive_fade_lookup_is_charged_to_the_planning_budget() {
+        let mut counts = vec![vec![1.0, 1.0]; 11];
+        counts[10][1] = 0.0;
+        let timeline = crate::tile_planner::Timeline {
+            live_items: &counts,
+            births: &[(0, 0), (0, 0)],
+            archives: &[
+                None,
+                Some(crate::tile_planner::RepositoryExit { start: 10, end: 10 }),
+            ],
+        };
+        let space = crate::tile_planner::Space::new(4.0, 1.0);
+        let full = super::Program::compile(timeline, space);
+        assert!(full.archive_fades[1].is_some());
+        let limit = full.retained_bytes();
+        super::Program::compile_with_memory_limit(timeline, space, limit)
+            .expect("the program fits the bytes it reports");
+        super::Program::compile_with_memory_limit(timeline, space, limit - 1)
+            .expect_err("the fade lookup counts towards the limit");
+    }
+
     #[test]
     fn retained_motion_memory_reports_the_event_that_exceeds_the_limit() {
         let mut counts = vec![vec![1.0, 0.0]; 11];
