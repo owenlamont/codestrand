@@ -14,7 +14,8 @@ All notable changes to Codestrand are documented here, following
   Neon's width, and no theme draws directory node markers, including the tile root.
   ([PR #277](https://github.com/owenlamont/codestrand/pull/277))
 - Export overlaps GPU rendering and FFmpeg encoding with simulating the next frame,
-  raising 1080p video export from 50 to 84 frames per second on a year of BeeWare.
+  and each frame's cost no longer grows with the remaining history. A 1080p BeeWare
+  export from 2020-09-01 to the end of history rises from 1.8 to 31 frames per second.
   ([PR #278](https://github.com/owenlamont/codestrand/pull/278))
 
 ## v0.3.1 - 2026-11-24
