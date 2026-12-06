@@ -162,6 +162,8 @@ impl Event {
 pub struct Program {
     opening: Layout,
     pub(super) events: Vec<Event>,
+    /// Fade interval of each repository's first archive, read once per file per frame.
+    archive_fades: Vec<Option<(usize, usize)>>,
     pub source_end: usize,
     pub worst_planning: Duration,
     pacing: crate::tile_planner::Pacing,
@@ -783,6 +785,7 @@ impl Program {
         let mut program = Self {
             opening,
             events: Vec::new(),
+            archive_fades: Vec::new(),
             source_end: timeline.live_items.len() - 1,
             worst_planning: Duration::ZERO,
             pacing: crate::tile_planner::Pacing::default(),
@@ -797,6 +800,9 @@ impl Program {
             clock::Clock::new(timeline, services),
             counts,
         )?;
+        program.archive_fades = (0..program.opening.tiles.len())
+            .map(|repository| program.archive_fade_interval(repository))
+            .collect();
         Ok(program)
     }
 
@@ -967,7 +973,7 @@ impl Program {
             "field": [self.field().low.x, self.field().low.y, self.field().high.x, self.field().high.y],
             "heads": bounds(&self.sample(tick)),
             "archive_fades": (0..self.opening.tiles.len()).filter_map(|repository| {
-                self.archive_fade_interval(repository).map(|(start, end)| [repository, start, end])
+                self.archive_fades[repository].map(|(start, end)| [repository, start, end])
             }).collect::<Vec<_>>(),
             "archive_regions": self.events.iter().filter(|event| {
                 event.start.saturating_sub(usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS).expect("bounded fade")) <= tick
@@ -1078,7 +1084,7 @@ impl Program {
             .collect()
     }
     pub fn archive_fade(&self, tick: usize, repository: usize) -> Option<f32> {
-        let (start, end) = self.archive_fade_interval(repository)?;
+        let (start, end) = self.archive_fades.get(repository).copied().flatten()?;
         Some(super::timing::progress(
             tick.saturating_sub(start),
             end - start,
