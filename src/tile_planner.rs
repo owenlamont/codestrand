@@ -178,7 +178,6 @@ pub fn plan_with_head_sizes(
     if diagnostics::record(timeline, gutter) {
         return Err(Error::Captured);
     }
-    std::hint::black_box((0..2_000_000_u64).map(std::hint::black_box).sum::<u64>());
     layout::packing::plan(
         timeline,
         gutter,
