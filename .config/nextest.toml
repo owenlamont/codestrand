@@ -1,14 +1,3 @@
-[profile.default]
-# One process per test, so a free slot goes to the next test in priority order.
-# Starting the whole-playback replays first keeps them off the end of the run.
-
-[[profile.default.overrides]]
-filter = """
-test(=model::ray_tests::visible_rays_stay_local_over_whole_playback)
-| test(=model::slots::tests::realistic_thirty_repository_playback_keeps_tiles_and_slots)
-"""
-priority = 100
-
 # Graphics-adapter tests, which CI's CPU jobs cannot run:
 #   cargo nextest run --locked --profile gpu --run-ignored only
 # Adapter tests whose ignore reason names a fixture need local input and stay out.

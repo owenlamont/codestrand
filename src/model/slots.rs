@@ -2981,13 +2981,14 @@ mod tests {
         assert_eq!(sim.state.avatars[0].slot.as_ref().unwrap().offset, offset);
     }
 
-    /// `count` staggered copies of the synthetic history, one per repository.
-    fn staggered(count: usize) -> Simulation {
+    /// `count` copies of the synthetic history, one per repository, each starting
+    /// `gap_days` after the previous one.
+    fn staggered(count: usize, gap_days: i64) -> Simulation {
         let histories = (0..count)
             .map(|i| {
                 let mut events = crate::timeline::synthetic();
                 for event in &mut events {
-                    event.seconds += i64::try_from(i).unwrap() * 86_400 * 3;
+                    event.seconds += i64::try_from(i).unwrap() * 86_400 * gap_days;
                 }
                 crate::repositories::namespace(&mut events, i);
                 events
@@ -3124,7 +3125,7 @@ mod tests {
     }
     #[test]
     fn selective_envelopes_match_full_scene_replay_exactly() {
-        let mut sim = staggered(4);
+        let mut sim = staggered(4, 3);
         let selected = sim.envelopes.clone();
         sim.plan_avatar_envelopes(None);
         assert_eq!(selected, sim.envelopes);
@@ -3627,9 +3628,19 @@ mod tests {
         validate(&mut sim);
     }
 
-    #[test]
-    fn realistic_thirty_repository_playback_keeps_tiles_and_slots() {
-        let mut sim = staggered(30);
+    proptest::proptest! {
+        #![proptest_config(crate::tile_planner::property_config(4))]
+
+        #[test]
+        fn staggered_repositories_keep_tiles_and_slots_over_whole_playback(
+            count in 2..=6_usize,
+            gap_days in 1..=5_i64,
+        ) {
+            keep_tiles_and_slots(staggered(count, gap_days));
+        }
+    }
+
+    fn keep_tiles_and_slots(mut sim: Simulation) {
         super::super::treemap::assert_tiles_fill_every_live_tick_and_replay(&mut sim);
         assert!(
             sim.travel.stats.temporary_capture_bytes <= 32 * 1024 * 1024,
@@ -3700,7 +3711,7 @@ mod tests {
     fn thirty_repository_timing() {
         for run in 0..3 {
             let start = std::time::Instant::now();
-            let mut sim = staggered(30);
+            let mut sim = staggered(30, 3);
             let plan = start.elapsed();
             let frames = crate::model::frames_for(sim.duration(), 60).unwrap();
             let start = std::time::Instant::now();
@@ -3725,7 +3736,7 @@ mod tests {
                 sim.travel.stats.retained_route_bytes
             );
         }
-        let sim = staggered(30);
+        let sim = staggered(30, 3);
         let options = Options {
             seconds_per_day: 0.02,
             max_idle_seconds: 0.05,

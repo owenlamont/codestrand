@@ -1,15 +1,21 @@
 use bevy::math::Vec2;
+use proptest::prelude::{Just, Strategy};
 
 use super::{Beam, BotTravel, Mappings, Options, Simulation, Target, Theme, TravelCap};
 use crate::timeline::{FileChange, Identity, synthetic};
 
 fn rapid_repositories(count: usize) -> Simulation {
-    let seed = 0..count;
     let rapid = (0..count).step_by(2).chain((0..count).rev().step_by(2));
+    rapid_writes(count, rapid.collect())
+}
+
+/// One seed commit per repository, then one shared author writes to `rapid` in order.
+fn rapid_writes(count: usize, rapid: Vec<usize>) -> Simulation {
+    let seed = 0..count;
     let event = synthetic().remove(0);
     let events = seed
         .map(|repo| (repo, true))
-        .chain(rapid.map(|repo| (repo, false)))
+        .chain(rapid.into_iter().map(|repo| (repo, false)))
         .enumerate()
         .map(|(index, (repo, seed))| {
             let mut event = event.clone();
@@ -355,11 +361,19 @@ fn commit_pulse_waits_for_the_displayed_contributor_to_reach_the_gutter() {
     assert!(simulation.beams().is_empty());
 }
 
-#[test]
-fn visible_rays_stay_local_over_whole_playback() {
-    let mut simulation = rapid_repositories(48);
-    let last_frame = simulation.frames(60).unwrap();
-    simulation.audit_visible_rays(last_frame).unwrap();
+proptest::proptest! {
+    #![proptest_config(crate::tile_planner::property_config(4))]
+
+    #[test]
+    fn visible_rays_stay_local_over_whole_playback(
+        (count, rapid) in (2..=8_usize).prop_flat_map(|count| {
+            (Just(count), proptest::collection::vec(0..count, count..=2 * count))
+        }),
+    ) {
+        let mut simulation = rapid_writes(count, rapid);
+        let last_frame = simulation.frames(60).unwrap();
+        simulation.audit_visible_rays(last_frame).unwrap();
+    }
 }
 
 impl Simulation {
