@@ -358,7 +358,7 @@ pub(super) fn content_obstacles(
 fn short_name(name: &str, scale: f32, tile_width: f32) -> String {
     let budget = (tile_width - 24.0).min(112.0);
     let fits = |characters| 8.0 + 8.6 * count(characters) * scale <= budget;
-    if fits(name.chars().count()) {
+    if fits(crate::display_name::columns(name)) {
         return name.to_owned();
     }
     if !fits(3) {
@@ -366,7 +366,8 @@ fn short_name(name: &str, scale: f32, tile_width: f32) -> String {
     }
     let mut text = String::new();
     for cluster in unicode_segmentation::UnicodeSegmentation::graphemes(name, true) {
-        if !fits(text.chars().count() + cluster.chars().count() + 3) {
+        let columns = crate::display_name::columns;
+        if !fits(columns(&text) + columns(cluster) + 3) {
             break;
         }
         text.push_str(cluster);
@@ -1404,7 +1405,7 @@ impl State {
                 .collect();
             let mut shortened = false;
             for (node, &index) in authors.iter().enumerate() {
-                if displayed[index].chars().count() <= limit {
+                if crate::display_name::columns(&displayed[index]) <= limit {
                     continue;
                 }
                 let candidate = domains[node][assignment.choices[node]];
@@ -2060,7 +2061,7 @@ impl Choice<'_> {
     }
 
     fn width(&self) -> f32 {
-        8.0 + 8.6 * count(self.text.chars().count()) * self.scale
+        8.0 + 8.6 * count(crate::display_name::columns(&self.text)) * self.scale
     }
 
     fn select(&self, previous: Option<Dock>) -> Placement {

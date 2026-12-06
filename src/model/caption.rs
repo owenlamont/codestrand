@@ -21,6 +21,8 @@ pub(crate) const TOP: f32 = 360.0 - BAR_HEIGHT - BUFFER;
 pub(crate) const HEADING_LEFT: f32 = 24.0;
 pub(crate) const HEADING_SIZE: f32 = 18.0;
 
+use crate::display_name::columns;
+
 fn shown_repository(label: &str) -> std::borrow::Cow<'_, str> {
     crate::display_name::middle_ellipsis(label, crate::display_name::TITLE_GRAPHEMES)
 }
@@ -69,16 +71,14 @@ impl Columns {
             sim.events
                 .iter()
                 .map(|event| match field {
-                    0 => super::date(event.seconds).chars().count(),
-                    2 => shown_contributor(
+                    0 => columns(&super::date(event.seconds)),
+                    2 => columns(&shown_contributor(
                         &event
                             .contributor
                             .as_ref()
                             .expect("resolved contributor")
                             .name,
-                    )
-                    .chars()
-                    .count(),
+                    )),
                     _ => unreachable!(),
                 })
                 .max()
@@ -90,7 +90,7 @@ impl Columns {
                 sim.layout()
                     .repositories
                     .iter()
-                    .map(|r| shown_repository(&r.label).chars().count())
+                    .map(|r| columns(&shown_repository(&r.label)))
                     .max()
                     .unwrap_or(0),
                 longest(2),
@@ -102,7 +102,7 @@ impl Columns {
                 },
                 crate::theme::ThemeName::ALL
                     .iter()
-                    .map(|t| t.title().chars().count())
+                    .map(|t| columns(t.title()))
                     .max()
                     .expect("available themes"),
             ],
@@ -327,7 +327,7 @@ mod tests {
                 sim.caption_fields()
                     .iter()
                     .zip(columns.widths)
-                    .all(|(text, width)| text.chars().count() <= width)
+                    .all(|(text, width)| crate::display_name::columns(text) <= width)
             );
             if sim.commit() != previous {
                 let (repo, name) = sim.caption_repository().unwrap();

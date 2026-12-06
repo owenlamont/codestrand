@@ -191,7 +191,7 @@ fn assign_names(
             .collect();
         let mut shortened = false;
         for (node, &index) in authors.iter().enumerate() {
-            if displayed[index].chars().count() <= limit {
+            if crate::display_name::columns(&displayed[index]) <= limit {
                 continue;
             }
             let candidate = domains[node][assignment.choices[node]];

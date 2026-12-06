@@ -4,17 +4,19 @@ pub(super) fn scale(active: usize) -> f32 {
     (1.0 / (1.0 + super::count(active.saturating_sub(3)) * 0.035).sqrt()).max(0.72)
 }
 
-/// `text` cut to at most `limit` characters, ending in `…`, without splitting a
+/// `text` cut to at most `limit` display columns, ending in `…`, without splitting a
 /// grapheme cluster.
+use crate::display_name::columns;
+
 pub(super) fn elide(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
+    if columns(text) <= limit {
         return text.to_owned();
     }
     let mut kept = String::new();
-    let mut characters = 0;
+    let mut used = 0;
     for cluster in unicode_segmentation::UnicodeSegmentation::graphemes(text, true) {
-        characters += cluster.chars().count();
-        if characters >= limit {
+        used += columns(cluster);
+        if used >= limit {
             break;
         }
         kept.push_str(cluster);
@@ -24,7 +26,7 @@ pub(super) fn elide(text: &str, limit: usize) -> String {
 }
 
 pub(crate) fn rect(point: Vec2, text: &str, scale: f32, height: f32) -> Rect {
-    let width = 8.0 + 8.6 * super::count(text.chars().count()) * scale;
+    let width = 8.0 + 8.6 * super::count(columns(text)) * scale;
     Rect::from_corners(point, point + Vec2::new(width, height * scale + 4.0))
 }
 

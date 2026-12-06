@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// Grapheme clusters a repository title shows, ellipsis included.
 pub(crate) const TITLE_GRAPHEMES: usize = 40;
@@ -11,6 +12,14 @@ pub(crate) const TITLE_GRAPHEMES: usize = 40;
 pub(crate) const FILE_GRAPHEMES: usize = 32;
 /// Grapheme clusters a contributor name shows, ellipsis included.
 pub(crate) const CONTRIBUTOR_GRAPHEMES: usize = 32;
+
+/// Monospace columns `text` takes on screen: two for a wide or emoji grapheme cluster,
+/// one for any other, so CJK and emoji measure about as wide as they draw.
+pub(crate) fn columns(text: &str) -> usize {
+    text.graphemes(true)
+        .map(|cluster| cluster.width().clamp(1, 2))
+        .sum()
+}
 
 /// `name` with its middle replaced by `…` once it has more than `cap` grapheme clusters,
 /// keeping whole clusters from its start and end; the result has at most `cap`
@@ -51,6 +60,7 @@ mod tests {
         "م",
         "🇦🇺",
         "\u{1112}\u{1161}\u{11ab}",
+        "👍🏽",
     ];
 
     fn names() -> impl Strategy<Value = String> {
@@ -85,6 +95,36 @@ mod tests {
             let tail = parts.len() - ellipsis - 1;
             prop_assert_eq!(&parts[ellipsis + 1..], &original[original.len() - tail..]);
         }
+    }
+
+    #[test]
+    fn the_cut_never_splits_a_joined_flag_or_skin_toned_emoji() {
+        for prefix in 0..8 {
+            let name =
+                format!("{}👩\u{200d}💻🇦🇺👍🏽{}", "a".repeat(prefix), "b".repeat(40));
+            let shown = middle_ellipsis(&name, 8);
+            let original = clusters(&name);
+            let (head, _) = shown.split_once('…').unwrap();
+            assert_eq!(clusters(head), original[..clusters(head).len()]);
+            assert!(
+                ["👩\u{200d}💻", "🇦🇺", "👍🏽"]
+                    .iter()
+                    .all(|cluster| !head.contains(cluster)
+                        || clusters(head).contains(cluster))
+            );
+        }
+    }
+
+    #[test]
+    fn wide_and_emoji_clusters_take_two_columns() {
+        assert_eq!(columns("漢字"), 4);
+        assert_eq!(columns("👩\u{200d}💻"), 2);
+        assert_eq!(columns("🇦🇺"), 2);
+        assert_eq!(columns("👍🏽"), 2);
+        assert_eq!(columns("e\u{301}"), 1);
+        let name = "مΩéל 漢ñممלל👩\u{200d}💻aééم字ששéΩΩ לΩΩ👩\u{200d}💻.م_👩\u{200d}💻";
+        assert_eq!(clusters(name).len(), 31);
+        assert_eq!(columns(name), 36);
     }
 
     #[test]
