@@ -352,7 +352,6 @@ impl TileAudit {
 
     /// A windowed plan streams forward only, so only a global plan is rewound.
     pub(super) fn finish(simulation: &mut Simulation, frames: u32) {
-        assert_eq!(simulation.state.slot_records.len(), simulation.events.len());
         if simulation.windowed {
             return;
         }

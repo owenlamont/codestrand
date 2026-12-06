@@ -1246,3 +1246,97 @@ fn a_fair_four_repository_opening_preserves_two_archives() {
     check_motion_events(history.scenario(None)).unwrap();
     history.replay(CI_TICK_LIMIT).unwrap();
 }
+
+/// Two contributors share the name "Bo"; the second arrives where Ann is parked and
+/// casts commit 2 from a seat in her ring, so commit 2 places no slot of its own.
+#[test]
+fn a_contributor_seated_in_another_ring_casts_from_that_seat() {
+    let history = History {
+        repositories: 2,
+        files_per_repo: 1,
+        skew: Skew::Balanced,
+        archive: 0,
+        shared_contributor: false,
+        writes: vec![0; 6],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 1,
+            max_depth: 0,
+            suffix_offset: 0,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 2,
+            seconds_per_day: 0.2,
+            max_idle_seconds: 0.25,
+            avatar_max_speed: 360.0,
+            avatar_size: 1.0,
+            gutter: 0.0,
+            fragment_speed: 0.75,
+            bot_travel: BotTravel::Fade,
+            uncapped_walk: false,
+            shared_bot: false,
+        },
+        names: Names {
+            labels: vec!["One".into(), "Two".into()],
+            segments: vec!["src".into()],
+            authors: vec!["Ann".into(), "Bo".into()],
+        },
+        simultaneous_births: true,
+        window_seconds: None,
+        max_reorder_lag: 0,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+}
+
+/// On an 8-second window, commit 25's envelope is frozen from the first window, whose
+/// replay sampled the ticks past its boundary on a layout the next window re-plans.
+#[test]
+#[ignore = "frozen envelopes miss the re-planned layout after a window boundary"]
+fn a_frozen_envelope_covers_its_targets_after_the_window_boundary() {
+    let history = History {
+        repositories: 7,
+        files_per_repo: 1,
+        skew: Skew::Balanced,
+        archive: 0,
+        shared_contributor: false,
+        writes: vec![0, 0, 0, 0, 9, 2, 1, 3, 5, 10, 7, 8, 5, 7, 10, 2, 4, 6, 6, 9],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 1,
+            max_depth: 2,
+            suffix_offset: 6,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 6,
+            seconds_per_day: 0.2,
+            max_idle_seconds: 0.25,
+            avatar_max_speed: 720.0,
+            avatar_size: 0.5,
+            gutter: 20.0,
+            fragment_speed: 0.75,
+            bot_travel: BotTravel::Fade,
+            uncapped_walk: false,
+            shared_bot: false,
+        },
+        names: Names {
+            labels: vec!["Repository".into()],
+            segments: vec!["src".into()],
+            authors: vec!["Contributor".into()],
+        },
+        simultaneous_births: true,
+        window_seconds: Some(8.0),
+        max_reorder_lag: u32::MAX,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    replay(
+        events,
+        &labels,
+        &options,
+        TickLimit::WithoutCommit(12_000),
+        Fault::None,
+    )
+    .unwrap();
+}

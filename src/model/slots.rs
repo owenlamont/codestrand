@@ -398,7 +398,7 @@ impl Service {
 
 /// Rounds of measuring playback pulse lifetimes and re-planning envelopes before the
 /// commits whose pulses still outlive their envelopes sample to the end of playback.
-const PULSE_COVER_ROUNDS: usize = 3;
+pub(super) const PULSE_COVER_ROUNDS: usize = 3;
 
 impl Simulation {
     /// When playback with moving avatars last shows each commit's pulse. A walk-in
@@ -424,7 +424,7 @@ impl Simulation {
     /// is shown; commits still short after a few rounds sample to the end of playback.
     pub(super) fn cover_playback_pulses(&mut self) -> anyhow::Result<()> {
         let _phase = self.trace.phase(super::trace::Phase::AvatarEnvelopes);
-        for _ in 0..PULSE_COVER_ROUNDS {
+        for rounds in 1.. {
             let alive = self.pulse_lifetimes()?;
             let late: Vec<_> = (0..alive.len())
                 .filter(|&commit| alive[commit] > self.envelope_sampled[commit])
@@ -432,29 +432,41 @@ impl Simulation {
             if late.is_empty() {
                 return Ok(());
             }
-            self.pulse_until
-                .resize(self.events.len(), super::Time::NEG_INFINITY);
-            for commit in late {
-                self.pulse_until[commit] = alive[commit] + super::tick_seconds();
-            }
+            anyhow::ensure!(
+                rounds <= PULSE_COVER_ROUNDS + 1,
+                "avatar envelopes still miss {} pulses after sampling to the end",
+                late.len()
+            );
+            self.widen_envelopes(&late, &alive, rounds);
             self.plan_avatar_envelopes(None);
         }
-        let alive = self.pulse_lifetimes()?;
-        let late: Vec<_> = (0..alive.len())
-            .filter(|&commit| alive[commit] > self.envelope_sampled[commit])
-            .collect();
-        if late.is_empty() {
-            return Ok(());
+        unreachable!("the rounds above return or fail")
+    }
+
+    /// Samples each late commit's targets until its pulse was last shown, or to the end
+    /// of playback once `PULSE_COVER_ROUNDS` re-plans have not settled, which it logs.
+    pub(super) fn widen_envelopes(
+        &mut self,
+        late: &[usize],
+        alive: &[super::Time],
+        rounds: usize,
+    ) {
+        self.pulse_until
+            .resize(self.events.len(), super::Time::NEG_INFINITY);
+        let settled = rounds <= PULSE_COVER_ROUNDS;
+        if !settled {
+            eprintln!(
+                "avatar envelopes sample {} commits to the end of playback after {PULSE_COVER_ROUNDS} rounds",
+                late.len()
+            );
         }
-        eprintln!(
-            "avatar envelopes sample {} commits to the end of playback after {PULSE_COVER_ROUNDS} rounds",
-            late.len()
-        );
-        for commit in late {
-            self.pulse_until[commit] = super::Time::INFINITY;
+        for &commit in late {
+            self.pulse_until[commit] = if settled {
+                alive[commit] + super::tick_seconds()
+            } else {
+                super::Time::INFINITY
+            };
         }
-        self.plan_avatar_envelopes(None);
-        Ok(())
     }
 }
 
@@ -588,6 +600,8 @@ impl Simulation {
             }
         }
         self.pulse_until = until;
+        let kept = frozen.len().min(self.envelope_sampled.len());
+        sampled[..kept].copy_from_slice(&self.envelope_sampled[..kept]);
         self.envelope_sampled = sampled;
         self.trace.add_ticks(&mut self.tick_times);
         self.envelopes = envelopes;
@@ -2296,7 +2310,7 @@ fn touched_mean(points: &[Vec3], tile: Tile) -> Option<f32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{contributors::Mappings, model::Options, theme::Theme};
 
@@ -3163,7 +3177,7 @@ mod tests {
         let now = crate::model::tick_time(sim.state.tick);
         for pulse in &sim.state.pulses {
             assert!(
-                sim.windowed || now <= sim.envelope_sampled[pulse.commit],
+                now <= sim.envelope_sampled[pulse.commit],
                 "commit {}'s pulse shows at {now:?}, after its envelope's last sample",
                 pulse.commit
             );
@@ -3321,6 +3335,9 @@ mod tests {
         moving: diagnostics::MovingBeams,
         checkpoints: Vec<(u32, serde_json::Value)>,
         previous_commit: usize,
+        /// Commits whose author led its own seat on some frame; an author seated in
+        /// another lead's ring casts from that seat and records no slot of its own.
+        led: std::collections::BTreeSet<usize>,
     }
 
     impl Default for SlotAudit {
@@ -3329,6 +3346,7 @@ mod tests {
                 moving: diagnostics::MovingBeams::default(),
                 checkpoints: Vec::new(),
                 previous_commit: usize::MAX,
+                led: std::collections::BTreeSet::new(),
             }
         }
     }
@@ -3341,6 +3359,13 @@ mod tests {
             if sim.commit() != self.previous_commit {
                 self.checkpoints.push((frame, snapshot(sim)));
                 self.previous_commit = sim.commit();
+            }
+            for (index, avatar) in sim.state.avatars.iter().enumerate() {
+                if avatar.presence > 0.0
+                    && avatar.group.is_some_and(|group| group.lead == index)
+                {
+                    self.led.insert(avatar.commit);
+                }
             }
             let obstacles = tile_obstacles(&sim.state);
             assert_traveller_presence(sim, frame);
@@ -3359,7 +3384,7 @@ mod tests {
                     continue;
                 };
                 if !slot.valid() {
-                    assert!(sim.state.slot_records[&avatar.commit].least_bad);
+                    assert!(sim.state.slot_records[&slot.commit].least_bad);
                 }
                 // Idle lane proofs are stale; MovingBeams checks actual travelling
                 // discs and live beams independently on every frame.
@@ -3387,7 +3412,12 @@ mod tests {
         /// Rewinds a global plan to each commit's snapshot; a windowed plan streams
         /// forward only, so it skips the rewind.
         pub(in crate::model) fn finish(self, sim: &mut Simulation, frames: u32) {
-            assert_eq!(sim.state.slot_records.len(), sim.events.len());
+            for commit in &self.led {
+                assert!(
+                    sim.state.slot_records.contains_key(commit),
+                    "commit {commit}'s author led a seat but never placed a slot"
+                );
+            }
             let first = report(&sim.state);
             if !sim.windowed {
                 sim.advance_to(0, 60);
