@@ -230,24 +230,35 @@ impl Encoder {
 
     fn queue(&mut self, frame: Vec<u8>) -> anyhow::Result<()> {
         while self.queued > 0 {
-            match self.written.try_recv() {
-                Ok(result) => self.acknowledge(result)?,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    bail!("FFmpeg frame writer stopped")
+            let result = if self.queued < MAX_QUEUED_FRAMES {
+                match self.written.try_recv() {
+                    Ok(result) => result,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        bail!("FFmpeg frame writer stopped")
+                    }
                 }
-            }
+            } else {
+                self.written
+                    .recv_timeout(self.timeout)
+                    .context("FFmpeg frame delivery timed out or disconnected")?
+            };
+            self.acknowledge(result)?;
         }
         self.input
             .as_ref()
             .context("FFmpeg input is closed")?
             .send(frame)?;
         self.queued += 1;
-        if self.queued > MAX_QUEUED_FRAMES {
+        Ok(())
+    }
+
+    fn drain(&mut self) -> anyhow::Result<()> {
+        while self.queued > 0 {
             let result = self
                 .written
                 .recv_timeout(self.timeout)
-                .context("FFmpeg frame delivery timed out or disconnected")?;
+                .context("FFmpeg stopped reading queued frames")?;
             self.acknowledge(result)?;
         }
         Ok(())
@@ -264,6 +275,13 @@ impl Encoder {
 
     fn finish_with_quiet_period(&mut self, quiet: Duration) -> anyhow::Result<()> {
         self.input.take();
+        // The output can stay unchanged while FFmpeg reads queued frames.
+        let delivered = self.drain();
+        let quiet = if delivered.is_ok() {
+            quiet
+        } else {
+            Duration::ZERO
+        };
         let status = wait_for_output(&mut self.child, self.output.as_deref(), quiet);
         if status.is_err() {
             let _ = self.child.kill();
@@ -279,16 +297,7 @@ impl Encoder {
         if !status.success() {
             bail!("FFmpeg exited with {status}: {diagnostic}");
         }
-        // A successful exit can still leave queued frames unread, as when a custom
-        // argument limits the frame count.
-        while self.queued > 0 {
-            let result = self
-                .written
-                .recv_timeout(Duration::from_secs(2))
-                .context("FFmpeg exited before reading every frame")?;
-            self.acknowledge(result)?;
-        }
-        Ok(())
+        delivered
     }
 }
 
@@ -445,6 +454,13 @@ fn main() {
         writeln!(stderr, "deliberate encoder failure").unwrap();
         std::process::exit(7);
     }
+    if args.iter().any(|arg| arg == "slow") {
+        let mut chunk = vec![0; 1 << 20];
+        while std::io::stdin().read(&mut chunk).unwrap() > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        return;
+    }
     if args.iter().any(|arg| arg == "stall") {
         std::thread::sleep(std::time::Duration::from_secs(60));
         return;
@@ -537,6 +553,22 @@ fn main() {
         }
         let error = encoder.queue(vec![0; 1 << 20]).unwrap_err();
         assert!(format!("{error:#}").contains("timed out"));
+        assert_eq!(encoder.queued, MAX_QUEUED_FRAMES);
+    }
+
+    #[test]
+    fn finishing_waits_for_queued_frames_before_timing_output() {
+        let (_scratch, binary) = fake_ffmpeg();
+        let mut slow = command(&binary);
+        slow.arg("slow");
+        let mut encoder = Encoder::spawn(&mut slow).unwrap();
+        // Reading the queue takes over a second, longer than the quiet period.
+        for _ in 0..MAX_QUEUED_FRAMES {
+            encoder.write(vec![0; 4 << 20]).unwrap();
+        }
+        encoder
+            .finish_with_quiet_period(Duration::from_millis(500))
+            .unwrap();
     }
 
     #[test]
