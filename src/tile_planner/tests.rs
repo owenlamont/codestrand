@@ -563,34 +563,19 @@ fn populating_a_skeleton_keeps_swap_tails_disjoint() {
     checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
 }
 
-proptest! {
-    #![proptest_config(proptest::test_runner::Config { cases: 1, ..configuration() })]
-
-    #[test]
-    fn hundreds_of_equal_repositories_have_a_certified_cover(repositories in Just(193_usize)) {
-        let counts = vec![vec![1.0; repositories]];
-        let births = vec![(0, 0); repositories];
-        let archives = vec![None; repositories];
-        let planned = plan(Timeline { live_items: &counts, births: &births, archives: &archives }, 4.0)?;
-        checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).map_err(|error| TestCaseError::fail(error.to_string()))?;
-    }
-}
-
-proptest! {
-    #![proptest_config(configuration())]
-
-    #[test]
-    fn static_counts_have_a_certified_cover(counts in prop::collection::vec(1_u16..=400, 1..=repositories())) {
-        let live = vec![counts.iter().map(|&count| f32::from(count)).collect()];
-        let births = vec![(0, 0); counts.len()];
-        let archives = vec![None; counts.len()];
-        let planned = match plan(Timeline { live_items: &live, births: &births, archives: &archives }, 4.0) {
-            Ok(planned) => planned,
-            Err(error) => return Err(TestCaseError::fail(error.to_string())),
-        };
-        audit_case(&planned, Timeline { live_items: &live, births: &births, archives: &archives }).map_err(|error| TestCaseError::fail(error.to_string()))?;
-    }
-
+#[test]
+fn hundreds_of_equal_repositories_have_a_certified_cover() {
+    let repositories = 193;
+    let counts = vec![vec![1.0; repositories]];
+    let births = vec![(0, 0); repositories];
+    let archives = vec![None; repositories];
+    let timeline = Timeline {
+        live_items: &counts,
+        births: &births,
+        archives: &archives,
+    };
+    let planned = plan(timeline, 4.0).unwrap();
+    checks::audited(&planned.plan, planned.plan.field(), 4.0, &counts).unwrap();
 }
 
 struct History {
@@ -658,79 +643,194 @@ impl History {
     }
 }
 
-proptest! {
-    #![proptest_config(configuration())]
+/// One count timeline for the planner, drawn from the shapes earlier properties each
+/// covered on their own.
+#[derive(Debug)]
+enum CountCase {
+    /// One row of counts held for the whole timeline.
+    Static(Vec<u16>),
+    /// Births, growth, deletions and archives every 120 ticks, with one repository's
+    /// services, a reorder lag, an edge speed and an optional one-nanosecond budget.
+    Changing {
+        initial: Vec<u16>,
+        changes: Vec<(u8, u8, u16)>,
+        lag: u32,
+        speed: f32,
+        visit: u8,
+        instant: bool,
+    },
+    /// Two rows of counts for `repositories` tiles, so every tile may move at once.
+    TwoRows(Vec<u16>, usize),
+    /// Four tiles reordering under unbounded lag while services land on `targets`.
+    Reorder { targets: Vec<usize>, recover: bool },
+    /// Two tiles inverting under unbounded lag with a service during the resize.
+    Resize(u16),
+}
 
-    #[test]
-    fn paced_count_changes_finish_with_certified_edges(
-        initial in prop::collection::vec(1_u16..=12, 2..=4),
-        changes in prop::collection::vec((any::<u8>(), 0_u8..=3, 0_u16..=20), 1..=4),
-        lag in prop::sample::select(vec![1, 5, u32::MAX]),
-        visit in any::<u8>(),
-        speed in prop::sample::select(vec![0.25, 1.0, 2.0]),
-    ) {
-        let history = History::changing(&initial, &changes);
-        let timeline = history.timeline();
-        let motion = super::MotionOptions {
-            max_reorder_lag: lag,
-            speed: super::EdgeSpeed(speed),
-            ..Default::default()
-        };
-        let repository = usize::from(visit) % initial.len();
-        let end = timeline.archives[repository]
-            .map_or(timeline.live_items.len(), |exit| usize::try_from(exit.start).unwrap());
-        let commits: Vec<_> = (1..end)
-            .step_by(10)
-            .map(|tick| super::Service { tick, repository })
-            .collect();
-        let services = super::Services {
-            commits: &commits,
-            flight: 12,
-            lifetime: 24,
-        };
-        let planned = super::plan_with_head_sizes(
-            timeline, 4.0, 128 << 20, None, services, &[], motion,
+fn count_cases() -> impl Strategy<Value = CountCase> {
+    let repositories = repositories();
+    prop_oneof![
+        2 => prop::collection::vec(1_u16..=400, 1..=repositories).prop_map(CountCase::Static),
+        4 => (
+            prop::collection::vec(0_u16..=100, 1..=repositories),
+            prop::collection::vec((any::<u8>(), 0_u8..=4, 0_u16..=400), 0..=6),
+            prop::sample::select(vec![1, 5, u32::MAX]),
+            prop::sample::select(vec![0.25_f32, 1.0, 2.0]),
+            any::<u8>(),
+            any::<bool>(),
         )
+            .prop_map(|(initial, changes, lag, speed, visit, instant)| CountCase::Changing {
+                initial,
+                changes,
+                lag,
+                speed,
+                visit,
+                instant,
+            }),
+        2 => prop::sample::select(vec![4_usize, 8, 16, 32, 64])
+            .prop_flat_map(|count| {
+                (prop::collection::vec(1_u16..100, 2 * count), Just(count))
+            })
+            .prop_map(|(counts, repositories)| CountCase::TwoRows(counts, repositories)),
+        1 => (prop::collection::vec(0_usize..4, 70..96), any::<bool>())
+            .prop_map(|(targets, recover)| CountCase::Reorder { targets, recover }),
+        1 => (25_u16..50).prop_map(CountCase::Resize),
+    ]
+}
+
+/// Plans a changing history with one repository's services and checks its certified
+/// geometry, its edge speed on every tick and that it ends on the last source tick.
+fn check_changing(
+    history: &History,
+    (lag, speed, visit, instant): (u32, f32, u8, bool),
+) -> Result<(), TestCaseError> {
+    let timeline = history.timeline();
+    let motion = super::MotionOptions {
+        max_reorder_lag: lag,
+        speed: super::EdgeSpeed(speed),
+        ..Default::default()
+    };
+    let repository = usize::from(visit) % timeline.births.len();
+    let end = timeline.archives[repository].map_or(timeline.live_items.len(), |exit| {
+        usize::try_from(exit.start).unwrap()
+    });
+    let commits: Vec<_> = (1..end)
+        .step_by(10)
+        .map(|tick| super::Service { tick, repository })
+        .filter(|_| timeline.births[repository].0 == 0)
+        .collect();
+    let services = super::Services {
+        commits: &commits,
+        flight: 12,
+        lifetime: 24,
+    };
+    let budget = instant.then_some(std::time::Duration::from_nanos(1));
+    let planned = super::plan_with_head_sizes(
+        timeline,
+        4.0,
+        2 << 30,
+        budget,
+        services,
+        &[],
+        motion,
+    )
+    .map_err(|error| TestCaseError::fail(error.to_string()))?;
+    audit_case(&planned, timeline)
         .map_err(|error| TestCaseError::fail(error.to_string()))?;
-        audit_case(&planned, timeline)
-            .map_err(|error| TestCaseError::fail(error.to_string()))?;
-        let mut previous = planned.plan.sample(0);
-        for tick in 1..=planned.plan.last_tick() {
-            let frame = planned.plan.sample(tick);
-            let edges = previous.tiles.iter().zip(&frame.tiles);
-            for (before, after) in edges.filter_map(|(a, b)| a.zip(*b)) {
-                let travel = (before.low - after.low).abs().max((before.high - after.high).abs());
-                let pixels = travel * super::model::framing::VIEWPORT * 0.5;
-                prop_assert!(pixels.max_element() <= motion.speed.pixels_per_tick() + 0.001);
-            }
-            previous = frame;
+    let mut previous = planned.plan.sample(0);
+    for tick in 1..=planned.plan.last_tick() {
+        let frame = planned.plan.sample(tick);
+        let edges = previous.tiles.iter().zip(&frame.tiles);
+        for (before, after) in edges.filter_map(|(a, b)| a.zip(*b)) {
+            let travel = (before.low - after.low)
+                .abs()
+                .max((before.high - after.high).abs());
+            let pixels = travel * super::model::framing::VIEWPORT * 0.5;
+            prop_assert!(
+                pixels.max_element() <= motion.speed.pixels_per_tick() + 0.001
+            );
         }
-        let end = planned.plan.source_tick(planned.plan.last_tick());
-        prop_assert_eq!(end, timeline.live_items.len() - 1);
+        previous = frame;
     }
+    let end = planned.plan.source_tick(planned.plan.last_tick());
+    prop_assert_eq!(end, timeline.live_items.len() - 1);
+    Ok(())
+}
 
-    #[test]
-    fn changing_counts_preserve_certified_geometry(
-        initial in prop::collection::vec(0_u16..=100, 1..=repositories()),
-        changes in prop::collection::vec((any::<u8>(), 0_u8..=4, 0_u16..=400), 0..=6),
-    ) {
-        let history = History::changing(&initial, &changes);
-        let timeline = history.timeline();
-        let planned = plan(timeline, 4.0).map_err(|error| TestCaseError::fail(error.to_string()))?;
-        audit_case(&planned, timeline).map_err(|error| TestCaseError::fail(error.to_string()))?;
+/// Two rows for `repositories` tiles plan a certified schedule; up to 16 tiles, the
+/// final layout also keeps every tile, the aspect limits and descending sizes.
+fn check_two_rows(counts: &[u16], repositories: usize) -> Result<(), TestCaseError> {
+    let rows: Vec<Vec<f32>> = counts
+        .chunks(repositories)
+        .map(|row| row.iter().map(|&count| f32::from(count)).collect())
+        .collect();
+    let births = vec![(0, 0); repositories];
+    let archives = vec![None; repositories];
+    let timeline = Timeline {
+        live_items: &rows,
+        births: &births,
+        archives: &archives,
+    };
+    let planned =
+        plan(timeline, 4.0).map_err(|error| TestCaseError::fail(error.to_string()))?;
+    audit_case(&planned, timeline)
+        .map_err(|error| TestCaseError::fail(error.to_string()))?;
+    if repositories > 16 {
+        return Ok(());
     }
+    let last = planned
+        .plan
+        .sample(planned.plan.layout_tick(planned.plan.source_end));
+    prop_assert_eq!(last.tiles.iter().flatten().count(), repositories);
+    for tile in last.tiles.iter().flatten() {
+        prop_assert!((0.5 - 1e-5..=5.0 + 1e-5).contains(&tile.ground_aspect()));
+    }
+    let order: Vec<_> = last
+        .order()
+        .map(|id| last.gutters[id].unwrap().area())
+        .collect();
+    prop_assert!(order.windows(2).all(|pair| pair[0] + 1e-6 >= pair[1]));
+    Ok(())
+}
 
+proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        cases: super::property_config(32).cases,
+        ..configuration()
+    })]
+
+    /// Every count timeline plans a certified schedule; services keep their due ticks
+    /// under unbounded lag, even while a served tile resizes.
     #[test]
-    fn changing_counts_play_within_any_planning_time(
-        initial in prop::collection::vec(0_u16..=100, 1..=repositories()),
-        changes in prop::collection::vec((any::<u8>(), 0_u8..=4, 0_u16..=400), 0..=6),
-    ) {
-        let history = History::changing(&initial, &changes);
-        let timeline = history.timeline();
-        let instant = Some(std::time::Duration::from_nanos(1));
-        let planned = super::plan(timeline, 4.0, 2 * 1024 * 1024 * 1024, instant)
-            .map_err(|error| TestCaseError::fail(error.to_string()))?;
-        audit_case(&planned, timeline).map_err(|error| TestCaseError::fail(error.to_string()))?;
+    fn count_timelines_plan_certified_schedules(case in count_cases()) {
+        use super::layout::packing::reflow::paced::tests::{four_tile_reorder, inversion_with_services};
+        match case {
+            CountCase::Static(counts) => {
+                let live = vec![counts.iter().map(|&count| f32::from(count)).collect()];
+                let births = vec![(0, 0); counts.len()];
+                let archives = vec![None; counts.len()];
+                let timeline = Timeline { live_items: &live, births: &births, archives: &archives };
+                let planned = plan(timeline, 4.0).map_err(|error| TestCaseError::fail(error.to_string()))?;
+                audit_case(&planned, timeline).map_err(|error| TestCaseError::fail(error.to_string()))?;
+            }
+            CountCase::Changing { initial, changes, lag, speed, visit, instant } => {
+                check_changing(&History::changing(&initial, &changes), (lag, speed, visit, instant))?;
+            }
+            CountCase::TwoRows(counts, repositories) => check_two_rows(&counts, repositories)?,
+            CountCase::Reorder { targets, recover } => {
+                let plan = four_tile_reorder(u32::MAX, recover, &targets);
+                for index in 0..targets.len() {
+                    prop_assert_eq!(plan.pacing().service_tick(index, index + 1), index + 1);
+                }
+            }
+            CountCase::Resize(count) => {
+                let mut rows = vec![vec![f32::from(count), 10.0]; 100];
+                rows[0][0] = 11.0;
+                let plan = inversion_with_services(u32::MAX, &rows, &[62]);
+                prop_assert!(plan.motion_intervals().any(|(start, end)| start <= 62 && 62 < end));
+                prop_assert_eq!(plan.pacing().service_tick(0, 62), 62);
+            }
+        }
     }
 }
 

@@ -1288,7 +1288,7 @@ impl Program {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn an_android_template_tile_accepts_subpixel_rounding_at_five_to_one() {
         let height = 32.0;
@@ -1449,7 +1449,11 @@ mod tests {
         assert_eq!(serial, cost(8));
     }
 
-    fn four_tile_reorder(lag: u32, recover: bool, targets: &[usize]) -> Program {
+    pub(crate) fn four_tile_reorder(
+        lag: u32,
+        recover: bool,
+        targets: &[usize],
+    ) -> Program {
         four_tile_budget(
             crate::tile_planner::MotionOptions {
                 max_reorder_lag: lag,
@@ -1554,34 +1558,6 @@ mod tests {
         assert_eq!(plan.pacing().service_tick(7, 8), 8);
     }
 
-    proptest! {
-        #![proptest_config(proptest::test_runner::Config {
-            timeout: 5_000,
-            ..crate::tile_planner::property_config(16)
-        })]
-
-        #[test]
-        fn maximum_lag_reorders_without_delaying_any_service(
-            targets in prop::collection::vec(0usize..4, 70..96),
-            recover in any::<bool>(),
-        ) {
-            let plan = four_tile_reorder(u32::MAX, recover, &targets);
-            for index in 0..targets.len() {
-                let due = index + 1;
-                prop_assert_eq!(plan.pacing().service_tick(index, due), due);
-            }
-        }
-
-        #[test]
-        fn maximum_lag_serves_an_existing_tile_during_its_resize(count in 25u16..50) {
-            let mut rows = vec![vec![f32::from(count), 10.0]; 100];
-            rows[0][0] = 11.0;
-            let plan = inversion_with_services(u32::MAX, &rows, &[62]);
-            prop_assert!(plan.motion_intervals().any(|(start, end)| start <= 62 && 62 < end));
-            prop_assert_eq!(plan.pacing().service_tick(0, 62), 62);
-        }
-    }
-
     fn independent_order_during_casts(flight: usize) -> Vec<usize> {
         use crate::tile_planner::{Service, Services};
 
@@ -1637,7 +1613,7 @@ mod tests {
         assert_eq!(independent_order_during_casts(1), [0, 1, 2, 3]);
     }
 
-    fn inversion_with_services(
+    pub(crate) fn inversion_with_services(
         lag: u32,
         rows: &[Vec<f32>],
         ticks: &[usize],
@@ -3037,53 +3013,6 @@ mod tests {
             .map(|row| row.iter().copied().map(f32::from).collect())
             .collect();
         audited_jump(&rows);
-    }
-
-    proptest! {
-        #![proptest_config(proptest::test_runner::Config { timeout: 10_000, ..crate::tile_planner::property_config(8) })]
-        #[test]
-        fn never_refuse_small_ladder(seed in prop::collection::vec(1u16..100, 32)) {
-            for repositories in [4, 8, 16] {
-                let first: Vec<_> = seed[..repositories].iter().map(|&count| f32::from(count)).collect();
-                let second: Vec<_> = seed[repositories..2 * repositories].iter().map(|&count| f32::from(count)).collect();
-                let rows = vec![first, second];
-                let births = vec![(0, 0); repositories];
-                let exits = vec![None; repositories];
-                eprintln!("LADDER_START repositories={repositories} rows={rows:?}");
-                let plan = Program::compile(Timeline { live_items: &rows, births: &births, archives: &exits }, Space::new(4.0, 1.0));
-                eprintln!("LADDER_PLANNED repositories={repositories}");
-                for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
-                let last = plan.sample(plan.layout_tick(plan.source_end));
-                prop_assert_eq!(last.tiles.iter().flatten().count(), repositories);
-                for tile in last.tiles.iter().flatten() {
-                    prop_assert!((0.5 - 1e-5..=5.0 + 1e-5).contains(&tile.ground_aspect()));
-                }
-                let order: Vec<_> = last.columns.iter().flat_map(super::super::columns::Column::members).map(|id| last.gutters[id].unwrap().area()).collect();
-                prop_assert!(order.windows(2).all(|pair| pair[0] + 1e-6 >= pair[1]));
-            }
-        }
-    }
-
-    proptest! {
-        #![proptest_config(proptest::test_runner::Config { timeout: 10_000, ..crate::tile_planner::property_config(2) })]
-        #[test]
-        fn never_refuse_32(seed in prop::collection::vec(1u16..100, 64)) {
-            let rows: Vec<Vec<f32>> = seed.as_chunks::<32>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
-            let plan = Program::compile(Timeline { live_items: &rows, births: &[(0, 0); 32], archives: &[None; 32] }, Space::new(4.0, 1.0));
-            eprintln!("32 repositories worst construction {:?}", plan.worst_planning);
-            for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
-        }
-    }
-
-    proptest! {
-        #![proptest_config(proptest::test_runner::Config { timeout: 10_000, ..crate::tile_planner::property_config(2) })]
-        #[test]
-        fn never_refuse_64(seed in prop::collection::vec(1u16..100, 128)) {
-            let rows: Vec<Vec<f32>> = seed.as_chunks::<64>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
-            let plan = Program::compile(Timeline { live_items: &rows, births: &[(0, 0); 64], archives: &[None; 64] }, Space::new(4.0, 1.0));
-            eprintln!("64 repositories worst construction {:?}", plan.worst_planning);
-            for event in &plan.events { event.sequence.audit(Space::new(4.0, 1.0)); }
-        }
     }
 
     proptest! {

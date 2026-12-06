@@ -50,7 +50,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    fn order(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn order(&self) -> impl Iterator<Item = usize> + '_ {
         self.columns.iter().flat_map(columns::Column::members)
     }
 
