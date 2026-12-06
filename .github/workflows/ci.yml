@@ -290,10 +290,12 @@ jobs:
           git worktree add --detach "$base" HEAD^1
           rm -rf "$base/crates/tile-planner-tests"
           cp -r crates/tile-planner-tests "$base/crates/tile-planner-tests"
-          cargo bench --locked --manifest-path "$base/crates/tile-planner-tests/Cargo.toml" \
-            --bench planning -- --save-baseline=base
+          CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" cargo bench --locked \
+            --manifest-path "$base/crates/tile-planner-tests/Cargo.toml" --bench planning -- \
+            --save-baseline=base --home="$RUNNER_TEMP/gungraun"
       - name: Fail on a planner instruction regression
         if: steps.changes.outputs.rust == 'true'
         run: |
           cargo bench --locked --manifest-path crates/tile-planner-tests/Cargo.toml \
-            --bench planning -- --baseline=base --callgrind-limits='ir=2%'
+            --bench planning -- --baseline=base --callgrind-limits='ir=2%' \
+            --home="$RUNNER_TEMP/gungraun"

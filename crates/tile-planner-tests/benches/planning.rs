@@ -9,7 +9,8 @@ use gungraun::{library_benchmark, library_benchmark_group, main};
 #[cfg(target_os = "linux")]
 use std::hint::black_box;
 
-/// Plans on one rayon thread, so work stealing cannot change the count.
+/// Plans on the calling thread alone, which Callgrind measures and where work stealing
+/// cannot change the count.
 #[cfg(target_os = "linux")]
 fn plan(
     live_items: &[Vec<f32>],
@@ -28,6 +29,7 @@ fn plan(
     };
     rayon::ThreadPoolBuilder::new()
         .num_threads(1)
+        .use_current_thread()
         .build()
         .unwrap()
         .install(|| {
