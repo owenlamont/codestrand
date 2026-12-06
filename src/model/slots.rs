@@ -2981,8 +2981,9 @@ mod tests {
         assert_eq!(sim.state.avatars[0].slot.as_ref().unwrap().offset, offset);
     }
 
-    fn thirty() -> Simulation {
-        let histories = (0..30)
+    /// `count` staggered copies of the synthetic history, one per repository.
+    fn staggered(count: usize) -> Simulation {
+        let histories = (0..count)
             .map(|i| {
                 let mut events = crate::timeline::synthetic();
                 for event in &mut events {
@@ -3001,7 +3002,7 @@ mod tests {
             },
             &Theme::neon(),
             &Mappings::default(),
-            &(0..30)
+            &(0..count)
                 .map(|i| format!("Repository {i}"))
                 .collect::<Vec<_>>(),
         )
@@ -3009,7 +3010,12 @@ mod tests {
 
     #[test]
     fn a_reflowing_tile_keeps_its_transmitter_dock_reserved() {
-        let mut sim = thirty();
+        let mut sim = Simulation::new(
+            vec![crate::timeline::synthetic().remove(0)],
+            &Options::default(),
+            &Theme::neon(),
+            &Mappings::default(),
+        );
         sim.advance_to(60, 60);
         let mut state = sim.state.clone();
         let dock = state.avatars[0].slot.as_ref().unwrap().dock;
@@ -3118,7 +3124,7 @@ mod tests {
     }
     #[test]
     fn selective_envelopes_match_full_scene_replay_exactly() {
-        let mut sim = thirty();
+        let mut sim = staggered(4);
         let selected = sim.envelopes.clone();
         sim.plan_avatar_envelopes(None);
         assert_eq!(selected, sim.envelopes);
@@ -3622,8 +3628,9 @@ mod tests {
     }
 
     #[test]
-    fn realistic_thirty_repository_slots_sample_every_commit_and_replay() {
-        let mut sim = thirty();
+    fn realistic_thirty_repository_playback_keeps_tiles_and_slots() {
+        let mut sim = staggered(30);
+        super::super::treemap::assert_tiles_fill_every_live_tick_and_replay(&mut sim);
         assert!(
             sim.travel.stats.temporary_capture_bytes <= 32 * 1024 * 1024,
             "capture bytes: {}",
@@ -3693,7 +3700,7 @@ mod tests {
     fn thirty_repository_timing() {
         for run in 0..3 {
             let start = std::time::Instant::now();
-            let mut sim = thirty();
+            let mut sim = staggered(30);
             let plan = start.elapsed();
             let frames = crate::model::frames_for(sim.duration(), 60).unwrap();
             let start = std::time::Instant::now();
@@ -3718,7 +3725,7 @@ mod tests {
                 sim.travel.stats.retained_route_bytes
             );
         }
-        let sim = thirty();
+        let sim = staggered(30);
         let options = Options {
             seconds_per_day: 0.02,
             max_idle_seconds: 0.05,
