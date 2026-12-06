@@ -1444,11 +1444,12 @@ fn an_envelope_replays_the_walk_in_that_delays_its_arrivals() {
     replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
 }
 
-/// Commit 13's author waits in a two-seat party at its own slot, 2 px past the left
-/// edge of the view, at 24.37 s.
+/// Commit 13's author transmits from the bottom-left corner, 43 units from its dock on
+/// the left tile's right edge; at 24.37 s that edge moves 0.78 left and the author is
+/// carried with it, 2 px past the left edge of the view.
 #[test]
-#[ignore = "a party member parked at its own slot clips the left edge of the view"]
-fn a_parked_party_member_stays_inside_the_view() {
+#[ignore = "a transmitting author away from its dock follows the dock out of view"]
+fn a_transmitting_author_away_from_its_dock_stays_inside_the_view() {
     let history = History {
         repositories: 2,
         files_per_repo: 3,
