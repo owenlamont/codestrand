@@ -32,6 +32,21 @@ pub(super) struct Envelope {
 }
 
 impl Envelope {
+    /// Widens this envelope to cover `other`'s samples too, keeping its own mean and
+    /// first rays.
+    fn absorb(&mut self, other: &Self) {
+        if other.samples == 0 {
+            return;
+        }
+        if self.samples == 0 {
+            *self = other.clone();
+            return;
+        }
+        self.low = self.low.min(other.low);
+        self.high = self.high.max(other.high);
+        self.samples = self.samples.saturating_add(other.samples);
+    }
+
     fn include(&mut self, points: &[Vec2], tile: Tile) {
         if points.is_empty() {
             return;
@@ -601,14 +616,28 @@ impl Simulation {
             }
         }
         self.pulse_until = until;
-        let kept = frozen.len().min(self.envelope_sampled.len());
-        sampled[..kept].copy_from_slice(&self.envelope_sampled[..kept]);
-        self.envelope_sampled = sampled;
         self.trace.add_ticks(&mut self.tick_times);
         self.envelopes = envelopes;
         self.plan_ray_runs();
-        self.envelopes[..frozen.len()].clone_from_slice(&frozen);
+        self.keep_frozen(frozen, sampled);
         self.restart();
+    }
+
+    /// A commit planned by an earlier window keeps that window's envelope for the ticks
+    /// it played, widened to this window's re-planned layout and samples.
+    fn keep_frozen(&mut self, frozen: Vec<Envelope>, mut sampled: Vec<super::Time>) {
+        for (later, &earlier) in sampled
+            .iter_mut()
+            .zip(&self.envelope_sampled)
+            .take(frozen.len())
+        {
+            *later = later.max(earlier);
+        }
+        self.envelope_sampled = sampled;
+        for (envelope, earlier) in self.envelopes.iter_mut().zip(frozen) {
+            let later = std::mem::replace(envelope, earlier);
+            envelope.absorb(&later);
+        }
     }
 }
 

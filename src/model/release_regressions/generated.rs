@@ -1354,7 +1354,6 @@ fn a_contributor_seated_in_another_ring_casts_from_that_seat() {
 /// On an 8-second window, commit 25's envelope is frozen from the first window, whose
 /// replay sampled the ticks past its boundary on a layout the next window re-plans.
 #[test]
-#[ignore = "frozen envelopes miss the re-planned layout after a window boundary"]
 fn a_frozen_envelope_covers_its_targets_after_the_window_boundary() {
     let history = History {
         repositories: 7,
