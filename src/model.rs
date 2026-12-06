@@ -1768,19 +1768,16 @@ impl Simulation {
         &self,
         index: usize,
         to: Vec3,
-    ) -> Option<(Option<Beam>, Vec3, f32)> {
+    ) -> Option<(Option<Beam>, f32)> {
         let arrival = self.layout().dir(index).arrival?;
-        let (beam, progress) = self.arrival_beam(
+        Some(self.arrival_beam(
             Target::Dir(index),
             arrival.author,
             to,
             arrival.progress,
             arrival.flight,
             arrival.revision,
-        );
-        let position =
-            self.arrival_position(beam, progress, to, arrival.flight.is_some());
-        Some((beam, position, progress))
+        ))
     }
 
     pub(super) fn file_arrival_beams(&self) -> impl Iterator<Item = Beam> + '_ {
@@ -2192,7 +2189,7 @@ impl Simulation {
                         ground(dir.position)
                             .with_y(self.repository_effect(dir.repository).2 - 0.05),
                     )
-                    .is_some_and(|(beam, _, _)| beam.is_some())
+                    .is_some_and(|(beam, _)| beam.is_some())
             {
                 active[arrival.author] = true;
             }

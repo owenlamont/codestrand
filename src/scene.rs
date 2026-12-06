@@ -1300,6 +1300,9 @@ pub(super) fn switch_theme(world: &mut World, name: crate::theme::ThemeName) {
     let theme = name.build();
     cache_glyphs(world, &theme);
     world.resource_mut::<Playback>().0.set_theme(theme.clone());
+    if let Some(mut pools) = world.get_resource_mut::<Pools>() {
+        pools.ribbon_materials = neon::RibbonMaterials::default();
+    }
     for mut visual in world.query::<&mut FileVisual>().iter_mut(world) {
         visual.glyph_theme = None;
     }
@@ -1911,7 +1914,7 @@ fn push_directory_arrival_beams(simulation: &Simulation, beams: &mut Vec<model::
     for (index, dir) in simulation.layout().dirs() {
         let rise = simulation.repository_effect(dir.repository).2;
         let target = ground(dir.position).with_y(rise - 0.05);
-        if let Some((Some(beam), _, _)) = simulation.directory_arrival(index, target) {
+        if let Some((Some(beam), _)) = simulation.directory_arrival(index, target) {
             beams.push(beam);
         }
     }

@@ -313,13 +313,9 @@ fn close_names_bypass_both_landmark_and_renderer_caps() {
     assert_eq!(directories, 90);
 }
 
-#[test]
-fn review_directory_bounds_include_visible_sides() {
-    let sim = fixture();
-    let (index, dir) = sim.layout().dirs().find(|(_, d)| d.depth > 0).unwrap();
-    let center = ground(dir.position) - Vec3::Y * 0.05;
+fn close_view(center: Vec3, scale: f32) -> (names::View, Vec3) {
     let rotation = Quat::from_rotation_x(-26.0_f32.to_radians());
-    let offset_scale = dir.scale.max((crate::camera::EYE_FLOOR - center.y) / 1.25);
+    let offset_scale = scale.max((crate::camera::EYE_FLOOR - center.y) / 1.25);
     let eye = center + Vec3::new(0.0, 1.25, 1.98) * offset_scale;
     let camera = Transform::from_translation(eye).with_rotation(rotation);
     let view = names::View {
@@ -330,7 +326,52 @@ fn review_directory_bounds_include_visible_sides() {
         ) * camera.to_matrix().inverse(),
         viewport: Vec2::new(1280.0, 720.0),
     };
-    let half = sim.theme().directory_node_scale * dir.scale * 0.5;
+    (view, eye)
+}
+
+#[test]
+fn a_directory_has_no_name_until_its_first_file_lands() {
+    let mut events = crate::timeline::synthetic();
+    events.truncate(1);
+    events[0].changes.truncate(1);
+    events[0].changes[0].path = "src/nested/first.rs".into();
+    events[0].changes[0].kind = crate::timeline::Kind::Added;
+    let mut sim = Simulation::new(
+        events,
+        &model::Options::default(),
+        &Theme::neon(),
+        &crate::contributors::Mappings::default(),
+    );
+    let mut checked = false;
+    for frame in 0..600 {
+        sim.advance_to(frame, 60);
+        let Some((index, dir)) = sim.layout().dirs().find(|(_, d)| d.depth == 2) else {
+            continue;
+        };
+        let (view, _) = close_view(ground(dir.position), dir.scale);
+        let mut names = names::Names::default();
+        names.sample(&sim, &view);
+        let has_name = names.targets.contains(&model::Target::Dir(index));
+        assert_eq!(has_name, dir.has_landed_file, "frame {frame}");
+        checked |= !dir.has_landed_file;
+        if has_name {
+            assert!(
+                checked,
+                "the directory landed before it was observed in flight"
+            );
+            return;
+        }
+    }
+    panic!("the directory was never named");
+}
+
+#[test]
+fn review_directory_bounds_include_visible_sides() {
+    let sim = fixture();
+    let (index, dir) = sim.layout().dirs().find(|(_, d)| d.depth > 0).unwrap();
+    let center = ground(dir.position) - Vec3::Y * 0.05;
+    let (view, eye) = close_view(center, dir.scale);
+    let half = sim.theme().directory_label_box * dir.scale * 0.5;
     let mut low = Vec2::splat(f32::INFINITY);
     let mut high = Vec2::splat(f32::NEG_INFINITY);
     for x in [-half.x, half.x] {
