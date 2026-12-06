@@ -918,23 +918,44 @@ mod tests {
                 contributor.portrait = Some(portrait.clone());
             }
         }
-        let simulation = crate::model::Simulation::new(
-            events,
-            &model::Options {
-                start: 4,
-                seconds_per_day: 2.0,
-                max_idle_seconds: 2.0,
-                ..Default::default()
-            },
-            &Theme::neon(),
-            &contributors::Mappings::default(),
-        );
-        let (mut app, target) = scene::headless(
-            simulation,
-            "Live theme switch / portrait fixture".to_owned(),
-            5,
-            crate::resolution::Resolution::default(),
-        );
+        let fixture = |name: ThemeName| {
+            let mut simulation = crate::model::Simulation::new(
+                events.clone(),
+                &model::Options {
+                    start: 4,
+                    seconds_per_day: 2.0,
+                    max_idle_seconds: 2.0,
+                    ..Default::default()
+                },
+                &Theme::neon(),
+                &contributors::Mappings::default(),
+            );
+            simulation.set_theme(name.build());
+            scene::headless(
+                simulation,
+                "Live theme switch / portrait fixture".to_owned(),
+                5,
+                crate::resolution::Resolution::default(),
+            )
+        };
+        let corner = |directory: &Path, index: u32| {
+            *image::open(directory.join(format!("frame-{index:05}.png")))
+                .unwrap()
+                .to_rgb8()
+                .get_pixel(0, 0)
+        };
+        // The corner shows each theme's ground, so a theme rendered from the start
+        // is the reference for the frames switched to it.
+        let references: Vec<_> = ThemeName::ALL
+            .into_iter()
+            .map(|name| {
+                let directory = scratch.path().join(name.title());
+                prepare(&directory).unwrap();
+                render(&directory, fixture(name), Some(1), 5, None, None).unwrap();
+                corner(&directory, 0)
+            })
+            .collect();
+        let (mut app, target) = fixture(ThemeName::Neon);
         app.add_systems(
             bevy::prelude::Update,
             (|world: &mut bevy::prelude::World| {
@@ -949,29 +970,13 @@ mod tests {
             .before(scene::animate),
         );
         render(&output, (app, target), Some(70), 5, None, None).unwrap();
-        // The corner shows each theme's ground, which differs from its clear colour.
-        let corners: Vec<_> = (0..70)
-            .map(|index| {
-                *image::open(output.join(format!("frame-{index:05}.png")))
-                    .unwrap()
-                    .to_rgb8()
-                    .get_pixel(0, 0)
-            })
-            .collect();
-        let blocks: Vec<_> = corners.chunks(10).collect();
-        for (block, name) in blocks.iter().zip(ThemeName::ALL) {
-            assert!(
-                block.iter().all(|corner| *corner == block[0]),
-                "{} must hold its background",
-                name.title()
-            );
-        }
-        for (pair, name) in blocks.windows(2).zip(ThemeName::ALL.into_iter().skip(1)) {
-            assert_ne!(
-                pair[0][0],
-                pair[1][0],
-                "{} must replace the previous camera target",
-                name.title()
+        for index in 0..70 {
+            let theme = usize::try_from(index / 10).unwrap();
+            assert_eq!(
+                corner(&output, index),
+                references[theme],
+                "{} must replace the previous camera target at frame {index}",
+                ThemeName::ALL[theme].title()
             );
         }
     }
