@@ -20,6 +20,11 @@ All notable changes to Codestrand are documented here, following
 - Preview and export no longer read every planned tile motion on each frame to find
   exchanging tiles, so that cost also stays flat as the remaining history grows.
   ([PR #279](https://github.com/owenlamont/codestrand/pull/279))
+- Long repository titles, file and directory names, and contributor names show their
+  start and end around an ellipsis, so titles past 1,024 characters draw instead of
+  disappearing and the caption bar stays on screen. Accents, emoji and other
+  multi-character letters are never split.
+  ([PR #279](https://github.com/owenlamont/codestrand/pull/279))
 
 ## v0.3.1 - 2026-11-24
 

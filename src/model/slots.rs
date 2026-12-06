@@ -355,8 +355,8 @@ pub(super) fn content_obstacles(
     result
 }
 
-fn short_name(name: &str, scale: f32, width: f32) -> String {
-    let budget = width.min(112.0);
+fn short_name(name: &str, scale: f32, tile_width: f32) -> String {
+    let budget = (tile_width - 24.0).min(112.0);
     let fits = |characters| 8.0 + 8.6 * count(characters) * scale <= budget;
     if fits(name.chars().count()) {
         return name.to_owned();
@@ -365,11 +365,11 @@ fn short_name(name: &str, scale: f32, width: f32) -> String {
         return String::new();
     }
     let mut text = String::new();
-    for ch in name.chars() {
-        if !fits(text.chars().count() + 4) {
+    for cluster in unicode_segmentation::UnicodeSegmentation::graphemes(name, true) {
+        if !fits(text.chars().count() + cluster.chars().count() + 3) {
             break;
         }
-        text.push(ch);
+        text.push_str(cluster);
     }
     text.push_str("...");
     text
@@ -752,7 +752,7 @@ impl State {
                 }
                 continue;
             };
-            let text = short_name(&avatar.name, name_scale, tile.pixels().x - 24.0);
+            let text = short_name(&avatar.display_name, name_scale, tile.pixels().x);
             let choosing = avatar.slot.as_ref().is_none_or(|s| s.commit != commit);
             let future = plan.reserved(
                 commit,
@@ -1254,7 +1254,7 @@ impl State {
                 a.name_visibility
                     .placement
                     .as_ref()
-                    .map_or_else(|| a.name.clone(), |p| p.text.clone())
+                    .map_or_else(|| a.display_name.clone(), |p| p.text.clone())
             })
             .collect();
         let (mut authors, mut domains) =
@@ -1433,10 +1433,10 @@ impl State {
             let full = (*body)
                 .zip(avatar.name_visibility.placement.as_ref())
                 .filter(|(_, placement)| {
-                    avatar.presence > 0.0 && placement.text != avatar.name
+                    avatar.presence > 0.0 && placement.text != avatar.display_name
                 })
                 .map(|(body, placement)| {
-                    let size = self.name_size(&avatar.name);
+                    let size = self.name_size(&avatar.display_name);
                     labels::tangent_rect(
                         body,
                         size,
@@ -1460,7 +1460,7 @@ impl State {
             if self.tick.saturating_sub(*since) >= labels::DWELL_TICKS {
                 let placement = avatar.name_visibility.placement.as_mut().unwrap();
                 placement.point = Vec2::new(rect.min.x, rect.max.y);
-                placement.text.clone_from(&avatar.name);
+                placement.text.clone_from(&avatar.display_name);
                 avatar.name_visibility.full_clear_since = None;
             }
         }
@@ -2117,7 +2117,7 @@ impl State {
             text: avatar
                 .slot
                 .as_ref()
-                .map_or_else(|| avatar.name.clone(), |s| s.text.clone()),
+                .map_or_else(|| avatar.display_name.clone(), |s| s.text.clone()),
             kind: super::LabelKind::Avatar,
             scale: super::LabelKind::Avatar.font_scale(),
             opacity: avatar.name_visibility.opacity

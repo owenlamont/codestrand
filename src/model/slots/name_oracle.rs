@@ -167,7 +167,7 @@ fn assign_names(
             a.name_visibility
                 .placement
                 .as_ref()
-                .map_or_else(|| a.name.clone(), |p| p.text.clone())
+                .map_or_else(|| a.display_name.clone(), |p| p.text.clone())
         })
         .collect();
     let (mut authors, mut domains) =

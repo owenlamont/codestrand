@@ -420,6 +420,8 @@ pub(super) struct Avatar {
     pub grey: f32,
     pub key: Key,
     pub name: String,
+    /// `name` as drawn: shortened in the middle past a fixed grapheme cap.
+    pub display_name: String,
     display_until: Time,
     display_opacity: f32,
     pub portrait: Option<std::sync::Arc<crate::avatars::Portrait>>,
@@ -467,6 +469,17 @@ pub(super) struct Avatar {
 }
 
 impl Avatar {
+    /// Gives the avatar `name` and the shortened form it is drawn with.
+    #[cfg(test)]
+    pub(super) fn rename(&mut self, name: &str) {
+        self.name = name.to_owned();
+        self.display_name = crate::display_name::middle_ellipsis(
+            name,
+            crate::display_name::CONTRIBUTOR_GRAPHEMES,
+        )
+        .into_owned();
+    }
+
     fn record_arrivals(
         &mut self,
         start: Time,
@@ -2715,7 +2728,11 @@ impl Simulation {
         let (index, text) = match target {
             Target::File(id) => {
                 let file = layout.file(id)?;
-                (file.dir, file.name().to_owned())
+                let name = crate::display_name::middle_ellipsis(
+                    file.name(),
+                    crate::display_name::FILE_GRAPHEMES,
+                );
+                (file.dir, name.into_owned())
             }
             Target::Dir(index) => {
                 (index, format!("{}/", layout.directory_label(index)))
@@ -3194,6 +3211,11 @@ impl State {
             grey: 0.0,
             key: contributor.key.clone(),
             name: contributor.name.clone(),
+            display_name: crate::display_name::middle_ellipsis(
+                &contributor.name,
+                crate::display_name::CONTRIBUTOR_GRAPHEMES,
+            )
+            .into_owned(),
             display_until: Time::NEG_INFINITY,
             display_opacity: 0.0,
             portrait: contributor.portrait.clone(),

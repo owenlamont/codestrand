@@ -63,6 +63,7 @@ impl Avatar {
         let (
             key,
             name,
+            display_name,
             touched,
             name_visibility,
             slot,
@@ -70,7 +71,7 @@ impl Avatar {
             ring_arrivals,
             pending_arrivals,
         ) = retained_fields!(self, Avatar {
-            key, name, touched, name_visibility, slot, dock_walk, ring_arrivals, pending_arrivals;
+            key, name, display_name, touched, name_visibility, slot, dock_walk, ring_arrivals, pending_arrivals;
             expires, arrived, lifecycle_scale, grey, display_until, display_opacity, portrait, position, target, repository,
             last_transfer_revision, arrivals_land, body_arrivals_land, last_active, presence, slot_presence, projection_scale,
             activity, commit,
@@ -81,6 +82,7 @@ impl Avatar {
             placement; joint_exhausted, joint_clear, opacity, visible, full_clear_since,
         });
         name.capacity() as u128
+            + display_name.capacity() as u128
             + key_bytes(key)
             + buffer_bytes::<u64>(touched.capacity())
             + buffer_bytes::<super::ArrivalsOnRing>(ring_arrivals.capacity())

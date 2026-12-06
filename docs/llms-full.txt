@@ -590,6 +590,9 @@ reveal titles whose letters are too small on screen in the overview. Titles use 
 IBM Plex Mono and replace unsupported characters with a question mark.
 Contributor names use a 12-pixel screen font. Directory and touched-file labels use a
 10-pixel screen font and can end in an ellipsis when space runs out.
+Names longer than 40 characters for titles, or 32 for files, directories and
+contributors, show their start and end around an ellipsis, in labels and the caption;
+logs and errors keep the full name.
 
 The opening shows every repository still active from before the selected range.
 Tiles aim for descending size in columns, with the largest at the top left.
