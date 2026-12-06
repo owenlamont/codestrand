@@ -1,0 +1,16 @@
+# Graphics-adapter tests, which CI's CPU jobs cannot run:
+#   cargo nextest run --locked --profile gpu --run-ignored only
+# Adapter tests whose ignore reason names a fixture need local input and stay out.
+# CI runs scripts/check_gpu_profile.py to keep this filter equal to that set.
+[profile.gpu]
+default-filter = """
+binary(render_export)
+| test(=export::pacing_tests::export_is_complete_and_independent_of_render_pacing)
+| test(=export::pacing_tests::overview_export_is_independent_of_render_pacing)
+| test(=export::pacing_tests::sibling_directory_exports_are_identical)
+| test(=export::tests::live_theme_switch_export)
+| test(=export::tests::streaming_export_timing_and_failure_paths)
+| test(=scene::environment::cover::births_swaps_and_archives_leave_background_only_in_gutters)
+| test(=scene::environment::cover::neon::oblique_camera_keeps_neon_core_halo_and_floor_distinct)
+| test(=scene::environment::cover::oblique_camera_keeps_tile_colors_through_birth_swap_and_archive)
+"""

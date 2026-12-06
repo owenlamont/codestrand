@@ -259,17 +259,23 @@ fn replay_count_timeline() {
     super::diagnostics::replay(std::path::Path::new(&directory), false).unwrap();
 }
 
+/// [`super::property_config`] with a 10-second limit per case and 16 shrink steps,
+/// unless `PROPTEST_TIMEOUT` or `PROPTEST_MAX_SHRINK_ITERS` sets them.
 pub(super) fn configuration() -> proptest::test_runner::Config {
-    let soak = std::env::var_os("CODESTRAND_TILE_SOAK").is_some();
+    let config = super::property_config(8);
+    let set = |name| std::env::var_os(name).is_some();
     proptest::test_runner::Config {
-        cases: std::env::var("CODESTRAND_TILE_CASES")
-            .map_or(if soak { 512 } else { 8 }, |cases| {
-                cases.parse().expect("integer case count")
-            }),
-        timeout: if soak { 60_000 } else { 10_000 },
-        max_shrink_iters: if soak { 256 } else { 16 },
-        failure_persistence: None,
-        ..Default::default()
+        timeout: if set("PROPTEST_TIMEOUT") {
+            config.timeout
+        } else {
+            10_000
+        },
+        max_shrink_iters: if set("PROPTEST_MAX_SHRINK_ITERS") {
+            config.max_shrink_iters
+        } else {
+            16
+        },
+        ..config
     }
 }
 

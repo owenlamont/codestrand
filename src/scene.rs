@@ -1465,26 +1465,37 @@ pub(super) fn animate(world: &mut World) {
             .set_ray_view(model::RayView::new(eye, *camera.forward()));
         world.resource_scope(|world, palette: Mut<Palette>| {
             world.resource_scope(|world, mut pools: Mut<Pools>| {
-                let simulation = &playback.0;
                 environment::place_ground(world);
-                sync_names(world, &mut pools, simulation);
-                if restored
-                    || !pools
-                        .sync_stamp
-                        .as_ref()
-                        .is_some_and(|stamp| stamp.matches(simulation))
-                {
-                    sync_files(world, &palette, &mut pools, simulation);
-                    sync_structure(world, &palette, &mut pools, simulation);
-                    pools.sync_stamp = Some(SyncStamp::new(simulation));
-                }
-                sync_activity(world, &palette, &mut pools, simulation);
-                sync_repository_regions(world, simulation);
-                environment::place_tile_floor(world, simulation);
-                titles::sync(world, simulation);
+                sync_frame(world, &palette, &mut pools, &playback.0, restored);
             });
         });
     });
+}
+
+/// Brings every scene entity to the simulation's current frame; `restored` forces the
+/// file and structure passes that otherwise run only when the simulation changed.
+fn sync_frame(
+    world: &mut World,
+    palette: &Palette,
+    pools: &mut Pools,
+    simulation: &Simulation,
+    restored: bool,
+) {
+    sync_names(world, pools, simulation);
+    if restored
+        || !pools
+            .sync_stamp
+            .as_ref()
+            .is_some_and(|stamp| stamp.matches(simulation))
+    {
+        sync_files(world, palette, pools, simulation);
+        sync_structure(world, palette, pools, simulation);
+        pools.sync_stamp = Some(SyncStamp::new(simulation));
+    }
+    sync_activity(world, palette, pools, simulation);
+    sync_repository_regions(world, simulation);
+    environment::place_tile_floor(world, simulation);
+    titles::sync(world, simulation);
 }
 
 fn sync_names(world: &mut World, pools: &mut Pools, simulation: &Simulation) {

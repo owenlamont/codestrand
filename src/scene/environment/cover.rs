@@ -266,11 +266,11 @@ fn history(archived: [bool; 2]) -> Simulation {
 }
 
 #[test]
-#[ignore = "requires a graphics adapter; local flat-palette cover proof"]
+#[ignore = "requires a graphics adapter; renders flat-palette cover frames"]
 fn births_swaps_and_archives_leave_background_only_in_gutters() {
-    let root =
-        std::env::var_os("CODESTRAND_COVER_PROOF").expect("explicit proof directory");
-    let root = std::path::PathBuf::from(root);
+    let scratch = tempfile::tempdir().unwrap();
+    let root = std::env::var_os("CODESTRAND_COVER_PROOF")
+        .map_or_else(|| scratch.path().to_path_buf(), std::path::PathBuf::from);
     std::fs::create_dir_all(&root).unwrap();
     for (name, archive) in [("swap", false), ("birth-archive", true)] {
         let simulation = history([false, archive]);

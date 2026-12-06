@@ -158,14 +158,90 @@ impl Event {
     }
 }
 
+impl Event {
+    /// Whether this event, started by `tick`, swaps `repository` in an exchange there.
+    fn exchanges(&self, tick: usize, repository: usize) -> bool {
+        tick < self.end
+            && self.sequence.motions.iter().any(|motion| {
+                motion.start <= tick - self.start
+                    && tick - self.start < motion.end
+                    && motion.members.contains(&repository)
+                    && matches!(motion.motion, super::construct::Motion::Exchange(_))
+            })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static EVENTS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Planned tile events in start order. Under test, `iter` counts the events it
+/// yields, so a test can show that per-frame reads never scan the remaining history.
+#[derive(Debug, Default)]
+pub(super) struct Events(Vec<Event>);
+
+#[cfg(test)]
+type EventIter<'a> = std::iter::Inspect<std::slice::Iter<'a, Event>, fn(&&Event)>;
+#[cfg(not(test))]
+type EventIter<'a> = std::slice::Iter<'a, Event>;
+
+impl Events {
+    pub(super) fn iter(&self) -> EventIter<'_> {
+        self.iter_before(self.0.len())
+    }
+
+    fn iter_before(&self, end: usize) -> EventIter<'_> {
+        #[cfg(test)]
+        return self.0[..end]
+            .iter()
+            .inspect(|_| EVENTS_VISITED.set(EVENTS_VISITED.get() + 1));
+        #[cfg(not(test))]
+        self.0[..end].iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Events {
+    type Item = &'a Event;
+    type IntoIter = EventIter<'a>;
+
+    fn into_iter(self) -> EventIter<'a> {
+        self.iter()
+    }
+}
+
+impl std::ops::Deref for Events {
+    type Target = Vec<Event>;
+
+    fn deref(&self) -> &Vec<Event> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Events {
+    fn deref_mut(&mut self) -> &mut Vec<Event> {
+        &mut self.0
+    }
+}
+
+/// Events yielded by `Events::iter` on this thread so far.
+#[cfg(test)]
+pub(crate) fn events_visited() -> usize {
+    EVENTS_VISITED.get()
+}
+
 #[derive(Debug)]
 pub struct Program {
     opening: Layout,
-    pub(super) events: Vec<Event>,
+    pub(super) events: Events,
     /// Fade interval of each repository's first archive, read once per file per frame.
     archive_fades: Vec<Option<(usize, usize)>>,
+    /// The last tick that any event up to each index still covers, so a lookup at a
+    /// tick walks back only over events that can be in progress there.
+    reach: Vec<usize>,
     pub source_end: usize,
     pub worst_planning: Duration,
+    pub search_cost: super::search::SearchCost,
     pacing: crate::tile_planner::Pacing,
     #[cfg(test)]
     space: Space,
@@ -530,6 +606,7 @@ impl Program {
             + self.pacing.retained_bytes()
             + super::buffer_bytes(&self.events)
             + super::buffer_bytes(&self.archive_fades)
+            + super::buffer_bytes(&self.reach)
             + self
                 .events
                 .iter()
@@ -785,10 +862,12 @@ impl Program {
             opening_layout(space, &counts(0), &active(timeline, 0), minimum_heads);
         let mut program = Self {
             opening,
-            events: Vec::new(),
+            events: Events::default(),
             archive_fades: Vec::new(),
+            reach: Vec::new(),
             source_end: timeline.live_items.len() - 1,
             worst_planning: Duration::ZERO,
+            search_cost: super::search::SearchCost::default(),
             pacing: crate::tile_planner::Pacing::default(),
             #[cfg(test)]
             space,
@@ -909,6 +988,7 @@ impl Program {
                 event.retain(events, &mut retained, memory_limit, ready)?;
             }
         }
+        self.search_cost = debt.search;
         retained -= debt.forecast.bytes();
         drop(debt);
         self.finish_pacing(clock, retained, memory_limit)
@@ -924,11 +1004,22 @@ impl Program {
         self.archive_fades = (0..self.opening.tiles.len())
             .map(|repository| self.archive_fade_interval(repository))
             .collect();
+        self.reach = self
+            .events
+            .iter()
+            .scan(0, |reach, event| {
+                *reach = (*reach)
+                    .max(event.end)
+                    .max(event.start + event.sequence.ticks);
+                Some(*reach)
+            })
+            .collect();
         check_memory(
             self.source_end,
             retained
                 + super::buffer_bytes(&self.events)
                 + super::buffer_bytes(&self.archive_fades)
+                + super::buffer_bytes(&self.reach)
                 + pacing.retained_bytes(),
             memory_limit,
         )?;
@@ -944,14 +1035,16 @@ impl Program {
         self.pacing.source_tick(layout)
     }
 
-    pub fn sample(&self, tick: usize) -> Layout {
+    /// The last event started by `tick`, whose sequence draws the layout there.
+    fn latest_started(&self, tick: usize) -> Option<&Event> {
         let index = self.events.partition_point(|event| event.start <= tick);
-        index.checked_sub(1).map_or_else(
+        index.checked_sub(1).map(|index| &self.events[index])
+    }
+
+    pub fn sample(&self, tick: usize) -> Layout {
+        self.latest_started(tick).map_or_else(
             || self.opening.clone(),
-            |index| {
-                let event = &self.events[index];
-                event.sequence.sample(tick - event.start)
-            },
+            |event| event.sequence.sample(tick - event.start),
         )
     }
 
@@ -1025,33 +1118,41 @@ impl Program {
     }
 
     pub fn trails(&self, tick: usize) -> Vec<(usize, super::Tile)> {
-        let index = self.events.partition_point(|event| event.start <= tick);
-        index.checked_sub(1).map_or_else(Vec::new, |index| {
-            let event = &self.events[index];
-            event.sequence.trails(tick - event.start)
-        })
+        self.latest_started(tick)
+            .map_or_else(Vec::new, |event| event.sequence.trails(tick - event.start))
+    }
+
+    /// Events started by `tick` that may still run there, latest first.
+    fn reaching(&self, tick: usize) -> impl Iterator<Item = &Event> {
+        let started = self.events.partition_point(|event| event.start <= tick);
+        self.events
+            .iter_before(started)
+            .zip(&self.reach[..started])
+            .rev()
+            .take_while(move |&(_, &reach)| tick < reach)
+            .map(|(event, _)| event)
     }
 
     pub fn shifting(&self, tick: usize) -> bool {
-        self.events.iter().any(|event| {
-            event.start <= tick && tick < event.start + event.sequence.ticks
-        })
+        self.reaching(tick)
+            .any(|event| tick < event.start + event.sequence.ticks)
     }
 
     pub fn exchanges(&self, tick: usize, repository: usize) -> bool {
-        self.events.iter().any(|event| {
-            event.start <= tick
-                && tick < event.end
-                && event.sequence.motions.iter().any(|motion| {
-                    motion.start <= tick - event.start
-                        && tick - event.start < motion.end
-                        && motion.members.contains(&repository)
-                        && matches!(
-                            motion.motion,
-                            super::construct::Motion::Exchange(_)
-                        )
-                })
-        })
+        self.reaching(tick)
+            .any(|event| event.exchanges(tick, repository))
+    }
+
+    /// Whether `shifting` and `exchanges` match a scan of every event at `tick`.
+    #[cfg(test)]
+    pub(crate) fn lookups_match_scan(&self, tick: usize) -> bool {
+        let started = || self.events.0.iter().filter(|event| event.start <= tick);
+        let shifting = started().any(|event| tick < event.start + event.sequence.ticks);
+        shifting == self.shifting(tick)
+            && (0..self.opening.tiles.len()).all(|repository| {
+                started().any(|event| event.exchanges(tick, repository))
+                    == self.exchanges(tick, repository)
+            })
     }
 
     pub fn motion_intervals(&self) -> impl Iterator<Item = (usize, usize)> {
@@ -1316,6 +1417,38 @@ mod tests {
         }
     }
 
+    /// Eight repositories whose sizes reverse after the opening, with a two-tick lag.
+    fn reversal() -> Program {
+        let opening: Vec<f32> = (1..=8_u8).rev().map(f32::from).collect();
+        let reversed: Vec<f32> = opening.iter().rev().copied().collect();
+        let mut rows = vec![reversed; 12];
+        rows[0] = opening;
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = 2;
+        Program::compile(
+            Timeline {
+                live_items: &rows,
+                births: &[(0, 0); 8],
+                archives: &[None; 8],
+            },
+            space,
+        )
+    }
+
+    #[test]
+    fn search_cost_is_the_same_on_one_thread_and_many() {
+        let cost = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| reversal().search_cost)
+        };
+        let serial = cost(1);
+        assert!(serial.expanded > 0);
+        assert_eq!(serial, cost(8));
+    }
+
     fn four_tile_reorder(lag: u32, recover: bool, targets: &[usize]) -> Program {
         four_tile_budget(
             crate::tile_planner::MotionOptions {
@@ -1423,10 +1556,8 @@ mod tests {
 
     proptest! {
         #![proptest_config(proptest::test_runner::Config {
-            cases: 16,
             timeout: 5_000,
-            failure_persistence: None,
-            ..Default::default()
+            ..crate::tile_planner::property_config(16)
         })]
 
         #[test]
@@ -2909,7 +3040,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 8, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { timeout: 10_000, ..crate::tile_planner::property_config(8) })]
         #[test]
         fn never_refuse_small_ladder(seed in prop::collection::vec(1u16..100, 32)) {
             for repositories in [4, 8, 16] {
@@ -2934,7 +3065,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { timeout: 10_000, ..crate::tile_planner::property_config(2) })]
         #[test]
         fn never_refuse_32(seed in prop::collection::vec(1u16..100, 64)) {
             let rows: Vec<Vec<f32>> = seed.as_chunks::<32>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
@@ -2945,7 +3076,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { timeout: 10_000, ..crate::tile_planner::property_config(2) })]
         #[test]
         fn never_refuse_64(seed in prop::collection::vec(1u16..100, 128)) {
             let rows: Vec<Vec<f32>> = seed.as_chunks::<64>().0.iter().map(|row| row.iter().map(|&value| f32::from(value)).collect()).collect();
@@ -2956,7 +3087,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 2, timeout: 10_000, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(proptest::test_runner::Config { timeout: 10_000, ..crate::tile_planner::property_config(2) })]
         #[test]
         #[ignore = "diagnostic above the routine 64-tile scale"]
         fn never_refuse_128(seed in prop::collection::vec(1u16..100, 256)) {
@@ -2994,7 +3125,8 @@ mod tests {
 
     proptest! {
         #![proptest_config(proptest::test_runner::Config {
-            cases: 2, ..crate::tile_planner::tests::configuration()
+            cases: crate::tile_planner::property_config(2).cases,
+            ..crate::tile_planner::tests::configuration()
         })]
         #[test]
         #[ignore = "diagnostic above the routine 64-tile scale"]
@@ -3009,7 +3141,6 @@ mod tests {
         use proptest::test_runner::{Config, RngSeed, TestRunner};
 
         let config = Config {
-            cases: 8,
             rng_seed: RngSeed::Fixed(271_000),
             test_name: Some(concat!(
                 module_path!(),

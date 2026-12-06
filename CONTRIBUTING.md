@@ -19,15 +19,27 @@ prek run --all-files
 cargo nextest run --locked --all-targets
 ```
 
-CPU tests do not create a renderer. Rendering changes also need a local graphics
-export and visual inspection:
+Property tests check whole-playback invariants over a few small generated histories
+by default. Setting `PROPTEST_CASES` raises the case count of every property, and the
+generated histories grow with it: more repositories, commits, tree depth and longer
+names. A long run can take hours.
+
+CPU tests do not create a renderer. Before any merge, run the graphics-adapter tests
+locally; CI's CPU jobs have no adapter. Rendering changes also need a local export and
+visual inspection.
 
 ```sh
-cargo test --locked --test render_export -- --ignored
+cargo nextest run --locked --profile gpu --run-ignored only
 ```
 
+The `gpu` profile in `.config/nextest.toml` selects every adapter test that needs no
+local fixture, and CI checks it selects every one. Tests whose ignore reason names a
+fixture read it from the environment variables in that reason.
+
 CI runs the CPU tests on Linux, macOS and Windows, and a separate Ubuntu job runs the
-ignored `render_export` tests on Mesa's lavapipe software Vulkan adapter.
+ignored `render_export` tests on Mesa's lavapipe software Vulkan adapter. On pull
+requests, another job counts the tile planner's instructions under Valgrind and fails
+when the branch runs more than 2% over its base.
 A coverage job comments the `cargo llvm-cov` summary on pull requests from this
 repository that change Rust inputs; no coverage threshold gates a merge.
 The multilingual export regression also needs Devanagari and CJK fonts. On Ubuntu,

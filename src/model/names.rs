@@ -4,18 +4,29 @@ pub(super) fn scale(active: usize) -> f32 {
     (1.0 / (1.0 + super::count(active.saturating_sub(3)) * 0.035).sqrt()).max(0.72)
 }
 
+/// `text` cut to at most `limit` display columns, ending in `…`, without splitting a
+/// grapheme cluster.
+use crate::display_name::columns;
+
 pub(super) fn elide(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
+    if columns(text) <= limit {
         return text.to_owned();
     }
-    text.chars()
-        .take(limit.saturating_sub(1))
-        .chain(['…'])
-        .collect()
+    let mut kept = String::new();
+    let mut used = 0;
+    for cluster in unicode_segmentation::UnicodeSegmentation::graphemes(text, true) {
+        used += columns(cluster);
+        if used >= limit {
+            break;
+        }
+        kept.push_str(cluster);
+    }
+    kept.push('…');
+    kept
 }
 
 pub(crate) fn rect(point: Vec2, text: &str, scale: f32, height: f32) -> Rect {
-    let width = 8.0 + 8.6 * super::count(text.chars().count()) * scale;
+    let width = 8.0 + 8.6 * super::count(columns(text)) * scale;
     Rect::from_corners(point, point + Vec2::new(width, height * scale + 4.0))
 }
 
@@ -113,7 +124,7 @@ mod tests {
             let body =
                 Vec2::new((super::super::count(index) - 0.5) * size.x * 0.9, 280.0);
             avatar.position = super::super::slots::world(body);
-            avatar.name = format!("Contributor {index}");
+            avatar.rename(&format!("Contributor {index}"));
             avatar.presence = 1.0;
             let angle = std::f32::consts::FRAC_PI_2;
             let bounds =
@@ -124,7 +135,7 @@ mod tests {
                 angle,
                 angular_velocity: 0.0,
                 commit: 0,
-                text: avatar.name.clone(),
+                text: avatar.display_name.clone(),
                 scale,
                 motion: Motion {
                     goal: angle,
@@ -175,12 +186,12 @@ mod tests {
                 -400.0 + super::super::count(index) * 160.0,
                 300.0,
             ));
-            avatar.name = format!("Contributor {index} {}", "long name ".repeat(20));
+            avatar.rename(&format!("Contributor {index} {}", "long name ".repeat(20)));
             avatar.presence = 1.0;
             avatar.name_visibility.placement = None;
         }
         let quiet = sim.state.avatars.last_mut().unwrap();
-        quiet.name = "Uncrowded contributor".into();
+        quiet.rename("Uncrowded contributor");
         quiet.position = super::super::slots::world(Vec2::new(0.0, -200.0));
         sim.state.place_names(1.0 / 60.0, &sim.travel, &[]);
         let names: Vec<_> = sim
@@ -189,7 +200,7 @@ mod tests {
             .iter()
             .map(|a| sim.state.avatar_label(a))
             .collect();
-        assert!(names.iter().any(|l| l.text.ends_with('…')));
+        assert!(names.iter().any(|l| l.text.contains('…')));
         assert_eq!(names.last().unwrap().text, "Uncrowded contributor");
         let rectangles: Vec<_> = names
             .iter()
@@ -273,7 +284,7 @@ mod tests {
         sim.state.pulses.clear();
         let avatar = &mut sim.state.avatars[0];
         avatar.position = super::super::slots::world(Vec2::ZERO);
-        avatar.name = "Ada Lovelace".into();
+        avatar.rename("Ada Lovelace");
         avatar.presence = 1.0;
         avatar.name_visibility.placement = None;
         sim.state.place_names(1.0 / 60.0, &sim.travel, &[]);
@@ -294,7 +305,7 @@ mod tests {
             placement.body,
             rect(
                 Vec2::ZERO,
-                &avatar.name,
+                &avatar.display_name,
                 crate::model::LabelKind::Avatar.font_scale(),
                 sim.state.geometry.label_height,
             )

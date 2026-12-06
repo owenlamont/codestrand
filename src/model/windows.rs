@@ -41,6 +41,48 @@ impl Simulation {
         self.replan_display_aspects();
     }
 
+    /// Replays the window to its boundary, returning the boundary tick and when each
+    /// commit's pulse was last shown.
+    fn checkpoint_replay(
+        &mut self,
+        begin: u64,
+        end: Time,
+        complete: bool,
+    ) -> anyhow::Result<(u64, Vec<Time>)> {
+        let _phase = self.trace.phase(Phase::CheckpointReplay);
+        let mut alive = vec![Time::NEG_INFINITY; self.events.len()];
+        let mut boundary = if complete {
+            self.end_tick()
+        } else {
+            self.clock.present_layout(end).ticks(true)
+        };
+        let mut first = begin;
+        loop {
+            self.trace.count_replay(boundary.saturating_sub(first));
+            for frame in u32::try_from(first)?..=u32::try_from(boundary)? {
+                self.progress.report_range(
+                    crate::progress::Stage::Checkpoint,
+                    frame.into(),
+                    begin,
+                    boundary,
+                );
+                self.advance_to(frame, 60);
+                let now = super::tick_time(self.state.tick);
+                for pulse in &self.state.pulses {
+                    alive[pulse.commit] = alive[pulse.commit].max(now);
+                }
+            }
+            let final_tick = if complete { self.end_tick() } else { boundary };
+            if final_tick <= boundary {
+                break;
+            }
+            first = boundary + 1;
+            boundary = final_tick;
+        }
+        self.trace.add_ticks(&mut self.tick_times);
+        Ok((boundary, alive))
+    }
+
     fn finish_window(&mut self, end: Time, complete: bool) -> anyhow::Result<u64> {
         let begin = self.window.as_ref().expect("planning window").state.tick;
         {
@@ -52,36 +94,26 @@ impl Simulation {
                 &mut self.caption_plan,
             );
         }
-        self.restart();
-        self.travel.cast_end = self.state.cast_end;
-        let mut boundary = if complete {
-            self.end_tick()
-        } else {
-            self.clock.present_layout(end).ticks(true)
-        };
-        {
-            let _phase = self.trace.phase(Phase::CheckpointReplay);
-            let mut first = begin;
-            loop {
-                self.trace.count_replay(boundary.saturating_sub(first));
-                for frame in u32::try_from(first)?..=u32::try_from(boundary)? {
-                    self.progress.report_range(
-                        crate::progress::Stage::Checkpoint,
-                        frame.into(),
-                        begin,
-                        boundary,
-                    );
-                    self.advance_to(frame, 60);
-                }
-                let final_tick = if complete { self.end_tick() } else { boundary };
-                if final_tick <= boundary {
-                    break;
-                }
-                first = boundary + 1;
-                boundary = final_tick;
+        let mut rounds = 0;
+        let boundary = loop {
+            self.restart();
+            self.travel.cast_end = self.state.cast_end;
+            let (boundary, alive) = self.checkpoint_replay(begin, end, complete)?;
+            let late: Vec<_> = (self.travel.frozen..alive.len())
+                .filter(|&commit| alive[commit] > self.envelope_sampled[commit])
+                .collect();
+            if late.is_empty() {
+                break boundary;
             }
-            self.trace.add_ticks(&mut self.tick_times);
-        }
+            rounds += 1;
+            anyhow::ensure!(
+                rounds <= super::slots::PULSE_COVER_ROUNDS + 1,
+                "avatar envelopes still miss {} pulses after sampling to the end",
+                late.len()
+            );
+            self.widen_envelopes(&late, &alive, rounds);
+            self.plan_avatar_envelopes(None);
+        };
         let clock = &self.clock;
         let births = &self.births;
         self.packing.checkpoint_display_aspects(boundary, |tick| {
@@ -373,6 +405,8 @@ impl Simulation {
             caption_plan: self.caption_plan.clone(),
             packing: self.packing.for_playback(),
             envelopes: self.envelopes.clone(),
+            pulse_until: self.pulse_until.clone(),
+            envelope_sampled: self.envelope_sampled.clone(),
             repository_boundary: self.repository_boundary,
             diff_text_distance: self.diff_text_distance,
             events,

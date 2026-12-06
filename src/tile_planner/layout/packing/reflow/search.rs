@@ -92,6 +92,25 @@ pub(super) struct Plan {
     pub limit_hit: Option<LimitHit>,
 }
 
+/// Route-search work over a program's events. The counts are the same on every
+/// machine and thread count unless the planning-time limit binds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchCost {
+    pub searches: usize,
+    pub expanded: usize,
+    pub limit_hits: usize,
+}
+
+impl SearchCost {
+    pub(super) fn record(&mut self, plan: Option<&Plan>) {
+        self.searches += 1;
+        if let Some(plan) = plan {
+            self.expanded += plan.expanded;
+            self.limit_hits += usize::from(plan.limit_hit.is_some());
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LimitHit {
     Work,

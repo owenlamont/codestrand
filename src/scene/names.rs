@@ -189,6 +189,12 @@ impl View {
     }
 }
 
+/// A file or directory name as drawn, shortened in the middle past the file cap.
+fn shown(name: &str) -> String {
+    crate::display_name::middle_ellipsis(name, crate::display_name::FILE_GRAPHEMES)
+        .into_owned()
+}
+
 fn corners(center: Vec3, right: Vec3, up: Vec3) -> [Vec3; 4] {
     [
         center - right - up,
@@ -263,7 +269,7 @@ impl Names {
                 ),
                 view.footprint([bounds]),
                 &mut selected,
-                || file.name().to_owned(),
+                || shown(file.name()),
             );
         }
         for (index, dir) in layout
@@ -286,7 +292,7 @@ impl Names {
                 ),
                 view.footprint(bounds),
                 &mut selected,
-                || format!("{}/", dir.name()),
+                || format!("{}/", shown(dir.name())),
             );
         }
         self.targets = selected;

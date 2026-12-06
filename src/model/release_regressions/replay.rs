@@ -201,6 +201,8 @@ struct Audit {
     glyph_ratios: Vec<(f32, u64, usize, usize)>,
     glyph_exemption_ticks: Vec<u64>,
     item_counts: Vec<(usize, u64)>,
+    slots: crate::model::slots::tests::SlotAudit,
+    treemap: crate::model::treemap::TileAudit,
 }
 
 #[derive(Clone, Copy)]
@@ -314,7 +316,7 @@ pub(super) fn replay(
                 "settled glass does not fill its field around the gutters: {:?}",
                 audit.report
             );
-            return Ok(audit.finish(&sim));
+            return Ok(audit.finish(&mut sim));
         }
     }
     Err(TestCaseError::fail(format!(
@@ -360,7 +362,10 @@ fn retained_identity(sim: &Simulation, tick: u64) -> Option<(String, u64)> {
 }
 
 impl Audit {
-    fn finish(mut self, sim: &Simulation) -> Replay {
+    fn finish(mut self, sim: &mut Simulation) -> Replay {
+        let frames = self.report.ticks;
+        std::mem::take(&mut self.slots).finish(sim, frames);
+        crate::model::treemap::TileAudit::finish(sim, frames);
         let mut exits: Vec<_> =
             sim.repository_exits.iter().flatten().copied().collect();
         exits.sort_unstable_by_key(|exit| exit.start);
@@ -383,6 +388,13 @@ impl Audit {
     ) -> TestCaseResult {
         let tick = sim.state.tick;
         self.report.ticks = u32::try_from(tick).unwrap();
+        self.slots.observe(sim, self.report.ticks);
+        self.treemap.observe(sim, self.report.ticks);
+        prop_assert!(
+            sim.packing.lookups_match_scan(sim.clock.rows(tick).0),
+            "tick {}: tile event lookups differ from a scan of every event",
+            tick
+        );
         prop_assert_eq!(
             sim.state.next_event,
             sim.schedule.applied(tick),
@@ -777,6 +789,13 @@ impl Audit {
                 );
             }
         }
+        prop_assert!(
+            sim.ray_leaves_its_avatar(beam),
+            "tick {}: the ray to {} leaves neither {}'s disc nor a ring they cast from",
+            tick,
+            target,
+            avatar.name,
+        );
         Ok(())
     }
 

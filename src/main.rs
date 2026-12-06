@@ -23,6 +23,7 @@ mod camera_path;
 mod config;
 mod contributors;
 mod diff_samples;
+mod display_name;
 mod encoder;
 mod export;
 mod history;

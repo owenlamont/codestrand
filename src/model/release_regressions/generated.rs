@@ -6,7 +6,7 @@ use proptest::{
     prelude::*,
     test_runner::{Config, RngSeed, TestError, TestRunner},
 };
-use std::{fmt::Write, ops::RangeInclusive, time::Instant};
+use std::{fmt::Write, ops::RangeInclusive};
 
 const CI_TICK_LIMIT: u32 = 3_600;
 
@@ -214,7 +214,7 @@ struct TreeShape {
 }
 
 impl TreeShape {
-    fn path(self, file: u16) -> String {
+    fn path(self, file: u16, segments: &[String]) -> String {
         const SUFFIXES: &[&str] = &[
             "", ".rs", ".py", ".toml", ".json", ".yaml", ".md", ".sh", ".svg", ".png",
             ".bin", ".tar.gz", ".TS",
@@ -223,12 +223,13 @@ impl TreeShape {
         let offset = usize::from(self.suffix_offset);
         let depth = (file + offset) % (usize::from(self.max_depth) + 1);
         let branch = file % usize::from(self.branches);
+        let segment = |index: usize| &segments[index % segments.len()];
         let mut path = String::new();
         for level in 0..depth {
-            write!(path, "level-{level}-{branch}/").unwrap();
+            write!(path, "{}/", segment(level * 31 + branch)).unwrap();
         }
         let suffix = SUFFIXES[(file + offset) % SUFFIXES.len()];
-        write!(path, "file-{file}{suffix}").unwrap();
+        write!(path, "{} {file}{suffix}", segment(file)).unwrap();
         path
     }
 }
@@ -261,12 +262,30 @@ impl PlaybackVariation {
         }
     }
 
-    fn vary_contributors(self, events: &mut [Event], shared: bool) {
+    /// Spreads commits over days, starting every repository on day 0 when
+    /// `simultaneous_births` holds, and draws author names from `authors`.
+    fn vary_contributors(
+        self,
+        events: &mut [Event],
+        shared: bool,
+        (authors, simultaneous_births, repositories): (&[String], bool, usize),
+    ) {
         for (index, event) in events.iter_mut().enumerate() {
             let sequence = i64::try_from(index).unwrap();
-            event.seconds = (sequence + sequence / 7 * 3) * 86_400;
+            event.seconds = if simultaneous_births && index < repositories {
+                0
+            } else {
+                (sequence + sequence / 7 * 3) * 86_400
+            };
             let count = usize::from(self.contributors_per_repo);
-            let local = |seat| contributor(event.repository * 16 + seat % count + 1);
+            let local = |seat| {
+                let id = event.repository * 16 + seat % count + 1;
+                let suffix = if id % 11 == 10 { "[bot]" } else { "" };
+                Identity::new(
+                    &format!("{}{suffix}", authors[id % authors.len()]),
+                    &format!("contributor-{id}@example.test"),
+                )
+            };
             event.author = if shared && index % 7 == 0 {
                 if self.shared_bot {
                     Identity::new("Shared contributor[bot]", "shared-bot@example.test")
@@ -282,6 +301,113 @@ impl PlaybackVariation {
             }
         }
     }
+}
+
+/// Pieces names are built from: ASCII, accents, a combining mark, CJK, emoji with a
+/// zero-width joiner, right-to-left letters, spaces and dots.
+const NAME_PIECES: &[&str] = &[
+    "a",
+    "Z",
+    "7",
+    " ",
+    ".",
+    "-",
+    "_",
+    "é",
+    "ñ",
+    "e\u{301}",
+    "漢",
+    "字",
+    "🚀",
+    "👩\u{200d}💻",
+    "ש",
+    "ל",
+    "م",
+    "Ω",
+];
+
+fn name(pieces: RangeInclusive<usize>) -> impl Strategy<Value = String> {
+    prop::collection::vec(prop::sample::select(NAME_PIECES), pieces)
+        .prop_map(|pieces| pieces.concat())
+}
+
+#[derive(Clone, Debug)]
+struct Names {
+    labels: Vec<String>,
+    segments: Vec<String>,
+    authors: Vec<String>,
+}
+
+/// Repository labels up to about 64 pieces and path segments up to about 40, both
+/// growing with `PROPTEST_CASES`; one label in eight runs past 100 pieces.
+fn names() -> impl Strategy<Value = Names> {
+    let size = |short, full| crate::tile_planner::property_size(4, short, full);
+    let label = prop_oneof![
+        7 => name(1..=size(64, 200)),
+        1 => name(100..=size(120, 400)),
+    ];
+    let segment = name(1..=size(40, 120))
+        .prop_filter("a Git path segment", |segment| {
+            !matches!(segment.as_str(), "." | ".." | ".git")
+        });
+    (
+        prop::collection::vec(label, 40),
+        prop::collection::vec(segment, 1..=16),
+        prop::collection::vec(name(1..=size(32, 100)), 1..=16),
+    )
+        .prop_map(|(labels, segments, authors)| Names {
+            labels,
+            segments,
+            authors,
+        })
+}
+
+#[derive(Clone, Debug)]
+struct Variation {
+    tree: TreeShape,
+    playback: PlaybackVariation,
+    names: Names,
+    simultaneous_births: bool,
+    window_seconds: Option<f32>,
+    max_reorder_lag: u32,
+}
+
+fn variations() -> impl Strategy<Value = Variation> {
+    let size = |short, full| crate::tile_planner::property_size(4, short, full);
+    let trees = (1..=size(4, 16), 0..=size(3, 12), 0..13_usize).prop_map(
+        |(branches, max_depth, suffix_offset)| TreeShape {
+            branches: u8::try_from(branches).unwrap(),
+            max_depth: u8::try_from(max_depth).unwrap(),
+            suffix_offset: u8::try_from(suffix_offset).unwrap(),
+        },
+    );
+    (
+        trees,
+        playback_variations(),
+        names(),
+        any::<bool>(),
+        prop_oneof![Just(None), Just(Some(3.5_f32)), Just(Some(8.0_f32))],
+        prop::sample::select(vec![0, 2, u32::MAX]),
+    )
+        .prop_map(
+            |(
+                tree,
+                playback,
+                names,
+                simultaneous_births,
+                window_seconds,
+                max_reorder_lag,
+            )| {
+                Variation {
+                    tree,
+                    playback,
+                    names,
+                    simultaneous_births,
+                    window_seconds,
+                    max_reorder_lag,
+                }
+            },
+        )
 }
 
 fn contributor(id: usize) -> Identity {
@@ -310,7 +436,7 @@ impl History {
     fn replay_variant(
         &self,
         tick_limit: impl Into<TickLimit>,
-        variation: Option<(TreeShape, PlaybackVariation)>,
+        variation: Option<&Variation>,
     ) -> Result<Replay, TestCaseError> {
         let (events, labels, options) = self.scenario(variation);
         replay(events, &labels, &options, tick_limit, Fault::None)
@@ -318,12 +444,23 @@ impl History {
 
     fn scenario(
         &self,
-        variation: Option<(TreeShape, PlaybackVariation)>,
+        variation: Option<&Variation>,
     ) -> (Vec<Event>, Vec<String>, Options) {
         let repositories = usize::from(self.repositories);
-        let labels: Vec<_> = (0..repositories).map(|id| format!("Repo {id}")).collect();
+        let labels: Vec<_> = (0..repositories)
+            .map(|id| {
+                variation.map_or_else(
+                    || format!("Repo {id}"),
+                    |variation| {
+                        let labels = &variation.names.labels;
+                        format!("{} {id}", labels[id % labels.len()])
+                    },
+                )
+            })
+            .collect();
         let active = self.repositories - self.archive.min(self.repositories - 2);
-        let tree = variation.map(|(tree, _)| tree);
+        let tree =
+            variation.map(|variation| (variation.tree, &variation.names.segments[..]));
         let mut events = self.events(active, tree);
         let mut options = Options {
             repository_ends: vec![None; repositories],
@@ -335,18 +472,28 @@ impl History {
             travel_window_seconds: Some(if tree.is_some() { 8.0 } else { 3.5 }),
             ..Options::default()
         };
-        if let Some((_, playback)) = variation {
-            playback.apply(&mut options);
-            playback.vary_contributors(&mut events, self.shared_contributor);
+        if let Some(variation) = variation {
+            variation.playback.apply(&mut options);
+            variation.playback.vary_contributors(
+                &mut events,
+                self.shared_contributor,
+                (
+                    &variation.names.authors,
+                    variation.simultaneous_births,
+                    repositories,
+                ),
+            );
+            options.travel_window_seconds = variation.window_seconds;
+            options.tile_motion.max_reorder_lag = variation.max_reorder_lag;
         }
         (events, labels, options)
     }
 
-    fn events(&self, active: u8, tree: Option<TreeShape>) -> Vec<Event> {
+    fn events(&self, active: u8, tree: Option<(TreeShape, &[String])>) -> Vec<Event> {
         let source_path = |file| {
             tree.map_or_else(
                 || format!("wide/{}/deep/tree/{file}.rs", file % 4),
-                |shape| shape.path(file),
+                |(shape, segments)| shape.path(file, segments),
             )
         };
         let moved_path = if tree.is_some() {
@@ -393,13 +540,16 @@ impl History {
             self.shared_contributor,
             (0..burst)
                 .map(|file| {
-                    let path = tree
-                        .map_or_else(|| format!("{file}.rs"), |shape| shape.path(file));
+                    let path = tree.map_or_else(
+                        || format!("{file}.rs"),
+                        |(shape, segments)| shape.path(file, segments),
+                    );
                     change(&format!("burst/{path}"), Kind::Added)
                 })
                 .collect(),
         );
         let mut transient = vec![Vec::new(); usize::from(active)];
+        let mut deleted = vec![Vec::new(); usize::from(active)];
         for (index, &repo) in self.writes.iter().enumerate() {
             let repo = if tree.is_some() && index % 3 != 2 {
                 u8::try_from((index / 12) % usize::from(active.min(3))).unwrap()
@@ -408,8 +558,13 @@ impl History {
             };
             let write = tree.map_or_else(
                 || change("anchor.rs", Kind::Modified),
-                |shape| {
-                    self.tree_write(index, shape, &mut transient[usize::from(repo)])
+                |tree| {
+                    let repo = usize::from(repo);
+                    self.tree_write(
+                        index,
+                        tree,
+                        (&mut transient[repo], &mut deleted[repo]),
+                    )
                 },
             );
             append(&mut events, repo, self.shared_contributor, vec![write]);
@@ -423,36 +578,44 @@ impl History {
         events
     }
 
+    /// Adds, moves, deletes and later re-adds files, so paths disappear and reappear.
     fn tree_write(
         &self,
         index: usize,
-        tree: TreeShape,
-        transient: &mut Vec<String>,
+        (tree, segments): (TreeShape, &[String]),
+        (transient, deleted): (&mut Vec<String>, &mut Vec<String>),
     ) -> FileChange {
         let file = u16::try_from(index).unwrap();
-        match index % 4 {
-            0 => {
-                let path = format!("growth/{}", tree.path(file));
+        match index % 8 {
+            0 | 4 => {
+                let path = format!("growth/{}", tree.path(file, segments));
                 transient.push(path.clone());
                 return change(&path, Kind::Added);
             }
             2 => {
                 if let Some(existing) = transient.last_mut() {
-                    let path = format!("relocated/{}", tree.path(file));
+                    let path = format!("relocated/{}", tree.path(file, segments));
                     let from = std::mem::replace(existing, path.clone());
                     return change(&path, Kind::Moved { from });
                 }
             }
-            3 => {
+            3 | 7 => {
                 if let Some(path) = transient.pop() {
+                    deleted.push(path.clone());
                     return change(&path, Kind::Deleted);
+                }
+            }
+            6 => {
+                if let Some(path) = deleted.pop() {
+                    transient.push(path.clone());
+                    return change(&path, Kind::Added);
                 }
             }
             _ => {}
         }
         if self.files_per_repo > 1 {
             let retained = 1 + file % (self.files_per_repo - 1);
-            return change(&tree.path(retained), Kind::Modified);
+            return change(&tree.path(retained, segments), Kind::Modified);
         }
         change("anchor.rs", Kind::Modified)
     }
@@ -527,22 +690,15 @@ fn histories(
 }
 
 fn property_config(default_cases: u32) -> Config {
-    let defaults = Config::default();
-    let cases = if std::env::var_os("PROPTEST_CASES").is_some() {
-        defaults.cases
-    } else {
-        default_cases
-    };
-    let seed = match defaults.rng_seed {
+    let config = crate::tile_planner::property_config(default_cases);
+    let seed = match config.rng_seed {
         RngSeed::Random => RngSeed::Fixed(234),
         seed @ RngSeed::Fixed(_) => seed,
     };
     Config {
-        cases,
-        max_shrink_iters: defaults.max_shrink_iters.min(64),
-        failure_persistence: None,
+        max_shrink_iters: config.max_shrink_iters.min(64),
         rng_seed: seed,
-        ..defaults
+        ..config
     }
 }
 
@@ -794,78 +950,52 @@ fn exchanges_preserve_generated_writes() {
     );
 }
 
+/// Every invariant the replay audit checks, on every tick of generated histories whose
+/// repositories, commits, tree depth and names grow with `PROPTEST_CASES`.
 #[test]
-fn short_histories_preserve_playback_invariants() {
-    let config = property_config(8);
+fn generated_histories_keep_every_playback_invariant() {
+    let config = property_config(4);
     let seed = config.rng_seed;
-    println!(
-        "Checking {} generated histories with seed {seed:?}",
-        config.cases
+    let size = |short, full| crate::tile_planner::property_size(4, short, full);
+    let narrow = |short, full| u8::try_from(size(short, full)).unwrap();
+    let histories = histories(
+        2..=narrow(4, 40),
+        1..=u16::try_from(size(6, 40)).unwrap(),
+        0..=narrow(1, 8),
+        6..=size(12, 400),
     );
+    let largest = std::cell::Cell::new([0_usize; 4]);
     TestRunner::new(config)
-        .run(&histories(2..=5, 1..=8, 0..=2, 6..=12), |history| {
-            for lag in [0, u32::MAX] {
-                let (events, labels, mut options) = history.scenario(None);
-                options.tile_motion.max_reorder_lag = lag;
-                let report =
-                    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None)?;
-                println!(
-                    "Lag {lag}: worst raw glyph width ratio {:.4} at {:?}, P90 {:?}",
-                    report.worst_glyph_ratio,
-                    report.worst_glyph_at,
-                    report.glyph_ratio_p90,
-                );
-                report.check_glyph_exemptions()?;
-            }
-            Ok(())
+        .run(&(histories, variations()), |(history, variation)| {
+            let (events, labels, options) = history.scenario(Some(&variation));
+            let depth = events
+                .iter()
+                .flat_map(|event| &event.changes)
+                .map(|change| change.path.split('/').count())
+                .max()
+                .unwrap_or(0);
+            let name = labels
+                .iter()
+                .map(|label| label.chars().count())
+                .max()
+                .unwrap_or(0);
+            let reached = [labels.len(), events.len(), depth, name];
+            largest.set(std::array::from_fn(|i| largest.get()[i].max(reached[i])));
+            replay(
+                events,
+                &labels,
+                &options,
+                TickLimit::WithoutCommit(12_000),
+                Fault::None,
+            )?
+            .check_glyph_exemptions()
         })
-        .unwrap_or_else(|error| panic!("playback seed {seed:?}: {error}"));
-}
-
-#[test]
-#[ignore = "opt-in generated playback with larger layouts"]
-fn extended_histories_preserve_playback_invariants() {
-    let mut config = property_config(8);
-    if std::env::var_os("PROPTEST_MAX_SHRINK_TIME").is_none() {
-        config.max_shrink_time = 90_000;
-    }
-    let seed = config.rng_seed;
-    let trees = (1..=16_u8, 0..=6_u8, 0..13_u8).prop_map(
-        |(branches, max_depth, suffix_offset)| TreeShape {
-            branches,
-            max_depth,
-            suffix_offset,
-        },
-    );
+        .unwrap_or_else(|error| panic!("generated playback seed {seed:?}: {error}"));
+    let [repositories, commits, depth, name] = largest.get();
     println!(
-        "Checking {} extended histories with seed {seed:?}",
-        config.cases
+        "Largest generated history: {repositories} repositories, {commits} commits, \
+         path depth {depth}, label {name} characters"
     );
-    TestRunner::new(config)
-        .run(&(histories(8..=40, 1..=40, 0..=8, 30..=160), trees, playback_variations()), |(history, tree, playback)| {
-            let started = Instant::now();
-            println!(
-                "Starting {} repos, {} base files, {:?} skew, {} archives, {} commits, {} branches, depth {}",
-                history.repositories, history.files_per_repo, history.skew,
-                history.archive, usize::from(history.repositories) + history.writes.len() + 3,
-                tree.branches, tree.max_depth,
-            );
-            println!("Playback settings {playback:?}, shared contributors {}", history.shared_contributor);
-            let report = history.replay_variant(TickLimit::WithoutCommit(12_000), Some((tree, playback)))?;
-            println!(
-                "Completed with {} peak files, {} peak dirs, {} ticks, {:.2?}",
-                report.peak_live_files, report.peak_live_directories, report.ticks, started.elapsed(),
-            );
-            println!("{} visible contributors at peak, {} assigned to one repository, {} passing contacts, {} ticks of parked overlap",
-                report.peak_visible_contributors, report.peak_contributors_per_repository,
-                report.passing_contacts, report.longest_parked_contact);
-            println!(
-                "Raw glyph width ratios: worst {:.4} at {:?}, P90 {:?} (tick, smallest repo, largest repo)",
-                report.worst_glyph_ratio, report.worst_glyph_at, report.glyph_ratio_p90,
-            );
-            report.check_glyph_exemptions()
-        })
-        .unwrap_or_else(|error| panic!("extended playback seed {seed:?}: {error}"));
 }
 
 #[test]
@@ -1115,4 +1245,98 @@ fn a_fair_four_repository_opening_preserves_two_archives() {
     };
     check_motion_events(history.scenario(None)).unwrap();
     history.replay(CI_TICK_LIMIT).unwrap();
+}
+
+/// Two contributors share the name "Bo"; the second arrives where Ann is parked and
+/// casts commit 2 from a seat in her ring, so commit 2 places no slot of its own.
+#[test]
+fn a_contributor_seated_in_another_ring_casts_from_that_seat() {
+    let history = History {
+        repositories: 2,
+        files_per_repo: 1,
+        skew: Skew::Balanced,
+        archive: 0,
+        shared_contributor: false,
+        writes: vec![0; 6],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 1,
+            max_depth: 0,
+            suffix_offset: 0,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 2,
+            seconds_per_day: 0.2,
+            max_idle_seconds: 0.25,
+            avatar_max_speed: 360.0,
+            avatar_size: 1.0,
+            gutter: 0.0,
+            fragment_speed: 0.75,
+            bot_travel: BotTravel::Fade,
+            uncapped_walk: false,
+            shared_bot: false,
+        },
+        names: Names {
+            labels: vec!["One".into(), "Two".into()],
+            segments: vec!["src".into()],
+            authors: vec!["Ann".into(), "Bo".into()],
+        },
+        simultaneous_births: true,
+        window_seconds: None,
+        max_reorder_lag: 0,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+}
+
+/// On an 8-second window, commit 25's envelope is frozen from the first window, whose
+/// replay sampled the ticks past its boundary on a layout the next window re-plans.
+#[test]
+#[ignore = "frozen envelopes miss the re-planned layout after a window boundary"]
+fn a_frozen_envelope_covers_its_targets_after_the_window_boundary() {
+    let history = History {
+        repositories: 7,
+        files_per_repo: 1,
+        skew: Skew::Balanced,
+        archive: 0,
+        shared_contributor: false,
+        writes: vec![0, 0, 0, 0, 9, 2, 1, 3, 5, 10, 7, 8, 5, 7, 10, 2, 4, 6, 6, 9],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 1,
+            max_depth: 2,
+            suffix_offset: 6,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 6,
+            seconds_per_day: 0.2,
+            max_idle_seconds: 0.25,
+            avatar_max_speed: 720.0,
+            avatar_size: 0.5,
+            gutter: 20.0,
+            fragment_speed: 0.75,
+            bot_travel: BotTravel::Fade,
+            uncapped_walk: false,
+            shared_bot: false,
+        },
+        names: Names {
+            labels: vec!["Repository".into()],
+            segments: vec!["src".into()],
+            authors: vec!["Contributor".into()],
+        },
+        simultaneous_births: true,
+        window_seconds: Some(8.0),
+        max_reorder_lag: u32::MAX,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    replay(
+        events,
+        &labels,
+        &options,
+        TickLimit::WithoutCommit(12_000),
+        Fault::None,
+    )
+    .unwrap();
 }

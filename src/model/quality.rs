@@ -565,7 +565,7 @@ mod tests {
     }
 
     proptest::proptest! {
-        #![proptest_config(proptest::test_runner::Config { cases: 16, failure_persistence: None, ..proptest::test_runner::Config::default() })]
+        #![proptest_config(crate::tile_planner::property_config(16))]
 
         #[test]
         fn comparable_repositories_settle_to_comparable_file_glyph_sizes(

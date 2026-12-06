@@ -420,6 +420,8 @@ pub(super) struct Avatar {
     pub grey: f32,
     pub key: Key,
     pub name: String,
+    /// `name` as drawn: shortened in the middle past a fixed grapheme cap.
+    pub display_name: String,
     display_until: Time,
     display_opacity: f32,
     pub portrait: Option<std::sync::Arc<crate::avatars::Portrait>>,
@@ -467,6 +469,17 @@ pub(super) struct Avatar {
 }
 
 impl Avatar {
+    /// Gives the avatar `name` and the shortened form it is drawn with.
+    #[cfg(test)]
+    pub(super) fn rename(&mut self, name: &str) {
+        self.name = name.to_owned();
+        self.display_name = crate::display_name::middle_ellipsis(
+            name,
+            crate::display_name::CONTRIBUTOR_GRAPHEMES,
+        )
+        .into_owned();
+    }
+
     fn record_arrivals(
         &mut self,
         start: Time,
@@ -839,6 +852,11 @@ pub(super) struct Simulation {
     caption_plan: Vec<caption::Transition>,
     packing: crate::layout::packing::Packing,
     envelopes: Vec<slots::Envelope>,
+    /// Per commit, when playback with moving avatars last shows its pulse, so the
+    /// layout-only envelope replay keeps sampling its targets that long.
+    pulse_until: Vec<Time>,
+    /// Per commit, the last replay tick its envelope sampled.
+    envelope_sampled: Vec<Time>,
     pub repository_boundary: crate::repositories::Boundary,
     pub(super) diff_text_distance: f32,
     events: windows::Events,
@@ -1142,6 +1160,7 @@ impl Simulation {
         simulation.align_travel_arrivals();
         simulation.repair_walk_departures(options, &padding);
         simulation.measure_cast_end()?;
+        simulation.cover_playback_pulses()?;
         {
             let _phase = trace.phase(Phase::Caption);
             simulation.caption_plan =
@@ -1369,6 +1388,8 @@ impl Simulation {
             caption_plan: Vec::new(),
             packing: crate::layout::packing::Packing::default(),
             envelopes: Vec::new(),
+            pulse_until: Vec::new(),
+            envelope_sampled: Vec::new(),
             repository_boundary: crate::repositories::Boundary::default(),
             diff_text_distance: 1.0,
             events: events.range(start..end),
@@ -1627,6 +1648,11 @@ impl Simulation {
     /// Frames of whole playback at `fps`, counted from `end_tick` without an `f32` hop.
     pub(crate) fn frames(&self, fps: u16) -> anyhow::Result<u32> {
         frames_for_ticks(self.end_tick(), fps)
+    }
+
+    #[cfg(test)]
+    pub(super) fn tile_motions(&self) -> usize {
+        self.packing.rebalances().count()
     }
 
     pub(super) fn repository_effect(&self, repository: usize) -> (f32, f32, f32) {
@@ -2710,7 +2736,11 @@ impl Simulation {
         let (index, text) = match target {
             Target::File(id) => {
                 let file = layout.file(id)?;
-                (file.dir, file.name().to_owned())
+                let name = crate::display_name::middle_ellipsis(
+                    file.name(),
+                    crate::display_name::FILE_GRAPHEMES,
+                );
+                (file.dir, name.into_owned())
             }
             Target::Dir(index) => {
                 (index, format!("{}/", layout.directory_label(index)))
@@ -3189,6 +3219,11 @@ impl State {
             grey: 0.0,
             key: contributor.key.clone(),
             name: contributor.name.clone(),
+            display_name: crate::display_name::middle_ellipsis(
+                &contributor.name,
+                crate::display_name::CONTRIBUTOR_GRAPHEMES,
+            )
+            .into_owned(),
             display_until: Time::NEG_INFINITY,
             display_opacity: 0.0,
             portrait: contributor.portrait.clone(),

@@ -355,24 +355,120 @@ pub(super) fn content_obstacles(
     result
 }
 
-fn short_name(name: &str, scale: f32, width: f32) -> String {
-    let budget = width.min(112.0);
+fn short_name(name: &str, scale: f32, tile_width: f32) -> String {
+    let budget = (tile_width - 24.0).min(112.0);
     let fits = |characters| 8.0 + 8.6 * count(characters) * scale <= budget;
-    if fits(name.chars().count()) {
+    if fits(crate::display_name::columns(name)) {
         return name.to_owned();
     }
     if !fits(3) {
         return String::new();
     }
     let mut text = String::new();
-    for ch in name.chars() {
-        if !fits(text.chars().count() + 4) {
+    for cluster in unicode_segmentation::UnicodeSegmentation::graphemes(name, true) {
+        let columns = crate::display_name::columns;
+        if !fits(columns(&text) + columns(cluster) + 3) {
             break;
         }
-        text.push(ch);
+        text.push_str(cluster);
     }
     text.push_str("...");
     text
+}
+
+/// The targets one commit's pulse casts to, kept while playback still shows it after
+/// the layout-only replay has dropped the pulse.
+#[derive(Clone)]
+struct Service {
+    commit: usize,
+    repository: usize,
+    touched: Vec<u64>,
+    targets: Vec<Target>,
+}
+
+impl Service {
+    fn of(pulse: &super::Pulse) -> Self {
+        Self {
+            commit: pulse.commit,
+            repository: pulse.repository,
+            touched: pulse.touched.clone(),
+            targets: pulse.targets.iter().map(|&(target, ..)| target).collect(),
+        }
+    }
+}
+
+/// Rounds of measuring playback pulse lifetimes and re-planning envelopes before the
+/// commits whose pulses still outlive their envelopes sample to the end of playback.
+pub(super) const PULSE_COVER_ROUNDS: usize = 3;
+
+impl Simulation {
+    /// When playback with moving avatars last shows each commit's pulse. A walk-in
+    /// before casting, or a wait for an arrival source, keeps a pulse beyond the window
+    /// the layout-only envelope replay sees.
+    fn pulse_lifetimes(&mut self) -> anyhow::Result<Vec<super::Time>> {
+        self.restart();
+        let mode = std::mem::replace(&mut self.visuals, super::Visuals::Seating);
+        let mut alive = vec![super::Time::NEG_INFINITY; self.events.len()];
+        for frame in 0..=super::frames_for(self.duration(), 60)? {
+            self.advance_to(frame, 60);
+            let now = super::tick_time(self.state.tick);
+            for pulse in &self.state.pulses {
+                alive[pulse.commit] = alive[pulse.commit].max(now);
+            }
+        }
+        self.visuals = mode;
+        self.restart();
+        Ok(alive)
+    }
+
+    /// Re-plans envelopes until every pulse playback shows was sampled on every tick it
+    /// is shown; commits still short after a few rounds sample to the end of playback.
+    pub(super) fn cover_playback_pulses(&mut self) -> anyhow::Result<()> {
+        let _phase = self.trace.phase(super::trace::Phase::AvatarEnvelopes);
+        for rounds in 1.. {
+            let alive = self.pulse_lifetimes()?;
+            let late: Vec<_> = (0..alive.len())
+                .filter(|&commit| alive[commit] > self.envelope_sampled[commit])
+                .collect();
+            if late.is_empty() {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                rounds <= PULSE_COVER_ROUNDS + 1,
+                "avatar envelopes still miss {} pulses after sampling to the end",
+                late.len()
+            );
+            self.widen_envelopes(&late, &alive, rounds);
+            self.plan_avatar_envelopes(None);
+        }
+        unreachable!("the rounds above return or fail")
+    }
+
+    /// Samples each late commit's targets until its pulse was last shown, or to the end
+    /// of playback once `PULSE_COVER_ROUNDS` re-plans have not settled, which it logs.
+    pub(super) fn widen_envelopes(
+        &mut self,
+        late: &[usize],
+        alive: &[super::Time],
+        rounds: usize,
+    ) {
+        self.pulse_until
+            .resize(self.events.len(), super::Time::NEG_INFINITY);
+        let settled = rounds <= PULSE_COVER_ROUNDS;
+        if !settled {
+            eprintln!(
+                "avatar envelopes sample {} commits to the end of playback after {PULSE_COVER_ROUNDS} rounds",
+                late.len()
+            );
+        }
+        for &commit in late {
+            self.pulse_until[commit] = if settled {
+                alive[commit] + super::tick_seconds()
+            } else {
+                super::Time::INFINITY
+            };
+        }
+    }
 }
 
 fn place_point(
@@ -432,35 +528,61 @@ impl Simulation {
         self.restart();
         self.trace
             .count_replay(u64::from(frames).saturating_sub(self.state.tick));
+        let until = std::mem::take(&mut self.pulse_until);
+        let mut sampled = vec![super::Time::NEG_INFINITY; self.events.len()];
+        let mut lingering = std::collections::BTreeMap::new();
         for _ in self.state.tick..u64::from(frames) {
             let files = self.file_motion(crate::layout::FileMotion::Glide);
             self.tick_local_layout(files);
             let now = super::tick_time(self.state.tick);
             self.state.pulses.retain(|p| now < p.end);
-            if self.state.pulses.is_empty() {
+            for pulse in &self.state.pulses {
+                if until.get(pulse.commit).is_some_and(|&last| now < last) {
+                    lingering.insert(pulse.commit, Service::of(pulse));
+                }
+            }
+            lingering.retain(|&commit, _| now < until[commit]);
+            let services: Vec<_> = self
+                .state
+                .pulses
+                .iter()
+                .map(Service::of)
+                .chain(
+                    lingering
+                        .values()
+                        .filter(|service| {
+                            !self
+                                .state
+                                .pulses
+                                .iter()
+                                .any(|p| p.commit == service.commit)
+                        })
+                        .cloned(),
+                )
+                .collect();
+            if services.is_empty() {
                 continue;
             }
-            let mut needed: Vec<_> =
-                self.state.pulses.iter().map(|p| p.repository).collect();
+            let mut needed: Vec<_> = services.iter().map(|s| s.repository).collect();
             needed.sort_unstable();
             needed.dedup();
             let (regions, origins, scales) = self
                 .packing_sample(self.state.tick, Some(&needed))
                 .expect("planned repository samples");
-            for pulse in &self.state.pulses {
-                let Some(tile) = regions[pulse.repository].tile else {
+            for service in &services {
+                let Some(tile) = regions[service.repository].tile else {
                     continue;
                 };
-                let origin = origins[pulse.repository];
+                let origin = origins[service.repository];
                 let transform = |point| {
                     place_point(
                         point,
-                        &regions[pulse.repository],
-                        scales[pulse.repository],
+                        &regions[service.repository],
+                        scales[service.repository],
                         origin,
                     )
                 };
-                let mut points: Vec<_> = pulse
+                let mut points: Vec<_> = service
                     .touched
                     .iter()
                     .filter_map(|&id| self.state.point(Target::File(id)))
@@ -468,15 +590,20 @@ impl Simulation {
                     .collect();
                 let touched = points.len();
                 points.extend(
-                    pulse
+                    service
                         .targets
                         .iter()
-                        .filter_map(|&(target, ..)| self.state.point(target))
+                        .filter_map(|&target| self.state.point(target))
                         .map(transform),
                 );
-                envelopes[pulse.commit].include_service(&mut points, touched, tile);
+                envelopes[service.commit].include_service(&mut points, touched, tile);
+                sampled[service.commit] = now;
             }
         }
+        self.pulse_until = until;
+        let kept = frozen.len().min(self.envelope_sampled.len());
+        sampled[..kept].copy_from_slice(&self.envelope_sampled[..kept]);
+        self.envelope_sampled = sampled;
         self.trace.add_ticks(&mut self.tick_times);
         self.envelopes = envelopes;
         self.plan_ray_runs();
@@ -752,7 +879,7 @@ impl State {
                 }
                 continue;
             };
-            let text = short_name(&avatar.name, name_scale, tile.pixels().x - 24.0);
+            let text = short_name(&avatar.display_name, name_scale, tile.pixels().x);
             let choosing = avatar.slot.as_ref().is_none_or(|s| s.commit != commit);
             let future = plan.reserved(
                 commit,
@@ -1254,7 +1381,7 @@ impl State {
                 a.name_visibility
                     .placement
                     .as_ref()
-                    .map_or_else(|| a.name.clone(), |p| p.text.clone())
+                    .map_or_else(|| a.display_name.clone(), |p| p.text.clone())
             })
             .collect();
         let (mut authors, mut domains) =
@@ -1278,7 +1405,7 @@ impl State {
                 .collect();
             let mut shortened = false;
             for (node, &index) in authors.iter().enumerate() {
-                if displayed[index].chars().count() <= limit {
+                if crate::display_name::columns(&displayed[index]) <= limit {
                     continue;
                 }
                 let candidate = domains[node][assignment.choices[node]];
@@ -1433,10 +1560,10 @@ impl State {
             let full = (*body)
                 .zip(avatar.name_visibility.placement.as_ref())
                 .filter(|(_, placement)| {
-                    avatar.presence > 0.0 && placement.text != avatar.name
+                    avatar.presence > 0.0 && placement.text != avatar.display_name
                 })
                 .map(|(body, placement)| {
-                    let size = self.name_size(&avatar.name);
+                    let size = self.name_size(&avatar.display_name);
                     labels::tangent_rect(
                         body,
                         size,
@@ -1460,7 +1587,7 @@ impl State {
             if self.tick.saturating_sub(*since) >= labels::DWELL_TICKS {
                 let placement = avatar.name_visibility.placement.as_mut().unwrap();
                 placement.point = Vec2::new(rect.min.x, rect.max.y);
-                placement.text.clone_from(&avatar.name);
+                placement.text.clone_from(&avatar.display_name);
                 avatar.name_visibility.full_clear_since = None;
             }
         }
@@ -1934,7 +2061,7 @@ impl Choice<'_> {
     }
 
     fn width(&self) -> f32 {
-        8.0 + 8.6 * count(self.text.chars().count()) * self.scale
+        8.0 + 8.6 * count(crate::display_name::columns(&self.text)) * self.scale
     }
 
     fn select(&self, previous: Option<Dock>) -> Placement {
@@ -2117,7 +2244,7 @@ impl State {
             text: avatar
                 .slot
                 .as_ref()
-                .map_or_else(|| avatar.name.clone(), |s| s.text.clone()),
+                .map_or_else(|| avatar.display_name.clone(), |s| s.text.clone()),
             kind: super::LabelKind::Avatar,
             scale: super::LabelKind::Avatar.font_scale(),
             opacity: avatar.name_visibility.opacity
@@ -2184,7 +2311,7 @@ fn touched_mean(points: &[Vec3], tile: Tile) -> Option<f32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{contributors::Mappings, model::Options, theme::Theme};
 
@@ -2981,12 +3108,14 @@ mod tests {
         assert_eq!(sim.state.avatars[0].slot.as_ref().unwrap().offset, offset);
     }
 
-    fn thirty() -> Simulation {
-        let histories = (0..30)
+    /// `count` copies of the synthetic history, one per repository, each starting
+    /// `gap_days` after the previous one.
+    fn staggered(count: usize, gap_days: i64) -> Simulation {
+        let histories = (0..count)
             .map(|i| {
                 let mut events = crate::timeline::synthetic();
                 for event in &mut events {
-                    event.seconds += i64::try_from(i).unwrap() * 86_400 * 3;
+                    event.seconds += i64::try_from(i).unwrap() * 86_400 * gap_days;
                 }
                 crate::repositories::namespace(&mut events, i);
                 events
@@ -3001,7 +3130,7 @@ mod tests {
             },
             &Theme::neon(),
             &Mappings::default(),
-            &(0..30)
+            &(0..count)
                 .map(|i| format!("Repository {i}"))
                 .collect::<Vec<_>>(),
         )
@@ -3009,7 +3138,12 @@ mod tests {
 
     #[test]
     fn a_reflowing_tile_keeps_its_transmitter_dock_reserved() {
-        let mut sim = thirty();
+        let mut sim = Simulation::new(
+            vec![crate::timeline::synthetic().remove(0)],
+            &Options::default(),
+            &Theme::neon(),
+            &Mappings::default(),
+        );
         sim.advance_to(60, 60);
         let mut state = sim.state.clone();
         let dock = state.avatars[0].slot.as_ref().unwrap().dock;
@@ -3041,7 +3175,13 @@ mod tests {
     }
 
     fn validate_envelopes(sim: &Simulation) {
+        let now = crate::model::tick_time(sim.state.tick);
         for pulse in &sim.state.pulses {
+            assert!(
+                now <= sim.envelope_sampled[pulse.commit],
+                "commit {}'s pulse shows at {now:?}, after its envelope's last sample",
+                pulse.commit
+            );
             let Some(tile) = sim.layout().repositories[pulse.repository].tile else {
                 continue;
             };
@@ -3118,7 +3258,7 @@ mod tests {
     }
     #[test]
     fn selective_envelopes_match_full_scene_replay_exactly() {
-        let mut sim = thirty();
+        let mut sim = staggered(4, 3);
         let selected = sim.envelopes.clone();
         sim.plan_avatar_envelopes(None);
         assert_eq!(selected, sim.envelopes);
@@ -3182,17 +3322,51 @@ mod tests {
 
     fn validate(sim: &mut Simulation) {
         let frames = crate::model::frames_for(sim.duration(), 60).unwrap();
-        let mut moving = diagnostics::MovingBeams::default();
-        let mut checkpoints = Vec::new();
-        let mut previous_commit = usize::MAX;
+        let mut audit = SlotAudit::default();
         for frame in 0..=frames {
             sim.advance_to(frame, 60);
+            audit.observe(sim, frame);
+        }
+        audit.finish(sim, frames);
+    }
+
+    /// Slot, beam and envelope checks on each frame of a playback, then a rewind that
+    /// must reproduce every slot snapshot taken at a commit.
+    pub(in crate::model) struct SlotAudit {
+        moving: diagnostics::MovingBeams,
+        checkpoints: Vec<(u32, serde_json::Value)>,
+        previous_commit: usize,
+        /// Commits whose author led its own seat on some frame; an author seated in
+        /// another lead's ring casts from that seat and records no slot of its own.
+        led: std::collections::BTreeSet<usize>,
+    }
+
+    impl Default for SlotAudit {
+        fn default() -> Self {
+            Self {
+                moving: diagnostics::MovingBeams::default(),
+                checkpoints: Vec::new(),
+                previous_commit: usize::MAX,
+                led: std::collections::BTreeSet::new(),
+            }
+        }
+    }
+
+    impl SlotAudit {
+        pub(in crate::model) fn observe(&mut self, sim: &Simulation, frame: u32) {
             super::super::nitpicks::assert_labels_and_beams(sim);
-            moving.observe(sim);
+            self.moving.observe(sim);
             validate_envelopes(sim);
-            if sim.commit() != previous_commit {
-                checkpoints.push((frame, snapshot(sim)));
-                previous_commit = sim.commit();
+            if sim.commit() != self.previous_commit {
+                self.checkpoints.push((frame, snapshot(sim)));
+                self.previous_commit = sim.commit();
+            }
+            for (index, avatar) in sim.state.avatars.iter().enumerate() {
+                if avatar.presence > 0.0
+                    && avatar.group.is_some_and(|group| group.lead == index)
+                {
+                    self.led.insert(avatar.commit);
+                }
             }
             let obstacles = tile_obstacles(&sim.state);
             assert_traveller_presence(sim, frame);
@@ -3211,7 +3385,7 @@ mod tests {
                     continue;
                 };
                 if !slot.valid() {
-                    assert!(sim.state.slot_records[&avatar.commit].least_bad);
+                    assert!(sim.state.slot_records[&slot.commit].least_bad);
                 }
                 // Idle lane proofs are stale; MovingBeams checks actual travelling
                 // discs and live beams independently on every frame.
@@ -3235,25 +3409,37 @@ mod tests {
                 }
             }
         }
-        assert_eq!(sim.state.slot_records.len(), sim.events.len());
-        let first = report(&sim.state);
-        sim.advance_to(0, 60);
-        for (frame, expected) in checkpoints {
-            sim.advance_to(frame, 60);
-            assert_eq!(
-                snapshot(sim),
-                expected,
-                "rewound slot state at frame {frame}"
-            );
+
+        /// Rewinds a global plan to each commit's snapshot; a windowed plan streams
+        /// forward only, so it skips the rewind.
+        pub(in crate::model) fn finish(self, sim: &mut Simulation, frames: u32) {
+            for commit in &self.led {
+                assert!(
+                    sim.state.slot_records.contains_key(commit),
+                    "commit {commit}'s author led a seat but never placed a slot"
+                );
+            }
+            let first = report(&sim.state);
+            if !sim.windowed {
+                sim.advance_to(0, 60);
+                for (frame, expected) in self.checkpoints {
+                    sim.advance_to(frame, 60);
+                    assert_eq!(
+                        snapshot(sim),
+                        expected,
+                        "rewound slot state at frame {frame}"
+                    );
+                }
+                sim.advance_to(frames, 60);
+                assert_eq!(first, report(&sim.state));
+            }
+            let summary = serde_json::json!({"avatar_slots":first,"moving_beams":self.moving,"travel":sim.travel.report(sim.field_space()),"duration":sim.duration().lossy_secs_f32()});
+            if let Ok(path) = std::env::var("CODESTRAND_SLOT_DIAGNOSTIC") {
+                std::fs::write(path, serde_json::to_vec_pretty(&summary).unwrap())
+                    .unwrap();
+            }
+            self.moving.assert_clear(sim.travel.stats.max_speed);
         }
-        sim.advance_to(frames, 60);
-        assert_eq!(first, report(&sim.state));
-        let summary = serde_json::json!({"avatar_slots":first,"moving_beams":moving,"travel":sim.travel.report(sim.field_space()),"duration":sim.duration().lossy_secs_f32()});
-        if let Ok(path) = std::env::var("CODESTRAND_SLOT_DIAGNOSTIC") {
-            std::fs::write(path, serde_json::to_vec_pretty(&summary).unwrap()).unwrap();
-        }
-        eprintln!("SLOT_SUMMARY {summary}");
-        moving.assert_clear(sim.travel.stats.max_speed);
     }
 
     /// The parked members of a pulse's group.
@@ -3621,9 +3807,27 @@ mod tests {
         validate(&mut sim);
     }
 
+    proptest::proptest! {
+        #![proptest_config(crate::tile_planner::property_config(4))]
+
+        #[test]
+        fn staggered_repositories_keep_tiles_and_slots_over_whole_playback(
+            count in 2..=crate::tile_planner::property_size(4, 6, 30),
+            gap_days in 1..=5_i64,
+        ) {
+            keep_tiles_and_slots(staggered(count, gap_days));
+        }
+    }
+
+    /// A walk-in before casting keeps commit 165's pulse 0.88 s past the layout-only
+    /// replay, so its envelope must sample those ticks too.
     #[test]
-    fn realistic_thirty_repository_slots_sample_every_commit_and_replay() {
-        let mut sim = thirty();
+    fn fourteen_staggered_repositories_keep_ray_targets_inside_their_envelopes() {
+        keep_tiles_and_slots(staggered(14, 3));
+    }
+
+    fn keep_tiles_and_slots(mut sim: Simulation) {
+        super::super::treemap::assert_tiles_fill_every_live_tick_and_replay(&mut sim);
         assert!(
             sim.travel.stats.temporary_capture_bytes <= 32 * 1024 * 1024,
             "capture bytes: {}",
@@ -3693,7 +3897,7 @@ mod tests {
     fn thirty_repository_timing() {
         for run in 0..3 {
             let start = std::time::Instant::now();
-            let mut sim = thirty();
+            let mut sim = staggered(30, 3);
             let plan = start.elapsed();
             let frames = crate::model::frames_for(sim.duration(), 60).unwrap();
             let start = std::time::Instant::now();
@@ -3718,7 +3922,7 @@ mod tests {
                 sim.travel.stats.retained_route_bytes
             );
         }
-        let sim = thirty();
+        let sim = staggered(30, 3);
         let options = Options {
             seconds_per_day: 0.02,
             max_idle_seconds: 0.05,

@@ -77,6 +77,14 @@ hooks = [
     pass_filenames = false,
   },
   {
+    id = "gpu-profile-tests",
+    name = "GPU profile check tests",
+    entry = "uv run --script tests/test_check_gpu_profile.py",
+    language = "system",
+    files = '^(scripts/check_gpu_profile\.py|tests/test_check_gpu_profile\.py)$',
+    pass_filenames = false,
+  },
+  {
     id = "docs-logo",
     name = "Documentation logo matches root asset",
     entry = "bash scripts/check_docs_logo.sh",
