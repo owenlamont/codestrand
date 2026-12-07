@@ -49,6 +49,11 @@ pub struct Layout {
     pub(crate) allow_title_gap: bool,
 }
 
+fn aspect_fits(tile: Tile) -> bool {
+    let size = tile.pixels();
+    size.x <= 5.0 * size.y + 0.001 && size.y <= 2.0 * size.x + 0.001
+}
+
 impl Layout {
     pub(crate) fn order(&self) -> impl Iterator<Item = usize> + '_ {
         self.columns.iter().flat_map(columns::Column::members)
@@ -87,6 +92,10 @@ impl Layout {
             .iter()
             .enumerate()
             .all(|(id, tile)| tile.is_none_or(|tile| self.head_fits(id, tile)))
+    }
+
+    fn settled_geometry_fits(&self) -> bool {
+        self.heads_fit() && self.tiles.iter().flatten().copied().all(aspect_fits)
     }
     fn can_align_to(&self, goal: &Self) -> bool {
         self.columns == goal.columns

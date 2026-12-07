@@ -518,7 +518,7 @@ mod tests {
         let space = Space::new(4.0, 1.0);
         for (sizes, actions) in [
             (
-                vec![3],
+                vec![3, 1],
                 vec![Action::SettledSwap(0, 1), Action::SettledSwap(0, 2)],
             ),
             (vec![2, 2], vec![Action::Swap(1, 2), Action::Swap(0, 2)]),
@@ -554,7 +554,7 @@ mod tests {
             let mut sequence = super::super::sequence::Sequence::grouped(
                 before, current, motions, groups,
             );
-            sequence.finish_started(1);
+            assert!(sequence.finish_started(1));
             assert!(Key::new(&sequence.after) == Key::new(&first_end.unwrap()));
             sequence.audit(space);
             let target = columns(&sizes);

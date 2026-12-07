@@ -8,17 +8,6 @@ use super::super::{
 };
 use super::{Builder, Layout, Slots, Space};
 
-/// How far the worst tile lies outside the aspect caps, as a ratio: 1.0 inside.
-pub(super) fn excess(layout: &Layout) -> f64 {
-    layout
-        .tiles
-        .iter()
-        .flatten()
-        .map(|tile| f64::from(tile.ground_aspect()))
-        .map(|aspect| (aspect / WIDE_CAP).max(1.0 / (aspect * TALL_CAP)))
-        .fold(1.0, f64::max)
-}
-
 /// Shares of `total` in proportion to `weights`, each within its inclusive
 /// bounds; `None` when the bounds cannot hold `total`.
 fn fill(total: f64, weights: &[f64], bounds: &[(f64, f64)]) -> Option<Vec<f64>> {
@@ -27,7 +16,10 @@ fn fill(total: f64, weights: &[f64], bounds: &[(f64, f64)]) -> Option<Vec<f64>> 
         .fold((0.0, 0.0), |(least, most), (low, high)| {
             (least + low, most + high)
         });
-    if least > total || most < total || bounds.iter().any(|(low, high)| low > high) {
+    if least > total + 1e-9
+        || most < total - 1e-9
+        || bounds.iter().any(|(low, high)| low > high)
+    {
         return None;
     }
     let shares = |factor: f64| {
@@ -69,13 +61,10 @@ fn capped_lane(builder: &Builder, members: &[usize], gap: f64) -> Option<(f64, f
     (remaining >= 0.0).then_some((minimum, widest))
 }
 
-/// `columns` across the field, each tile's area following `weights` above its
-/// title floor, and inside the aspect caps when `capped`.
 fn arrange(
     builder: &Builder,
     columns: &[Vec<usize>],
     weights: &[f64],
-    capped: bool,
 ) -> Option<Layout> {
     let gap = f64::from(builder.space.gap);
     let (width, height) = (builder.width(), builder.height());
@@ -86,13 +75,7 @@ fn arrange(
         .collect();
     let lanes: Vec<_> = occupied
         .iter()
-        .map(|(_, members)| {
-            if capped {
-                capped_lane(builder, members, gap)
-            } else {
-                Some((builder.minimum_width(members), f64::INFINITY))
-            }
-        })
+        .map(|(_, members)| capped_lane(builder, members, gap))
         .collect::<Option<_>>()?;
     let masses: Vec<f64> = occupied
         .iter()
@@ -112,14 +95,10 @@ fn arrange(
             .iter()
             .map(|&id| {
                 let floor = f64::from(layout.minimum_head(id).y) + gap + 0.001;
-                if capped {
-                    (
-                        floor.max((lane - gap) / WIDE_CAP + gap),
-                        TALL_CAP * (lane - gap) + gap,
-                    )
-                } else {
-                    (floor, f64::INFINITY)
-                }
+                (
+                    floor.max((lane - gap) / WIDE_CAP + gap),
+                    TALL_CAP * (lane - gap) + gap,
+                )
             })
             .collect();
         let shares: Vec<_> = members.iter().map(|&id| weights[id]).collect();
@@ -152,13 +131,55 @@ fn arrange(
         left = right;
     }
     Builder::columns(&mut layout, columns);
-    layout.heads_fit().then_some(layout)
+    layout.settled_geometry_fits().then_some(layout)
 }
 
-/// The layouts to try, those inside the aspect caps and then the rest from the
-/// least excess: the survivors untouched when nothing arrives, then `arriving`
-/// joining the last column, taking a new column, or cut into columns the size
-/// of the goal's.
+fn share_error(layout: &Layout, weights: &[f64]) -> f64 {
+    let members: Vec<_> = layout.order().collect();
+    let areas: Vec<_> = members
+        .iter()
+        .map(|&id| f64::from(layout.tiles[id].unwrap().pixels().element_product()))
+        .collect();
+    let floors: Vec<_> = members
+        .iter()
+        .map(|&id| {
+            (
+                f64::from(layout.minimum_head(id).element_product()),
+                f64::INFINITY,
+            )
+        })
+        .collect();
+    let weights: Vec<_> = members.iter().map(|&id| weights[id]).collect();
+    fill(areas.iter().sum(), &weights, &floors).map_or(f64::INFINITY, |ideal| {
+        areas
+            .iter()
+            .zip(ideal)
+            .map(|(actual, ideal)| (actual / ideal - 1.0).abs())
+            .fold(0.0, f64::max)
+    })
+}
+
+fn forecast_births(
+    mut columns: Vec<Vec<usize>>,
+    arriving: &[usize],
+    rank: &[f32],
+) -> Vec<Vec<usize>> {
+    for &id in arriving {
+        let slot = columns.iter().enumerate().find_map(|(column, members)| {
+            members
+                .iter()
+                .position(|&other| rank[id] > rank[other])
+                .map(|row| (column, row))
+        });
+        if let Some((column, row)) = slot {
+            columns[column].insert(row, id);
+        } else {
+            columns.last_mut().expect("occupied field").push(id);
+        }
+    }
+    columns
+}
+
 pub(super) fn layouts(
     survivors: &Layout,
     goal: &Layout,
@@ -166,7 +187,7 @@ pub(super) fn layouts(
     space: Space,
     counts: Option<&[f32]>,
     birth_ranks: Option<&[f32]>,
-) -> (Vec<Layout>, Vec<Layout>) {
+) -> Vec<Layout> {
     let builder = Builder::new(survivors.clone(), space);
     let weights: Vec<_> = counts.map_or_else(
         || {
@@ -187,27 +208,10 @@ pub(super) fn layouts(
         },
     );
     let present = Slots::from_layout(survivors).0;
-    // Choosing a birth slot can avoid a later exchange without moving any survivor
-    // out of order. The forecast chooses only its position; current counts size it.
+    // The forecast can avoid a later exchange while current counts size the tile.
     let ranked = birth_ranks
         .filter(|_| !arriving.is_empty() && !present.is_empty())
-        .map(|rank| {
-            let mut columns = present.clone();
-            for &id in arriving {
-                let slot = columns.iter().enumerate().find_map(|(column, members)| {
-                    members
-                        .iter()
-                        .position(|&other| rank[id] > rank[other])
-                        .map(|row| (column, row))
-                });
-                if let Some((column, row)) = slot {
-                    columns[column].insert(row, id);
-                } else {
-                    columns.last_mut().expect("occupied field").push(id);
-                }
-            }
-            columns
-        });
+        .map(|rank| forecast_births(present.clone(), arriving, rank));
     let mut joined = present.clone();
     match joined.last_mut() {
         Some(last) => last.extend(arriving),
@@ -217,7 +221,7 @@ pub(super) fn layouts(
     opened.push(arriving.to_vec());
     let order: Vec<_> = joined.iter().flatten().copied().collect();
     let mut rest = order.as_slice();
-    let cut = goal
+    let cut: Vec<Vec<usize>> = goal
         .columns
         .iter()
         .map(|column| {
@@ -226,28 +230,95 @@ pub(super) fn layouts(
             members.to_vec()
         })
         .collect();
-    let shapes = [joined, opened, cut];
-    let (builder, weights) = (&builder, &weights);
-    let arranged = |capped| {
-        ranked
-            .iter()
-            .chain(shapes.iter())
-            .filter_map(move |columns| arrange(builder, columns, weights, capped))
-    };
-    let untouched =
-        (counts.is_none() && arriving.is_empty()).then(|| survivors.clone());
-    let (mut capped, mut loose): (Vec<_>, Vec<_>) = untouched
+    let tail_cut = joined.last().zip(cut.last()).and_then(|(tail, last)| {
+        let rows = last.len().max(2);
+        if arriving.is_empty() || rows >= tail.len() {
+            return None;
+        }
+        let mut columns = joined.clone();
+        let last = columns
+            .last_mut()
+            .expect("joined tail")
+            .split_off(tail.len() - rows);
+        columns.push(last);
+        Some(columns)
+    });
+    let mut layouts = Vec::new();
+    if counts.is_none() && arriving.is_empty() && survivors.settled_geometry_fits() {
+        layouts.push(survivors.clone());
+    }
+    if let Some(ranked) =
+        ranked.and_then(|columns| arrange(&builder, &columns, &weights))
+    {
+        layouts.push(ranked);
+    }
+    if let Some(joined) = arrange(&builder, &joined, &weights)
+        && !layouts.contains(&joined)
+    {
+        layouts.push(joined);
+    }
+    let mut candidates: Vec<_> = [tail_cut, Some(cut)]
         .into_iter()
-        .partition(|layout| excess(layout) <= 1.0 + 1e-6);
-    capped.extend(arranged(true));
-    loose.extend(arranged(false));
-    loose.sort_by(|a, b| excess(a).total_cmp(&excess(b)));
-    (capped, loose)
+        .flatten()
+        .filter_map(|columns| arrange(&builder, &columns, &weights))
+        .collect();
+    if !arriving.is_empty() {
+        candidates.sort_by_cached_key(|layout| {
+            let first = layout
+                .order()
+                .next()
+                .and_then(|id| layout.tiles[id])
+                .unwrap();
+            let largest_first = layout
+                .tiles
+                .iter()
+                .flatten()
+                .all(|tile| tile.area() <= first.area() + 1e-6);
+            (!largest_first, share_error(layout, &weights).to_bits())
+        });
+    }
+    for layout in candidates {
+        if !layouts.contains(&layout) {
+            layouts.push(layout);
+        }
+    }
+    if let Some(opened) = arrange(&builder, &opened, &weights)
+        && !layouts.contains(&opened)
+    {
+        layouts.push(opened);
+    }
+    layouts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_birth_uses_a_legal_cut_before_opening_a_singleton() {
+        let space = Space::new(4.0, 1.0);
+        let counts = [500.0, 100.0, 100.0, 100.0, 100.0, 1.0];
+        let mut minimum = [glam::Vec2::new(16.0, 130.0); 6];
+        minimum[5].y = 115.0;
+        let builder = Builder::new(
+            Layout {
+                minimum_heads: minimum.into(),
+                tiles: vec![None; 6],
+                gutters: vec![None; 6],
+                ..Layout::default()
+            },
+            space,
+        );
+        let weights = counts.map(f64::from);
+        let survivors = arrange(&builder, &[vec![0], vec![1, 2, 3, 4]], &weights)
+            .expect("survivors fit");
+        let goal = arrange(&builder, &[vec![0], vec![1, 2], vec![3, 4, 5]], &weights)
+            .expect("the cut fits");
+        let layouts = layouts(&survivors, &goal, &[5], space, Some(&counts), None);
+        let held = &layouts[0];
+        assert_eq!(Slots::from_layout(held), Slots::from_layout(&goal));
+        assert!(held.tiles[5].unwrap().area() < held.tiles[0].unwrap().area() / 10.0);
+    }
 
     #[test]
     fn capped_hold_gives_a_tall_title_enough_width_and_its_neighbour_enough_height() {
@@ -267,12 +338,11 @@ mod tests {
         );
         let columns = [vec![0], vec![1, 2]];
         for weights in [[100.0, 1.0, 1.0], [1.0, 100.0, 100.0]] {
-            let layout =
-                arrange(&builder, &columns, &weights, true).unwrap_or_else(|| {
-                    panic!("capped hold should fit weights {weights:?}")
-                });
+            let layout = arrange(&builder, &columns, &weights).unwrap_or_else(|| {
+                panic!("capped hold should fit weights {weights:?}")
+            });
             assert!(layout.heads_fit());
-            assert!(excess(&layout) <= 1.0 + 1e-6);
+            assert!(layout.settled_geometry_fits());
         }
     }
 }
