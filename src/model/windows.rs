@@ -92,13 +92,13 @@ impl Simulation {
             );
         }
         let mut rounds = 0;
-        let boundary = loop {
+        let (boundary, shown) = loop {
             self.restart();
             self.travel.cast_end = self.state.cast_end;
             let (boundary, shown) = self.checkpoint_replay(begin, end, complete)?;
             let late = self.uncovered(&shown);
             if late.is_empty() {
-                break boundary;
+                break (boundary, shown);
             }
             rounds += 1;
             self.ensure_progress(&late, &shown)?;
@@ -108,7 +108,7 @@ impl Simulation {
                     late.len(),
                     super::slots::PULSE_GIVE_UP_ROUNDS
                 );
-                break boundary;
+                break (boundary, shown);
             }
             self.widen_envelopes(
                 &late,
@@ -117,6 +117,10 @@ impl Simulation {
             );
             self.plan_avatar_envelopes(None);
         };
+        // The packet audit checks target geometry, but sampling times belong to the planner.
+        #[cfg(test)]
+        shown.assert_sampled_through_last_pulse(&self.envelope_sampled);
+        drop(shown);
         let clock = &self.clock;
         let births = &self.births;
         self.packing.checkpoint_display_aspects(boundary, |tick| {
@@ -408,13 +412,13 @@ impl Simulation {
             caption_plan: self.caption_plan.clone(),
             packing: self.packing.for_playback(),
             envelopes: self.envelopes.clone(),
-            pulse_until: self.pulse_until.clone(),
-            envelope_sampled: self.envelope_sampled.clone(),
-            walk_in: self.walk_in.clone(),
+            pulse_until: Vec::new(),
+            envelope_sampled: Vec::new(),
+            walk_in: Vec::new(),
             prelude_override: Vec::new(),
-            envelope_preludes: self.envelope_preludes.clone(),
-            shown_targets: self.shown_targets.clone(),
-            replay_until: self.replay_until,
+            envelope_preludes: Vec::new(),
+            shown_targets: Vec::new(),
+            replay_until: Time::ZERO,
             repository_boundary: self.repository_boundary,
             diff_text_distance: self.diff_text_distance,
             events,
@@ -472,6 +476,47 @@ impl Simulation {
 mod tests {
     use super::super::trace::Report;
     use super::*;
+
+    #[test]
+    fn playback_packets_drop_the_planners_cover_buffers() {
+        let mut planner = Simulation::new(
+            crate::timeline::synthetic(),
+            &Options::default(),
+            &crate::theme::Theme::neon(),
+            &crate::contributors::Mappings::default(),
+        );
+        let commits = planner.events.len();
+        planner.window = Some(Planning {
+            state: planner.initial.clone(),
+            end: planner.duration(),
+            services: Vec::new(),
+            captured: Vec::new(),
+        });
+        planner.pulse_until = vec![Time::INFINITY; commits];
+        planner.envelope_sampled = vec![Time::ZERO; commits];
+        planner.walk_in = vec![0.5; commits];
+        planner.prelude_override = planner.walk_in.clone();
+        planner.envelope_preludes = planner.walk_in.clone();
+        planner.shown_targets = planner.envelopes.clone();
+        planner.replay_until = Time::INFINITY;
+
+        let packet = planner.window_packet(
+            planner.events.clone(),
+            super::super::streaming::Ready {
+                end: planner.end_tick(),
+                complete: true,
+                unpadded: planner.duration(),
+            },
+        );
+        assert_eq!(packet.envelopes, planner.envelopes);
+        assert_eq!(packet.pulse_until.capacity(), 0);
+        assert_eq!(packet.envelope_sampled.capacity(), 0);
+        assert_eq!(packet.walk_in.capacity(), 0);
+        assert_eq!(packet.prelude_override.capacity(), 0);
+        assert_eq!(packet.envelope_preludes.capacity(), 0);
+        assert_eq!(packet.shown_targets.capacity(), 0);
+        assert_eq!(packet.replay_until, Time::ZERO);
+    }
 
     #[test]
     fn window_replanning_keeps_content_on_the_held_source_clock() {

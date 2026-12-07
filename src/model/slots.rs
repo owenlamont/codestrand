@@ -439,11 +439,27 @@ pub(super) struct Shown {
 }
 
 impl Shown {
+    pub(super) const fn estimated_bytes(commits: usize) -> u128 {
+        commits as u128
+            * (size_of::<super::Time>() + size_of::<f32>() + size_of::<Envelope>())
+                as u128
+    }
+
     pub(super) fn new(commits: usize) -> Self {
         Self {
             alive: vec![super::Time::NEG_INFINITY; commits],
             prelude: vec![f32::NAN; commits],
             targets: vec![Envelope::default(); commits],
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_sampled_through_last_pulse(&self, sampled: &[super::Time]) {
+        for (commit, &now) in self.alive.iter().enumerate() {
+            assert!(
+                now <= sampled[commit],
+                "commit {commit}'s pulse shows at {now:?}, after its envelope's last sample"
+            );
         }
     }
 
@@ -3342,11 +3358,13 @@ pub(super) mod tests {
     fn validate_envelopes(sim: &Simulation) {
         let now = crate::model::tick_time(sim.state.tick);
         for pulse in &sim.state.pulses {
-            assert!(
-                now <= sim.envelope_sampled[pulse.commit],
-                "commit {}'s pulse shows at {now:?}, after its envelope's last sample",
-                pulse.commit
-            );
+            if sim.ready_end.is_none() {
+                assert!(
+                    now <= sim.envelope_sampled[pulse.commit],
+                    "commit {}'s pulse shows at {now:?}, after its envelope's last sample",
+                    pulse.commit
+                );
+            }
             let Some(tile) = sim.layout().repositories[pulse.repository].tile else {
                 continue;
             };
