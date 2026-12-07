@@ -1502,15 +1502,17 @@ pub(super) fn network(
 }
 
 pub(super) fn on_network(point: Vec2, cells: &[Rect]) -> bool {
-    cells.iter().any(|r| {
-        point.cmpge(r.min - Vec2::splat(JUNCTION_EPSILON)).all()
-            && point.cmple(r.max + Vec2::splat(JUNCTION_EPSILON)).all()
-            && (point - r.min)
-                .abs()
-                .min((point - r.max).abs())
-                .min_element()
-                < JUNCTION_EPSILON
-    })
+    cells.iter().any(|&rect| on_perimeter(point, rect))
+}
+
+fn on_perimeter(point: Vec2, rect: Rect) -> bool {
+    point.cmpge(rect.min - Vec2::splat(JUNCTION_EPSILON)).all()
+        && point.cmple(rect.max + Vec2::splat(JUNCTION_EPSILON)).all()
+        && (point - rect.min)
+            .abs()
+            .min((point - rect.max).abs())
+            .min_element()
+            < JUNCTION_EPSILON
 }
 
 fn nearest_gutter_edge(from: Vec2, rect: Rect) -> Vec2 {
