@@ -46,9 +46,10 @@ fetching or choose the FFmpeg executable, so treat one from elsewhere like a scr
 ## Tile motion
 
 `max-reorder-lag` lets commits proceed while a tile waits to regain its size rank.
-It accepts 0 through 4294967295 displayed commits, inclusive. At the default of 4294967295
-there is no forced deadline. Set it to 0 to reorder eagerly. At a finite
-deadline a reorder can pause commits. A planning limit hit can extend the wait.
+It accepts 0 through 4294967295 displayed commits, inclusive, and defaults to 100.
+Set it to 0 to reorder eagerly or to 4294967295 to disable forced deadlines.
+At a finite deadline a reorder can pause commits. A planning limit hit can extend the
+wait.
 
 For example, `overdue-tile-commits = 25`, `min-stable-rank-commits = 100` and
 `max-overdue-tile-pause = 0.5` allow a half-second pause to correct a tile after
