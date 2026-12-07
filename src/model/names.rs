@@ -1,4 +1,10 @@
+use std::{cell::RefCell, collections::HashMap};
+
 use bevy::math::{Rect, Vec2};
+use parley::{
+    FontContext, FontFamily, Layout, LayoutContext, StyleProperty, TextWrapMode,
+    fontique::{Collection, CollectionOptions, SourceCache},
+};
 
 pub(super) fn scale(active: usize) -> f32 {
     (1.0 / (1.0 + super::count(active.saturating_sub(3)) * 0.035).sqrt()).max(0.72)
@@ -25,11 +31,83 @@ pub(super) fn elide(text: &str, limit: usize) -> String {
     kept
 }
 
-/// A label's box; small-capital themes draw `text` upper-cased, which can lengthen it.
+const LABEL_FONT_SIZE: f32 = 14.0;
+const WIDTH_CACHE_ENTRIES: usize = 4096;
+const MAX_CACHED_LABEL_BYTES: usize = 1024;
+
+thread_local! {
+    static LABEL_WIDTHS: RefCell<LabelWidths> = RefCell::new(LabelWidths::new());
+}
+
+struct LabelWidths {
+    fonts: FontContext,
+    layout: LayoutContext<()>,
+    widths: HashMap<String, f32>,
+}
+
+impl LabelWidths {
+    fn new() -> Self {
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        for bytes in [
+            include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf").as_slice(),
+            include_bytes!("../../assets/fonts/ShareTechMono-Regular.ttf").as_slice(),
+            include_bytes!("../../assets/fonts/Fraunces[SOFT,WONK,opsz,wght].ttf")
+                .as_slice(),
+        ] {
+            collection.register_fonts(bytes.to_vec().into(), None);
+        }
+        Self {
+            fonts: FontContext {
+                collection,
+                source_cache: SourceCache::default(),
+            },
+            layout: LayoutContext::new(),
+            widths: HashMap::new(),
+        }
+    }
+
+    fn width(&mut self, text: &str) -> f32 {
+        if let Some(&width) = self.widths.get(text) {
+            return width;
+        }
+        let upper = text.to_uppercase();
+        // Bevy's default Fira Mono is 8.4 px per glyph at the label font size.
+        let mut width = 8.6 * super::count(columns(text).max(columns(&upper)));
+        for text in [text, &upper] {
+            for family in [
+                "Fraunces, IBM Plex Mono",
+                "Share Tech Mono, IBM Plex Mono",
+                "IBM Plex Mono",
+            ] {
+                let mut builder =
+                    self.layout.ranged_builder(&mut self.fonts, text, 1.0, true);
+                builder
+                    .push_default(StyleProperty::FontFamily(FontFamily::from(family)));
+                builder.push_default(StyleProperty::FontSize(LABEL_FONT_SIZE));
+                builder.push_default(StyleProperty::TextWrapMode(TextWrapMode::NoWrap));
+                let mut layout: Layout<()> = builder.build(text);
+                layout.break_all_lines(None);
+                width = width.max(layout.full_width());
+            }
+        }
+        let width = width.ceil();
+        if text.len() <= MAX_CACHED_LABEL_BYTES {
+            if self.widths.len() == WIDTH_CACHE_ENTRIES {
+                self.widths.clear();
+            }
+            self.widths.insert(text.to_owned(), width);
+        }
+        width
+    }
+}
+
+/// Bounds every bundled theme font, including the upper-case form used by small caps.
 pub(crate) fn rect(point: Vec2, text: &str, scale: f32, height: f32) -> Rect {
-    let shown = columns(text).max(columns(&text.to_uppercase()));
-    let width = 10.0 + 8.6 * super::count(shown) * scale;
-    Rect::from_corners(point, point + Vec2::new(width, height * scale + 4.0))
+    let width = LABEL_WIDTHS.with_borrow_mut(|widths| widths.width(text));
+    Rect::from_corners(point, point + Vec2::new(width + 10.0, height + 4.0) * scale)
 }
 
 pub(super) fn top_left_rect(point: Vec2, text: &str, scale: f32, height: f32) -> Rect {

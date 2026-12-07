@@ -463,6 +463,7 @@ const NAME_PIECES: &[&str] = &[
     "ל",
     "م",
     "Ω",
+    "WWWW",
 ];
 
 /// Drawn width of a label's box at scale 1 with `font`: its laid-out text, 3 px of
@@ -501,7 +502,63 @@ fn drawn_label_width(
             RemSize::default(),
         )
         .unwrap();
-    computed.buffer().full_width() + 2.0 * (3.0 + border)
+    computed.buffer().full_width().ceil() + 2.0 * (3.0 + border)
+}
+
+fn assert_bundled_label_widths(
+    shown: &str,
+    scales: &[f32],
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    let (mut app, _) = font_app(Fonts::Bundled);
+    let world = app.world_mut();
+    let mut fonts = world.remove_resource::<Assets<Font>>().unwrap();
+    let mut cx = world.remove_resource::<bevy::text::FontCx>().unwrap();
+    let plex = fonts.add(Font::from_bytes(
+        include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf").to_vec(),
+    ));
+    let primaries = [
+        ("Fira Mono", Handle::default()),
+        ("IBM Plex Mono", plex.clone()),
+        (
+            "Share Tech Mono",
+            fonts.add(Font::from_bytes(
+                include_bytes!("../../assets/fonts/ShareTechMono-Regular.ttf").to_vec(),
+            )),
+        ),
+        (
+            "Fraunces",
+            fonts.add(Font::from_bytes(
+                include_bytes!("../../assets/fonts/Fraunces[SOFT,WONK,opsz,wght].ttf")
+                    .to_vec(),
+            )),
+        ),
+    ];
+    let upper = shown.to_uppercase();
+    for (family, primary) in primaries {
+        let font = TextFont {
+            font: styling::label_font(primary, plex.clone()),
+            ..TextFont::from_font_size(14.0)
+        };
+        for text in [shown, &upper] {
+            let base = drawn_label_width((&fonts, &mut cx), &font, text, 2.0);
+            for &scale in scales {
+                let estimate =
+                    model::label_rect(Vec2::ZERO, shown, scale, 20.0).width();
+                let drawn = base * scale;
+                proptest::prop_assert!(
+                    estimate >= drawn,
+                    "{family} {text:?} at {scale}: estimate {estimate} < drawn {drawn}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn atlas_wide_contributor_letters_fit_the_estimated_label() {
+    assert_bundled_label_widths("WWWWWWWWWWWWWWWW", &[0.5, 12.0 / 14.0, 1.0, 2.0])
+        .unwrap();
 }
 
 proptest::proptest! {
@@ -514,43 +571,17 @@ proptest::proptest! {
     /// with every bundled font, bevelled border and small capitals, for shown names.
     #[test]
     fn estimated_label_width_covers_the_laid_out_label(
-        pieces in proptest::collection::vec(proptest::sample::select(NAME_PIECES), 1..48),
+        pieces in proptest::collection::vec(
+            proptest::sample::select(NAME_PIECES),
+            1..=crate::tile_planner::property_size(16, 12, 48),
+        ),
+        scale in 0.5_f32..=2.0,
     ) {
-        let (mut app, _) = font_app(Fonts::Bundled);
-        let world = app.world_mut();
-        let mut fonts = world.remove_resource::<Assets<Font>>().unwrap();
-        let mut cx = world.remove_resource::<bevy::text::FontCx>().unwrap();
-        let plex = fonts.add(Font::from_bytes(
-            include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf").to_vec(),
-        ));
-        let primaries = [
-            Handle::default(),
-            plex.clone(),
-            fonts.add(Font::from_bytes(
-                include_bytes!("../../assets/fonts/ShareTechMono-Regular.ttf").to_vec(),
-            )),
-            fonts.add(Font::from_bytes(
-                include_bytes!("../../assets/fonts/Fraunces[SOFT,WONK,opsz,wght].ttf").to_vec(),
-            )),
-        ];
         let name = pieces.concat();
         let shown = crate::display_name::middle_ellipsis(
             &name,
             crate::display_name::CONTRIBUTOR_GRAPHEMES,
         );
-        let estimate = model::label_rect(Vec2::ZERO, &shown, 1.0, 14.0).width();
-        for primary in primaries {
-            let font = TextFont {
-                font: styling::label_font(primary, plex.clone()),
-                ..TextFont::from_font_size(14.0)
-            };
-            for text in [shown.to_string(), shown.to_uppercase()] {
-                let drawn = drawn_label_width((&fonts, &mut cx), &font, &text, 2.0);
-                proptest::prop_assert!(
-                    estimate >= drawn,
-                    "{text:?}: estimate {estimate} < drawn {drawn}"
-                );
-            }
-        }
+        assert_bundled_label_widths(&shown, &[0.5, scale, 2.0])?;
     }
 }
