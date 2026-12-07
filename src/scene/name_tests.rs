@@ -1,4 +1,5 @@
 use super::*;
+use proptest::strategy::Strategy as _;
 
 #[test]
 fn oblique_names_stay_tangent_to_the_projected_portrait() {
@@ -572,16 +573,16 @@ proptest::proptest! {
     #[test]
     fn estimated_label_width_covers_the_laid_out_label(
         pieces in proptest::collection::vec(
-            proptest::sample::select(NAME_PIECES),
+            proptest::prop_oneof![
+                15 => proptest::sample::select(NAME_PIECES).prop_map(str::to_owned),
+                1 => (255_usize..=512).prop_map(|marks| format!("a{}", "\u{301}".repeat(marks))),
+            ],
             1..=crate::tile_planner::property_size(16, 12, 48),
         ),
         scale in 0.5_f32..=2.0,
     ) {
         let name = pieces.concat();
-        let shown = crate::display_name::middle_ellipsis(
-            &name,
-            crate::display_name::CONTRIBUTOR_GRAPHEMES,
-        );
+        let shown = crate::display_name::contributor(&name);
         assert_bundled_label_widths(&shown, &[0.5, scale, 2.0])?;
     }
 }

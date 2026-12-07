@@ -169,6 +169,22 @@ impl super::State {
 mod tests {
     use super::*;
 
+    #[test]
+    fn contributor_with_255_combining_marks_displays_an_ellipsis() {
+        let name = format!("a{}", "\u{301}".repeat(255));
+        let mut sim = simulation();
+        sim.advance_to(180, 60);
+        let avatar = &mut sim.state.avatars[0];
+        avatar.rename(&name);
+        assert!(
+            rect(Vec2::ZERO, &avatar.display_name, 1.0, 20.0)
+                .width()
+                .is_finite()
+        );
+        assert_eq!(avatar.display_name, "…");
+        assert_eq!(avatar.name, name);
+    }
+
     fn simulation() -> super::super::Simulation {
         let events = (0..24)
             .map(|index| {

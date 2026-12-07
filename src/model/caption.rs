@@ -28,10 +28,7 @@ fn shown_repository(label: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn shown_contributor(name: &str) -> std::borrow::Cow<'_, str> {
-    crate::display_name::middle_ellipsis(
-        name,
-        crate::display_name::CONTRIBUTOR_GRAPHEMES,
-    )
+    crate::display_name::contributor(name)
 }
 
 pub(super) fn outside(rect: Rect, margin: f32) -> f32 {

@@ -486,11 +486,7 @@ impl Avatar {
     #[cfg(test)]
     pub(super) fn rename(&mut self, name: &str) {
         self.name = name.to_owned();
-        self.display_name = crate::display_name::middle_ellipsis(
-            name,
-            crate::display_name::CONTRIBUTOR_GRAPHEMES,
-        )
-        .into_owned();
+        self.display_name = crate::display_name::contributor(name).into_owned();
     }
 
     fn record_arrivals(
@@ -3259,11 +3255,8 @@ impl State {
             grey: 0.0,
             key: contributor.key.clone(),
             name: contributor.name.clone(),
-            display_name: crate::display_name::middle_ellipsis(
-                &contributor.name,
-                crate::display_name::CONTRIBUTOR_GRAPHEMES,
-            )
-            .into_owned(),
+            display_name: crate::display_name::contributor(&contributor.name)
+                .into_owned(),
             display_until: Time::NEG_INFINITY,
             display_opacity: 0.0,
             portrait: contributor.portrait.clone(),
