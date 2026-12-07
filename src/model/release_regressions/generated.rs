@@ -1002,6 +1002,17 @@ fn glyph_settling() -> impl Strategy<Value = Case> {
     )
 }
 
+fn history_repositories(cases: u32) -> RangeInclusive<u8> {
+    let most = crate::tile_planner::property_size_for_cases(cases, 4, 4, 48);
+    2..=u8::try_from(most).unwrap()
+}
+
+#[test]
+fn scaled_generated_histories_reach_forty_eight_repositories() {
+    assert_eq!(history_repositories(4), 2..=4);
+    assert!(history_repositories(576).contains(&48));
+}
+
 /// Every invariant the replay audit checks, on every tick of generated histories whose
 /// repositories, commits, tree depth and names grow with `PROPTEST_CASES`.
 #[test]
@@ -1011,7 +1022,7 @@ fn generated_histories_keep_every_playback_invariant() {
     let size = |short, full| crate::tile_planner::property_size(4, short, full);
     let narrow = |short, full| u8::try_from(size(short, full)).unwrap();
     let histories = histories(
-        2..=narrow(4, 40),
+        history_repositories(config.cases),
         1..=u16::try_from(size(6, 40)).unwrap(),
         0..=narrow(1, 8),
         6..=size(12, 400),

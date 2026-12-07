@@ -47,9 +47,23 @@ pub(crate) fn property_config(default_cases: u32) -> proptest::test_runner::Conf
 /// the square root of the multiple `PROPTEST_CASES` asks for, up to `full` (inclusive).
 #[cfg(test)]
 pub(crate) fn property_size(default_cases: u32, short: usize, full: usize) -> usize {
+    property_size_for_cases(
+        property_config(default_cases).cases,
+        default_cases,
+        short,
+        full,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn property_size_for_cases(
+    requested_cases: u32,
+    default_cases: u32,
+    short: usize,
+    full: usize,
+) -> usize {
     let cases = |count: u32| usize::try_from(count).expect("case counts fit usize");
-    let requested = cases(property_config(default_cases).cases);
-    (short * short * requested / cases(default_cases))
+    (short * short * cases(requested_cases) / cases(default_cases))
         .isqrt()
         .clamp(short, full)
 }
