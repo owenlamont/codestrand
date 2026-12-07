@@ -703,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an explicit video command, graphics adapter and run bound"]
+    #[ignore = "requires a graphics adapter and a CODESTRAND_PROOF_ARGS export command fixture"]
     fn diagnosed_video_export() {
         use bevy::prelude::{PostUpdate, Res};
         use std::sync::{Arc, Mutex};
@@ -773,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a graphics adapter and an explicit history fixture"]
+    #[ignore = "requires a graphics adapter and a CODESTRAND_SAMPLE_MANIFEST history fixture"]
     fn streaming_history_sample_export() {
         let (source, output) = sample_source();
         let started = Instant::now();

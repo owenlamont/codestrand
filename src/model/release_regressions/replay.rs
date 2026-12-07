@@ -134,6 +134,9 @@ struct ContributorFrame {
     position: Vec3,
     presence: f32,
     dock: Option<(slots::Dock, Vec3)>,
+    /// Whether the contributor sits on its dock rather than casting away from it.
+    docked: bool,
+    gutter: Option<crate::layout::packing::Tile>,
     carry: Carry,
     travelling: bool,
     fading_lifecycle: bool,
@@ -157,6 +160,11 @@ impl ContributorFrame {
             dock: dock
                 .zip(gutter)
                 .map(|(dock, tile)| (dock, slots::world(dock.on_network(tile)))),
+            docked: ring_dock.is_some()
+                || avatar.slot.as_ref().is_some_and(|slot| {
+                    avatar.position.distance_squared(slot.world()) < 1e-8
+                }),
+            gutter,
             carry: if ring_dock.is_some() {
                 Carry::Ring
             } else if avatar.transmitting
@@ -201,6 +209,8 @@ struct Audit {
     glyph_ratios: Vec<(f32, u64, usize, usize)>,
     glyph_exemption_ticks: Vec<u64>,
     item_counts: Vec<(usize, u64)>,
+    slots: crate::model::slots::tests::SlotAudit,
+    treemap: crate::model::treemap::TileAudit,
 }
 
 #[derive(Clone, Copy)]
@@ -221,6 +231,17 @@ pub(super) fn replay(
     options: &Options,
     tick_limit: impl Into<TickLimit>,
     fault: Fault,
+) -> Result<Replay, TestCaseError> {
+    replay_checked(events, labels, options, (tick_limit, fault), |_| Ok(()))
+}
+
+/// [`replay`], then `check` on the same planned simulation at the end of playback.
+pub(super) fn replay_checked(
+    events: Vec<Event>,
+    labels: &[String],
+    options: &Options,
+    (tick_limit, fault): (impl Into<TickLimit>, Fault),
+    check: impl FnOnce(&mut Simulation) -> TestCaseResult,
 ) -> Result<Replay, TestCaseError> {
     const FPS: u16 = 60;
     let started = Instant::now();
@@ -314,7 +335,9 @@ pub(super) fn replay(
                 "settled glass does not fill its field around the gutters: {:?}",
                 audit.report
             );
-            return Ok(audit.finish(&sim));
+            let report = audit.finish(&mut sim);
+            check(&mut sim)?;
+            return Ok(report);
         }
     }
     Err(TestCaseError::fail(format!(
@@ -360,7 +383,10 @@ fn retained_identity(sim: &Simulation, tick: u64) -> Option<(String, u64)> {
 }
 
 impl Audit {
-    fn finish(mut self, sim: &Simulation) -> Replay {
+    fn finish(mut self, sim: &mut Simulation) -> Replay {
+        let frames = self.report.ticks;
+        std::mem::take(&mut self.slots).finish(sim, frames);
+        crate::model::treemap::TileAudit::finish(sim, frames);
         let mut exits: Vec<_> =
             sim.repository_exits.iter().flatten().copied().collect();
         exits.sort_unstable_by_key(|exit| exit.start);
@@ -383,6 +409,13 @@ impl Audit {
     ) -> TestCaseResult {
         let tick = sim.state.tick;
         self.report.ticks = u32::try_from(tick).unwrap();
+        self.slots.observe(sim, self.report.ticks);
+        self.treemap.observe(sim, self.report.ticks);
+        prop_assert!(
+            sim.packing.lookups_match_scan(sim.clock.rows(tick).0),
+            "tick {}: tile event lookups differ from a scan of every event",
+            tick
+        );
         prop_assert_eq!(
             sim.state.next_event,
             sim.schedule.applied(tick),
@@ -777,6 +810,13 @@ impl Audit {
                 );
             }
         }
+        prop_assert!(
+            sim.ray_leaves_its_avatar(beam),
+            "tick {}: the ray to {} leaves neither {}'s disc nor a ring they cast from",
+            tick,
+            target,
+            avatar.name,
+        );
         Ok(())
     }
 
@@ -808,13 +848,17 @@ impl Audit {
                         "tick {tick}: {name} lost their casting dock"
                     )));
                 };
+                let carried = match before.gutter.zip(after.gutter) {
+                    Some((old, new)) if !before.docked => {
+                        slots::spot_carry(before.position, old, new)
+                    }
+                    _ => anchor - old_anchor,
+                };
                 prop_assert!(
                     before.repository == after.repository
                         && old_dock == dock
                         && after.presence >= before.presence - 1e-5
-                        && (after.position - before.position)
-                            .distance(anchor - old_anchor)
-                            < 1e-4,
+                        && (after.position - before.position).distance(carried) < 1e-4,
                     "tick {}: {} moved or faded while casting in repo {}",
                     tick,
                     name,
@@ -833,8 +877,13 @@ impl Audit {
                             && before.carry != Carry::None
                             && !sim.travel.travelling(author, tick)
                     })
-                    .map_or(Vec3::ZERO, |((dock, anchor), tile)| {
-                        slots::world(dock.on_network(tile)) - anchor
+                    .map_or(Vec3::ZERO, |((dock, anchor), tile)| match before.gutter {
+                        Some(old)
+                            if before.carry == Carry::Casting && !before.docked =>
+                        {
+                            slots::spot_carry(before.position, old, tile)
+                        }
+                        _ => slots::world(dock.on_network(tile)) - anchor,
                     });
                 if before.carry == Carry::Parked && carried.length() > cap {
                     carried = Vec3::ZERO;

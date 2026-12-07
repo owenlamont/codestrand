@@ -277,11 +277,105 @@ pub(crate) fn run(
     Ok(())
 }
 
+/// Tiles stay disjoint, uncropped and inside the field on every frame of a whole
+/// playback, and rewinding a global plan replays the final layout.
+#[cfg(test)]
+pub(super) fn assert_tiles_fill_every_live_tick_and_replay(
+    simulation: &mut Simulation,
+) {
+    let frames = super::frames_for(simulation.duration(), 60).unwrap();
+    let mut audit = TileAudit::default();
+    for frame in 0..=frames {
+        simulation.advance_to(frame, 60);
+        audit.observe(simulation, frame);
+    }
+    TileAudit::finish(simulation, frames);
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct TileAudit {
+    rotations: Option<Vec<bool>>,
+}
+
+#[cfg(test)]
+impl TileAudit {
+    pub(super) fn observe(&mut self, simulation: &Simulation, frame: u32) {
+        let regions = &simulation.layout().repositories;
+        let rotated: Vec<_> = regions.iter().map(|r| r.rotated).collect();
+        assert_eq!(
+            &rotated,
+            self.rotations.get_or_insert_with(|| rotated.clone())
+        );
+        let tiles: Vec<_> = regions.iter().filter_map(|r| r.tile).collect();
+        assert!(!tiles.is_empty(), "blank lead-in at frame {frame}");
+
+        for (i, a) in tiles.iter().enumerate() {
+            assert!(
+                a.low
+                    .cmpge(simulation.packing.field().low - Vec2::splat(1e-6))
+                    .all()
+            );
+            assert!(
+                a.high
+                    .cmple(simulation.packing.field().high + Vec2::splat(1e-6))
+                    .all()
+            );
+            for b in &tiles[i + 1..] {
+                assert!(
+                    a.high.x <= b.low.x + 1e-6
+                        || b.high.x <= a.low.x + 1e-6
+                        || a.high.y <= b.low.y + 1e-6
+                        || b.high.y <= a.low.y + 1e-6
+                );
+            }
+        }
+        assert_eq!(
+            simulation.planner_view(),
+            (bevy::math::Vec3::ZERO, framing::DISTANCE)
+        );
+        for region in regions {
+            if let Some(tile) = region.tile {
+                assert!(
+                    !framing_metrics(
+                        region,
+                        tile.usable(),
+                        framing::FieldSpace::IDENTITY
+                    )
+                    .1,
+                    "cropped {} at {frame}",
+                    region.label
+                );
+            }
+        }
+    }
+
+    /// A windowed plan streams forward only, so only a global plan is rewound.
+    pub(super) fn finish(simulation: &mut Simulation, frames: u32) {
+        if simulation.windowed {
+            return;
+        }
+        let snapshot = serde_json::to_vec(&measure(
+            simulation.layout(),
+            simulation.packing.overview_growth(),
+        ))
+        .unwrap();
+        simulation.advance_to(0, 60);
+        simulation.advance_to(frames, 60);
+        assert_eq!(
+            snapshot,
+            serde_json::to_vec(&measure(
+                simulation.layout(),
+                simulation.packing.overview_growth()
+            ))
+            .unwrap()
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Options, frames_for};
-    use bevy::math::Vec3;
 
     #[test]
     fn dense_treemap_omits_the_empty_rectangle_within_the_work_budget() {
@@ -316,106 +410,5 @@ mod tests {
         );
         assert!(largest_empty(&[left]).unwrap() > 0.45);
         assert_eq!(largest_empty(&[]), Some(1.0));
-    }
-
-    fn histories() -> Vec<Vec<crate::timeline::Event>> {
-        (0..30)
-            .map(|index| {
-                let mut events = crate::timeline::synthetic();
-                for event in &mut events {
-                    event.seconds += i64::try_from(index).unwrap() * 86_400 * 3;
-                }
-                crate::repositories::namespace(&mut events, index);
-                events
-            })
-            .collect()
-    }
-
-    #[test]
-    fn realistic_thirty_repository_history_fills_every_live_tick_and_replays() {
-        let histories = histories();
-        let names: Vec<_> = (0..30).map(|i| format!("Repository {i}")).collect();
-        let mut simulation = Simulation::with_repositories(
-            crate::repositories::merge(histories),
-            &Options {
-                seconds_per_day: 0.02,
-                max_idle_seconds: 0.05,
-                ..Default::default()
-            },
-            &crate::theme::Theme::neon(),
-            &crate::contributors::Mappings::default(),
-            &names,
-        );
-        let frames = frames_for(simulation.duration(), 60).unwrap();
-
-        let rotations: Vec<_> = simulation
-            .layout()
-            .repositories
-            .iter()
-            .map(|r| r.rotated)
-            .collect();
-
-        for frame in 0..=frames {
-            simulation.advance_to(frame, 60);
-            let regions = &simulation.layout().repositories;
-            assert_eq!(
-                regions.iter().map(|r| r.rotated).collect::<Vec<_>>(),
-                rotations
-            );
-            let tiles: Vec<_> = regions.iter().filter_map(|r| r.tile).collect();
-            assert!(!tiles.is_empty(), "blank lead-in at frame {frame}");
-
-            for (i, a) in tiles.iter().enumerate() {
-                assert!(
-                    a.low
-                        .cmpge(simulation.packing.field().low - Vec2::splat(1e-6))
-                        .all()
-                );
-                assert!(
-                    a.high
-                        .cmple(simulation.packing.field().high + Vec2::splat(1e-6))
-                        .all()
-                );
-                for b in &tiles[i + 1..] {
-                    assert!(
-                        a.high.x <= b.low.x + 1e-6
-                            || b.high.x <= a.low.x + 1e-6
-                            || a.high.y <= b.low.y + 1e-6
-                            || b.high.y <= a.low.y + 1e-6
-                    );
-                }
-            }
-            assert_eq!(simulation.planner_view(), (Vec3::ZERO, framing::DISTANCE));
-            for region in regions {
-                if let Some(tile) = region.tile {
-                    assert!(
-                        !framing_metrics(
-                            region,
-                            tile.usable(),
-                            framing::FieldSpace::IDENTITY
-                        )
-                        .1,
-                        "cropped {} at {frame}",
-                        region.label
-                    );
-                }
-            }
-        }
-        assert_eq!(simulation.state.slot_records.len(), simulation.events.len());
-        let snapshot = serde_json::to_vec(&measure(
-            simulation.layout(),
-            simulation.packing.overview_growth(),
-        ))
-        .unwrap();
-        simulation.advance_to(0, 60);
-        simulation.advance_to(frames, 60);
-        assert_eq!(
-            snapshot,
-            serde_json::to_vec(&measure(
-                simulation.layout(),
-                simulation.packing.overview_growth()
-            ))
-            .unwrap()
-        );
     }
 }

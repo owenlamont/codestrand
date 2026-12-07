@@ -134,6 +134,13 @@ impl FragmentPace {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WalkInOverride {
+    Apply,
+    Ignore,
+}
+
 #[derive(Clone)]
 pub(super) struct Options {
     pub available_memory: u64,
@@ -155,6 +162,8 @@ pub(super) struct Options {
     pub eager_windows: bool,
     #[cfg(test)]
     pub advance_all_files: bool,
+    #[cfg(test)]
+    pub walk_in_override: WalkInOverride,
     #[cfg(test)]
     pub window_hook: Option<streaming::WindowHook>,
     /// Runs every replay even where its result is already held; tests compare against it.
@@ -272,6 +281,8 @@ impl Default for Options {
             #[cfg(test)]
             advance_all_files: false,
             #[cfg(test)]
+            walk_in_override: WalkInOverride::Apply,
+            #[cfg(test)]
             window_hook: None,
             replay_everything: false,
             region_threads: 0,
@@ -308,6 +319,8 @@ struct Pulse {
     targets: Vec<(Target, f32, u32, u32)>,
     aggregated: bool,
     samples: Vec<(u64, crate::diff_samples::Sample)>,
+    /// Seconds the author walked in before casting.
+    prelude: f32,
 }
 
 impl Pulse {
@@ -420,6 +433,8 @@ pub(super) struct Avatar {
     pub grey: f32,
     pub key: Key,
     pub name: String,
+    /// `name` as drawn: shortened in the middle past a fixed grapheme cap.
+    pub display_name: String,
     display_until: Time,
     display_opacity: f32,
     pub portrait: Option<std::sync::Arc<crate::avatars::Portrait>>,
@@ -459,7 +474,7 @@ pub(super) struct Avatar {
     settled: f32,
     /// Where the name stood when a walk to a seat began; it fades out there over the
     /// walk's first half while the name at the seat fades in over the second.
-    leaving_name: Option<Vec2>,
+    leaving_name: Option<names::Placement>,
     /// The seat offset last parked at, whose change starts a settle.
     seat: Vec2,
     travelling: bool,
@@ -467,6 +482,13 @@ pub(super) struct Avatar {
 }
 
 impl Avatar {
+    /// Gives the avatar `name` and the shortened form it is drawn with.
+    #[cfg(test)]
+    pub(super) fn rename(&mut self, name: &str) {
+        self.name = name.to_owned();
+        self.display_name = crate::display_name::contributor(name).into_owned();
+    }
+
     fn record_arrivals(
         &mut self,
         start: Time,
@@ -543,7 +565,6 @@ impl Avatar {
 
     fn recovery_step(
         &self,
-        repository: usize,
         gutter: Option<crate::layout::packing::Tile>,
         radius: f32,
         reach: f32,
@@ -554,8 +575,7 @@ impl Avatar {
         let distance = self.position.distance(slot.world());
         let displaced = gutter.is_some() && !self.beside_gutter(gutter, radius);
         if self.presence <= 0.0
-            || !((displaced && distance > AT_SEAT)
-                || (repository != self.repository && distance > reach))
+            || !((displaced && distance > AT_SEAT) || distance > reach)
         {
             return None;
         }
@@ -612,7 +632,7 @@ impl Avatar {
                 .flatten();
             if seated && self.presence > 0.0 && distance > 1e-4 && distance < reach {
                 self.settle = Some((self.position, now));
-                self.leaving_name = before.map(|name| name.point);
+                self.leaving_name = before;
             }
             let seat = match self.settle {
                 Some((from, begun)) if now - begun < SETTLE_SECONDS => {
@@ -839,6 +859,23 @@ pub(super) struct Simulation {
     caption_plan: Vec<caption::Transition>,
     packing: crate::layout::packing::Packing,
     envelopes: Vec<slots::Envelope>,
+    /// Per commit, when playback with moving avatars last shows its pulse, so the
+    /// layout-only envelope replay keeps sampling its targets that long.
+    pulse_until: Vec<Time>,
+    /// Per commit, the last replay tick its envelope sampled.
+    envelope_sampled: Vec<Time>,
+    /// Per commit, the walk-in playback with moving avatars gives it, or NaN; the
+    /// layout-only envelope replay delays that commit's arrivals by as much.
+    walk_in: Vec<f32>,
+    /// `walk_in` while the envelope replay runs, and empty otherwise.
+    prelude_override: Vec<f32>,
+    /// Per commit, the walk-in the latest envelope replay showing it used, or NaN.
+    envelope_preludes: Vec<f32>,
+    /// Per commit, the target bounds a cover round saw playback show outside its
+    /// envelope, kept in its envelope from then on.
+    shown_targets: Vec<slots::Envelope>,
+    /// The latest time a cover round saw a pulse shown, which envelope replays reach.
+    replay_until: Time,
     pub repository_boundary: crate::repositories::Boundary,
     pub(super) diff_text_distance: f32,
     events: windows::Events,
@@ -868,6 +905,8 @@ pub(super) struct Simulation {
     /// Lets a test advance every file in every replay, to compare against holding them.
     #[cfg(test)]
     advance_all_files: bool,
+    #[cfg(test)]
+    walk_in_override: WalkInOverride,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1142,6 +1181,7 @@ impl Simulation {
         simulation.align_travel_arrivals();
         simulation.repair_walk_departures(options, &padding);
         simulation.measure_cast_end()?;
+        simulation.cover_playback_pulses(slots::PULSE_COVER_ROUNDS)?;
         {
             let _phase = trace.phase(Phase::Caption);
             simulation.caption_plan =
@@ -1369,6 +1409,13 @@ impl Simulation {
             caption_plan: Vec::new(),
             packing: crate::layout::packing::Packing::default(),
             envelopes: Vec::new(),
+            pulse_until: Vec::new(),
+            envelope_sampled: Vec::new(),
+            walk_in: Vec::new(),
+            prelude_override: Vec::new(),
+            envelope_preludes: Vec::new(),
+            shown_targets: Vec::new(),
+            replay_until: Time::ZERO,
             repository_boundary: crate::repositories::Boundary::default(),
             diff_text_distance: 1.0,
             events: events.range(start..end),
@@ -1396,6 +1443,8 @@ impl Simulation {
             ready_end: None,
             #[cfg(test)]
             advance_all_files: options.advance_all_files,
+            #[cfg(test)]
+            walk_in_override: options.walk_in_override,
         };
         simulation.births = simulation.births_for(&simulation.schedule);
         let snapshots = simulation.plan_repositories(prior_active, options)?;
@@ -1627,6 +1676,11 @@ impl Simulation {
     /// Frames of whole playback at `fps`, counted from `end_tick` without an `f32` hop.
     pub(crate) fn frames(&self, fps: u16) -> anyhow::Result<u32> {
         frames_for_ticks(self.end_tick(), fps)
+    }
+
+    #[cfg(test)]
+    pub(super) fn tile_motions(&self) -> usize {
+        self.packing.rebalances().count()
     }
 
     pub(super) fn repository_effect(&self, repository: usize) -> (f32, f32, f32) {
@@ -1999,7 +2053,16 @@ impl Simulation {
                 break;
             };
             let behind = state.left_behind(event);
-            let cast_end = state.begin(event, start, &mut self.file_ids, &self.travel);
+            let planned = self
+                .prelude_override
+                .get(state.next_event)
+                .copied()
+                .filter(|prelude| prelude.is_finite());
+            #[cfg(test)]
+            let planned =
+                planned.filter(|_| self.walk_in_override == WalkInOverride::Apply);
+            let cast_end =
+                state.begin(event, start, (&mut self.file_ids, &self.travel), planned);
             if self.visuals != Visuals::None {
                 state.cast_end = state.cast_end.max(cast_end);
                 self.travel.cast_end = self.travel.cast_end.max(cast_end);
@@ -2621,7 +2684,7 @@ impl Simulation {
             clippy::cast_sign_loss,
             reason = "a whole character count bounded by the tile width"
         )]
-        let fits = ((width - 8.0) / (8.6 * scale)).floor().max(1.0) as usize;
+        let fits = ((width - 10.0) / (8.6 * scale)).floor().max(1.0) as usize;
         (names::elide(&text, fits), scale)
     }
 
@@ -2710,7 +2773,11 @@ impl Simulation {
         let (index, text) = match target {
             Target::File(id) => {
                 let file = layout.file(id)?;
-                (file.dir, file.name().to_owned())
+                let name = crate::display_name::middle_ellipsis(
+                    file.name(),
+                    crate::display_name::FILE_GRAPHEMES,
+                );
+                (file.dir, name.into_owned())
             }
             Target::Dir(index) => {
                 (index, format!("{}/", layout.directory_label(index)))
@@ -2803,19 +2870,18 @@ impl State {
             };
             let from = slot.dock.on_network(before);
             let to = slot.dock.on_network(after);
-            let anchored = avatar.transmitting
-                || carried_seat.is_some()
-                || avatar.position.distance_squared(slot.world()) < 1e-8;
+            let docked = avatar.position.distance_squared(slot.world()) < 1e-8;
             slot.point += to - from;
-            if anchored {
+            if docked || avatar.transmitting || carried_seat.is_some() {
                 let maximum = self.avatar_max_speed
                     * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
                     * tick_seconds();
-                avatar.follow_dock(
-                    slots::world(to) - slots::world(from),
-                    maximum,
-                    carried_seat,
-                );
+                let translation = if docked || carried_seat.is_some() {
+                    slots::world(to) - slots::world(from)
+                } else {
+                    slots::spot_carry(avatar.position, before, after)
+                };
+                avatar.follow_dock(translation, maximum, carried_seat);
             }
         }
     }
@@ -2948,9 +3014,9 @@ impl State {
                 join(avatar.position, point).unwrap_or(avatar.position)
             });
             let gutter = self.layout.repositories[avatar.repository].gutter;
-            let route = avatar.travel_point(planned, self.tick, gutter).or_else(|| {
-                avatar.recovery_step(repository, gutter, radius, reach, join)
-            });
+            let route = avatar
+                .travel_point(planned, self.tick, gutter)
+                .or_else(|| avatar.recovery_step(gutter, radius, reach, join));
             avatar.gutter_entry = gutter_entry;
             let (target, offset) =
                 avatar.seat_target(|| plan.approaching_departure(index, self.tick));
@@ -3189,6 +3255,8 @@ impl State {
             grey: 0.0,
             key: contributor.key.clone(),
             name: contributor.name.clone(),
+            display_name: crate::display_name::contributor(&contributor.name)
+                .into_owned(),
             display_until: Time::NEG_INFINITY,
             display_opacity: 0.0,
             portrait: contributor.portrait.clone(),
@@ -3273,12 +3341,14 @@ impl State {
 
     /// Applies the event's changes for its author and gathers every participant into
     /// one group, whose single pulse belongs to the author.
+    /// Starts `event`'s pulse; `planned_prelude`, when given, replaces the walk-in the
+    /// author's live position would set.
     fn begin(
         &mut self,
         event: &Event,
         start: Time,
-        file_ids: &mut HashMap<String, FileIdentity>,
-        travel: &travel::Plan,
+        (file_ids, travel): (&mut HashMap<String, FileIdentity>, &travel::Plan),
+        planned_prelude: Option<f32>,
     ) -> Time {
         let participants = self.participants(event, start);
         let author = participants[0];
@@ -3295,7 +3365,7 @@ impl State {
                 0.0
             };
         let approach = self.return_to_cast_seconds(event.repository, author, travel);
-        let prelude = prelude.max(approach);
+        let prelude = planned_prelude.unwrap_or(prelude.max(approach));
         let arrival_revision = self.layout.revision();
         let mut touched = BTreeMap::new();
         let mut samples = Vec::new();
@@ -3369,6 +3439,7 @@ impl State {
             targets,
             aggregated,
             samples,
+            prelude,
         });
         self.capacities = self.compute_capacities();
         if approach > 0.0 {

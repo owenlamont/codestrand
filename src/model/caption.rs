@@ -21,6 +21,16 @@ pub(crate) const TOP: f32 = 360.0 - BAR_HEIGHT - BUFFER;
 pub(crate) const HEADING_LEFT: f32 = 24.0;
 pub(crate) const HEADING_SIZE: f32 = 18.0;
 
+use crate::display_name::columns;
+
+fn shown_repository(label: &str) -> std::borrow::Cow<'_, str> {
+    crate::display_name::middle_ellipsis(label, crate::display_name::TITLE_GRAPHEMES)
+}
+
+fn shown_contributor(name: &str) -> std::borrow::Cow<'_, str> {
+    crate::display_name::contributor(name)
+}
+
 pub(super) fn outside(rect: Rect, margin: f32) -> f32 {
     let low = Vec2::new(-640.0 + margin, BOTTOM + margin);
     let high = Vec2::new(640.0 - margin, TOP - margin);
@@ -58,14 +68,14 @@ impl Columns {
             sim.events
                 .iter()
                 .map(|event| match field {
-                    0 => super::date(event.seconds).chars().count(),
-                    2 => event
-                        .contributor
-                        .as_ref()
-                        .expect("resolved contributor")
-                        .name
-                        .chars()
-                        .count(),
+                    0 => columns(&super::date(event.seconds)),
+                    2 => columns(&shown_contributor(
+                        &event
+                            .contributor
+                            .as_ref()
+                            .expect("resolved contributor")
+                            .name,
+                    )),
                     _ => unreachable!(),
                 })
                 .max()
@@ -77,7 +87,7 @@ impl Columns {
                 sim.layout()
                     .repositories
                     .iter()
-                    .map(|r| r.label.chars().count())
+                    .map(|r| columns(&shown_repository(&r.label)))
                     .max()
                     .unwrap_or(0),
                 longest(2),
@@ -89,7 +99,7 @@ impl Columns {
                 },
                 crate::theme::ThemeName::ALL
                     .iter()
-                    .map(|t| t.title().chars().count())
+                    .map(|t| columns(t.title()))
                     .max()
                     .expect("available themes"),
             ],
@@ -195,13 +205,10 @@ impl Simulation {
         [
             event.map_or_else(String::new, |e| super::date(e.seconds)),
             self.caption_repository()
-                .map_or_else(String::new, |(_, r)| r.to_owned()),
+                .map_or_else(String::new, |(_, r)| shown_repository(r).into_owned()),
             event.map_or_else(String::new, |e| {
-                e.contributor
-                    .as_ref()
-                    .expect("resolved contributor")
-                    .name
-                    .clone()
+                let contributor = e.contributor.as_ref().expect("resolved contributor");
+                shown_contributor(&contributor.name).into_owned()
             }),
             format!(
                 "commit {:>digits$} / {}",
@@ -317,7 +324,7 @@ mod tests {
                 sim.caption_fields()
                     .iter()
                     .zip(columns.widths)
-                    .all(|(text, width)| text.chars().count() <= width)
+                    .all(|(text, width)| crate::display_name::columns(text) <= width)
             );
             if sim.commit() != previous {
                 let (repo, name) = sim.caption_repository().unwrap();

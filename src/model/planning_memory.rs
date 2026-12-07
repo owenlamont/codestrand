@@ -1,6 +1,6 @@
 use std::{collections::HashSet, mem::size_of};
 
-use super::{Options, Schedule, frames_for, travel};
+use super::{Options, Schedule, Time, frames_for, slots, travel};
 use crate::{
     layout::RepositoryRegion,
     timeline::{Event, FileChange, Kind},
@@ -150,6 +150,7 @@ pub(super) fn check(
     let bytes = global.max(
         retained
             + pose_bytes.max(snapshot_bytes)
+            + cover_bytes(selected.len())
             + frames * (8 * size_of::<Vec<()>>()) as u128,
     );
     check_bytes(bytes, options.available_memory, options.memory_cap)?;
@@ -320,6 +321,17 @@ fn layout_bytes(
     (retained, peak, count)
 }
 
+fn cover_bytes(commits: usize) -> u128 {
+    // Prefix buffers and the uncovered list can double capacity while growing.
+    let prefix = 2
+        * (2 * size_of::<Time>()
+            + 3 * size_of::<f32>()
+            + size_of::<slots::Envelope>()
+            + size_of::<usize>());
+    slots::Shown::estimated_bytes(commits)
+        + commits as u128 * (prefix + size_of::<Time>()) as u128
+}
+
 fn check_streaming(
     events: &[Event],
     selected: &[Event],
@@ -353,7 +365,8 @@ fn check_streaming(
     let states = super::streaming::STATE_COPIES * checkpoint;
     let windows = super::streaming::PLAN_COPIES * window;
     let global_states = super::streaming::GLOBAL_STATE_COPIES * checkpoint;
-    let bytes = (global + global_states).max(retained + states + windows);
+    let cover = cover_bytes(selected.len());
+    let bytes = (global + global_states).max(retained + states + windows + cover);
     if let Some(replay) = &options.replay {
         let available = u128::from(options.available_memory);
         let limit = available.saturating_sub(bytes).min(available / 8);
@@ -364,10 +377,10 @@ fn check_streaming(
     }
     if options.trace.on() {
         eprintln!(
-            "streaming_memory global_peak={global} global_retained={retained} window={window} checkpoint={checkpoint} global_states={global_states} window_states={states} total={bytes}"
+            "streaming_memory global_peak={global} global_retained={retained} window={window} checkpoint={checkpoint} cover={cover} global_states={global_states} window_states={states} total={bytes}"
         );
     }
-    check_bytes(bytes, options.available_memory, options.memory_cap).map_err(|error| error.context(format!("streaming memory: global peak {global} plus state copies {global_states}, global retained {retained}, three windows {windows}, ten window state copies {states}")))?;
+    check_bytes(bytes, options.available_memory, options.memory_cap).map_err(|error| error.context(format!("streaming memory: global peak {global} plus state copies {global_states}, global retained {retained}, three windows {windows}, ten window state copies {states}, cover scratch {cover}")))?;
     let remaining = u128::from(options.available_memory) - bytes;
     let replay = if options.replay.is_some() {
         remaining.min(u128::from(options.available_memory) / 8)
@@ -380,6 +393,34 @@ fn check_streaming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_preflight_reserves_cover_scratch_for_the_commit_prefix() {
+        let events = vec![crate::timeline::synthetic().remove(0); 1024];
+        let schedule = Schedule::with_padding(&events[..1], 1.0, 1.0, |_| 0);
+        let remaining = |selected: &[Event], available_memory| {
+            check_streaming(
+                &events[..1],
+                selected,
+                &Options {
+                    travel_window_seconds: Some(1.0),
+                    available_memory,
+                    ..Options::default()
+                },
+                &["Repo".into()],
+                (&schedule, schedule.duration()),
+                &schedule,
+                (0, 0),
+            )
+        };
+        let available = u64::MAX;
+        let short = remaining(&events[..1], available).unwrap();
+        let full = remaining(&events, available).unwrap();
+        assert!(short - full >= slots::Shown::estimated_bytes(events.len() - 1));
+        let full_bytes = available - u64::try_from(full).unwrap();
+        assert!(remaining(&events[..1], full_bytes - 1).is_ok());
+        assert!(remaining(&events, full_bytes - 1).is_err());
+    }
 
     #[test]
     fn refusal_reports_estimated_memory_and_limit() {

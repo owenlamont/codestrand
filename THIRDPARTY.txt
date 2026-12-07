@@ -5154,8 +5154,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  getrandom 0.4.3
-  Source: https://crates.io/api/v1/crates/getrandom/0.4.3/download
+  getrandom 0.4.4
+  Source: https://crates.io/api/v1/crates/getrandom/0.4.4/download
 
 Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
@@ -7613,8 +7613,8 @@ Used by:
   Source: https://crates.io/api/v1/crates/objc2/0.6.5/download
   profiling 1.0.18
   Source: https://crates.io/api/v1/crates/profiling/1.0.18/download
-  r-efi 6.0.0
-  Source: https://crates.io/api/v1/crates/r-efi/6.0.0/download
+  r-efi 7.2.0
+  Source: https://crates.io/api/v1/crates/r-efi/7.2.0/download
   rustls-platform-verifier-android 0.2.0
   Source: https://crates.io/api/v1/crates/rustls-platform-verifier-android/0.2.0/download
   taffy 0.14.0
@@ -8343,8 +8343,8 @@ Used by:
   Source: https://crates.io/api/v1/crates/serde_core/1.0.229/download
   serde_derive 1.0.229
   Source: https://crates.io/api/v1/crates/serde_derive/1.0.229/download
-  serde_json 1.0.154
-  Source: https://crates.io/api/v1/crates/serde_json/1.0.154/download
+  serde_json 1.0.157
+  Source: https://crates.io/api/v1/crates/serde_json/1.0.157/download
   simd_cesu8 1.2.0
   Source: https://crates.io/api/v1/crates/simd_cesu8/1.2.0/download
   smol_str 0.2.2

@@ -1,22 +1,113 @@
+use std::{cell::RefCell, collections::HashMap};
+
 use bevy::math::{Rect, Vec2};
+use parley::{
+    FontContext, FontFamily, Layout, LayoutContext, StyleProperty, TextWrapMode,
+    fontique::{Collection, CollectionOptions, SourceCache},
+};
 
 pub(super) fn scale(active: usize) -> f32 {
     (1.0 / (1.0 + super::count(active.saturating_sub(3)) * 0.035).sqrt()).max(0.72)
 }
 
+use crate::display_name::columns;
+
+/// `text` cut to at most `limit` display columns, ending in `…`, without splitting a
+/// grapheme cluster.
 pub(super) fn elide(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
+    if columns(text) <= limit {
         return text.to_owned();
     }
-    text.chars()
-        .take(limit.saturating_sub(1))
-        .chain(['…'])
-        .collect()
+    let mut kept = String::new();
+    let mut used = 0;
+    for cluster in unicode_segmentation::UnicodeSegmentation::graphemes(text, true) {
+        used += columns(cluster);
+        if used >= limit {
+            break;
+        }
+        kept.push_str(cluster);
+    }
+    kept.push('…');
+    kept
 }
 
+const LABEL_FONT_SIZE: f32 = 14.0;
+const WIDTH_CACHE_ENTRIES: usize = 4096;
+const MAX_CACHED_LABEL_BYTES: usize = 1024;
+
+thread_local! {
+    static LABEL_WIDTHS: RefCell<LabelWidths> = RefCell::new(LabelWidths::new());
+}
+
+struct LabelWidths {
+    fonts: FontContext,
+    layout: LayoutContext<()>,
+    widths: HashMap<String, f32>,
+}
+
+impl LabelWidths {
+    fn new() -> Self {
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        for bytes in [
+            include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf").as_slice(),
+            include_bytes!("../../assets/fonts/ShareTechMono-Regular.ttf").as_slice(),
+            include_bytes!("../../assets/fonts/Fraunces[SOFT,WONK,opsz,wght].ttf")
+                .as_slice(),
+        ] {
+            collection.register_fonts(bytes.to_vec().into(), None);
+        }
+        Self {
+            fonts: FontContext {
+                collection,
+                source_cache: SourceCache::default(),
+            },
+            layout: LayoutContext::new(),
+            widths: HashMap::new(),
+        }
+    }
+
+    fn width(&mut self, text: &str) -> f32 {
+        if let Some(&width) = self.widths.get(text) {
+            return width;
+        }
+        let upper = text.to_uppercase();
+        // Bevy's default Fira Mono is 8.4 px per glyph at the label font size.
+        let mut width = 8.6 * super::count(columns(text).max(columns(&upper)));
+        for text in [text, &upper] {
+            for family in [
+                "Fraunces, IBM Plex Mono",
+                "Share Tech Mono, IBM Plex Mono",
+                "IBM Plex Mono",
+            ] {
+                let mut builder =
+                    self.layout.ranged_builder(&mut self.fonts, text, 1.0, true);
+                builder
+                    .push_default(StyleProperty::FontFamily(FontFamily::from(family)));
+                builder.push_default(StyleProperty::FontSize(LABEL_FONT_SIZE));
+                builder.push_default(StyleProperty::TextWrapMode(TextWrapMode::NoWrap));
+                let mut layout: Layout<()> = builder.build(text);
+                layout.break_all_lines(None);
+                width = width.max(layout.full_width());
+            }
+        }
+        let width = width.ceil();
+        if text.len() <= MAX_CACHED_LABEL_BYTES {
+            if self.widths.len() == WIDTH_CACHE_ENTRIES {
+                self.widths.clear();
+            }
+            self.widths.insert(text.to_owned(), width);
+        }
+        width
+    }
+}
+
+/// Bounds every bundled theme font, including the upper-case form used by small caps.
 pub(crate) fn rect(point: Vec2, text: &str, scale: f32, height: f32) -> Rect {
-    let width = 8.0 + 8.6 * super::count(text.chars().count()) * scale;
-    Rect::from_corners(point, point + Vec2::new(width, height * scale + 4.0))
+    let width = LABEL_WIDTHS.with_borrow_mut(|widths| widths.width(text));
+    Rect::from_corners(point, point + Vec2::new(width + 10.0, height + 4.0) * scale)
 }
 
 pub(super) fn top_left_rect(point: Vec2, text: &str, scale: f32, height: f32) -> Rect {
@@ -78,6 +169,22 @@ impl super::State {
 mod tests {
     use super::*;
 
+    #[test]
+    fn contributor_with_255_combining_marks_displays_an_ellipsis() {
+        let name = format!("a{}", "\u{301}".repeat(255));
+        let mut sim = simulation();
+        sim.advance_to(180, 60);
+        let avatar = &mut sim.state.avatars[0];
+        avatar.rename(&name);
+        assert!(
+            rect(Vec2::ZERO, &avatar.display_name, 1.0, 20.0)
+                .width()
+                .is_finite()
+        );
+        assert_eq!(avatar.display_name, "…");
+        assert_eq!(avatar.name, name);
+    }
+
     fn simulation() -> super::super::Simulation {
         let events = (0..24)
             .map(|index| {
@@ -113,7 +220,7 @@ mod tests {
             let body =
                 Vec2::new((super::super::count(index) - 0.5) * size.x * 0.9, 280.0);
             avatar.position = super::super::slots::world(body);
-            avatar.name = format!("Contributor {index}");
+            avatar.rename(&format!("Contributor {index}"));
             avatar.presence = 1.0;
             let angle = std::f32::consts::FRAC_PI_2;
             let bounds =
@@ -124,7 +231,7 @@ mod tests {
                 angle,
                 angular_velocity: 0.0,
                 commit: 0,
-                text: avatar.name.clone(),
+                text: avatar.display_name.clone(),
                 scale,
                 motion: Motion {
                     goal: angle,
@@ -175,12 +282,12 @@ mod tests {
                 -400.0 + super::super::count(index) * 160.0,
                 300.0,
             ));
-            avatar.name = format!("Contributor {index} {}", "long name ".repeat(20));
+            avatar.rename(&format!("Contributor {index} {}", "long name ".repeat(20)));
             avatar.presence = 1.0;
             avatar.name_visibility.placement = None;
         }
         let quiet = sim.state.avatars.last_mut().unwrap();
-        quiet.name = "Uncrowded contributor".into();
+        quiet.rename("Uncrowded contributor");
         quiet.position = super::super::slots::world(Vec2::new(0.0, -200.0));
         sim.state.place_names(1.0 / 60.0, &sim.travel, &[]);
         let names: Vec<_> = sim
@@ -189,7 +296,7 @@ mod tests {
             .iter()
             .map(|a| sim.state.avatar_label(a))
             .collect();
-        assert!(names.iter().any(|l| l.text.ends_with('…')));
+        assert!(names.iter().any(|l| l.text.contains('…')));
         assert_eq!(names.last().unwrap().text, "Uncrowded contributor");
         let rectangles: Vec<_> = names
             .iter()
@@ -273,7 +380,7 @@ mod tests {
         sim.state.pulses.clear();
         let avatar = &mut sim.state.avatars[0];
         avatar.position = super::super::slots::world(Vec2::ZERO);
-        avatar.name = "Ada Lovelace".into();
+        avatar.rename("Ada Lovelace");
         avatar.presence = 1.0;
         avatar.name_visibility.placement = None;
         sim.state.place_names(1.0 / 60.0, &sim.travel, &[]);
@@ -294,7 +401,7 @@ mod tests {
             placement.body,
             rect(
                 Vec2::ZERO,
-                &avatar.name,
+                &avatar.display_name,
                 crate::model::LabelKind::Avatar.font_scale(),
                 sim.state.geometry.label_height,
             )

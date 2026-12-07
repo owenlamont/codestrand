@@ -18,11 +18,55 @@ pub use layout::packing::reflow::Layout;
 #[cfg(test)]
 pub(crate) use layout::packing::reflow::motion_checks::verify as verify_cover;
 pub use layout::packing::reflow::paced::Program as MotionPlan;
+#[cfg(test)]
+pub(crate) use layout::packing::reflow::paced::events_visited;
 pub use layout::packing::{Space, Tile};
 pub use model::RepositoryExit;
 pub use pacing::Pacing;
 
 pub const REPOSITORY_FADE_TICKS: u64 = 150;
+
+/// Proptest settings for an invariant property: `default_cases` generated cases, or
+/// the count in `PROPTEST_CASES` when set, and no regression files.
+#[cfg(test)]
+pub(crate) fn property_config(default_cases: u32) -> proptest::test_runner::Config {
+    let defaults = proptest::test_runner::Config::default();
+    let cases = if std::env::var_os("PROPTEST_CASES").is_some() {
+        defaults.cases
+    } else {
+        default_cases
+    };
+    proptest::test_runner::Config {
+        cases,
+        failure_persistence: None,
+        ..defaults
+    }
+}
+
+/// The largest input a property generates: `short` at its `default_cases`, growing with
+/// the square root of the multiple `PROPTEST_CASES` asks for, up to `full` (inclusive).
+#[cfg(test)]
+pub(crate) fn property_size(default_cases: u32, short: usize, full: usize) -> usize {
+    property_size_for_cases(
+        property_config(default_cases).cases,
+        default_cases,
+        short,
+        full,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn property_size_for_cases(
+    requested_cases: u32,
+    default_cases: u32,
+    short: usize,
+    full: usize,
+) -> usize {
+    let cases = |count: u32| usize::try_from(count).expect("case counts fit usize");
+    (short * short * cases(requested_cases) / cases(default_cases))
+        .isqrt()
+        .clamp(short, full)
+}
 
 pub(crate) use layout::packing::{MAX_REBALANCE_TILES, timing};
 #[cfg(test)]
