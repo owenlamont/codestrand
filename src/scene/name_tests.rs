@@ -562,6 +562,88 @@ fn atlas_wide_contributor_letters_fit_the_estimated_label() {
         .unwrap();
 }
 
+#[test]
+fn shaped_contributor_label_wider_than_its_estimate_fits_the_planned_box() {
+    use bevy::{
+        picking::{InteractionPlugin, PickingPlugin},
+        text::TextLayoutInfo,
+        ui::UiPlugin,
+    };
+
+    let (mut app, mut font) = font_app(Fonts::Bundled);
+    app.add_plugins((
+        bevy::input::InputPlugin,
+        UiPlugin,
+        PickingPlugin,
+        InteractionPlugin,
+    ))
+    .init_asset::<Image>()
+    .init_asset::<TextureAtlasLayout>();
+    add_scene_systems(&mut app);
+    let theme = Theme::neon();
+    let point = Vec2::new(100.75, 200.25);
+    let scale = 0.75;
+    let text = "WWWWWWWWWWWWWWWW";
+    let planned = model::label_rect(point, text, scale, theme.label_height);
+    let world = app.world_mut();
+    let camera = world
+        .spawn(Camera {
+            computed: bevy::camera::ComputedCameraValues {
+                target_info: Some(bevy::camera::RenderTargetInfo {
+                    physical_size: UVec2::new(1280, 720),
+                    scale_factor: 1.0,
+                }),
+                ..default()
+            },
+            ..default()
+        })
+        .id();
+    grow_labels(world, 1, &theme, camera);
+    let chosen = model::Label {
+        repository: None,
+        position: Vec3::ZERO,
+        text: text.to_owned(),
+        kind: model::LabelKind::Avatar,
+        scale,
+        opacity: 1.0,
+        priority: 1.0,
+    };
+    sync_labels(world, vec![(chosen, point, 1.0)], &theme);
+    let label = world
+        .query_filtered::<Entity, With<Label>>()
+        .single(world)
+        .unwrap();
+    // A larger bundled font gives reproducible oversized glyphs on every host.
+    font.font_size = bevy::text::FontSize::Px(42.0);
+    world.entity_mut(label).insert(font);
+
+    for _ in 0..2 {
+        app.update();
+        let world = app.world();
+        let layout = world.get::<TextLayoutInfo>(label).unwrap();
+        let node = world.get::<ComputedNode>(label).unwrap();
+        let transform = *world.get::<UiGlobalTransform>(label).unwrap();
+        assert_eq!(layout.glyphs.len(), 16);
+        assert!(layout.size.x * scale > planned.width());
+        assert!(transform.transform_vector2(Vec2::X).length() > 0.0);
+        assert!(transform.transform_vector2(Vec2::X).length() < scale);
+        assert_eq!(
+            transform.transform_vector2(Vec2::X).length(),
+            transform.transform_vector2(Vec2::Y).length(),
+        );
+        let planned = planned.inflate(0.001);
+        let origin = node.content_box().min;
+        for glyph in &layout.glyphs {
+            let ink = Rect::from_center_size(
+                origin + glyph.position,
+                glyph.atlas_info.rect.size(),
+            );
+            assert!(planned.contains(transform * ink.min));
+            assert!(planned.contains(transform * ink.max));
+        }
+    }
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config {
         failure_persistence: None,
