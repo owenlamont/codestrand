@@ -27,9 +27,9 @@ cargo nextest run --locked --manifest-path crates/tile-planner-tests/Cargo.toml 
 ```
 
 By default the count-timeline property runs 32 cases of at most four repositories, and
-two-row timelines of up to 64 tiles. `PROPTEST_CASES` is the one knob: raising it raises
+two-row timelines of up to eight tiles. `PROPTEST_CASES` is the one knob: raising it raises
 the case count, the most repositories per timeline, up to 64, and the largest two-row
-timeline, up to 256 tiles at 512 cases. A 256-tile case plans in about four minutes, so
+timeline, up to 256 tiles at 1024 cases. A 256-tile case plans in about four minutes, so
 set `PROPTEST_TIMEOUT=300000` there. One branch plans every history with a
 one-nanosecond planning time. Fix every shrunk failure before raising the knob further.
 Each generated case runs in a subprocess with a 10-second timeout, and shrinking stops

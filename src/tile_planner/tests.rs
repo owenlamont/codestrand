@@ -285,11 +285,18 @@ fn repositories() -> usize {
 }
 
 /// Tile counts the two-row timelines draw from, reaching 256 at high case counts.
-fn two_row_tiles() -> Vec<usize> {
-    let most = super::property_size(32, 64, 256);
+fn two_row_tiles(cases: u32) -> Vec<usize> {
+    let most = (cases / 4).clamp(8, 256) as usize;
     std::iter::successors(Some(4_usize), |&count| Some(count * 2))
         .take_while(|&count| count <= most)
         .collect()
+}
+
+#[test]
+fn two_row_timelines_reserve_large_tile_counts_for_scaled_runs() {
+    assert_eq!(two_row_tiles(32), [4, 8]);
+    assert_eq!(two_row_tiles(256).last(), Some(&64));
+    assert_eq!(two_row_tiles(1024).last(), Some(&256));
 }
 
 fn assert_produced(timeline: Timeline<'_>) {
@@ -690,7 +697,7 @@ fn count_cases() -> impl Strategy<Value = CountCase> {
                 visit,
                 instant,
             }),
-        2 => prop::sample::select(two_row_tiles())
+        2 => prop::sample::select(two_row_tiles(super::property_config(32).cases))
             .prop_flat_map(|count| {
                 (prop::collection::vec(1_u16..100, 2 * count), Just(count))
             })
