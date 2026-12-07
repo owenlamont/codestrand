@@ -1405,6 +1405,7 @@ pub(crate) mod tests {
             assert_eq!(reordered.source, expected);
             let pacing = plan.pacing();
             if busy {
+                assert_eq!(plan.search_cost.searches, 1);
                 assert!(pacing.service_tick(1, 63) < reordered.start);
                 assert!(reordered.start >= pacing.service_tick(1, 63) + 12);
                 assert!(

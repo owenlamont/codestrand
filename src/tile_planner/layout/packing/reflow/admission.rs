@@ -289,30 +289,39 @@ impl Attempt<'_, '_> {
             return Ok((self.ranked(debt, birth, memory, budget)?, None));
         }
         let current_counts = counts(window.counts_at);
-        if lag == u32::MAX
-            && since.is_some()
+        let deadline = since.and_then(|since| self.clock.deadline(since, lag as usize));
+        if since.is_some()
+            && deadline.is_none_or(|tick| self.ready < tick)
             && self.ready < window.source_end
             && self.clock.next_service(self.arrived).is_some()
         {
-            let arriving = self
-                .target
-                .tiles
-                .iter()
-                .zip(&self.current.tiles)
-                .any(|(after, before)| after.is_some() && before.is_none());
+            let arriving = lag == u32::MAX
+                && self
+                    .target
+                    .tiles
+                    .iter()
+                    .zip(&self.current.tiles)
+                    .any(|(after, before)| after.is_some() && before.is_none());
             let ranks = arriving.then(|| counts(window.forecast_at));
+            let latest = window
+                .next_layout
+                .into_iter()
+                .chain(deadline)
+                .fold(window.forecast_at, usize::min);
             if let Some((event, retry)) = self.opportunity(
                 &current_counts,
                 ranks.as_deref(),
-                window
-                    .next_layout
-                    .map_or(window.forecast_at, |tick| tick.min(window.forecast_at)),
+                latest,
                 budget,
                 debt,
             ) {
                 return Ok((
                     event,
-                    (retry > self.ready).then_some(retry.min(window.source_end)),
+                    (retry > self.ready)
+                        .then_some(retry.min(window.source_end))
+                        .into_iter()
+                        .chain(deadline)
+                        .min(),
                 ));
             }
         }
@@ -381,7 +390,14 @@ impl Attempt<'_, '_> {
                     Sequence::new(self.current.clone(), step.current, step.moves);
                 let mut event = self.schedule_sequence(sequence, None, 1);
                 let can_pause = self.can_pause(&event, debt);
-                let start = if can_pause {
+                let motion_end = event.start + event.sequence.ticks;
+                let idle = self.space.motion.max_reorder_lag != u32::MAX
+                    && motion_end <= latest + (self.arrived - self.ready)
+                    && self
+                        .clock
+                        .next_service(self.arrived)
+                        .is_some_and(|next| motion_end <= next);
+                let start = if can_pause || idle {
                     event.start
                 } else if let Some(start) =
                     self.clock

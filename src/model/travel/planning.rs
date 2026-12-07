@@ -1,6 +1,6 @@
 use super::{
-    Capture, HALF, Pose, Rect, Route, RouteProof, Router, Trip, TripKind, Vec2,
-    fade_clearance, ticks_duration,
+    Capture, HALF, Pose, Rect, Route, RouteFailure, RouteProof, Router, Trip, TripKind,
+    Vec2, fade_clearance, ticks_duration,
 };
 use crate::layout::packing::Tile;
 
@@ -83,6 +83,33 @@ fn route_clearance(capture: &Capture, trip: &Trip, tick: u64, point: Vec2) -> bo
     capture.obstacles.as_ref().is_none_or(|obstacles| {
         !obstacles.affects(trip) || obstacles.clears(trip, tick, point)
     })
+}
+
+#[derive(Default)]
+struct GutterNetwork<'a> {
+    row: &'a [Option<Tile>],
+    cells: Vec<Rect>,
+}
+
+impl<'a> GutterNetwork<'a> {
+    fn cells(&mut self, row: &'a [Option<Tile>]) -> &[Rect] {
+        if !std::ptr::eq(self.row, row) {
+            self.row = row;
+            self.cells = super::network(row.iter().flatten().copied());
+        }
+        &self.cells
+    }
+
+    fn contains(&mut self, row: &'a [Option<Tile>], point: Vec2) -> bool {
+        if std::ptr::eq(self.row, row) {
+            return super::on_network(point, &self.cells);
+        }
+        // Only points away from tile perimeters need the synthetic gap connections.
+        row.iter()
+            .flatten()
+            .any(|&tile| super::on_perimeter(point, super::field_rect(tile)))
+            || super::on_network(point, self.cells(row))
+    }
 }
 
 fn point_on_tile(tile: Tile, fraction: Vec2) -> Vec2 {
@@ -221,6 +248,7 @@ fn moving_route(
     let target_fraction =
         (*points.last()? / HALF - target.low) / (target.high - target.low);
     let mut track = Vec::new();
+    let mut network = GutterNetwork::default();
     for offset in 0..=trip.arrival - trip.departure {
         let tick = trip.departure + offset;
         let row = capture.row(tick);
@@ -260,8 +288,7 @@ fn moving_route(
             Vec2::new(anchors[leg][0].at(row, 0)?, anchors[leg][1].at(row, 1)?)
                 .lerp(b, u)
         };
-        let cells = super::network(row.iter().flatten().copied());
-        if !super::on_network(point, &cells)
+        if !network.contains(row, point)
             || !hard_clearance(capture, tick, point)
             || (trip.departure < tick
                 && tick < trip.arrival
@@ -326,6 +353,49 @@ enum Search {
     Repair { blocked: Option<Vec2>, pace: f32 },
 }
 
+struct CandidatePath<'a> {
+    row: &'a [Option<Tile>],
+    endpoints: [[u32; 2]; 2],
+    result: Result<Vec<Vec2>, RouteFailure>,
+}
+
+#[derive(Default)]
+struct DeparturePaths<'a> {
+    network: GutterNetwork<'a>,
+    cached: Option<CandidatePath<'a>>,
+}
+
+impl<'a> DeparturePaths<'a> {
+    fn get(
+        &mut self,
+        row: &'a [Option<Tile>],
+        [source, target]: [Vec2; 2],
+        blocked: Option<Vec2>,
+        router: &mut Router,
+    ) -> Result<&[Vec2], &RouteFailure> {
+        let endpoints =
+            [source, target].map(|point| point.to_array().map(f32::to_bits));
+        if self.cached.as_ref().is_some_and(|previous| {
+            !std::ptr::eq(previous.row, row) || previous.endpoints != endpoints
+        }) {
+            self.cached = None;
+        }
+        self.cached
+            .get_or_insert_with(|| CandidatePath {
+                row,
+                endpoints,
+                result: router.route_avoiding(
+                    source,
+                    target,
+                    self.network.cells(row),
+                    blocked,
+                ),
+            })
+            .result
+            .as_deref()
+    }
+}
+
 fn retain_shared_berth(
     capture: &Capture,
     trip: &Trip,
@@ -372,6 +442,7 @@ fn search(
     };
     let target_fraction = (template.destination / HALF - target_tile.low)
         / (target_tile.high - target_tile.low);
+    let mut paths = DeparturePaths::default();
     for offset in 0..template.arrival - first {
         let begin = if align {
             template.arrival - 1 - offset
@@ -391,8 +462,7 @@ fn search(
             continue;
         }
         let target = point_on_tile(target_tile, target_fraction);
-        let cells = super::network(row.iter().flatten().copied());
-        let points = match router.route_avoiding(source, target, &cells, blocked) {
+        let points = match paths.get(row, [source, target], blocked, router) {
             Ok(points) => points,
             Err(e) => {
                 best.failure = Some(e.name());
@@ -412,11 +482,11 @@ fn search(
         candidate.departure = begin;
         candidate.source = source;
         let animation_delay = release.saturating_sub(begin);
-        candidate.route = Route::new(&points, speed * pace);
+        candidate.route = Route::new(points, speed * pace);
         if let Some(route) = moving_route(
             capture,
             &candidate,
-            &points,
+            points,
             begin,
             speed,
             animation_delay,
@@ -426,7 +496,7 @@ fn search(
             || route.track != template.route.track)
         {
             candidate.route = route;
-            candidate.proof = Some(route_proof(&points, begin));
+            candidate.proof = Some(route_proof(points, begin));
             candidate.fade = false;
             candidate.failure = None;
             return candidate;
@@ -434,7 +504,7 @@ fn search(
         if !align && best.route.is_empty() {
             best = candidate;
             best.route.duration += ticks_duration(animation_delay);
-            best.proof = Some(route_proof(&points, begin));
+            best.proof = Some(route_proof(points, begin));
             best.fade = true;
             best.failure = Some("moving_network");
             best.cutoff = Some(begin);
@@ -884,6 +954,43 @@ pub(super) fn align_arrivals<'a>(
 mod tests {
     use super::super::{Plan, Service, slots::Dock};
     use super::*;
+
+    #[test]
+    fn a_gutter_route_can_cross_the_gap_between_tile_perimeters() {
+        let cell = |left, right| {
+            Some(Tile {
+                low: Vec2::new(left, 0.0) / HALF,
+                high: Vec2::new(right, 20.0) / HALF,
+            })
+        };
+        let split = [cell(0.0, 20.0), cell(40.0, 60.0)];
+        let joined = [cell(0.0, 30.0), cell(30.0, 60.0)];
+        let mut network = GutterNetwork::default();
+        let gap = Vec2::new(30.0, 0.0);
+        assert!(network.contains(&split, Vec2::new(10.0, 0.0)));
+        assert!(network.contains(&split, gap));
+        assert!(!network.contains(&split, Vec2::new(30.0, 10.0)));
+        assert!(network.contains(&joined, Vec2::new(30.0, 10.0)));
+    }
+
+    #[test]
+    fn a_stationary_gutter_shares_the_path_between_departure_candidates() {
+        let capture = fixture();
+        let (trips, _) = trips(&capture, 480.0, crate::model::BotTravel::Walk, true);
+        let trip = &trips[0];
+        let mut router = Router::default();
+        let aligned = search(
+            &capture,
+            trip,
+            trip.departure,
+            480.0,
+            &mut router,
+            Search::Align,
+        );
+        assert!(aligned.departure > trip.departure);
+        assert_eq!(aligned.route.track.last(), Some(&trip.destination));
+        assert_eq!(router.epochs, 1);
+    }
 
     #[test]
     fn a_walk_crosses_an_open_gap_between_tile_edges() {
