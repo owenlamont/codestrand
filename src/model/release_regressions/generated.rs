@@ -1416,6 +1416,18 @@ fn a_frozen_envelope_covers_its_targets_after_the_window_boundary() {
 /// arrivals; the envelope replay, whose avatars do not move, must delay them as much.
 #[test]
 fn an_envelope_replays_the_walk_in_that_delays_its_arrivals() {
+    let (events, labels, options) = walk_in_history();
+    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+}
+
+#[test]
+fn unsettled_walk_ins_keep_the_targets_playback_showed() {
+    let (events, labels, mut options) = walk_in_history();
+    options.walk_in_override = crate::model::WalkInOverride::Ignore;
+    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+}
+
+fn walk_in_history() -> (Vec<Event>, Vec<String>, Options) {
     let history = History {
         repositories: 2,
         files_per_repo: 2,
@@ -1451,8 +1463,7 @@ fn an_envelope_replays_the_walk_in_that_delays_its_arrivals() {
         window_seconds: Some(3.5),
         max_reorder_lag: 0,
     };
-    let (events, labels, options) = history.scenario(Some(&variation));
-    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+    history.scenario(Some(&variation))
 }
 
 /// Commit 13's author casts from the bottom-left corner, 43 units from its dock on the

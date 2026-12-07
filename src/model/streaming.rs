@@ -322,6 +322,8 @@ impl Simulation {
             tick_times, window, boundaries, windowed, stream, ready_end,
             #[cfg(test)]
             advance_all_files,
+            #[cfg(test)]
+            walk_in_override,
         });
         debug_assert!(
             self.window.is_none()

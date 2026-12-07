@@ -3388,8 +3388,15 @@ pub(super) mod tests {
                 .flatten()
                 .unwrap();
                 let relative = (projected - tile.low) / (tile.high - tile.low);
-                assert!(relative.cmpge(envelope.low - Vec2::splat(1e-4)).all());
-                assert!(relative.cmple(envelope.high + Vec2::splat(1e-4)).all());
+                assert!(
+                    relative.cmpge(envelope.low - Vec2::splat(1e-4)).all()
+                        && relative.cmple(envelope.high + Vec2::splat(1e-4)).all(),
+                    "commit {} at tick {}: target {relative:?} outside envelope {:?}..{:?}",
+                    pulse.commit,
+                    sim.state.tick,
+                    envelope.low,
+                    envelope.high,
+                );
             }
         }
     }
@@ -3992,19 +3999,6 @@ pub(super) mod tests {
                 .filter_map(|(index, commit)| (index != 1).then_some(commit))
                 .collect::<Vec<_>>()
         );
-        validate(&mut sim);
-    }
-
-    /// A walk-in before casting keeps commit 165's pulse 0.88 s past the layout-only
-    /// replay, so its envelope must sample those ticks too.
-    /// Every commit's envelope is replayed with a 30-second walk-in playback never
-    /// uses, so no round settles; the fallback keeps the targets playback showed.
-    #[test]
-    fn unsettled_walk_ins_keep_the_targets_playback_showed() {
-        let mut sim = staggered(4, 3);
-        sim.walk_in = vec![30.0; sim.events.len()];
-        sim.plan_avatar_envelopes(None);
-        sim.cover_playback_pulses(0).unwrap();
         validate(&mut sim);
     }
 

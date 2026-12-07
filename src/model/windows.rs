@@ -446,6 +446,8 @@ impl Simulation {
             ready_end: Some(ready),
             #[cfg(test)]
             advance_all_files: self.advance_all_files,
+            #[cfg(test)]
+            walk_in_override: super::WalkInOverride::Apply,
         }
     }
 

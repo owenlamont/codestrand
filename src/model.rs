@@ -134,6 +134,13 @@ impl FragmentPace {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WalkInOverride {
+    Apply,
+    Ignore,
+}
+
 #[derive(Clone)]
 pub(super) struct Options {
     pub available_memory: u64,
@@ -155,6 +162,8 @@ pub(super) struct Options {
     pub eager_windows: bool,
     #[cfg(test)]
     pub advance_all_files: bool,
+    #[cfg(test)]
+    pub walk_in_override: WalkInOverride,
     #[cfg(test)]
     pub window_hook: Option<streaming::WindowHook>,
     /// Runs every replay even where its result is already held; tests compare against it.
@@ -271,6 +280,8 @@ impl Default for Options {
             eager_windows: false,
             #[cfg(test)]
             advance_all_files: false,
+            #[cfg(test)]
+            walk_in_override: WalkInOverride::Apply,
             #[cfg(test)]
             window_hook: None,
             replay_everything: false,
@@ -898,6 +909,8 @@ pub(super) struct Simulation {
     /// Lets a test advance every file in every replay, to compare against holding them.
     #[cfg(test)]
     advance_all_files: bool,
+    #[cfg(test)]
+    walk_in_override: WalkInOverride,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1434,6 +1447,8 @@ impl Simulation {
             ready_end: None,
             #[cfg(test)]
             advance_all_files: options.advance_all_files,
+            #[cfg(test)]
+            walk_in_override: options.walk_in_override,
         };
         simulation.births = simulation.births_for(&simulation.schedule);
         let snapshots = simulation.plan_repositories(prior_active, options)?;
@@ -2047,6 +2062,9 @@ impl Simulation {
                 .get(state.next_event)
                 .copied()
                 .filter(|prelude| prelude.is_finite());
+            #[cfg(test)]
+            let planned =
+                planned.filter(|_| self.walk_in_override == WalkInOverride::Apply);
             let cast_end =
                 state.begin(event, start, (&mut self.file_ids, &self.travel), planned);
             if self.visuals != Visuals::None {
