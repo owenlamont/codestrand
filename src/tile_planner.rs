@@ -16,6 +16,8 @@ pub(crate) mod diagnostics;
 
 pub use layout::packing::reflow::Layout;
 #[cfg(test)]
+pub(crate) use layout::packing::reflow::motion_checks::PlaybackAudit;
+#[cfg(test)]
 pub(crate) use layout::packing::reflow::motion_checks::verify as verify_cover;
 pub use layout::packing::reflow::paced::Program as MotionPlan;
 #[cfg(test)]

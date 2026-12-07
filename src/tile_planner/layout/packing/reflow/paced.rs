@@ -119,6 +119,32 @@ impl Event {
             && arrived >= self.start.saturating_sub(fade)
     }
 
+    #[cfg(test)]
+    fn archive_cells(&self, tick: usize) -> impl Iterator<Item = super::Tile> + '_ {
+        self.sequence
+            .motions
+            .iter()
+            .filter(move |motion| tick < self.start + motion.end)
+            .flat_map(move |motion| {
+                motion
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(local, &id)| {
+                        if !motion.lifecycle(local).1
+                            || self.sequence.after.tiles[id].is_some()
+                        {
+                            return None;
+                        }
+                        if tick < self.start + motion.start {
+                            self.sequence.before.gutters[id]
+                        } else {
+                            motion.motion.source().gutters[local]
+                        }
+                    })
+            })
+    }
+
     fn finish_started(&mut self, arrived: usize) -> bool {
         let target = self.sequence.after.clone();
         if !self
@@ -654,11 +680,23 @@ impl Program {
     }
 
     #[cfg(test)]
-    pub(crate) fn archiving(&self, tick: usize) -> bool {
-        self.events.iter().any(|event| {
-            event.start <= tick
-                && tick < event.end
-                && event.sequence.closing_at(tick - event.start)
+    pub(crate) fn archive_cells(&self, tick: usize) -> Vec<super::Tile> {
+        let fade = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
+            .expect("bounded fade");
+        self.events
+            .iter()
+            .filter(|event| {
+                event.start.saturating_sub(fade) <= tick
+                    && tick < event.start + event.sequence.ticks
+            })
+            .flat_map(|event| event.archive_cells(tick))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn moving_tile(&self, tick: usize, id: usize) -> bool {
+        self.reaching(tick).any(|event| {
+            tick < event.start + event.sequence.ticks && event.sequence.touches(id)
         })
     }
 

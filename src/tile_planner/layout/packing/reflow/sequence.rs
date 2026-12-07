@@ -245,7 +245,7 @@ impl Scheduled {
     }
 
     #[cfg(test)]
-    fn lifecycle(&self, local: usize) -> (bool, bool) {
+    pub(super) fn lifecycle(&self, local: usize) -> (bool, bool) {
         let absent = |tile: Option<Tile>| {
             tile.is_none_or(|tile| !tile.high.cmpgt(tile.low).all())
         };
@@ -684,14 +684,6 @@ impl Sequence {
                 let (birth, archive) = scheduled.lifecycle(local);
                 birth || archive
             })
-        })
-    }
-
-    #[cfg(test)]
-    pub fn closing_at(&self, tick: usize) -> bool {
-        self.active(tick).into_iter().any(|index| {
-            let scheduled = &self.motions[index];
-            (0..scheduled.members.len()).any(|local| scheduled.lifecycle(local).1)
         })
     }
 

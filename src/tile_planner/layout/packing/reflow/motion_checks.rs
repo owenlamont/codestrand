@@ -1,7 +1,7 @@
 use anyhow::ensure;
 use glam::Vec2;
 
-use super::{Tile, paced::Program};
+use super::{Tile, aspect_fits, coverage::gutters_connected, paced::Program};
 use crate::tile_planner::model::framing;
 
 pub(crate) fn history_timing(
@@ -51,23 +51,81 @@ pub(crate) fn hard(
     gutter: f32,
     ticks: usize,
 ) -> anyhow::Result<()> {
-    let ticks = program.layout_tick(ticks - 1) + 1;
-    verify(program, field, gutter, 0, ticks - 1)?;
-    let mut previous = Vec::new();
-    for tick in 0..ticks {
+    let mut audit = PlaybackAudit::default();
+    for tick in 0..=program.layout_tick(ticks - 1) {
+        audit.tick(program, field, gutter, tick)?;
+    }
+    Ok(())
+}
+
+pub(crate) use super::coverage::{gutter_bands, uncovered};
+
+#[derive(Default)]
+pub(crate) struct PlaybackAudit {
+    previous: Option<CoverFrame>,
+    out_of_cap: Vec<usize>,
+    pub longest_out_of_cap: usize,
+    pub out_of_cap_tile_ticks: usize,
+}
+
+#[derive(PartialEq)]
+struct CoverFrame {
+    visible: Vec<Tile>,
+    bands: Vec<Tile>,
+    archive: Vec<Tile>,
+}
+
+impl PlaybackAudit {
+    pub(crate) fn tick(
+        &mut self,
+        program: &Program,
+        field: Tile,
+        gutter: f32,
+        tick: usize,
+    ) -> anyhow::Result<()> {
         let layout = program.sample(tick);
-        for (id, tile) in layout.tiles.iter().enumerate() {
-            let Some(tile) = tile else { continue };
+        self.out_of_cap.resize(layout.tiles.len(), 0);
+        for (id, (head, duration)) in
+            layout.tiles.iter().zip(&mut self.out_of_cap).enumerate()
+        {
+            let Some(tile) = head else {
+                *duration = 0;
+                continue;
+            };
             ensure!(
                 tile.low.is_finite() && tile.high.is_finite(),
-                "non-finite tile at {tick}"
+                "non-finite head at tick {tick}, repository {id}"
             );
             ensure!(
-                program.minimum_side_exempt(tick, id)
-                    || tile.pixels().min_element() >= 16.0 - 0.001,
-                "minimum side at {tick}: {tile:?}"
+                tile.pixels().min_element() >= 16.0 - 0.001
+                    || program.minimum_side_exempt(tick, id),
+                "minimum side at tick {tick}, repository {id}: {:?}",
+                tile.pixels()
             );
+            if aspect_fits(*tile) {
+                *duration = 0;
+            } else {
+                ensure!(
+                    program.moving_tile(tick, id),
+                    "settled aspect at tick {tick}, repository {id}: {:?}",
+                    tile.pixels()
+                );
+                *duration += 1;
+                self.longest_out_of_cap = self.longest_out_of_cap.max(*duration);
+                self.out_of_cap_tile_ticks += 1;
+            }
         }
+        self.cover(program, field, gutter, tick, &layout)
+    }
+
+    fn cover(
+        &mut self,
+        program: &Program,
+        field: Tile,
+        gutter: f32,
+        tick: usize,
+        layout: &super::Layout,
+    ) -> anyhow::Result<()> {
         let visible: Vec<_> = layout
             .tiles
             .iter()
@@ -75,29 +133,69 @@ pub(crate) fn hard(
             .copied()
             .chain(program.trails(tick).into_iter().map(|(_, tile)| tile))
             .collect();
-        if visible == previous {
-            continue;
+        if visible.is_empty() {
+            self.previous = None;
+            return Ok(());
         }
+        let padding = Vec2::splat(gutter) / framing::VIEWPORT;
+        let archive = program.archive_cells(tick);
+        let bands: Vec<_> = layout
+            .gutters
+            .iter()
+            .flatten()
+            .copied()
+            .chain(archive.iter().copied())
+            .map(|cell| (cell, padding))
+            .chain(program.gutter_cells(tick))
+            .flat_map(|(cell, padding)| gutter_bands(cell, padding))
+            .collect();
+        let frame = CoverFrame {
+            visible,
+            bands,
+            archive,
+        };
+        if self.previous.as_ref() == Some(&frame) {
+            return Ok(());
+        }
+        let CoverFrame {
+            visible,
+            bands,
+            archive,
+        } = &frame;
+        let tolerance = 1e-6 * field.area().max(1.0);
         for (index, tile) in visible.iter().enumerate() {
             ensure!(
                 tile.low.is_finite() && tile.high.is_finite(),
-                "non-finite tail at {tick}"
+                "non-finite tile at tick {tick}"
             );
             for other in &visible[..index] {
                 let overlap = (tile.high.min(other.high) - tile.low.max(other.low))
                     .max(Vec2::ZERO);
                 ensure!(
-                    overlap.element_product() <= 1e-6 * field.area().max(1.0),
-                    "overlap at {tick}"
+                    overlap.element_product() <= tolerance,
+                    "overlap at tick {tick}"
                 );
             }
         }
-        previous = visible;
+        ensure!(
+            gutters_connected(field, bands),
+            "disconnected gutters at tick {tick}"
+        );
+        let rectangles: Vec<_> = visible
+            .iter()
+            .chain(bands)
+            .chain(archive)
+            .copied()
+            .collect();
+        let missing = uncovered(field, &rectangles);
+        ensure!(
+            missing <= f64::from(tolerance),
+            "non-gutter background at tick {tick}: uncovered area {missing}"
+        );
+        self.previous = Some(frame);
+        Ok(())
     }
-    Ok(())
 }
-
-pub(crate) use super::coverage::{gutter_bands, uncovered};
 
 pub(crate) fn verify(
     program: &Program,
@@ -106,61 +204,9 @@ pub(crate) fn verify(
     start: usize,
     end: usize,
 ) -> anyhow::Result<()> {
-    let padding = Vec2::splat(gutter) / framing::VIEWPORT;
-    let mut previous = None::<super::Layout>;
-    let mut previous_trails = Vec::new();
+    let mut audit = PlaybackAudit::default();
     for tick in start..=end {
-        let layout = program.sample(tick);
-        let trails = program.trails(tick);
-        if program
-            .events
-            .iter()
-            .any(|phase| phase.start <= tick && tick < phase.end)
-        {
-            previous = None;
-        } else {
-            if previous.as_ref().is_some_and(|last| {
-                last.tiles == layout.tiles && last.gutters == layout.gutters
-            }) && trails == previous_trails
-            {
-                continue;
-            }
-            previous = Some(layout.clone());
-            previous_trails.clone_from(&trails);
-        }
-        if layout.tiles.iter().all(Option::is_none) || program.archiving(tick) {
-            continue;
-        }
-        let mut rectangles: Vec<_> = layout
-            .tiles
-            .iter()
-            .flatten()
-            .copied()
-            .chain(trails.into_iter().map(|(_, tile)| tile))
-            .filter(|tile| tile.high.cmpgt(tile.low).all())
-            .map(|tile| Tile {
-                low: tile.low.max(field.low),
-                high: tile.high.min(field.high),
-            })
-            .collect();
-        let mut cells: Vec<_> = layout
-            .gutters
-            .iter()
-            .flatten()
-            .copied()
-            .map(|cell| (cell, padding))
-            .collect();
-        cells.extend(program.gutter_cells(tick));
-        rectangles.extend(
-            cells
-                .into_iter()
-                .flat_map(|(cell, padding)| gutter_bands(cell, padding)),
-        );
-        let missing = uncovered(field, &rectangles);
-        ensure!(
-            missing <= f64::from(1e-6 * field.area().max(1.0)),
-            "non-gutter background at tick {tick}: uncovered area {missing}"
-        );
+        audit.cover(program, field, gutter, tick, &program.sample(tick))?;
     }
     Ok(())
 }
