@@ -298,6 +298,12 @@ impl Simulation {
             caption_plan,
             packing,
             envelopes,
+            pulse_until,
+            envelope_sampled,
+            walk_in,
+            prelude_override,
+            envelope_preludes,
+            shown_targets,
             schedule,
             clock,
             births,
@@ -307,13 +313,17 @@ impl Simulation {
             travel,
         ) = retained_fields!(self, Simulation {
             file_ids, first_arrivals, finals, departures, repository_ends, caption_plan,
-            packing, envelopes, schedule, clock, births, initial, state, theme, travel;
-            repository_exits, caption_style, repository_boundary, ray_view,
+            packing, envelopes, pulse_until, envelope_sampled, walk_in, prelude_override,
+            envelope_preludes, shown_targets, schedule, clock, births,
+            initial, state, theme, travel;
+            repository_exits, caption_style, repository_boundary, ray_view, replay_until,
             diff_text_distance, events, offset, unread_before,
             total, playback_multiplier, heat_half_life, visuals, progress, trace,
             tick_times, window, boundaries, windowed, stream, ready_end,
             #[cfg(test)]
             advance_all_files,
+            #[cfg(test)]
+            walk_in_override,
         });
         debug_assert!(
             self.window.is_none()
@@ -346,6 +356,12 @@ impl Simulation {
             + buffer_bytes::<super::caption::Transition>(caption_plan.capacity())
             + packing.replay_bytes()
             + buffer_bytes::<super::slots::Envelope>(envelopes.capacity())
+            + buffer_bytes::<Time>(pulse_until.capacity())
+            + buffer_bytes::<Time>(envelope_sampled.capacity())
+            + buffer_bytes::<f32>(walk_in.capacity())
+            + buffer_bytes::<f32>(prelude_override.capacity())
+            + buffer_bytes::<f32>(envelope_preludes.capacity())
+            + buffer_bytes::<super::slots::Envelope>(shown_targets.capacity())
             + rays
             + schedule.replay_bytes()
             + clock.replay_bytes()

@@ -23,6 +23,7 @@ mod camera_path;
 mod config;
 mod contributors;
 mod diff_samples;
+mod display_name;
 mod encoder;
 mod export;
 mod history;
@@ -589,6 +590,8 @@ impl Source {
             window_hook: None,
             #[cfg(test)]
             advance_all_files: false,
+            #[cfg(test)]
+            walk_in_override: model::WalkInOverride::Apply,
             replay_everything: false,
             region_threads: 0,
             bot_travel: self.bot_travel,

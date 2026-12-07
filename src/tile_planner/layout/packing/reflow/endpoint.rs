@@ -690,7 +690,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 32, failure_persistence: None, ..ProptestConfig::default() })]
+        #![proptest_config(crate::tile_planner::property_config(32))]
         #[test]
         fn arbitrary_title_floors_keep_a_legal_endpoint(
             entries in prop::collection::vec((1u16..100, 16u16..1500, 16u16..200), 1..9),

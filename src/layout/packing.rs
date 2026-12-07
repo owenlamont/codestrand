@@ -384,9 +384,13 @@ impl Packing {
         )?;
         let growth = planned.growth;
         let program = planned.plan;
+        let cost = program.search_cost;
         eprintln!(
-            "tile planning worst_event_ms={:.3}",
-            program.worst_planning.as_secs_f64() * 1000.0
+            "tile planning worst_event_ms={:.3} searches={} expanded={} limit_hits={}",
+            program.worst_planning.as_secs_f64() * 1000.0,
+            cost.searches,
+            cost.expanded,
+            cost.limit_hits
         );
         items.truncate(regions.len());
         let samples = samples(items, &windows, &births, order[0], &exits);
@@ -515,6 +519,14 @@ impl Packing {
             program
                 .motion_intervals()
                 .map(|(a, b)| (a as u64, b as u64))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookups_match_scan(&self, tick: u64) -> bool {
+        self.lifecycle.as_ref().is_none_or(|program| {
+            program
+                .lookups_match_scan(usize::try_from(tick).expect("bounded layout tick"))
         })
     }
 

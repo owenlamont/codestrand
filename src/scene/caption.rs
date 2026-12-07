@@ -211,7 +211,7 @@ mod tests {
                 fields
                     .iter()
                     .zip(columns.widths)
-                    .all(|(text, width)| text.chars().count() <= width)
+                    .all(|(text, width)| crate::display_name::columns(text) <= width)
             );
         }
     }

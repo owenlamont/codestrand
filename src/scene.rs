@@ -11,7 +11,7 @@ use bevy::{
         render_resource::{Extent3d, TextureDimension, TextureFormat},
         view::{DebandDither, NoIndirectDrawing, Tonemapping},
     },
-    ui::UiSystems,
+    ui::{ComputedNode, UiGlobalTransform, UiSystems},
     window::ExitCondition,
     winit::WinitPlugin,
 };
@@ -83,8 +83,10 @@ struct AvatarCamera;
 #[derive(Resource)]
 struct FieldRoot(Entity);
 
-#[derive(Component)]
-struct Label;
+#[derive(Component, Default, PartialEq)]
+struct Label {
+    planned: Option<Rect>,
+}
 
 #[derive(Component)]
 struct DiffSample;
@@ -569,6 +571,12 @@ fn add_scene_systems(app: &mut App) {
                 .run_if(resource_exists::<Playback>),
         )
         .add_systems(PostUpdate, label_system.run_if(resource_exists::<Playback>))
+        .add_systems(
+            PostUpdate,
+            fit_contributor_labels
+                .in_set(UiSystems::PostLayout)
+                .after(bevy::ui::widget::text_system),
+        )
         .init_resource::<styling::FontAtlasBudget>()
         .add_systems(
             PostUpdate,
@@ -1465,26 +1473,37 @@ pub(super) fn animate(world: &mut World) {
             .set_ray_view(model::RayView::new(eye, *camera.forward()));
         world.resource_scope(|world, palette: Mut<Palette>| {
             world.resource_scope(|world, mut pools: Mut<Pools>| {
-                let simulation = &playback.0;
                 environment::place_ground(world);
-                sync_names(world, &mut pools, simulation);
-                if restored
-                    || !pools
-                        .sync_stamp
-                        .as_ref()
-                        .is_some_and(|stamp| stamp.matches(simulation))
-                {
-                    sync_files(world, &palette, &mut pools, simulation);
-                    sync_structure(world, &palette, &mut pools, simulation);
-                    pools.sync_stamp = Some(SyncStamp::new(simulation));
-                }
-                sync_activity(world, &palette, &mut pools, simulation);
-                sync_repository_regions(world, simulation);
-                environment::place_tile_floor(world, simulation);
-                titles::sync(world, simulation);
+                sync_frame(world, &palette, &mut pools, &playback.0, restored);
             });
         });
     });
+}
+
+/// Brings every scene entity to the simulation's current frame; `restored` forces the
+/// file and structure passes that otherwise run only when the simulation changed.
+fn sync_frame(
+    world: &mut World,
+    palette: &Palette,
+    pools: &mut Pools,
+    simulation: &Simulation,
+    restored: bool,
+) {
+    sync_names(world, pools, simulation);
+    if restored
+        || !pools
+            .sync_stamp
+            .as_ref()
+            .is_some_and(|stamp| stamp.matches(simulation))
+    {
+        sync_files(world, palette, pools, simulation);
+        sync_structure(world, palette, pools, simulation);
+        pools.sync_stamp = Some(SyncStamp::new(simulation));
+    }
+    sync_activity(world, palette, pools, simulation);
+    sync_repository_regions(world, simulation);
+    environment::place_tile_floor(world, simulation);
+    titles::sync(world, simulation);
 }
 
 fn sync_names(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
@@ -2436,7 +2455,7 @@ fn grow_labels(world: &mut World, needed: usize, theme: &Theme, camera: Entity) 
             ZIndex::default(),
             Visibility::Hidden,
             UiTargetCamera(camera),
-            Label,
+            Label::default(),
         ));
     }
 }
@@ -2516,7 +2535,7 @@ fn sync_labels(
         .query_filtered::<Entity, With<SceneCamera>>()
         .single(world)
         .ok();
-    let mut query = world.query_filtered::<(
+    let mut query = world.query::<(
         &mut Text,
         &mut Node,
         &mut Visibility,
@@ -2526,8 +2545,9 @@ fn sync_labels(
         &mut BackgroundColor,
         &mut BorderColor,
         &mut TextShadow,
+        &mut Label,
         Option<&mut UiTargetCamera>,
-    ), With<Label>>();
+    )>();
     let (emphasis_color, landmark_color) = (theme.label_emphasis, theme.label_landmark);
     let mut chosen = chosen.into_iter();
     for (
@@ -2542,6 +2562,7 @@ fn sync_labels(
             mut background,
             mut border,
             mut shadow,
+            mut fit,
             target,
         ),
     ) in query.iter_mut(world).enumerate()
@@ -2582,30 +2603,94 @@ fn sync_labels(
             if shadow.color != wanted_shadow {
                 shadow.color = wanted_shadow;
             }
-            let emphasis = label.kind != model::LabelKind::Landmark;
+            let ink = if label.kind == model::LabelKind::Landmark {
+                landmark_color
+            } else {
+                emphasis_color
+            };
+            color.set_if_neq(TextColor(ink.with_alpha(ink.alpha() * opacity)));
+            let planned = (label.kind == model::LabelKind::Avatar).then(|| {
+                model::label_rect(point, &label.text, label.scale, theme.label_height)
+            });
+            fit.set_if_neq(Label { planned });
             let label = if theme.label_style == crate::theme::LabelStyle::SmallCaps {
                 label.text.to_uppercase()
             } else {
                 label.text
             };
-            if text.0 != label {
-                text.0 = label;
-            }
+            text.set_if_neq(Text::new(label));
             if node.left != px(point.x) || node.top != px(point.y) {
                 node.left = px(point.x);
                 node.top = px(point.y);
             }
-            let wanted = if emphasis {
-                emphasis_color.with_alpha(emphasis_color.alpha() * opacity)
-            } else {
-                landmark_color.with_alpha(landmark_color.alpha() * opacity)
-            };
-            if color.0 != wanted {
-                color.0 = wanted;
-            }
             visibility.set_if_neq(Visibility::Inherited);
         } else {
             visibility.set_if_neq(Visibility::Hidden);
+        }
+    }
+}
+
+fn fit_contributor_labels(
+    mut labels: Query<(
+        &Label,
+        &Visibility,
+        &ComputedNode,
+        &bevy::text::TextLayoutInfo,
+        &TextShadow,
+        &mut UiGlobalTransform,
+    )>,
+) {
+    use bevy::math::Affine2;
+
+    for (label, visibility, node, layout, shadow, mut transform) in &mut labels {
+        let Some(planned) = label.planned else {
+            continue;
+        };
+        if *visibility == Visibility::Hidden || node.is_empty() {
+            continue;
+        }
+        let node_min = -node.size() * 0.5;
+        let origin = node.content_box().min;
+        let ink = layout.glyphs.iter().fold(Rect::EMPTY, |ink, glyph| {
+            ink.union(Rect::from_center_size(
+                origin + glyph.position,
+                glyph.atlas_info.rect.size(),
+            ))
+        });
+        let mut bounds = Rect::from_corners(node_min, -node_min).union(ink);
+        if shadow.color.alpha() > 0.0 {
+            let offset = shadow.offset / node.inverse_scale_factor();
+            bounds = bounds.union(Rect {
+                min: ink.min + offset,
+                max: ink.max + offset,
+            });
+        }
+        let planned = Rect {
+            min: planned.min / node.inverse_scale_factor(),
+            max: planned.max / node.inverse_scale_factor(),
+        };
+        let current = Affine2::from(*transform);
+        let drawn = Rect::from_corners(
+            current.transform_point2(bounds.min),
+            current.transform_point2(bounds.max),
+        );
+        if !planned.contains(drawn.min) || !planned.contains(drawn.max) {
+            // Bevy uses this same transform for the chip, glyphs and shadow.
+            let fit = (planned.size() / drawn.size()).min_element().min(1.0);
+            let matrix2 = current.matrix2 * fit;
+            let mut translation = planned.min - matrix2 * bounds.min;
+            if fit < 1.0 && !ink.is_empty() && ink.height() * matrix2.y_axis.y < 1.0 {
+                // Keep a hairline such as a three-em dash on a pixel sample.
+                let center = (matrix2 * ink.center() + translation).y;
+                let next_pixel_center = (center - 0.5).ceil() + 0.5;
+                let spare = (planned.height() - drawn.height() * fit).max(0.0);
+                translation.y += (next_pixel_center - center).min(spare);
+            }
+            *transform = Affine2 {
+                matrix2,
+                translation,
+            }
+            .into();
         }
     }
 }
@@ -3227,7 +3312,7 @@ mod tests {
                 BackgroundColor::default(),
                 BorderColor::default(),
                 TextShadow::default(),
-                Label,
+                Label::default(),
             ))
             .id();
         let theme = Theme::neon();

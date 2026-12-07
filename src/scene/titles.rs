@@ -363,6 +363,11 @@ fn title_mesh(
     tessellator: &mut FillTessellator,
     limit: usize,
 ) -> Option<(Mesh, Vec2, usize)> {
+    let shortened = crate::display_name::middle_ellipsis(
+        text,
+        crate::display_name::TITLE_GRAPHEMES,
+    );
+    let text = shortened.as_ref();
     if limit == 0 || text.chars().nth(MAX_TITLE_CHARS).is_some() {
         return None;
     }
@@ -676,7 +681,9 @@ mod tests {
         assert!(check_outline_limits(font, MAX_GLYPH_POINTS).is_some());
         assert!(check_outline_limits(font, 1).is_none());
         assert!(mesh_for_test("@", MAX_TITLE_BYTES).is_some());
-        assert!(mesh_for_test(&"@".repeat(MAX_TITLE_CHARS), usize::MAX).is_none());
+        let marked = format!("@{}", "\u{301}".repeat(MAX_TITLE_CHARS));
+        assert!(mesh_for_test(&marked, usize::MAX).is_none());
+        assert!(mesh_for_test(&"@".repeat(MAX_TITLE_CHARS), usize::MAX).is_some());
         assert!(mesh_for_test("next title", MAX_TITLE_BYTES).is_some());
     }
 

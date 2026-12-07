@@ -150,3 +150,48 @@ fn unchanged_file_and_structure_transforms_do_not_change() {
         );
     }
 }
+
+/// Two repositories that each gain a file on alternate days, so every day after the
+/// first two reflows their tiles.
+fn alternating_growth(days: i64) -> Simulation {
+    let events = (0..days)
+        .map(|day| {
+            let mut row = [Event::at(day * 86_400, vec![added(&format!("{day}.rs"))])];
+            crate::repositories::namespace(&mut row, usize::from(day % 2 == 1));
+            let [event] = row;
+            event
+        })
+        .collect();
+    Simulation::with_repositories(
+        events,
+        &model::Options::default(),
+        &Theme::neon(),
+        &crate::contributors::Mappings::default(),
+        &["first".into(), "second".into()],
+    )
+}
+
+/// Tile events read while syncing the scene to `frame`.
+fn tile_events_read_by_sync(simulation: &mut Simulation, frame: u32) -> usize {
+    simulation.advance_to(frame, 60);
+    let mut world = World::new();
+    world.init_resource::<Assets<Mesh>>();
+    world.init_resource::<Assets<Image>>();
+    world.init_resource::<Assets<StandardMaterial>>();
+    let palette = Palette::new(&mut world, simulation.theme());
+    let mut pools = Pools::default();
+    let before = crate::tile_planner::events_visited();
+    sync_frame(&mut world, &palette, &mut pools, simulation, true);
+    crate::tile_planner::events_visited() - before
+}
+
+#[test]
+fn scene_sync_reads_no_more_tile_events_for_a_longer_remaining_history() {
+    let [mut short, mut long] = [6, 60].map(alternating_growth);
+    assert!(long.tile_motions() >= 5 * short.tile_motions());
+    let frame = 90;
+    assert_eq!(
+        tile_events_read_by_sync(&mut short, frame),
+        tile_events_read_by_sync(&mut long, frame)
+    );
+}

@@ -35,6 +35,9 @@ cargo nextest run --locked --all-targets
 cargo run --locked -- --help
 ```
 
+Before any merge, run the graphics-adapter tests locally, since CI has no adapter:
+`cargo nextest run --locked --profile gpu --run-ignored only`.
+
 Rust 1.100.1 is pinned with rustfmt and Clippy. Hook commands are shared with CI;
 Cargo configuration and toolchain changes must trigger the Rust checks too.
 Markdown prose wraps at 88 characters. CPU tests run without a GPU. Renderer changes

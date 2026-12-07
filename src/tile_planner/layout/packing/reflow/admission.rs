@@ -35,6 +35,7 @@ pub(super) struct Debt {
     settled_at: Option<usize>,
     /// One rejected route for this program, whose space, speed and limits are fixed.
     ranked: Option<Box<Event>>,
+    pub search: super::super::search::SearchCost,
 }
 
 impl Debt {
@@ -44,6 +45,7 @@ impl Debt {
             first_commit: vec![None; repositories],
             settled_at: None,
             ranked: None,
+            search: super::super::search::SearchCost::default(),
         }
     }
 
@@ -232,6 +234,7 @@ impl Attempt<'_, '_> {
             self.ready,
             budget,
         )?;
+        debt.search.record(ranked.as_ref().map(|(plan, _)| plan));
         Ok(ranked.map(|(plan, target)| self.schedule(plan, target, birth)))
     }
 

@@ -26,13 +26,14 @@ Run the small property suite from the repository root:
 cargo nextest run --locked --manifest-path crates/tile-planner-tests/Cargo.toml --lib
 ```
 
-Both modes start with at most four repositories. Set `CODESTRAND_TILE_SOAK=1` for 512
-generated cases, or `CODESTRAND_TILE_CASES` for another count. One property plans every
-history with a one-nanosecond planning time. After static and changing histories pass at
-one rung, set `CODESTRAND_TILE_REPOSITORIES` to the next: 4, 8, 16, 32 or 64. The 128-
-and 256-repository rungs remain optional diagnostics. Fix every shrunk failure before
-advancing. Each generated case runs in a subprocess with a 10-second timeout by default,
-or 60 seconds in soak mode. Shrinking uses 16 iterations by default or 256 in soak mode.
-Keep an outer timeout on unattended runs.
+By default the count-timeline property runs 32 cases of at most four repositories, and
+two-row timelines of up to eight tiles. `PROPTEST_CASES` is the one knob: raising it raises
+the case count, the most repositories per timeline, up to 64, and the largest two-row
+timeline, up to 256 tiles at 1024 cases. A 256-tile case plans in about four minutes, so
+set `PROPTEST_TIMEOUT=300000` there. One branch plans every history with a
+one-nanosecond planning time. Fix every shrunk failure before raising the knob further.
+Each generated case runs in a subprocess with a 10-second timeout, and shrinking stops
+after 16 steps unless `PROPTEST_MAX_SHRINK_ITERS` sets another limit. Keep an outer
+timeout on unattended runs.
 
 Full application tests remain necessary for glyphs, rays and rendering.
