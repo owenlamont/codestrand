@@ -21,6 +21,14 @@ hooks = [
 repo = "local"
 hooks = [
   {
+    id = "uv-audit",
+    name = "uv audit",
+    entry = "uv audit --locked",
+    language = "system",
+    pass_filenames = false,
+    always_run = true,
+  },
+  {
     id = "release-workflow",
     name = "Release workflow tests",
     entry = "uv run --script tests/test_release_workflow.py",
