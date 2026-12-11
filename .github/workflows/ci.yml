@@ -47,7 +47,7 @@ jobs:
         run: rustup show
       - name: Install uv
         if: steps.changes.outputs.rust == 'true'
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
       - name: Restore Cargo cache
         if: steps.changes.outputs.rust == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
@@ -123,7 +123,7 @@ jobs:
           shared-key: coverage
       - name: Install cargo-nextest and cargo-llvm-cov
         if: steps.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960  # v2.90.13
         with:
           tool: cargo-nextest,cargo-llvm-cov
       - name: Report test coverage
@@ -179,7 +179,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
       - name: Install prek
         run: uv tool install prek==0.5.7
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
@@ -236,7 +236,7 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Install cargo-nextest
         if: steps.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960  # v2.90.13
         with:
           tool: cargo-nextest
       - name: Run tests
@@ -244,7 +244,7 @@ jobs:
         run: cargo nextest run --locked --all-targets --all-features
       - name: Install uv
         if: steps.changes.outputs.rust == 'true' && runner.os == 'Linux'
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
       - name: Check the gpu profile selects every graphics-adapter test
         if: steps.changes.outputs.rust == 'true' && runner.os == 'Linux'
         run: uv run --script scripts/check_gpu_profile.py
@@ -285,7 +285,7 @@ jobs:
           workspaces: crates/tile-planner-tests -> ../../target
       - name: Install gungraun-runner
         if: steps.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960  # v2.90.13
         with:
           tool: gungraun-runner@0.20.1
       - name: Count the base branch's planner instructions
