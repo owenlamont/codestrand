@@ -8,7 +8,7 @@
 //! 1. Fill: each incoming tile fills its lane on its own side of the shared edge.
 //! 2. Cross: regions hold while each head slides through its lane into the other cell.
 //! 3. Grow: each incoming tile grows beside a channel that keeps the outgoing tile
-//!    connected to its lane.
+//!    connected to its lane; a channel whose glass would erode away falls back.
 //! 4. Narrow: the channels narrow to nothing, leaving each tile in the other's cell.
 //!
 //! After crossing, each head slides along its lane until it is level across the seam
@@ -378,6 +378,9 @@ impl Liquid {
             spans: [0; 4],
             heads: Vec::new(),
         };
+        if liquid.channel <= 2.0 * padding + TOLERANCE {
+            return None;
+        }
         let travels = [
             (last - lane)
                 .max(lane - first)
@@ -530,7 +533,8 @@ impl Liquid {
         }
     }
 
-    /// Each tile's glass outside its head, with no gutter between pieces of one tile.
+    /// Each tile's glass outside its head, with no gutter between pieces of one tile and
+    /// no piece that rounds to nothing.
     pub(super) fn trails(&self, tick: usize) -> Vec<(usize, Tile)> {
         if tick == 0 || tick >= self.duration() {
             return Vec::new();
@@ -543,6 +547,7 @@ impl Liquid {
                     .into_iter()
                     .flat_map(move |glass| glass.minus(head))
                     .map(move |tail| (self.pair[k], self.world(tail)))
+                    .filter(|(_, tail)| tail.high.cmpgt(tail.low).all())
                     .collect::<Vec<_>>()
             })
             .collect()
@@ -625,6 +630,11 @@ mod tests {
     /// A layout of design cells `[x0, y0, x1, y1]`, y up, stretched onto the field, each
     /// tile's glass inset by half the gutter.
     fn layout(cells: &[[f64; 4]]) -> Layout {
+        layout_with(GAP, cells)
+    }
+
+    /// [`layout`] with a `gap` px gutter.
+    fn layout_with(gap: f32, cells: &[[f64; 4]]) -> Layout {
         let (low, scale) = (field().low, scale());
         let rect = |r: [f64; 4], inset: f64| {
             Rect {
@@ -637,7 +647,7 @@ mod tests {
             gutters: cells.iter().map(|&cell| Some(rect(cell, 0.0))).collect(),
             tiles: cells
                 .iter()
-                .map(|&cell| Some(rect(cell, f64::from(GAP) * 0.5)))
+                .map(|&cell| Some(rect(cell, f64::from(gap) * 0.5)))
                 .collect(),
             ..Layout::default()
         }
@@ -657,14 +667,16 @@ mod tests {
         w.max(0.0) * h.max(0.0)
     }
 
-    fn touching(a: Quad, b: Quad) -> bool {
+    /// Whether `a` and `b` share an edge segment, to within `gap` across it.
+    fn touching(a: Quad, b: Quad, gap: f64) -> bool {
         let along_x = a.x1.min(b.x1) - a.x0.max(b.x0);
         let along_y = a.y1.min(b.y1) - a.y0.max(b.y0);
-        (along_x > EPSILON && (along_y.abs() < EPSILON))
-            || (along_y > EPSILON && along_x.abs() < EPSILON)
+        (along_x > EPSILON && along_y.abs() < gap)
+            || (along_y > EPSILON && along_x.abs() < gap)
     }
 
-    fn connected(quads: &[Quad]) -> bool {
+    /// Whether `quads` form one piece, joined by edges matching to within `gap`.
+    fn connected(quads: &[Quad], gap: f64) -> bool {
         let mut reached = vec![false; quads.len()];
         let mut stack = vec![0];
         while let Some(index) = stack.pop() {
@@ -672,7 +684,8 @@ mod tests {
                 continue;
             }
             stack.extend(
-                (0..quads.len()).filter(|&other| touching(quads[index], quads[other])),
+                (0..quads.len())
+                    .filter(|&other| touching(quads[index], quads[other], gap)),
             );
         }
         reached.into_iter().all(|reached| reached)
@@ -705,7 +718,10 @@ mod tests {
             );
         }
         for (k, quads) in regions.iter().enumerate() {
-            assert!(quads.len() <= 4 && connected(quads), "tile {k} at {tick}");
+            assert!(
+                quads.len() <= 4 && connected(quads, EPSILON),
+                "tile {k} at {tick}"
+            );
             let head = liquid.head(tick, k);
             assert!(
                 covered(head.grown(liquid.padding), quads),
@@ -771,6 +787,19 @@ mod tests {
         );
     }
 
+    /// Asserts that each tile's head and tails on `tick` form one connected piece of glass.
+    fn check_glass(swap: &Swap, liquid: &Liquid, tick: usize) {
+        let (frame, tails) = (swap.sample(tick), swap.trails(tick));
+        for &id in &liquid.pair {
+            let parts: Vec<_> = std::iter::once(frame.tiles[id].unwrap())
+                .chain(tails.iter().filter(|tail| tail.0 == id).map(|tail| tail.1))
+                .map(|tile| to_local(Rect::from_tile(tile), liquid.flip))
+                .collect();
+            // Glass is stored as `f32`, so pieces of one tile meet only to within that.
+            assert!(connected(&parts, TOLERANCE), "glass {id} splits at {tick}");
+        }
+    }
+
     /// Asserts the geometry rules of a liquid swap on every tick, then the scheduled
     /// sequence's own audit of cover, overlap, floors and edge speed.
     fn certify(from: &Layout, swap: &Swap) {
@@ -783,6 +812,7 @@ mod tests {
             check_cuts(liquid, tick, step);
             check_head_step(liquid, 0, tick, step);
             check_head_step(liquid, 1, tick, step);
+            check_glass(swap, liquid, tick);
         }
         // A head that grows after crossing stops growing on the tick it stops moving.
         for k in 0..2 {
@@ -871,6 +901,27 @@ mod tests {
         // Two 16 px heads, each inside 2 px of glass inset on both sides of its lane.
         let from = staggered(40.0);
         certify(&from, &landed(&from, [0, 1]));
+    }
+
+    #[test]
+    fn a_channel_no_wider_than_the_gutters_falls_back() {
+        // At the widest gutter, 30% of a 62 px cell erodes away and would cut A's top
+        // band off from the rest of its glass.
+        let gap = 20.0;
+        let mut from = layout_with(
+            gap,
+            &[
+                [0.0, 0.0, 30.0, 82.0],
+                [30.0, 0.0, 90.0, 200.0],
+                [0.0, 82.0, 30.0, 400.0],
+                [30.0, 200.0, 90.0, 400.0],
+                [90.0, 0.0, 600.0, 400.0],
+            ],
+        );
+        Builder::columns(&mut from, &[vec![2, 0], vec![1, 3], vec![4]]);
+        let space = Space::new(gap, 1.0);
+        assert!(from.heads_fit());
+        assert!(Liquid::plan(&from, [0, 1], space).is_none());
     }
 
     #[test]
