@@ -128,7 +128,8 @@ function describe(motion, tick) {
   const pairs = (motion.detail.swaps ?? []).map((pair) => pair.map(name).join("↔")).join(" ");
   const guest = motion.detail.transfer ?? null;
   const subject = pairs || (guest !== null ? `guest ${name(guest)}` : names);
-  return `${motion.primitive} ${subject}${phase(motion, tick)}`;
+  const ratios = motion.area_ratios.map((ratio) => ` area ${ratio.toFixed(1)}:1`).join("");
+  return `${motion.primitive} ${subject}${ratios}${phase(motion, tick)}`;
 }
 
 function drawTimeline(scenario, index) {

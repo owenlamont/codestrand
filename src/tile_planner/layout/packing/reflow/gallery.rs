@@ -48,6 +48,8 @@ struct Scenario {
     births: Vec<(usize, usize)>,
     archives: Vec<Option<RepositoryExit>>,
     planning_time: Option<Duration>,
+    /// The least area ratio, larger over smaller, that the most unequal swap must reach.
+    swap_area_ratio: f32,
 }
 
 impl Scenario {
@@ -69,6 +71,7 @@ impl Scenario {
             births: vec![(0, 0); repositories],
             archives: vec![None; repositories],
             planning_time: None,
+            swap_area_ratio: 1.0,
         }
     }
 
@@ -218,6 +221,30 @@ fn reorder_scenarios() -> Vec<Scenario> {
             "Rows of unequal height align across the seam, exchange, then settle.",
             &[AlignedCrossColumnSwap, CrossColumnSwap],
         ),
+        Scenario {
+            swap_area_ratio: 6.0,
+            ..Scenario::jump(
+                &[6000.0, 5000.0, 4000.0, 3000.0, 500.0, 400.0],
+                &[6000.0, 5000.0, 4000.0, 500.0, 3000.0, 400.0],
+            )
+        }
+        .named(
+            "unequal-within-column-swap",
+            "Unequal within-column swap",
+            "A tile six times the area of its stack neighbour trades places with it.",
+            &[WithinColumnSwap],
+        ),
+        Scenario {
+            swap_area_ratio: 6.0,
+            ..Scenario::jump(&[6000.0, 900.0, 5000.0, 800.0], &[6000.0, 5000.0, 900.0, 800.0])
+        }
+        .named(
+            "unequal-cross-column-swap",
+            "Unequal cross-column swap",
+            "A tile over six times the area of its neighbour across the seam aligns, \
+             exchanges and settles with it.",
+            &[AlignedCrossColumnSwap, CrossColumnSwap],
+        ),
         baseline_only.named(
             "transfer-assisted-swap",
             "Transfer-assisted singleton swap",
@@ -333,6 +360,15 @@ impl Traced<'_> {
     /// The guest of a transfer that swaps nothing.
     fn lone_transfer(&self) -> Option<usize> {
         self.transfer_guest().filter(|_| self.pairs().is_empty())
+    }
+
+    /// Each pair's cell areas at the motion's start, larger over smaller.
+    fn area_ratios(&self) -> Vec<f32> {
+        let area = |id: usize| self.cells.gutters[id].map_or(0.0, Tile::area);
+        self.pairs()
+            .into_iter()
+            .map(|[a, b]| area(a).max(area(b)) / area(a).min(area(b)))
+            .collect()
     }
 
     fn swap_transition(&self, pair: [usize; 2]) -> Transition {
@@ -560,6 +596,16 @@ fn export(scenario: &Scenario) -> Value {
         scenario.shows
     );
     let traced: Vec<_> = trace(&plan).into_iter().flatten().collect();
+    let unequal = traced
+        .iter()
+        .flat_map(Traced::area_ratios)
+        .fold(1.0, f32::max);
+    assert!(
+        unequal >= scenario.swap_area_ratio,
+        "{} swaps at most {unequal}:1, not {}:1",
+        scenario.slug,
+        scenario.swap_area_ratio
+    );
     let fade = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
         .expect("bounded fade");
     // Each event's span, starting where an archive it closes begins to fade.
@@ -609,6 +655,7 @@ fn export(scenario: &Scenario) -> Value {
             "end": motion.end,
             "members": motion.members,
             "primitive": motion.primitive(),
+            "area_ratios": motion.area_ratios(),
             "detail": motion.detail(),
         })).collect::<Vec<_>>(),
         "frames": (first..=last).map(|tick| frame(&plan, tick)).collect::<Vec<_>>(),
