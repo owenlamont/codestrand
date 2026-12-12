@@ -315,12 +315,11 @@ fn same_row(a: Tile, b: Tile) -> bool {
     (a.low.y - b.low.y).abs() < 1e-5 && (a.high.y - b.high.y).abs() < 1e-5
 }
 
-/// Columns counted from the cells' distinct horizontal extents.
-fn columns(layout: &Layout) -> usize {
-    let mut extents: Vec<Tile> = layout
-        .gutters
+/// Columns the members' cells span, counted from their distinct horizontal extents.
+fn columns(layout: &Layout, members: &[usize]) -> usize {
+    let mut extents: Vec<Tile> = members
         .iter()
-        .copied()
+        .map(|&id| layout.gutters[id])
         .filter(|&cell| present(cell))
         .flatten()
         .collect();
@@ -432,7 +431,8 @@ impl Traced<'_> {
 
     /// Whether a transfer opens or closes a column between its own endpoints.
     fn transfer_transition(&self) -> Transition {
-        match columns(&self.settled).cmp(&columns(&self.cells)) {
+        let span = |layout| columns(layout, self.members);
+        match span(&self.settled).cmp(&span(&self.cells)) {
             std::cmp::Ordering::Greater => Transition::ColumnOpen,
             std::cmp::Ordering::Less => Transition::ColumnClose,
             std::cmp::Ordering::Equal => Transition::Transfer,
