@@ -1,0 +1,658 @@
+//! Plans one tiny timeline per tile transition and fails unless the planner's trace shows
+//! the transitions the scenario declares; `write_transition_gallery` draws them as a page.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::{Layout, Tile, construct::Motion, paced::Program};
+use crate::tile_planner::model::framing;
+use crate::tile_planner::{MotionOptions, RepositoryExit, Services, Timeline};
+
+/// Ticks a jump scenario holds its second count row, long enough for any route.
+const HOLD_TICKS: usize = 900;
+/// Ticks of still frames kept before the first motion and after the last.
+const MARGIN_TICKS: usize = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Transition {
+    InitialBirth,
+    RowBirth,
+    ColumnBirth,
+    ArchiveFade,
+    RowCollapse,
+    ColumnCollapse,
+    FieldEmptying,
+    ShareResize,
+    WithinColumnSwap,
+    CrossColumnSwap,
+    AlignedCrossColumnSwap,
+    TransferAssistedSwap,
+    ParallelSwaps,
+    Transfer,
+    ColumnOpen,
+    ColumnClose,
+    SameColumnInsert,
+    CrossColumnInsert,
+}
+
+struct Scenario {
+    slug: &'static str,
+    title: &'static str,
+    summary: &'static str,
+    /// Every transition the trace must show, the named one first.
+    shows: &'static [Transition],
+    rows: Vec<Vec<f32>>,
+    births: Vec<(usize, usize)>,
+    archives: Vec<Option<RepositoryExit>>,
+    planning_time: Option<Duration>,
+}
+
+impl Scenario {
+    /// Repositories present from the first tick whose counts change once, at tick 1.
+    fn jump(from: &[f32], to: &[f32]) -> Self {
+        let mut rows = vec![from.to_vec()];
+        rows.extend(std::iter::repeat_n(to.to_vec(), HOLD_TICKS));
+        Self::steady(rows)
+    }
+
+    fn steady(rows: Vec<Vec<f32>>) -> Self {
+        let repositories = rows[0].len();
+        Self {
+            slug: "",
+            title: "",
+            summary: "",
+            shows: &[],
+            rows,
+            births: vec![(0, 0); repositories],
+            archives: vec![None; repositories],
+            planning_time: None,
+        }
+    }
+
+    fn named(
+        self,
+        slug: &'static str,
+        title: &'static str,
+        summary: &'static str,
+        shows: &'static [Transition],
+    ) -> Self {
+        Self {
+            slug,
+            title,
+            summary,
+            shows,
+            ..self
+        }
+    }
+
+    fn plan(&self) -> Program {
+        crate::tile_planner::plan_with_head_sizes(
+            Timeline {
+                live_items: &self.rows,
+                births: &self.births,
+                archives: &self.archives,
+            },
+            4.0,
+            128 << 20,
+            self.planning_time,
+            Services::default(),
+            &[],
+            MotionOptions::default(),
+        )
+        .expect("gallery timelines are valid")
+        .plan
+    }
+}
+
+fn exit(start: u64) -> RepositoryExit {
+    RepositoryExit {
+        start,
+        end: start + 1,
+    }
+}
+
+fn scenarios() -> Vec<Scenario> {
+    let mut scenarios = lifecycle_scenarios();
+    scenarios.extend(reorder_scenarios());
+    scenarios
+}
+
+fn lifecycle_scenarios() -> Vec<Scenario> {
+    use Transition::{
+        ArchiveFade, ColumnBirth, ColumnCollapse, ColumnOpen, FieldEmptying,
+        InitialBirth, RowBirth, RowCollapse,
+    };
+    let lone_birth = Scenario {
+        births: vec![(30, 120)],
+        ..Scenario::steady(vec![vec![4.0]; 241])
+    };
+    let row_birth = Scenario {
+        births: vec![(0, 0), (60, 150)],
+        ..Scenario::steady(vec![vec![4.0, 3.0]; 301])
+    };
+    let column_birth = Scenario {
+        births: vec![(0, 0), (0, 0), (110, 200)],
+        ..Scenario::steady(vec![vec![60.0, 50.0, 40.0]; 401])
+    };
+    let row_collapse = Scenario {
+        archives: vec![Some(exit(29)), None],
+        ..Scenario::steady(vec![vec![4.0, 3.0]; 301])
+    };
+    let column_collapse = Scenario {
+        archives: vec![None, Some(exit(29))],
+        ..Scenario::steady(vec![vec![70.0, 25.0]; 301])
+    };
+    let field_emptying = Scenario {
+        archives: vec![Some(exit(29))],
+        ..Scenario::steady(vec![vec![4.0]; 301])
+    };
+    vec![
+        lone_birth.named(
+            "initial-birth",
+            "Initial birth",
+            "An empty field gains its first tile.",
+            &[InitialBirth],
+        ),
+        row_birth.named(
+            "row-birth",
+            "Row birth",
+            "A late repository joins the existing column as a new row.",
+            &[RowBirth],
+        ),
+        column_birth.named(
+            "column-birth",
+            "Column-opening birth",
+            "A late repository gets a column of its own; first the stack splits to make room.",
+            &[ColumnBirth, ColumnOpen],
+        ),
+        row_collapse.named(
+            "row-collapse",
+            "Archive fade and row collapse",
+            "The top tile of a column fades in place, then its neighbour closes the gap.",
+            &[ArchiveFade, RowCollapse],
+        ),
+        column_collapse.named(
+            "column-collapse",
+            "Archive fade and column collapse",
+            "A tile alone in its column fades, then the column closes.",
+            &[ArchiveFade, ColumnCollapse],
+        ),
+        field_emptying.named(
+            "field-emptying",
+            "Archive fade and field emptying",
+            "The last tile fades and the field empties.",
+            &[ArchiveFade, FieldEmptying],
+        ),
+    ]
+}
+
+fn reorder_scenarios() -> Vec<Scenario> {
+    use Transition::{
+        AlignedCrossColumnSwap, ColumnClose, ColumnOpen, CrossColumnInsert,
+        CrossColumnSwap, ParallelSwaps, SameColumnInsert, ShareResize, Transfer,
+        TransferAssistedSwap, WithinColumnSwap,
+    };
+    let baseline_only = Scenario {
+        planning_time: Some(Duration::ZERO),
+        ..Scenario::jump(&[51.0, 35.0, 33.0], &[51.0, 33.0, 35.0])
+    };
+    vec![
+        Scenario::jump(&[10.0, 5.0], &[10.0, 8.0]).named(
+            "share-resize",
+            "Share resize",
+            "One count grows without changing the order; both tiles resize.",
+            &[ShareResize],
+        ),
+        Scenario::jump(&[10.0, 11.0], &[11.0, 10.0]).named(
+            "within-column-swap",
+            "Within-column swap",
+            "Two stacked tiles trade places.",
+            &[WithinColumnSwap],
+        ),
+        Scenario::jump(&[20.0, 12.0, 10.0, 8.0], &[20.0, 10.0, 12.0, 8.0]).named(
+            "aligned-cross-column-swap",
+            "Cross-column swap with align and settle",
+            "Rows of unequal height align across the seam, exchange, then settle.",
+            &[AlignedCrossColumnSwap, CrossColumnSwap],
+        ),
+        baseline_only.named(
+            "transfer-assisted-swap",
+            "Transfer-assisted singleton swap",
+            "The baseline route, planned with no improvement time: a transfer joins the \
+             singleton to the stack, the pair swaps, and a transfer returns it.",
+            &[TransferAssistedSwap, Transfer, WithinColumnSwap],
+        ),
+        Scenario::jump(&[12.0, 11.0, 10.0, 9.0], &[11.0, 12.0, 9.0, 10.0]).named(
+            "parallel-swaps",
+            "Parallel swaps",
+            "Both columns of a 2×2 grid swap their pairs at the same time.",
+            &[ParallelSwaps, WithinColumnSwap],
+        ),
+        Scenario::jump(&[51.0, 35.0, 33.0], &[77.0, 36.0, 33.0]).named(
+            "transfer",
+            "Transfer",
+            "The bottom tile of the first column moves to the top of the next.",
+            &[Transfer],
+        ),
+        Scenario::jump(&[10.0, 9.0], &[70.0, 25.0]).named(
+            "column-open",
+            "Column open",
+            "A stacked pair splits into two columns.",
+            &[ColumnOpen],
+        ),
+        Scenario::jump(&[62.0, 46.0, 44.0], &[56.0, 44.0, 34.0]).named(
+            "column-close",
+            "Column close",
+            "A singleton column joins its neighbour, leaving two columns.",
+            &[ColumnClose],
+        ),
+        Scenario::jump(&[20.0, 19.0, 18.0, 17.0], &[20.0, 1.0, 18.0, 17.0]).named(
+            "same-column-insert",
+            "Same-column insert",
+            "The top tile of a column moves past both stack neighbours to the bottom.",
+            &[SameColumnInsert],
+        ),
+        Scenario::jump(&[12.0, 11.0, 10.0, 9.0, 8.0], &[12.0, 11.0, 10.0, 8.0, 13.0])
+            .named(
+                "cross-column-insert",
+                "Cross-column insert",
+                "The bottom tile of the last column crosses the seam to the front.",
+                &[CrossColumnInsert],
+            ),
+    ]
+}
+
+fn present(cell: Option<Tile>) -> bool {
+    cell.is_some_and(|cell| cell.high.cmpgt(cell.low).all())
+}
+
+fn live(layout: &Layout) -> usize {
+    layout.tiles.iter().filter(|tile| tile.is_some()).count()
+}
+
+fn alone(layout: &Layout, id: usize) -> bool {
+    layout
+        .columns
+        .iter()
+        .any(|column| column.members().eq([id]))
+}
+
+fn same_column(a: Tile, b: Tile) -> bool {
+    (a.low.x - b.low.x).abs() < 1e-5 && (a.high.x - b.high.x).abs() < 1e-5
+}
+
+/// One scheduled primitive, at absolute layout ticks.
+struct Traced<'a> {
+    start: usize,
+    end: usize,
+    members: &'a [usize],
+    motion: &'a Motion,
+    /// Cells at the motion's start, by repository.
+    cells: Layout,
+}
+
+impl Traced<'_> {
+    fn detail(&self) -> Value {
+        match self.motion {
+            Motion::Exchange(swap) => swap.inspect(self.members),
+            Motion::Insert(insert) => insert.inspect(self.members, 0),
+            Motion::Across(insert) => insert.inspect(self.members),
+            Motion::Resize { before, after, .. } => {
+                let changed = |keep: fn(bool, bool) -> bool| {
+                    self.members
+                        .iter()
+                        .enumerate()
+                        .filter(|&(local, _)| {
+                            keep(
+                                present(before.gutters[local]),
+                                present(after.gutters[local]),
+                            )
+                        })
+                        .map(|(_, &id)| id)
+                        .collect::<Vec<_>>()
+                };
+                json!({
+                    "births": changed(|before, after| !before && after),
+                    "archives": changed(|before, after| before && !after),
+                })
+            }
+        }
+    }
+
+    fn pairs(&self) -> Vec<[usize; 2]> {
+        serde_json::from_value(self.detail()["swaps"].clone()).unwrap_or_default()
+    }
+
+    fn transfer_guest(&self) -> Option<usize> {
+        serde_json::from_value(self.detail()["transfer"].clone()).ok()
+    }
+
+    /// The guest of a transfer that swaps nothing.
+    fn lone_transfer(&self) -> Option<usize> {
+        self.transfer_guest().filter(|_| self.pairs().is_empty())
+    }
+
+    fn swap_transition(&self, pair: [usize; 2]) -> Transition {
+        if self.within_column(pair) {
+            Transition::WithinColumnSwap
+        } else {
+            Transition::CrossColumnSwap
+        }
+    }
+
+    fn primitive(&self) -> &'static str {
+        match self.motion {
+            Motion::Resize { .. } => "resize",
+            Motion::Exchange(_) if self.pairs().is_empty() => "transfer",
+            Motion::Exchange(_) => "swap",
+            Motion::Insert(_) => "insert",
+            Motion::Across(_) => "cross-column insert",
+        }
+    }
+
+    fn within_column(&self, [a, b]: [usize; 2]) -> bool {
+        matches!(
+            (self.cells.gutters[a], self.cells.gutters[b]),
+            (Some(a), Some(b)) if same_column(a, b)
+        )
+    }
+}
+
+fn trace(plan: &Program) -> Vec<Vec<Traced<'_>>> {
+    plan.events
+        .iter()
+        .map(|event| {
+            let mut motions: Vec<_> = event
+                .sequence
+                .motions
+                .iter()
+                .map(|scheduled| Traced {
+                    start: event.start + scheduled.start,
+                    end: event.start + scheduled.end,
+                    members: &scheduled.members,
+                    motion: &scheduled.motion,
+                    cells: event.sequence.sample(scheduled.start),
+                })
+                .collect();
+            motions.sort_by_key(|motion| (motion.start, motion.end));
+            motions
+        })
+        .collect()
+}
+
+fn transitions(plan: &Program) -> BTreeSet<Transition> {
+    let fade = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
+        .expect("bounded fade");
+    let mut shown = BTreeSet::new();
+    for (event, motions) in plan.events.iter().zip(trace(plan)) {
+        let (before, after) = (&event.sequence.before, &event.sequence.after);
+        let changed = |from: &Layout, to: &Layout| -> Vec<usize> {
+            (0..from.tiles.len())
+                .filter(|&id| from.tiles[id].is_some() && to.tiles[id].is_none())
+                .collect()
+        };
+        let (born, archived) = (changed(after, before), changed(before, after));
+        for &id in &born {
+            shown.insert(if live(before) == 0 {
+                Transition::InitialBirth
+            } else if alone(after, id) {
+                Transition::ColumnBirth
+            } else {
+                Transition::RowBirth
+            });
+        }
+        for &id in &archived {
+            if plan.archive_fade(event.start, id) == Some(1.0)
+                && plan.archive_fade(event.start.saturating_sub(fade), id) == Some(0.0)
+            {
+                shown.insert(Transition::ArchiveFade);
+            }
+            shown.insert(if live(after) == 0 {
+                Transition::FieldEmptying
+            } else if alone(before, id) {
+                Transition::ColumnCollapse
+            } else {
+                Transition::RowCollapse
+            });
+        }
+        // Columns that births and archives open or close are not a transfer's doing.
+        let lone = |layout: &Layout, ids: &[usize]| {
+            ids.iter().filter(|&&id| alone(layout, id)).count()
+        };
+        let columns = (
+            before.columns.len() - lone(before, &archived),
+            after.columns.len() - lone(after, &born),
+        );
+        if born.is_empty()
+            && archived.is_empty()
+            && motions
+                .iter()
+                .all(|motion| matches!(motion.motion, Motion::Resize { .. }))
+        {
+            shown.insert(Transition::ShareResize);
+        }
+        for motion in &motions {
+            match motion.motion {
+                Motion::Resize { .. } => {}
+                Motion::Exchange(_) if motion.pairs().is_empty() => {
+                    shown.insert(match columns.1.cmp(&columns.0) {
+                        std::cmp::Ordering::Greater => Transition::ColumnOpen,
+                        std::cmp::Ordering::Less => Transition::ColumnClose,
+                        std::cmp::Ordering::Equal => Transition::Transfer,
+                    });
+                }
+                Motion::Exchange(_) => {
+                    shown.extend(
+                        motion
+                            .pairs()
+                            .into_iter()
+                            .map(|pair| motion.swap_transition(pair)),
+                    );
+                }
+                Motion::Insert(_) => {
+                    shown.insert(Transition::SameColumnInsert);
+                }
+                Motion::Across(_) => {
+                    shown.insert(Transition::CrossColumnInsert);
+                }
+            }
+        }
+        shown.extend(compound(&motions));
+    }
+    shown
+}
+
+/// Transitions that span several primitives of one event.
+fn compound(motions: &[Traced<'_>]) -> Vec<Transition> {
+    let mut shown = Vec::new();
+    let resize_covers = |motion: &Traced<'_>, pair: [usize; 2]| {
+        matches!(motion.motion, Motion::Resize { .. })
+            && pair.iter().all(|id| motion.members.contains(id))
+    };
+    for (index, swap) in motions.iter().enumerate() {
+        let pairs = swap.pairs();
+        if let [pair] = pairs[..]
+            && !swap.within_column(pair)
+            && motions[..index]
+                .iter()
+                .any(|align| align.end == swap.start && resize_covers(align, pair))
+            && motions[index + 1..]
+                .iter()
+                .any(|settle| settle.start == swap.end && resize_covers(settle, pair))
+        {
+            shown.push(Transition::AlignedCrossColumnSwap);
+        }
+        let assisted = pairs.first().is_some_and(|pair| {
+            let joined = motions[..index]
+                .iter()
+                .filter_map(Traced::lone_transfer)
+                .find(|guest| pair.contains(guest));
+            joined.is_some_and(|joined| {
+                motions[index + 1..]
+                    .iter()
+                    .filter_map(Traced::lone_transfer)
+                    .any(|returned| returned != joined && pair.contains(&returned))
+            })
+        });
+        if assisted {
+            shown.push(Transition::TransferAssistedSwap);
+        }
+        let parallel = motions[index + 1..].iter().any(|other| {
+            !pairs.is_empty()
+                && !other.pairs().is_empty()
+                && other.start < swap.end
+                && swap.start < other.end
+                && other.members.iter().all(|id| !swap.members.contains(id))
+        });
+        if parallel {
+            shown.push(Transition::ParallelSwaps);
+        }
+    }
+    shown
+}
+
+/// A rectangle in reference pixels, y down, rounded to hundredths.
+fn pixels(tile: Tile) -> [f32; 4] {
+    let scale = framing::VIEWPORT * 0.5;
+    let round = |value: f32| (value * 100.0).round() / 100.0;
+    [
+        round(tile.low.x * scale.x),
+        round(-tile.high.y * scale.y),
+        round(tile.high.x * scale.x),
+        round(-tile.low.y * scale.y),
+    ]
+}
+
+fn frame(plan: &Program, tick: usize) -> Value {
+    let layout = plan.sample(tick);
+    let indexed = |cells: &[Option<Tile>]| {
+        cells
+            .iter()
+            .enumerate()
+            .filter_map(|(id, cell)| cell.map(|cell| json!([id, pixels(cell)])))
+            .collect::<Vec<_>>()
+    };
+    json!({
+        "heads": indexed(&layout.tiles),
+        "cells": indexed(&layout.gutters),
+        "tails": plan.trails(tick).into_iter().map(|(id, tail)| json!([id, pixels(tail)])).collect::<Vec<_>>(),
+        "moving_cells": plan.gutter_cells(tick).into_iter().map(|(cell, padding)| {
+            json!([pixels(cell), (padding * framing::VIEWPORT * 0.5).to_array()])
+        }).collect::<Vec<_>>(),
+        "fades": (0..layout.tiles.len()).filter_map(|id| {
+            plan.archive_fade(tick, id).filter(|&fade| fade > 0.0).map(|fade| json!([id, fade]))
+        }).collect::<Vec<_>>(),
+    })
+}
+
+fn export(scenario: &Scenario) -> Value {
+    let plan = scenario.plan();
+    let shown = transitions(&plan);
+    assert!(
+        shown
+            .iter()
+            .eq(scenario.shows.iter().collect::<BTreeSet<_>>()),
+        "{} shows {shown:?}, not {:?}",
+        scenario.slug,
+        scenario.shows
+    );
+    let traced: Vec<_> = trace(&plan).into_iter().flatten().collect();
+    let fade = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
+        .expect("bounded fade");
+    // Each event's span, starting where an archive it closes begins to fade.
+    let spans: Vec<_> = plan
+        .events
+        .iter()
+        .map(|event| {
+            let (before, after) = (&event.sequence.before, &event.sequence.after);
+            let archives = (0..before.tiles.len())
+                .any(|id| before.tiles[id].is_some() && after.tiles[id].is_none());
+            let lead = if archives { fade } else { 0 };
+            (
+                event.start.saturating_sub(lead),
+                event.start + event.sequence.ticks,
+            )
+        })
+        .collect();
+    let first = spans
+        .iter()
+        .map(|span| span.0)
+        .min()
+        .unwrap_or(0)
+        .saturating_sub(MARGIN_TICKS);
+    let last = spans
+        .iter()
+        .map(|span| span.1)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(MARGIN_TICKS)
+        .min(plan.last_tick());
+    json!({
+        "slug": scenario.slug,
+        "title": scenario.title,
+        "summary": scenario.summary,
+        "shows": scenario.shows,
+        "source": if scenario.planning_time == Some(Duration::ZERO) {
+            "planner baseline route (no improvement time)"
+        } else {
+            "planner"
+        },
+        "field": pixels(plan.field()),
+        "repositories": scenario.births.len(),
+        "first_tick": first,
+        "events": spans,
+        "motions": traced.iter().map(|motion| json!({
+            "start": motion.start,
+            "end": motion.end,
+            "members": motion.members,
+            "primitive": motion.primitive(),
+            "detail": motion.detail(),
+        })).collect::<Vec<_>>(),
+        "frames": (first..=last).map(|tick| frame(&plan, tick)).collect::<Vec<_>>(),
+    })
+}
+
+#[test]
+fn every_gallery_scenario_shows_its_transitions() {
+    for scenario in scenarios() {
+        export(&scenario);
+    }
+}
+
+#[test]
+#[ignore = "writes the transition gallery page under target"]
+fn write_transition_gallery() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("transition-gallery");
+    std::fs::create_dir_all(&directory).unwrap();
+    let scenarios: Vec<_> = scenarios().iter().map(export).collect();
+    let assets = [
+        (
+            "index.html",
+            include_str!("../../../../../crates/tile-planner-tests/gallery/index.html"),
+        ),
+        (
+            "gallery.js",
+            include_str!("../../../../../crates/tile-planner-tests/gallery/gallery.js"),
+        ),
+        (
+            "liquid_swap.js",
+            include_str!(
+                "../../../../../crates/tile-planner-tests/gallery/liquid_swap.js"
+            ),
+        ),
+    ];
+    for (name, contents) in assets {
+        std::fs::write(directory.join(name), contents).unwrap();
+    }
+    std::fs::write(
+        directory.join("scenarios.js"),
+        format!("const SCENARIOS = {};\n", Value::from(scenarios)),
+    )
+    .unwrap();
+    println!("{}", directory.join("index.html").display());
+}

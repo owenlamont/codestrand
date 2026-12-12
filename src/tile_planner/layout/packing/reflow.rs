@@ -11,6 +11,9 @@ mod coverage;
 mod endpoint;
 #[path = "reflow/events.rs"]
 mod events;
+#[cfg(test)]
+#[path = "reflow/gallery.rs"]
+mod gallery;
 #[path = "reflow/geometry.rs"]
 mod geometry;
 #[path = "reflow/insert.rs"]
