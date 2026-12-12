@@ -158,6 +158,21 @@ fn covered(target: Quad, quads: &[Quad]) -> bool {
     })
 }
 
+/// Whether the pairwise disjoint `quads` cover `target` once it is inset by
+/// [`TOLERANCE`]; cheaper than [`covered`] on a hot path.
+fn fills(target: Quad, quads: &[Quad]) -> bool {
+    let inset = target.grown(-TOLERANCE);
+    let area = inset.width().max(0.0) * inset.height().max(0.0);
+    let inside: f64 = quads
+        .iter()
+        .map(|quad| {
+            (inset.x1.min(quad.x1) - inset.x0.max(quad.x0)).max(0.0)
+                * (inset.y1.min(quad.y1) - inset.y0.max(quad.y0)).max(0.0)
+        })
+        .sum();
+    inside >= area * (1.0 - 1e-9)
+}
+
 /// The points of the region whose `by`-square stays inside it: the glass of a tile whose
 /// cells are `quads`, as disjoint rectangles merged into horizontal runs.
 fn eroded(quads: &[Quad], by: f64) -> Vec<Quad> {
@@ -422,14 +437,20 @@ impl Liquid {
     /// The furthest point along `path`, at most one step past `at`, whose head stays on
     /// `colour`, probing the way there; `None` when the head at `at` itself is off it.
     fn advance(&self, path: &Path, at: f64, step: f64, colour: &[Quad]) -> Option<f64> {
-        let on_colour = |at: f64| covered(path.at(at).grown(self.padding), colour);
+        let on_colour = |at: f64| fills(path.at(at).grown(self.padding), colour);
         let stride = (step - TOLERANCE) / f64::from(HEAD_PROBES);
-        let reached = (1..=HEAD_PROBES)
+        let full = (at + stride * f64::from(HEAD_PROBES)).min(path.length);
+        if on_colour(full) {
+            return Some(full);
+        }
+        match (1..HEAD_PROBES)
             .map(|probe| (at + stride * f64::from(probe)).min(path.length))
             .take_while(|&next| on_colour(next))
             .last()
-            .unwrap_or(at);
-        on_colour(reached).then_some(reached)
+        {
+            Some(reached) => Some(reached),
+            None => on_colour(at).then_some(at),
+        }
     }
 
     pub(super) fn duration(&self) -> usize {
