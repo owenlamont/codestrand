@@ -657,6 +657,24 @@ impl Packing {
     }
 
     #[cfg(test)]
+    pub(crate) fn audit_tick(
+        &self,
+        audit: &mut tile_planner::PlaybackAudit,
+        tick: u64,
+    ) -> anyhow::Result<()> {
+        if let Some(plan) = &self.lifecycle {
+            audit.tick(
+                plan,
+                plan.field(),
+                self.gutter_scale,
+                usize::try_from(tick)?,
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn flat_lifecycle_counts(&self) -> (usize, usize) {
         self.lifecycle
             .as_ref()

@@ -485,8 +485,7 @@ pub(in super::super) enum Stuck {
 
 /// A deferred reorder's route: the event's archives and births only, ending at
 /// the first layout from `hold::layouts` that the approved motions reach. It
-/// tries layouts inside the aspect caps first, with titles and then without,
-/// and logs a title or aspect shortfall it settles for.
+/// tries aspect-capped layouts with titles and then with the minimum sides.
 pub(in super::super) fn membership_only(
     before: &Layout,
     goal: &Layout,
@@ -509,8 +508,9 @@ pub(in super::super) fn held_route(
         allow_title_gap: true,
         ..before.clone()
     };
-    let [(titled, titled_loose), (bare, bare_loose)] =
-        [before, &untitled].map(|start| {
+    let (held, plan) = [before, &untitled]
+        .into_iter()
+        .flat_map(|start| {
             let mut survivors = Route {
                 goal,
                 space,
@@ -523,7 +523,7 @@ pub(in super::super) fn held_route(
                 peak: 0,
                 over: &over,
             };
-            survivors
+            let layouts = survivors
                 .archive_departing(start, &Slots::from_layout(goal))
                 .map_or_else(Default::default, |arriving| {
                     super::hold::layouts(
@@ -534,29 +534,18 @@ pub(in super::super) fn held_route(
                         weights,
                         birth_ranks,
                     )
-                })
-        });
-    let (held, plan) = [
-        (before, titled),
-        (&untitled, bare),
-        (before, titled_loose),
-        (&untitled, bare_loose),
-    ]
-    .into_iter()
-    .flat_map(|(start, layouts)| layouts.into_iter().map(move |held| (start, held)))
-    .find_map(|(start, held)| {
-        reach(start, &held, space, limit, &over).map(|plan| (held, plan))
-    })
-    .ok_or_else(|| over.get().map_or(Stuck::Field, Stuck::Memory))?;
+                });
+            layouts.into_iter().map(move |held| (start, held))
+        })
+        .find_map(|(start, held)| {
+            reach(start, &held, space, limit, &over).map(|plan| (held, plan))
+        })
+        .ok_or_else(|| over.get().map_or(Stuck::Field, Stuck::Memory))?;
     if held.allow_title_gap && !before.allow_title_gap {
         eprintln!(
             "tile planning deferred_title_gap repositories={}",
             held.tiles.iter().flatten().count()
         );
-    }
-    let excess = super::hold::excess(&held);
-    if excess > 1.0 + 1e-6 {
-        eprintln!("tile planning deferred_aspect_excess={excess:.3}");
     }
     Ok((held, plan))
 }

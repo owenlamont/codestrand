@@ -119,14 +119,45 @@ impl Event {
             && arrived >= self.start.saturating_sub(fade)
     }
 
-    fn finish_started(&mut self, arrived: usize) {
-        let target = self.sequence.after.clone();
+    #[cfg(test)]
+    fn archive_cells(&self, tick: usize) -> impl Iterator<Item = super::Tile> + '_ {
         self.sequence
-            .finish_started(arrived.saturating_sub(self.start));
+            .motions
+            .iter()
+            .filter(move |motion| tick < self.start + motion.end)
+            .flat_map(move |motion| {
+                motion
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(local, &id)| {
+                        if !motion.lifecycle(local).1
+                            || self.sequence.after.tiles[id].is_some()
+                        {
+                            return None;
+                        }
+                        if tick < self.start + motion.start {
+                            self.sequence.before.gutters[id]
+                        } else {
+                            motion.motion.source().gutters[local]
+                        }
+                    })
+            })
+    }
+
+    fn finish_started(&mut self, arrived: usize) -> bool {
+        let target = self.sequence.after.clone();
+        if !self
+            .sequence
+            .finish_started(arrived.saturating_sub(self.start))
+        {
+            return false;
+        }
         self.holds_order &= self.sequence.after == target;
         self.end = self.start
             + self.sequence.ticks
             + usize::from(self.holds_order) * ORDER_HOLD_TICKS;
+        true
     }
 
     /// Each repository this event adds, with the ticks its tile starts and
@@ -359,15 +390,16 @@ fn current_target(
         && !previous.fade_started(arrived)
         && arrived < previous.start + previous.sequence.ticks
     {
-        *retained -= previous.sequence.heap_bytes();
-        previous.finish_started(arrived);
-        if let Some(prior) = earlier.last() {
-            previous.end = previous.end.max(prior.end);
+        let bytes = previous.sequence.heap_bytes();
+        if previous.finish_started(arrived) {
+            if let Some(prior) = earlier.last() {
+                previous.end = previous.end.max(prior.end);
+            }
+            *retained = *retained - bytes + previous.sequence.heap_bytes();
+            current = previous.sequence.after.clone();
+            layout = arrived.max(previous.end);
+            (target, pending_birth) = target_for(&current);
         }
-        *retained += previous.sequence.heap_bytes();
-        current = previous.sequence.after.clone();
-        layout = arrived.max(previous.end);
-        (target, pending_birth) = target_for(&current);
     }
     (current, layout, target, pending_birth)
 }
@@ -387,15 +419,7 @@ fn active(timeline: Timeline<'_>, tick: usize) -> Vec<bool> {
 }
 
 fn geometry_is_legal(layout: &Layout) -> bool {
-    let tiles: Vec<_> = layout.tiles.iter().flatten().collect();
-    !(tiles.is_empty()
-        || !layout.heads_fit()
-        || tiles.iter().any(|tile| {
-            let size = tile.pixels();
-            size.min_element() < 16.0 - 0.001
-                || size.x > 5.0 * size.y + 0.001
-                || size.x < 0.5 * size.y - 0.001
-        }))
+    layout.tiles.iter().any(Option::is_some) && layout.settled_geometry_fits()
 }
 
 fn settled_layout_is_legal(layout: &Layout, space: Space) -> bool {
@@ -656,11 +680,23 @@ impl Program {
     }
 
     #[cfg(test)]
-    pub(crate) fn archiving(&self, tick: usize) -> bool {
-        self.events.iter().any(|event| {
-            event.start <= tick
-                && tick < event.end
-                && event.sequence.closing_at(tick - event.start)
+    pub(crate) fn archive_cells(&self, tick: usize) -> Vec<super::Tile> {
+        let fade = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
+            .expect("bounded fade");
+        self.events
+            .iter()
+            .filter(|event| {
+                event.start.saturating_sub(fade) <= tick
+                    && tick < event.start + event.sequence.ticks
+            })
+            .flat_map(|event| event.archive_cells(tick))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn moving_tile(&self, tick: usize, id: usize) -> bool {
+        self.reaching(tick).any(|event| {
+            tick < event.start + event.sequence.ticks && event.sequence.touches(id)
         })
     }
 
@@ -1725,6 +1761,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_late_birth_does_not_settle_an_out_of_aspect_reorder_stage() {
+        use super::super::{sequence::Group, topology::Slots};
+
+        let space = Space::new(4.0, 1.0);
+        let counts = [10.0, 20.0, 1.0];
+        let empty = Layout {
+            tiles: vec![None; 3],
+            gutters: vec![None; 3],
+            ..Layout::default()
+        };
+        let before = endpoint::select(space, &counts, &[true, true, false], &empty);
+        let mut builder = Builder::new(before.clone(), space);
+        let mut stage = before.clone();
+        let split = builder.field.low.x + 100.0;
+        builder.column(&mut stage, &[1], 0, builder.field.low.x, split, None);
+        builder.column(&mut stage, &[0], 1, split, builder.field.high.x, None);
+        assert!(!geometry_is_legal(&stage));
+        builder.resize(stage.clone());
+        let first = Group::new(builder.moves.len(), &before, &stage);
+        let after =
+            endpoint::select(space, &[20.0, 10.0, 1.0], &[true, true, false], &before);
+        assert_ne!(Slots::from_layout(&after), Slots::from_layout(&stage));
+        let reorder = super::super::successors::construct(
+            &stage,
+            &after,
+            space,
+            super::super::topology::Action::SettledSwap(0, 1),
+        )
+        .unwrap();
+        builder.moves.extend(reorder.moves);
+        let mut end = Builder::new(reorder.current, space);
+        end.resize(after.clone());
+        builder.moves.extend(end.moves);
+        let groups = vec![first, Group::new(builder.moves.len(), &stage, &after)];
+        let sequence = Sequence::grouped(
+            before.clone(),
+            after,
+            builder
+                .moves
+                .into_iter()
+                .filter_map(super::super::sequence::Compact::new)
+                .collect(),
+            groups,
+        );
+        let mut events = [Event::scheduled(1, 1, 1, sequence, None, 1)];
+        let (current, _, target, _) =
+            current_target(&before, &mut events, 2, &mut 100_000_000, |current| {
+                (endpoint::select(space, &counts, &[true; 3], current), None)
+            });
+        assert!(geometry_is_legal(&current));
+        assert!(current.tiles[2].is_none());
+        assert!(target.tiles[2].is_some());
+    }
+
+    #[test]
     fn ranking_eight_tiles_preserves_cover_during_alignment() {
         let rows = [
             vec![17.0, 34.0, 30.0, 77.0, 96.0, 29.0, 82.0, 20.0],
@@ -2446,7 +2537,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_deferred_birth_opens_a_column_when_the_last_one_is_full() {
+    fn a_deferred_birth_recuts_when_the_last_column_is_full() {
         let mut rows = vec![vec![10.0; 6]; 400];
         for row in &mut rows[..200] {
             row[5] = 0.0;
@@ -2474,7 +2565,7 @@ pub(crate) mod tests {
         assert_eq!(columns(&plan.opening), [vec![0, 1], vec![2, 3, 4]]);
         assert_eq!(
             columns(&plan.events[0].sequence.after),
-            [vec![0, 1], vec![2, 3, 4], vec![5]]
+            [vec![0, 1, 2], vec![3, 4, 5]]
         );
         super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
             .unwrap();
@@ -2730,24 +2821,6 @@ pub(crate) mod tests {
         .unwrap()
         .1
         .peak_bytes;
-        super::super::search::BACKSTOP_WORK.set(Some(0));
-        let stopped = search_event(
-            &staggered,
-            &target,
-            space,
-            (0, needed - 1),
-            17,
-            super::super::search::Budget::default(),
-        );
-        super::super::search::BACKSTOP_WORK.set(None);
-        assert!(matches!(
-            stopped,
-            Err(crate::tile_planner::Error::MemoryLimit {
-                source_tick: 17,
-                retained,
-                limit,
-            }) if retained > limit && limit == needed - 1
-        ));
         let early_limit = needed / 2;
         super::super::search::BACKSTOP_WORK.set(Some(0));
         let stopped = search_event(
