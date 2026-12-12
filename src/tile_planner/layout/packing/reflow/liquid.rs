@@ -126,8 +126,9 @@ impl Quad {
     }
 }
 
-/// Whether the union of `quads` covers `target`, exactly, by splitting `target` along
-/// every quad edge inside it.
+/// Whether the union of `quads` covers `target`, ignoring gaps no wider than
+/// [`TOLERANCE`], by splitting `target` along every quad edge inside it.
+#[cfg(test)]
 fn covered(target: Quad, quads: &[Quad]) -> bool {
     let mut xs = vec![target.x0, target.x1];
     let mut ys = vec![target.y0, target.y1];
@@ -158,23 +159,28 @@ fn covered(target: Quad, quads: &[Quad]) -> bool {
     })
 }
 
-/// Whether the pairwise disjoint `quads` cover `target` once it is inset by
-/// [`TOLERANCE`]; cheaper than [`covered`] on a hot path.
-fn fills(target: Quad, quads: &[Quad]) -> bool {
-    let inset = target.grown(-TOLERANCE);
-    let area = inset.width().max(0.0) * inset.height().max(0.0);
+/// Whether the pairwise disjoint `quads` cover `target`, comparing areas so no gap is
+/// too thin to count.
+fn inside(target: Quad, quads: &[Quad]) -> bool {
+    let area = target.width().max(0.0) * target.height().max(0.0);
     let inside: f64 = quads
         .iter()
         .map(|quad| {
-            (inset.x1.min(quad.x1) - inset.x0.max(quad.x0)).max(0.0)
-                * (inset.y1.min(quad.y1) - inset.y0.max(quad.y0)).max(0.0)
+            (target.x1.min(quad.x1) - target.x0.max(quad.x0)).max(0.0)
+                * (target.y1.min(quad.y1) - target.y0.max(quad.y0)).max(0.0)
         })
         .sum();
     inside >= area * (1.0 - 1e-9)
 }
 
+/// Whether the pairwise disjoint `quads` cover `target` once it is inset by
+/// [`TOLERANCE`].
+fn fills(target: Quad, quads: &[Quad]) -> bool {
+    inside(target.grown(-TOLERANCE), quads)
+}
+
 /// The points of the region whose `by`-square stays inside it: the glass of a tile whose
-/// cells are `quads`, as disjoint rectangles merged into horizontal runs.
+/// pairwise disjoint cells are `quads`, as disjoint rectangles merged into horizontal runs.
 fn eroded(quads: &[Quad], by: f64) -> Vec<Quad> {
     if by <= EPSILON {
         return quads.to_vec();
@@ -202,7 +208,7 @@ fn eroded(quads: &[Quad], by: f64) -> Vec<Quad> {
                 y1: y[1],
             };
             let square = Quad::sized(cell.centre(), 0.0, 1.0).grown(by);
-            if !cell.present() || !covered(square, quads) {
+            if !cell.present() || !inside(square, quads) {
                 continue;
             }
             match row.last_mut() {
@@ -922,6 +928,32 @@ mod tests {
         let space = Space::new(gap, 1.0);
         assert!(from.heads_fit());
         assert!(Liquid::plan(&from, [0, 1], space).is_none());
+    }
+
+    #[test]
+    fn a_hairline_gutter_keeps_the_tiles_apart() {
+        // Erosion by a quarter of a thousandth of a pixel still keeps each tile's glass
+        // inside its own cells.
+        let gap = 0.0005;
+        let mut from = layout_with(
+            gap,
+            &[
+                [0.0, 0.0, 300.0, 120.0],
+                [300.0, 0.0, 600.0, 200.0],
+                [0.0, 120.0, 300.0, 400.0],
+                [300.0, 200.0, 600.0, 400.0],
+            ],
+        );
+        Builder::columns(&mut from, &[vec![2, 0], vec![1, 3]]);
+        let space = Space::new(gap, 1.0);
+        let swap = Swap::landing(&from, &[[0, 1]], space).unwrap();
+        assert_eq!(swap.liquids().len(), 1);
+        Sequence::new(
+            from.clone(),
+            swap.target().clone(),
+            vec![Motion::Exchange(Box::new(swap))],
+        )
+        .audit(space);
     }
 
     #[test]
