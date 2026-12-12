@@ -1,5 +1,3 @@
-// Draws planned scenarios and the liquid-swap proposal inside one function scope, because
-// liquid_swap.js declares its helpers as globals.
 (() => {
 const NS = "http://www.w3.org/2000/svg";
 const TICKS_PER_SECOND = 60;
@@ -9,7 +7,6 @@ const FILLS = ["#0b6f80", "#7a1f6e", "#7a5c00", "#3d6b14", "#4b3a8c", "#8a3a14"]
 const HEADS = ["#3fe3ff", "#ff5ad8", "#ffc94a", "#9dff5a", "#a98bff", "#ff8a4a"];
 const IDLE_FILL = "#2a2f3d";
 const IDLE_HEAD = "#56607a";
-const PROPOSED_FRAMES = 240;
 
 const view = document.getElementById("view");
 const timeline = document.getElementById("timeline");
@@ -168,47 +165,23 @@ function showPlanned(scenario, index) {
   status.textContent = `layout tick ${tick}   ${active.join("; ") || "settled"}`;
 }
 
-// The proposal: geometry copied from the approved liquid-swap mock, sampled at s in [0, 1].
-function showProposed(index) {
-  const s = index / (PROPOSED_FRAMES - 1);
-  const regions = LiquidSwap.regions(s);
-  const tiles = LiquidSwap.NEIGHBOURS.map((q) => ({ name: "", colour: 0, active: false, fade: 0, head: null, quads: [q] }));
-  for (const [colour, id] of ["A", "B"].entries()) {
-    tiles.push({ name: id, colour, active: true, fade: 0, head: LiquidSwap.head(id, s), quads: regions[id] });
-  }
-  draw({ viewBox: [-20, -20, 640, 560], tiles, cells: [] });
-  timeline.replaceChildren();
-  status.textContent = `s = ${s.toFixed(3)}   quads A ${regions.A.length}, B ${regions.B.length}`;
-}
-
-const PROPOSED = {
-  slug: "liquid-seam-swap",
-  title: "Liquid seam swap",
-  summary: "Two staggered tiles trade places through a partly shared edge. Grey neighbours never move.",
-};
-
 let current = null;
 let frames = 0;
 function select(slug) {
-  const scenario = SCENARIOS.find((candidate) => candidate.slug === slug);
-  current = scenario ?? null;
-  frames = scenario ? scenario.frames.length : PROPOSED_FRAMES;
-  const entry = scenario ?? PROPOSED;
-  document.getElementById("title").textContent = entry.title;
-  document.getElementById("summary").textContent = entry.summary;
-  const source = document.getElementById("source");
-  source.className = scenario ? "note" : "note proposed";
-  source.textContent = scenario
-    ? `Source: ${scenario.source}. Each label below is confirmed by the planner's trace.`
-    : "Proposed (not built): geometry copied from the approved mock, not planner output.";
+  current = SCENARIOS.find((candidate) => candidate.slug === slug) ?? SCENARIOS[0];
+  frames = current.frames.length;
+  document.getElementById("title").textContent = current.title;
+  document.getElementById("summary").textContent = current.summary;
+  document.getElementById("source").textContent =
+    `Source: ${current.source}. Each label below is confirmed by the planner's trace.`;
   const shows = document.getElementById("shows");
-  shows.replaceChildren(...(scenario ? scenario.shows : []).map((label) => {
+  shows.replaceChildren(...current.shows.map((label) => {
     const chip = document.createElement("span");
     chip.textContent = label;
     return chip;
   }));
   for (const link of document.querySelectorAll("nav a")) {
-    link.classList.toggle("current", link.dataset.slug === entry.slug);
+    link.classList.toggle("current", link.dataset.slug === current.slug);
   }
   slider.max = frames - 1;
   clock = 0;
@@ -217,8 +190,7 @@ function select(slug) {
 
 function show(index) {
   slider.value = index;
-  if (current) showPlanned(current, index);
-  else showProposed(index);
+  showPlanned(current, index);
 }
 
 function buildIndex() {
@@ -237,8 +209,6 @@ function buildIndex() {
   };
   heading("Planned (traced)");
   SCENARIOS.forEach(link);
-  heading("Proposed (not built)");
-  link(PROPOSED);
 }
 
 let playing = true, last = performance.now(), clock = 0;

@@ -49,5 +49,4 @@ cargo test --locked --manifest-path crates/tile-planner-tests/Cargo.toml --lib \
   write_transition_gallery -- --ignored
 ```
 
-Open it from disk or serve the directory locally. The page also shows the proposed liquid
-seam swap, drawn from mock geometry rather than planner output.
+Open it from disk or serve the directory locally.

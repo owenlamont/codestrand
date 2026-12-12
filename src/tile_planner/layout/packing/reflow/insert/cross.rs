@@ -298,19 +298,10 @@ impl Cross {
             })
             .fold(0.0_f32, f32::max);
         let length = head_travel.max(raw_travel);
-        let ticks = (length
-            / (super::super::super::timing::REFLOW_LINEAR_FRACTION * self.edge_step))
-            .ceil();
-        if !ticks.is_finite() || ticks < 0.0 || f64::from(ticks) > f64::from(u32::MAX) {
+        if !length.is_finite() {
             return None;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "finite nonnegative whole ticks checked against u32 range"
-        )]
-        let ticks = ticks as u32;
-        Some(usize::try_from(ticks).ok()?.max(1))
+        Some(super::super::super::timing::span_ticks(length, self.edge_step).max(1))
     }
 
     fn raw(&self, phase: usize, t: f32) -> Vec<(usize, Tile)> {

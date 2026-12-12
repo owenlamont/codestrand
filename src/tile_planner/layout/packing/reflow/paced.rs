@@ -2542,8 +2542,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Two columns of two whose top tiles a cross-column swap has exchanged,
-    /// leaving the seam between the columns staggered.
+    /// Two columns of two whose top tiles have traded places but kept their own widths,
+    /// leaving each column with two widths.
     fn staggered_columns(space: Space, titles: &[glam::Vec2]) -> Layout {
         let mut aligned = Layout {
             minimum_heads: titles.into(),
@@ -2556,14 +2556,10 @@ pub(crate) mod tests {
         builder.column(&mut aligned, &[0, 1], 0, left, left + 500.0, None);
         builder.column(&mut aligned, &[2, 3], 1, left + 500.0, right, None);
         Builder::columns(&mut aligned, &[vec![0, 1], vec![2, 3]]);
-        let staggered = super::super::successors::construct(
-            &aligned,
-            &aligned,
-            space,
-            super::super::topology::Action::Swap(0, 3),
-        )
-        .unwrap()
-        .current;
+        let staggered = super::super::swap::Swap::exchange(&aligned, &[[0, 3]], space)
+            .unwrap()
+            .target()
+            .clone();
         assert!(!staggered.aligned_columns());
         staggered
     }

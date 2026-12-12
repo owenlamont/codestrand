@@ -28,6 +28,7 @@ enum Transition {
     ShareResize,
     WithinColumnSwap,
     CrossColumnSwap,
+    LiquidSwap,
     AlignedCrossColumnSwap,
     TransferAssistedSwap,
     ParallelSwaps,
@@ -48,6 +49,8 @@ struct Scenario {
     births: Vec<(usize, usize)>,
     archives: Vec<Option<RepositoryExit>>,
     planning_time: Option<Duration>,
+    /// Title floors in pixels, one per repository; empty for the 16 px floor.
+    heads: Vec<glam::Vec2>,
     /// The least area ratio, larger over smaller, that the most unequal swap must reach.
     swap_area_ratio: f32,
 }
@@ -71,6 +74,7 @@ impl Scenario {
             births: vec![(0, 0); repositories],
             archives: vec![None; repositories],
             planning_time: None,
+            heads: Vec::new(),
             swap_area_ratio: 1.0,
         }
     }
@@ -102,7 +106,7 @@ impl Scenario {
             128 << 20,
             self.planning_time,
             Services::default(),
-            &[],
+            &self.heads,
             MotionOptions::default(),
         )
         .expect("gallery timelines are valid")
@@ -119,6 +123,7 @@ fn exit(start: u64) -> RepositoryExit {
 
 fn scenarios() -> Vec<Scenario> {
     let mut scenarios = lifecycle_scenarios();
+    scenarios.extend(swap_scenarios());
     scenarios.extend(reorder_scenarios());
     scenarios
 }
@@ -192,23 +197,16 @@ fn lifecycle_scenarios() -> Vec<Scenario> {
     ]
 }
 
-fn reorder_scenarios() -> Vec<Scenario> {
+/// One pair trading places, within a column, across a seam, and at the fallback.
+fn swap_scenarios() -> Vec<Scenario> {
     use Transition::{
-        AlignedCrossColumnSwap, ColumnClose, ColumnOpen, CrossColumnInsert,
-        CrossColumnSwap, ParallelSwaps, SameColumnInsert, ShareResize, Transfer,
-        TransferAssistedSwap, WithinColumnSwap,
+        AlignedCrossColumnSwap, CrossColumnSwap, LiquidSwap, WithinColumnSwap,
     };
     let baseline_only = Scenario {
         planning_time: Some(Duration::ZERO),
         ..Scenario::jump(&[51.0, 35.0, 33.0], &[51.0, 33.0, 35.0])
     };
     vec![
-        Scenario::jump(&[10.0, 5.0], &[10.0, 8.0]).named(
-            "share-resize",
-            "Share resize",
-            "One count grows without changing the order; both tiles resize.",
-            &[ShareResize],
-        ),
         Scenario::jump(&[10.0, 11.0], &[11.0, 10.0]).named(
             "within-column-swap",
             "Within-column swap",
@@ -216,10 +214,22 @@ fn reorder_scenarios() -> Vec<Scenario> {
             &[WithinColumnSwap],
         ),
         Scenario::jump(&[20.0, 12.0, 10.0, 8.0], &[20.0, 10.0, 12.0, 8.0]).named(
-            "aligned-cross-column-swap",
-            "Cross-column swap with align and settle",
-            "Rows of unequal height align across the seam, exchange, then settle.",
-            &[AlignedCrossColumnSwap, CrossColumnSwap],
+            "cross-column-swap",
+            "Cross-column liquid swap",
+            "Two tiles that share part of the seam flow past each other in two lanes and \
+             land in each other's cells. Their neighbours stay still.",
+            &[CrossColumnSwap, LiquidSwap],
+        ),
+        Scenario {
+            heads: vec![glam::Vec2::new(16.0, 130.0); 4],
+            ..Scenario::jump(&[20.0, 12.0, 10.0, 8.0], &[20.0, 10.0, 12.0, 8.0])
+        }
+        .named(
+            "short-overlap-swap",
+            "Short-overlap swap (fallback)",
+            "Titles 130 px tall leave the shared edge too short for both heads to pass, so \
+             the rows align first, the pair flows past each other, and the rows settle.",
+            &[AlignedCrossColumnSwap, CrossColumnSwap, LiquidSwap],
         ),
         Scenario {
             swap_area_ratio: 6.0,
@@ -231,26 +241,42 @@ fn reorder_scenarios() -> Vec<Scenario> {
         .named(
             "unequal-within-column-swap",
             "Unequal within-column swap",
-            "A tile six times the area of its stack neighbour trades places with it.",
+            "A tile six times the area of its stack neighbour rolls past it, and each lands \
+             in the other's cell.",
             &[WithinColumnSwap],
         ),
         Scenario {
             swap_area_ratio: 6.0,
-            ..Scenario::jump(&[6000.0, 900.0, 5000.0, 800.0], &[6000.0, 5000.0, 900.0, 800.0])
+            ..Scenario::jump(&[6000.0, 830.0, 5000.0, 800.0], &[6000.0, 5000.0, 830.0, 800.0])
         }
         .named(
             "unequal-cross-column-swap",
             "Unequal cross-column swap",
-            "A tile over six times the area of its neighbour across the seam aligns, \
-             exchanges and settles with it.",
-            &[AlignedCrossColumnSwap, CrossColumnSwap],
+            "A tile six times the area of its neighbour across the seam flows past it; both \
+             move at once.",
+            &[CrossColumnSwap, LiquidSwap],
         ),
         baseline_only.named(
-            "transfer-assisted-swap",
-            "Transfer-assisted singleton swap",
-            "The baseline route, planned with no improvement time: a transfer joins the \
-             singleton to the stack, the pair swaps, and a transfer returns it.",
-            &[TransferAssistedSwap, Transfer, WithinColumnSwap],
+            "singleton-swap",
+            "Singleton swap",
+            "The baseline route, planned with no improvement time: a tile swaps with the \
+             singleton column beside it in one liquid swap while the third tile stays still.",
+            &[CrossColumnSwap, LiquidSwap],
+        ),
+    ]
+}
+
+fn reorder_scenarios() -> Vec<Scenario> {
+    use Transition::{
+        ColumnClose, ColumnOpen, CrossColumnInsert, ParallelSwaps, SameColumnInsert,
+        ShareResize, Transfer, WithinColumnSwap,
+    };
+    vec![
+        Scenario::jump(&[10.0, 5.0], &[10.0, 8.0]).named(
+            "share-resize",
+            "Share resize",
+            "One count grows without changing the order; both tiles resize.",
+            &[ShareResize],
         ),
         Scenario::jump(&[12.0, 11.0, 10.0, 9.0], &[11.0, 12.0, 9.0, 10.0]).named(
             "parallel-swaps",
@@ -261,7 +287,7 @@ fn reorder_scenarios() -> Vec<Scenario> {
         Scenario::jump(&[51.0, 35.0, 33.0], &[77.0, 36.0, 33.0]).named(
             "transfer",
             "Transfer",
-            "The bottom tile of the first column moves to the top of the next.",
+            "The bottom tile of the first column moves to the bottom of the next.",
             &[Transfer],
         ),
         Scenario::jump(&[10.0, 9.0], &[70.0, 25.0]).named(
@@ -279,16 +305,19 @@ fn reorder_scenarios() -> Vec<Scenario> {
         Scenario::jump(&[20.0, 19.0, 18.0, 17.0], &[20.0, 1.0, 18.0, 17.0]).named(
             "same-column-insert",
             "Same-column insert",
-            "The top tile of a column moves past both stack neighbours to the bottom.",
+            "The bottom tile of a column moves past both stack neighbours to the top.",
             &[SameColumnInsert],
         ),
-        Scenario::jump(&[12.0, 11.0, 10.0, 9.0, 8.0], &[12.0, 11.0, 10.0, 8.0, 13.0])
-            .named(
-                "cross-column-insert",
-                "Cross-column insert",
-                "The bottom tile of the last column crosses the seam to the front.",
-                &[CrossColumnInsert],
-            ),
+        Scenario::jump(
+            &[12.0, 11.0, 10.0, 9.0, 8.0],
+            &[12.0, 11.0, 10.0, 8.0, 13.0],
+        )
+        .named(
+            "cross-column-insert",
+            "Cross-column insert",
+            "The top tile of the last column crosses the seam to the top of the first.",
+            &[CrossColumnInsert],
+        ),
     ]
 }
 
@@ -370,6 +399,11 @@ impl Traced<'_> {
 
     fn pairs(&self) -> Vec<[usize; 2]> {
         serde_json::from_value(self.detail()["swaps"].clone()).unwrap_or_default()
+    }
+
+    /// Whether each pair flows through a column seam as a liquid, in `pairs` order.
+    fn liquid(&self) -> Vec<bool> {
+        serde_json::from_value(self.detail()["liquid"].clone()).unwrap_or_default()
     }
 
     fn transfer_guest(&self) -> Option<usize> {
@@ -525,6 +559,9 @@ fn transitions(plan: &Program) -> BTreeSet<Transition> {
                             .into_iter()
                             .map(|pair| motion.swap_transition(pair)),
                     );
+                    if motion.liquid().contains(&true) {
+                        shown.insert(Transition::LiquidSwap);
+                    }
                 }
                 Motion::Insert(_) => {
                     shown.insert(Transition::SameColumnInsert);
@@ -723,12 +760,6 @@ fn write_transition_gallery() {
         (
             "gallery.js",
             include_str!("../../../../../crates/tile-planner-tests/gallery/gallery.js"),
-        ),
-        (
-            "liquid_swap.js",
-            include_str!(
-                "../../../../../crates/tile-planner-tests/gallery/liquid_swap.js"
-            ),
         ),
     ];
     for (name, contents) in assets {

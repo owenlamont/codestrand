@@ -32,8 +32,8 @@ fn a_right_edge_birth_needs_a_transfer_and_a_birth() {
 }
 
 #[test]
-fn overtaking_across_the_seam_needs_two_order_moves() {
-    assert_eq!(measured(&[9.0, 5.0, 1.0], &[5.0, 9.0, 1.0]), (2, 2));
+fn overtaking_across_the_seam_is_one_liquid_swap() {
+    assert_eq!(measured(&[9.0, 5.0, 1.0], &[5.0, 9.0, 1.0]), (1, 1));
 }
 
 #[test]

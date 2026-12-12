@@ -275,7 +275,7 @@ fn swap(builder: &mut Builder, first: usize, second: usize) -> Option<()> {
     }
     if a != b && (columns[a].len() == 1) != (columns[b].len() == 1) {
         let motion =
-            Swap::exchange(&builder.current, &[[first, second]], builder.space)?;
+            Swap::landing(&builder.current, &[[first, second]], builder.space)?;
         builder.exchange(motion);
     } else {
         if a != b && columns[a].len().max(columns[b].len()) > 1 {
@@ -320,7 +320,7 @@ pub(super) fn construct(
     match action {
         Action::Open | Action::Close => builder.current.columns = expected.columns(),
         Action::Swap(first, second) => {
-            if let Some(motion) = Swap::exchange(current, &[[first, second]], space) {
+            if let Some(motion) = Swap::landing(current, &[[first, second]], space) {
                 builder.exchange(motion);
             } else {
                 swap(&mut builder, first, second)?;
