@@ -311,6 +311,24 @@ fn same_column(a: Tile, b: Tile) -> bool {
     (a.low.x - b.low.x).abs() < 1e-5 && (a.high.x - b.high.x).abs() < 1e-5
 }
 
+fn same_row(a: Tile, b: Tile) -> bool {
+    (a.low.y - b.low.y).abs() < 1e-5 && (a.high.y - b.high.y).abs() < 1e-5
+}
+
+/// Columns counted from the cells' distinct horizontal extents.
+fn columns(layout: &Layout) -> usize {
+    let mut extents: Vec<Tile> = layout
+        .gutters
+        .iter()
+        .copied()
+        .filter(|&cell| present(cell))
+        .flatten()
+        .collect();
+    extents.sort_by(|a, b| a.low.x.total_cmp(&b.low.x));
+    extents.dedup_by(|a, b| same_column(*a, *b));
+    extents.len()
+}
+
 /// One scheduled primitive, at absolute layout ticks.
 struct Traced<'a> {
     start: usize,
@@ -319,6 +337,8 @@ struct Traced<'a> {
     motion: &'a Motion,
     /// Cells at the motion's start, by repository.
     cells: Layout,
+    /// Cells at the motion's end, by repository.
+    settled: Layout,
 }
 
 impl Traced<'_> {
@@ -395,6 +415,29 @@ impl Traced<'_> {
             (Some(a), Some(b)) if same_column(a, b)
         )
     }
+
+    fn row_aligned(layout: &Layout, [a, b]: [usize; 2]) -> bool {
+        matches!(
+            (layout.gutters[a], layout.gutters[b]),
+            (Some(a), Some(b)) if same_row(a, b)
+        )
+    }
+
+    /// A resize over both of the pair that brings them into one row.
+    fn aligns(&self, pair: [usize; 2]) -> bool {
+        matches!(self.motion, Motion::Resize { .. })
+            && !Self::row_aligned(&self.cells, pair)
+            && Self::row_aligned(&self.settled, pair)
+    }
+
+    /// Whether a transfer opens or closes a column between its own endpoints.
+    fn transfer_transition(&self) -> Transition {
+        match columns(&self.settled).cmp(&columns(&self.cells)) {
+            std::cmp::Ordering::Greater => Transition::ColumnOpen,
+            std::cmp::Ordering::Less => Transition::ColumnClose,
+            std::cmp::Ordering::Equal => Transition::Transfer,
+        }
+    }
 }
 
 fn trace(plan: &Program) -> Vec<Vec<Traced<'_>>> {
@@ -411,6 +454,7 @@ fn trace(plan: &Program) -> Vec<Vec<Traced<'_>>> {
                     members: &scheduled.members,
                     motion: &scheduled.motion,
                     cells: event.sequence.sample(scheduled.start),
+                    settled: event.sequence.sample(scheduled.end),
                 })
                 .collect();
             motions.sort_by_key(|motion| (motion.start, motion.end));
@@ -441,9 +485,15 @@ fn transitions(plan: &Program) -> BTreeSet<Transition> {
             });
         }
         for &id in &archived {
-            if plan.archive_fade(event.start, id) == Some(1.0)
-                && plan.archive_fade(event.start.saturating_sub(fade), id) == Some(0.0)
-            {
+            let begins = event.start.saturating_sub(fade);
+            let ramps = plan.archive_fade(begins, id) == Some(0.0)
+                && plan
+                    .archive_fade(begins + fade / 2, id)
+                    .is_some_and(|half| 0.0 < half && half < 1.0)
+                && plan.archive_fade(event.start, id) == Some(1.0);
+            let frozen =
+                plan.sample(begins).tiles[id] == plan.sample(event.start).tiles[id];
+            if ramps && frozen {
                 shown.insert(Transition::ArchiveFade);
             }
             shown.insert(if live(after) == 0 {
@@ -454,14 +504,6 @@ fn transitions(plan: &Program) -> BTreeSet<Transition> {
                 Transition::RowCollapse
             });
         }
-        // Columns that births and archives open or close are not a transfer's doing.
-        let lone = |layout: &Layout, ids: &[usize]| {
-            ids.iter().filter(|&&id| alone(layout, id)).count()
-        };
-        let columns = (
-            before.columns.len() - lone(before, &archived),
-            after.columns.len() - lone(after, &born),
-        );
         if born.is_empty()
             && archived.is_empty()
             && motions
@@ -474,11 +516,7 @@ fn transitions(plan: &Program) -> BTreeSet<Transition> {
             match motion.motion {
                 Motion::Resize { .. } => {}
                 Motion::Exchange(_) if motion.pairs().is_empty() => {
-                    shown.insert(match columns.1.cmp(&columns.0) {
-                        std::cmp::Ordering::Greater => Transition::ColumnOpen,
-                        std::cmp::Ordering::Less => Transition::ColumnClose,
-                        std::cmp::Ordering::Equal => Transition::Transfer,
-                    });
+                    shown.insert(motion.transfer_transition());
                 }
                 Motion::Exchange(_) => {
                     shown.extend(
@@ -514,7 +552,7 @@ fn compound(motions: &[Traced<'_>]) -> Vec<Transition> {
             && !swap.within_column(pair)
             && motions[..index]
                 .iter()
-                .any(|align| align.end == swap.start && resize_covers(align, pair))
+                .any(|align| align.end == swap.start && align.aligns(pair))
             && motions[index + 1..]
                 .iter()
                 .any(|settle| settle.start == swap.end && resize_covers(settle, pair))

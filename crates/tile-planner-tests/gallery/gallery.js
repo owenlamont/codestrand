@@ -57,9 +57,10 @@ function draw(scene) {
   const scale = scene.viewBox[2] / 640;
   for (const tile of tiles) {
     const fill = tile.active ? FILLS[tile.colour % FILLS.length] : IDLE_FILL;
-    const group = element(view, "g", { opacity: 1 - 0.85 * tile.fade });
+    // Matches the renderer: grey by a fifth of the fade, gone when it ends.
+    const group = element(view, "g", { opacity: 1 - tile.fade });
     // Quads of one tile carry no inner gutter, so the tile reads as one shape.
-    for (const q of tile.quads) box(group, q, 0, { fill, filter: tile.fade > 0 ? "grayscale(1)" : "none" });
+    for (const q of tile.quads) box(group, q, 0, { fill, filter: `grayscale(${Math.min(1, tile.fade * 5)})` });
     for (const q of tile.quads) {
       box(group, q, 0, { fill: "none", stroke: "#05060a", "stroke-width": 0.6 * scale, "stroke-dasharray": `${3 * scale} ${3 * scale}` });
     }
@@ -67,7 +68,7 @@ function draw(scene) {
   for (const tile of tiles) {
     if (!tile.head) continue;
     const colour = tile.active ? HEADS[tile.colour % HEADS.length] : IDLE_HEAD;
-    const group = element(view, "g", { opacity: 1 - 0.85 * tile.fade });
+    const group = element(view, "g", { opacity: 1 - tile.fade });
     box(group, tile.head, 4 * scale, { fill: "none", stroke: colour, "stroke-width": 1.5 * scale, rx: 4 * scale });
     if (tile.head.y1 - tile.head.y0 > 24 * scale) {
       element(group, "text", {
