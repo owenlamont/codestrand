@@ -916,11 +916,11 @@ mod tests {
     }
 
     #[test]
-    fn crowded_column_transfer_matches_reference_preparation() {
+    fn crowded_column_aligned_transfer_matches_a_plain_transfer() {
         let space = Space::new(4.0, 1.0);
         let before = columns(&[1, 31]);
         let mut reference = Builder::new(before.clone(), space);
-        reference.transfer_adjacent(1, 0).unwrap();
+        reference.transfer_member(1, 0);
         let edge = successors::construct(
             &before,
             &reference.current,

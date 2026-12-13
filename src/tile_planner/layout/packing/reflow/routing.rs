@@ -723,10 +723,12 @@ mod tests {
         let mut builder = Builder::new(before.clone(), space);
         builder.open_column(0);
         assert_eq!(builder.members(), [vec![0, 1], vec![2]]);
-        assert!(matches!(
-            builder.moves.last(),
-            Some(super::super::construct::Motion::Exchange(_))
-        ));
+        let Some(super::super::construct::Motion::Exchange(swap)) =
+            builder.moves.last()
+        else {
+            panic!("the column opens with an exchange");
+        };
+        assert_eq!(swap.pivot_guest(), Some((2, false)));
         super::super::sequence::Sequence::new(before, builder.current, builder.moves)
             .audit(space);
     }

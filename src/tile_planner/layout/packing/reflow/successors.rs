@@ -180,10 +180,10 @@ fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<
     if slots.0[destination].is_empty() || slots.0[source].len() == 1 {
         return pivot(builder, source, destination);
     }
-    aligned_columns(&builder.current, [source, destination])?;
     if builder.slide_member(source, destination).is_some() {
         return Some(());
     }
+    aligned_columns(&builder.current, [source, destination])?;
     let action = Action::Transfer {
         source,
         destination,
@@ -431,7 +431,9 @@ pub(super) fn construct(
             destination,
         } => {
             aligned_columns(current, 0..current.columns.len())?;
-            builder.transfer_adjacent(source, destination)?;
+            if builder.slide_member(source, destination).is_none() {
+                builder.transfer_adjacent(source, destination)?;
+            }
         }
         Action::Birth { member, .. } => birth(&mut builder, member, &expected, goal)?,
         Action::Archive { column, row } => {
