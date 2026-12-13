@@ -603,15 +603,12 @@ mod tests {
             .audit(space);
         }
     }
+
     #[test]
     fn bounded_improvement_returns_the_same_audited_route_on_every_thread_count() {
         let space = Space::new(4.0, 1.0);
         let before = columns(&[3, 3]);
-        let mut goal = before.clone();
-        for ids in [&mut goal.tiles, &mut goal.gutters] {
-            ids.reverse();
-        }
-        Builder::columns(&mut goal, &[vec![5, 4, 3], vec![2, 1, 0]]);
+        let goal = before.swapped(0, 1).swapped(0, 4);
         let run = |threads| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -808,6 +805,22 @@ mod tests {
         assert_eq!(plan.primitives, order_bound::estimate(&before, &goal));
         super::super::sequence::Sequence::from_compact(before, goal, plan.motions)
             .audit(space);
+    }
+
+    #[test]
+    fn the_baseline_swaps_crossed_rows_in_one_batch() {
+        let space = Space::new(4.0, 1.0);
+        let before = columns(&[3, 3]);
+        let goal = before.swapped(2, 3).swapped(1, 4).swapped(0, 5);
+        let baseline =
+            constructive::plan(&before, &goal, space, 128 * 1024 * 1024).unwrap();
+        assert_eq!(
+            baseline.actions,
+            [Action::SeamSwap {
+                seam: 1,
+                rows: 0b111
+            }]
+        );
     }
 
     #[test]
