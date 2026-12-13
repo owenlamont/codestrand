@@ -827,6 +827,22 @@ mod tests {
     }
 
     #[test]
+    fn forty_crossed_rows_batch_without_dropping_a_row() {
+        let space = Space::new(4.0, 1.0);
+        let before = columns(&[40, 40]);
+        let slots = Slots::from_layout(&before);
+        let goal = Slots(vec![(40..80).rev().collect(), (0..40).rev().collect()]);
+        let action = Action::SeamSwap {
+            seam: 1,
+            rows: (1 << 40) - 1,
+        };
+        assert!(slots.actions(&goal).contains(&action));
+        assert_eq!(slots.apply(action), goal);
+        // Rows this short leave no room for two heads to pass each other.
+        assert!(successors::construct(&before, &before, space, action).is_none());
+    }
+
+    #[test]
     fn a_seam_swap_lines_up_its_rows_first() {
         let space = Space::new(4.0, 1.0);
         let before = columns(&[3, 2]);

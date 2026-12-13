@@ -38,7 +38,7 @@ pub(super) enum Action {
     /// in one move. Bit `k` pairs the `k`th tile from the seam's shared end on each side.
     SeamSwap {
         seam: usize,
-        rows: u32,
+        rows: u64,
     },
 }
 
@@ -54,6 +54,14 @@ impl Action {
             _ => 1,
         }
     }
+}
+
+/// Whether a seam swap's `rows` mask includes `row`.
+fn batched(rows: u64, row: usize) -> bool {
+    u32::try_from(row)
+        .ok()
+        .and_then(|row| rows.checked_shr(row))
+        .is_some_and(|rest| rest & 1 == 1)
 }
 
 impl Slots {
@@ -85,10 +93,10 @@ impl Slots {
     }
 
     /// The member pairs of a seam swap, left column first.
-    pub fn seam_pairs(&self, seam: usize, rows: u32) -> Vec<[usize; 2]> {
+    pub fn seam_pairs(&self, seam: usize, rows: u64) -> Vec<[usize; 2]> {
         let (left, right) = (&self.0[seam - 1], &self.0[seam]);
         (0..left.len().min(right.len()))
-            .filter(|&row| rows >> row & 1 == 1)
+            .filter(|&row| batched(rows, row))
             .map(|row| [left[left.len() - 1 - row], right[row]])
             .collect()
     }
@@ -175,7 +183,7 @@ impl Slots {
             Action::SeamSwap { seam, rows } => {
                 let length = self.0[seam - 1].len();
                 for row in (0..length.min(self.0[seam].len()))
-                    .filter(|&row| rows >> row & 1 == 1)
+                    .filter(|&row| batched(rows, row))
                 {
                     let (left, right) = self.0.split_at_mut(seam);
                     std::mem::swap(
@@ -233,13 +241,15 @@ impl Slots {
             let goal_column =
                 |id: usize| goal.0.iter().position(|members| members.contains(&id));
             let (left, right) = (&self.0[seam - 1], &self.0[seam]);
-            let rows = (0..left.len().min(right.len()).min(32))
+            // The minimum tile side keeps a column far below 64 rows; any row past the
+            // mask still moves by the other actions.
+            let rows = (0..left.len().min(right.len()).min(u64::BITS as usize))
                 .filter(|&row| {
                     goal_column(left[left.len() - 1 - row])
                         .is_some_and(|column| column >= seam)
                         && goal_column(right[row]).is_some_and(|column| column < seam)
                 })
-                .fold(0_u32, |rows, row| rows | 1 << row);
+                .fold(0_u64, |rows, row| rows | 1 << row);
             if rows.count_ones() >= 2 {
                 actions.push(Action::SeamSwap { seam, rows });
             }
