@@ -121,6 +121,11 @@ function phase(motion, tick) {
   return "";
 }
 
+// The planner's lone move, such as a slide or a column open, names a transfer better.
+function kind(motion) {
+  return motion.detail.lone ?? motion.primitive;
+}
+
 // A motion's fixed duration, in layout ticks and in seconds.
 function duration(motion) {
   const ticks = motion.end - motion.start;
@@ -133,7 +138,7 @@ function describe(motion, tick) {
   const guest = motion.detail.transfer ?? null;
   const subject = pairs || (guest !== null ? `guest ${name(guest)}` : names);
   const ratios = motion.area_ratios.map((ratio) => ` area ${ratio.toFixed(1)}:1`).join("");
-  return `${motion.primitive} ${subject}${ratios}${phase(motion, tick)}, ${duration(motion)}`;
+  return `${kind(motion)} ${subject}${ratios}${phase(motion, tick)}, ${duration(motion)}`;
 }
 
 function drawTimeline(scenario, index) {
@@ -155,7 +160,7 @@ function drawTimeline(scenario, index) {
       element(timeline, "line", { x1: x(edge), x2: x(edge), y1: y, y2: y + 11, stroke: colour });
     }
     if (x(motion.end) - x(motion.start) < 48) continue;
-    element(timeline, "text", { x: x(motion.start) + 3, y: y + 9, fill: "#cfd6e6", "font-size": 9 }, motion.primitive);
+    element(timeline, "text", { x: x(motion.start) + 3, y: y + 9, fill: "#cfd6e6", "font-size": 9 }, kind(motion));
   }
   element(timeline, "line", { x1: x(scenario.first_tick + index), x2: x(scenario.first_tick + index), y1: 0, y2: 64, stroke: "#ffffff" });
 }
@@ -179,7 +184,7 @@ function select(slug) {
   document.getElementById("title").textContent = current.title;
   document.getElementById("summary").textContent = current.summary;
   document.getElementById("durations").textContent = "Durations: " +
-    current.motions.map((motion) => `${motion.primitive} ${duration(motion)}`).join("; ");
+    current.motions.map((motion) => `${kind(motion)} ${duration(motion)}`).join("; ");
   document.getElementById("source").textContent =
     `Source: ${current.source}. Each label below is confirmed by the planner's trace.`;
   const shows = document.getElementById("shows");

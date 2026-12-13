@@ -168,7 +168,8 @@ impl Lone {
     fn kind(&self) -> &'static str {
         match self {
             Self::Transfer(_) => "transfer",
-            Self::Pivot(_) => "pivot",
+            Self::Pivot(pivot) if pivot.closing() => "column close",
+            Self::Pivot(_) => "column open",
             Self::Slide(_) => "slide",
         }
     }

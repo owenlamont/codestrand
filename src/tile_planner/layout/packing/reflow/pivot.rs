@@ -422,9 +422,11 @@ impl Pivot {
 }
 
 /// Moves the column widths that a resize right after a column pivot would set to before
-/// the pivot, so the pivot lands on them and no edge turns back where the two meet.
-/// Leaves both runs alone unless `first` ends in a pivot and `second` starts with a
-/// resize that only moves column edges sideways.
+/// the pivot, so the pivot lands on them and no edge turns back where the two meet. Row
+/// cuts that resize also moves stay in a resize after the pivot: landing on them would
+/// hold a member's boundary until the guest passes and then jump. Leaves both runs alone
+/// unless `first` ends in a pivot and `second` starts with a resize between the same
+/// columns.
 pub(super) fn hoist_alignment(
     first: &mut Vec<Motion>,
     second: &mut Vec<Motion>,
@@ -447,30 +449,34 @@ pub(super) fn hoist_alignment(
             .filter(|members| !members.is_empty())
             .collect()
     };
-    let sideways = filled(landed) == filled(after)
-        && landed
-            .gutters
-            .iter()
-            .zip(&after.gutters)
-            .all(|(a, b)| match (a, b) {
-                (Some(a), Some(b)) => {
-                    (a.low.y - b.low.y).abs() < 1e-6
-                        && (a.high.y - b.high.y).abs() < 1e-6
-                }
-                (None, None) => true,
-                _ => false,
-            });
-    if !sideways {
+    if filled(landed) != filled(after) {
         return;
     }
+    let builder = Builder::new(landed.clone(), space);
+    let mut widened = landed.clone();
+    for (id, (own, wanted)) in landed.gutters.iter().zip(&after.gutters).enumerate() {
+        if let (Some(own), Some(wanted)) = (own, wanted) {
+            let mut cell = Rect::from_tile(*own);
+            let wanted = Rect::from_tile(*wanted);
+            (cell.low.x, cell.high.x) = (wanted.low.x, wanted.high.x);
+            builder.put(&mut widened, id, cell);
+        }
+    }
     let Some(motions) =
-        widened_pivot(from, after, guest, closing, space, &swap.participants())
+        widened_pivot(from, &widened, guest, closing, space, &swap.participants())
     else {
         return;
     };
+    let rest = if widened.gutters == after.gutters {
+        Vec::new()
+    } else {
+        let mut rest = Builder::new(widened, space);
+        rest.resize(after.clone());
+        rest.moves
+    };
     first.pop();
     first.extend(motions);
-    second.remove(0);
+    second.splice(0..1, rest);
 }
 
 /// A resize from `from` to the column edges of `after`, then the pivot of `guest` from

@@ -793,6 +793,73 @@ mod tests {
     }
 
     #[test]
+    fn a_column_open_takes_the_next_widths_and_leaves_its_row_cut_for_after() {
+        let space = Space::new(4.0, 1.0);
+        let mut before = Layout {
+            allow_title_gap: false,
+            minimum_heads: std::sync::Arc::default(),
+            tiles: vec![None; 3],
+            gutters: vec![None; 3],
+            columns: Vec::new(),
+        };
+        let builder = Builder::new(before.clone(), space);
+        let (left, right) = (builder.field.low.x, builder.field.high.x);
+        builder.column(&mut before, &[0, 1, 2], 0, left, right, None);
+        Builder::columns(&mut before, &[vec![0, 1, 2]]);
+        let mut builder = Builder::new(before.clone(), space);
+        let source = 0;
+        builder.open_column(source);
+        let guest = builder.members()[source + 1][0];
+        let seam = builder.cell(guest).low.x;
+        let [first, second] = builder.members()[source][..] else {
+            panic!("two tiles stay stacked");
+        };
+        let (upper, lower) =
+            if builder.cell(first).high.y <= builder.cell(second).low.y + 1e-6 {
+                (first, second)
+            } else {
+                (second, first)
+            };
+        let cut = builder.cell(upper).high.y;
+        let mut after = builder.current.clone();
+        for id in builder.members().into_iter().flatten() {
+            let mut cell = builder.cell(id);
+            if (cell.low.x - seam).abs() < 1e-6 {
+                cell.low.x += 20.0;
+            } else if (cell.high.x - seam).abs() < 1e-6 {
+                cell.high.x += 20.0;
+            }
+            if id == upper {
+                cell.high.y = cut + 20.0;
+            } else if id == lower {
+                cell.low.y = cut + 20.0;
+            }
+            builder.put(&mut after, id, cell);
+        }
+        builder.resize(after.clone());
+        let [
+            ..,
+            super::super::construct::Motion::Exchange(_),
+            super::super::construct::Motion::Resize { before: landed, .. },
+        ] = &builder.moves[..]
+        else {
+            panic!("the pivot comes before a resize of the row cut");
+        };
+        let edges = |layout: &Layout| {
+            layout
+                .gutters
+                .iter()
+                .flatten()
+                .map(|cell| (cell.low.x, cell.high.x))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(edges(landed), edges(&after));
+        assert_eq!(builder.current.gutters, after.gutters);
+        super::super::sequence::Sequence::new(before, builder.current, builder.moves)
+            .audit(space);
+    }
+
+    #[test]
     fn opening_transfer_never_emits_inverted_glass() {
         let space = Space::new(4.0, 1.7);
         let before = super::super::endpoint::select(
