@@ -146,20 +146,41 @@ impl Budget {
 }
 
 fn estimate(layout: &Layout, goal: &Layout, space: Space) -> (usize, usize) {
-    let (count, duration) = order_bound::estimate(layout, goal);
-    let ticks = (super::swap::edge_travel(layout, goal)
-        / (space.motion.speed.pixels_per_tick() + 0.001))
-        .ceil();
-    assert!(
-        ticks.is_finite() && ticks >= 0.0 && f64::from(ticks) <= f64::from(u32::MAX)
-    );
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "finite nonnegative whole ticks checked against u32 range"
-    )]
-    let ticks = ticks as usize;
-    (count, duration.max(ticks))
+    let count = order_bound::estimate(layout, goal);
+    // Any remaining motion takes at least the shortest move in the duration table; a
+    // seam swap of any size is one move, so the bound does not grow with the count.
+    let shortest = crate::tile_planner::timing::Move::Resize;
+    let ticks = if super::swap::edge_travel(layout, goal) > 0.0 {
+        space.motion.speed.ticks(shortest)
+    } else {
+        0
+    };
+    (count, ticks)
+}
+
+/// Compacts each edge's moves after their groups, first hoisting the column widths a
+/// move sets right after a column pivot to before that pivot.
+pub(super) fn compact_edges(
+    mut edges: Vec<(Group, Vec<Motion>)>,
+    space: Space,
+    motions: &mut Vec<Compact>,
+    groups: &mut Vec<Group>,
+) {
+    // An edge that only renames columns sits between a close and the move after it.
+    for index in 0..edges.len() {
+        let Some(next) =
+            (index + 1..edges.len()).find(|&next| !edges[next].1.is_empty())
+        else {
+            break;
+        };
+        let (done, rest) = edges.split_at_mut(next);
+        super::pivot::hoist_alignment(&mut done[index].1, &mut rest[0].1, space);
+    }
+    for (mut group, moves) in edges {
+        motions.extend(moves.into_iter().filter_map(Compact::new));
+        group.end = motions.len();
+        groups.push(group);
+    }
 }
 
 pub(super) fn builder_bytes(builder: &Builder) -> u128 {
@@ -239,7 +260,7 @@ pub(super) fn plan_with_budget(
         plan.limit_hit = Some(LimitHit::Time);
         return Ok(Some(plan));
     }
-    if plan.primitives == order_bound::estimate(before, goal).0 {
+    if plan.primitives == order_bound::estimate(before, goal) {
         return Ok(Some(plan));
     }
     depth::improve(before, goal, space, limit, source_tick, plan, budget).map(Some)
@@ -259,10 +280,17 @@ pub(super) fn breadth_first(
     goal: &Layout,
     space: Space,
 ) -> (usize, usize) {
-    let mut frontier = vec![(before.clone(), 0)];
-    let mut seen = std::collections::BTreeSet::from([Key::new(before)]);
+    // Layers by primitive cost, since a seam swap stands for several primitives.
+    let mut layers = vec![std::collections::BTreeMap::from([(Key::new(before), 0)])];
+    let mut seen = std::collections::BTreeSet::new();
     let wanted = Slots::from_layout(goal);
     for depth in 0.. {
+        let frontier: Vec<(Layout, usize)> = std::mem::take(&mut layers[depth])
+            .into_iter()
+            .filter(|(key, _)| !seen.contains(key))
+            .map(|(key, duration)| (key.layout(), duration))
+            .collect();
+        seen.extend(frontier.iter().map(|(layout, _)| Key::new(layout)));
         let best = frontier
             .iter()
             .filter(|(layout, _)| reaches_goal(layout, goal))
@@ -280,7 +308,6 @@ pub(super) fn breadth_first(
         if let Some(duration) = best {
             return (depth, duration);
         }
-        let mut next = std::collections::BTreeMap::<Key, usize>::new();
         for (layout, elapsed) in frontier {
             for action in Slots::from_layout(&layout).actions(&wanted) {
                 let Some(edge) = successors::construct(&layout, goal, space, action)
@@ -297,17 +324,20 @@ pub(super) fn breadth_first(
                 if seen.contains(&key) {
                     continue;
                 }
-                next.entry(key)
+                let at = depth + action.cost();
+                if layers.len() <= at {
+                    layers.resize_with(at + 1, std::collections::BTreeMap::default);
+                }
+                layers[at]
+                    .entry(key)
                     .and_modify(|known| *known = (*known).min(duration))
                     .or_insert(duration);
             }
         }
-        assert!(!next.is_empty());
-        seen.extend(next.keys().map(|key| Key::new(&key.layout())));
-        frontier = next
-            .into_iter()
-            .map(|(key, duration)| (key.layout(), duration))
-            .collect();
+        assert!(layers[depth + 1..].iter().any(|layer| !layer.is_empty()));
+        if layers.len() <= depth + 1 {
+            layers.push(std::collections::BTreeMap::default());
+        }
     }
     unreachable!()
 }
@@ -763,6 +793,76 @@ mod tests {
     }
 
     #[test]
+    fn crossed_rows_swap_across_their_seam_in_one_move() {
+        let space = Space::new(4.0, 1.0);
+        let before = columns(&[3, 3]);
+        let goal = before.swapped(2, 3).swapped(1, 4).swapped(0, 5);
+        let plan = plan(&before, &goal, space, 128 * 1024 * 1024, 0).unwrap();
+        assert_eq!(
+            plan.actions,
+            [Action::SeamSwap {
+                seam: 1,
+                rows: 0b111
+            }]
+        );
+        assert_eq!(plan.primitives, order_bound::estimate(&before, &goal));
+        super::super::sequence::Sequence::from_compact(before, goal, plan.motions)
+            .audit(space);
+    }
+
+    #[test]
+    fn seven_crossed_rows_still_swap_in_one_move() {
+        let space = Space::new(4.0, 1.0);
+        let before = columns(&[7, 7]);
+        let goal =
+            (0..7).fold(before.clone(), |goal, row| goal.swapped(6 - row, 7 + row));
+        let plan = plan(&before, &goal, space, 128 * 1024 * 1024, 0).unwrap();
+        assert_eq!(
+            plan.actions,
+            [Action::SeamSwap {
+                seam: 1,
+                rows: 0b111_1111
+            }]
+        );
+    }
+
+    #[test]
+    fn forty_crossed_rows_batch_without_dropping_a_row() {
+        let space = Space::new(4.0, 1.0);
+        let before = columns(&[40, 40]);
+        let slots = Slots::from_layout(&before);
+        let goal = Slots(vec![(40..80).rev().collect(), (0..40).rev().collect()]);
+        let action = Action::SeamSwap {
+            seam: 1,
+            rows: (1 << 40) - 1,
+        };
+        assert!(slots.actions(&goal).contains(&action));
+        assert_eq!(slots.apply(action), goal);
+        // Rows this short leave no room for two heads to pass each other.
+        assert!(successors::construct(&before, &before, space, action).is_none());
+    }
+
+    #[test]
+    fn a_seam_swap_lines_up_its_rows_first() {
+        let space = Space::new(4.0, 1.0);
+        let before = columns(&[3, 2]);
+        let action = Action::SeamSwap {
+            seam: 1,
+            rows: 0b11,
+        };
+        let edge = successors::construct(&before, &before, space, action).unwrap();
+        assert!(matches!(
+            edge.moves[..],
+            [
+                super::super::construct::Motion::Resize { .. },
+                super::super::construct::Motion::Exchange(_)
+            ]
+        ));
+        super::super::sequence::Sequence::new(before, edge.current, edge.moves)
+            .audit(space);
+    }
+
+    #[test]
     fn closing_a_narrow_column_does_not_strand_an_empty_interior_column() {
         let space = Space::new(4.0, 1.0);
         let mut before = columns(&[1, 1, 6]);
@@ -816,11 +916,11 @@ mod tests {
     }
 
     #[test]
-    fn crowded_column_transfer_matches_reference_preparation() {
+    fn crowded_column_aligned_transfer_matches_a_plain_transfer() {
         let space = Space::new(4.0, 1.0);
         let before = columns(&[1, 31]);
         let mut reference = Builder::new(before.clone(), space);
-        reference.transfer_adjacent(1, 0).unwrap();
+        reference.transfer_member(1, 0);
         let edge = successors::construct(
             &before,
             &reference.current,
@@ -982,7 +1082,13 @@ mod tests {
         use super::super::{sequence::Sequence, swap::Swap};
         let space = Space::new(4.0, 1.0);
         let before = columns(&[2, 1]);
-        let swap = Swap::exchange(&before, &[[0, 1]], space).unwrap();
+        let swap = Swap::exchange(
+            &before,
+            &[[0, 1]],
+            space,
+            crate::tile_planner::timing::Move::Swap,
+        )
+        .unwrap();
         let sequence = Sequence::new(
             before.clone(),
             swap.target().clone(),

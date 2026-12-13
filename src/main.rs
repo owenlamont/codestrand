@@ -285,7 +285,7 @@ struct Source {
     /// Must exceed --overdue-tile-commits. Defaults to four times its value (normally 4). Supply a positive minimum for a zero threshold.
     #[arg(long, value_name = "COMMITS")]
     min_stable_rank_commits: Option<u64>,
-    /// Tile edge speed relative to 12 reference pixels per tick (0.25–2, both inclusive).
+    /// Tile move speed; each move takes its default duration divided by this (0.25–2, both inclusive).
     #[arg(long, default_value_t = 1.0, value_parser = tile_motion_speed, value_name = "FACTOR")]
     tile_motion_speed: f32,
 
@@ -312,7 +312,7 @@ impl Source {
         );
         Ok(tile_planner::MotionOptions {
             stable_commits: stable,
-            speed: tile_planner::EdgeSpeed(self.tile_motion_speed),
+            speed: tile_planner::MotionSpeed(self.tile_motion_speed),
             max_reorder_lag: self.max_reorder_lag,
             overdue_commits: usize::try_from(overdue)
                 .expect("bounded commit threshold"),

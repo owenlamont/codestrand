@@ -32,6 +32,7 @@ enum Transition {
     AlignedCrossColumnSwap,
     TransferAssistedSwap,
     ParallelSwaps,
+    SeamBatch,
     Transfer,
     ColumnOpen,
     ColumnClose,
@@ -173,7 +174,8 @@ fn lifecycle_scenarios() -> Vec<Scenario> {
         column_birth.named(
             "column-birth",
             "Column-opening birth",
-            "A late repository gets a column of its own; first the stack splits to make room.",
+            "A late repository gets a column of its own; first the stack's end tile pivots out \
+             beside it to make room.",
             &[ColumnBirth, ColumnOpen],
         ),
         row_collapse.named(
@@ -268,8 +270,9 @@ fn swap_scenarios() -> Vec<Scenario> {
 
 fn reorder_scenarios() -> Vec<Scenario> {
     use Transition::{
-        ColumnClose, ColumnOpen, CrossColumnInsert, ParallelSwaps, SameColumnInsert,
-        ShareResize, Transfer, WithinColumnSwap,
+        ColumnClose, ColumnOpen, CrossColumnInsert, CrossColumnSwap, LiquidSwap,
+        ParallelSwaps, SameColumnInsert, SeamBatch, ShareResize, Transfer,
+        WithinColumnSwap,
     };
     vec![
         Scenario::jump(&[10.0, 5.0], &[10.0, 8.0]).named(
@@ -284,22 +287,30 @@ fn reorder_scenarios() -> Vec<Scenario> {
             "Both columns of a 2×2 grid swap their pairs at the same time.",
             &[ParallelSwaps, WithinColumnSwap],
         ),
+        Scenario::jump(&[12.0, 11.0, 10.0, 9.0], &[9.0, 10.0, 11.0, 12.0]).named(
+            "seam-batch",
+            "Seam batch",
+            "Both rows of a 2×2 grid flow past each other across the seam in one move.",
+            &[SeamBatch, CrossColumnSwap, LiquidSwap],
+        ),
         Scenario::jump(&[51.0, 35.0, 33.0], &[77.0, 36.0, 33.0]).named(
             "transfer",
             "Transfer",
-            "The bottom tile of the first column moves to the bottom of the next.",
+            "The bottom tile of the first column slides whole into the bottom of the next. Its \
+             neighbour fills in behind it and the next column's end tile gives way.",
             &[Transfer],
         ),
         Scenario::jump(&[10.0, 9.0], &[70.0, 25.0]).named(
             "column-open",
             "Column open",
-            "A stacked pair splits into two columns.",
+            "The end tile of a stacked pair pivots out to stand beside it in a new column.",
             &[ColumnOpen],
         ),
         Scenario::jump(&[62.0, 46.0, 44.0], &[56.0, 44.0, 34.0]).named(
             "column-close",
             "Column close",
-            "A singleton column joins its neighbour, leaving two columns.",
+            "A singleton column pivots into the end of its neighbour's stack, leaving two \
+             columns.",
             &[ColumnClose],
         ),
         Scenario::jump(&[20.0, 19.0, 18.0, 17.0], &[20.0, 1.0, 18.0, 17.0]).named(
@@ -561,6 +572,12 @@ fn transitions(plan: &Program) -> BTreeSet<Transition> {
                     );
                     if motion.liquid().contains(&true) {
                         shown.insert(Transition::LiquidSwap);
+                    }
+                    let pairs = motion.pairs();
+                    if pairs.len() > 1
+                        && pairs.iter().all(|&pair| !motion.within_column(pair))
+                    {
+                        shown.insert(Transition::SeamBatch);
                     }
                 }
                 Motion::Insert(_) => {

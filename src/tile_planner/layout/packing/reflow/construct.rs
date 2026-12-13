@@ -5,7 +5,8 @@ use super::{
     columns::Column,
     swap::{self, Rect, Swap},
 };
-use crate::tile_planner::model::framing;
+use crate::tile_planner::model::{count, framing};
+use crate::tile_planner::timing::Move;
 
 #[derive(Debug)]
 pub(super) enum Motion {
@@ -126,6 +127,20 @@ impl Motion {
     }
 }
 
+/// Whether a resize grows a new tile, closes an archived one, or only reshapes.
+fn resize_kind(before: &Layout, after: &Layout) -> Move {
+    let present =
+        |cell: &Option<Tile>| cell.is_some_and(|cell| cell.high.cmpgt(cell.low).all());
+    let pairs = || before.gutters.iter().zip(&after.gutters);
+    if pairs().any(|(a, b)| !present(a) && present(b)) {
+        Move::Birth
+    } else if pairs().any(|(a, b)| present(a) && !present(b)) {
+        Move::ArchiveClose
+    } else {
+        Move::Resize
+    }
+}
+
 pub(super) struct Builder {
     pub current: Layout,
     pub moves: Vec<Motion>,
@@ -242,17 +257,19 @@ impl Builder {
             self.current = after;
             return;
         }
-        let ticks = super::super::timing::span_ticks(
-            travel,
-            self.space.motion.speed.pixels_per_tick(),
-        )
-        .max(1);
-        self.moves.push(Motion::Resize {
+        let ticks = self
+            .space
+            .motion
+            .speed
+            .ticks(resize_kind(&self.current, &after));
+        let mut resize = vec![Motion::Resize {
             before: self.current.clone(),
             after: after.clone(),
             ticks,
-            step: self.space.motion.speed.pixels_per_tick(),
-        });
+            step: travel / count(ticks),
+        }];
+        super::pivot::hoist_alignment(&mut self.moves, &mut resize, self.space);
+        self.moves.extend(resize);
         self.current = after;
     }
 
@@ -261,7 +278,7 @@ impl Builder {
             before,
             after: intermediate,
             ticks,
-            ..
+            step,
         }) = self.moves.last_mut()
             && intermediate.columns == after.columns
             && before
@@ -291,11 +308,12 @@ impl Builder {
                     cell.high.x = goal.high.x;
                 }
             }
-            *ticks = super::super::timing::span_ticks(
-                swap::edge_travel(before, intermediate),
-                self.space.motion.speed.pixels_per_tick(),
-            )
-            .max(1);
+            *ticks = self
+                .space
+                .motion
+                .speed
+                .ticks(resize_kind(before, intermediate));
+            *step = swap::edge_travel(before, intermediate) / count(*ticks);
         }
     }
 
@@ -552,7 +570,7 @@ mod tests {
 
     #[test]
     /// A 30 px shared edge cannot pass two 16 px heads, so the rows align first.
-    fn partial_seam_alignment_runs_at_the_named_speed() {
+    fn partial_seam_alignment_takes_one_resize() {
         let space = Space::new(4.0, 1.0);
         let mut source = Layout {
             minimum_heads: std::sync::Arc::default(),
@@ -592,9 +610,15 @@ mod tests {
         let lane_peak = (1..=swap.lane_ticks())
             .map(|tick| swap::edge_travel(&swap.sample(tick - 1), &swap.sample(tick)))
             .fold(0.0_f32, f32::max);
-        assert!(alignment_peak >= swap::MAX_EDGE_STEP_PX * 0.75);
-        assert!(lane_peak <= swap::MAX_EDGE_STEP_PX + 0.001);
-        assert!(alignment_peak <= swap::MAX_EDGE_STEP_PX + 0.001);
+        assert_eq!(
+            alignment.duration(),
+            space
+                .motion
+                .speed
+                .ticks(crate::tile_planner::timing::Move::Resize)
+        );
+        assert!(lane_peak <= swap::jump_px());
+        assert!(alignment_peak <= swap::jump_px());
         let mut target = builder.current.clone();
         for (id, tile) in target
             .tiles
@@ -656,7 +680,7 @@ mod tests {
         for tick in 1..=motion.duration() {
             assert!(
                 swap::edge_travel(&motion.sample(tick - 1), &motion.sample(tick))
-                    <= swap::MAX_EDGE_STEP_PX + 0.001
+                    <= swap::jump_px()
             );
         }
     }

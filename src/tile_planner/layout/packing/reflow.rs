@@ -30,12 +30,16 @@ mod optimality;
 mod order_bound;
 #[path = "reflow/paced.rs"]
 pub(crate) mod paced;
+#[path = "reflow/pivot.rs"]
+mod pivot;
 #[path = "reflow/routing.rs"]
 mod routing;
 #[path = "reflow/search.rs"]
 mod search;
 #[path = "reflow/sequence.rs"]
 mod sequence;
+#[path = "reflow/slide.rs"]
+mod slide;
 #[path = "reflow/successors.rs"]
 mod successors;
 #[path = "reflow/swap.rs"]

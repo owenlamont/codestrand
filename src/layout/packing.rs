@@ -1314,18 +1314,28 @@ mod tests {
         let (_, first, last) = packing.lifecycle.as_ref().unwrap().birth_intervals()[0];
         let first = u64::try_from(first).unwrap();
         let last = u64::try_from(last).unwrap();
-        let start = edge(first);
-        let end = edge(last);
-        assert_ne!(start, end);
-        for tick in first + 1..=last {
-            let actual = edge(tick);
-            let previous = edge(tick - 1);
-            let step = Vec2::splat(24.0) / framing::VIEWPORT;
-            for axis in 0..2 {
-                assert!(actual[axis].abs_diff_eq(
-                    previous[axis] + (end[axis] - previous[axis]).clamp(-step, step),
-                    2e-6
-                ));
+        assert_ne!(edge(first), edge(last));
+        // Every edge advances by one shared step per tick until it arrives.
+        let steps: Vec<Vec<f32>> = (first + 1..=last)
+            .map(|tick| {
+                let [low, high] = edge(tick);
+                let [before_low, before_high] = edge(tick - 1);
+                [low - before_low, high - before_high]
+                    .iter()
+                    .flat_map(Vec2::to_array)
+                    .map(f32::abs)
+                    .collect()
+            })
+            .collect();
+        let shared = steps.iter().flatten().fold(0.0_f32, |a, &b| a.max(b));
+        for coordinate in 0..4 {
+            let moving: Vec<_> = steps
+                .iter()
+                .map(|tick| tick[coordinate])
+                .filter(|&step| step > 2e-6)
+                .collect();
+            if let Some((_, interior)) = moving.split_last() {
+                assert!(interior.iter().all(|step| (step - shared).abs() <= 2e-6));
             }
         }
     }
@@ -1352,6 +1362,7 @@ mod tests {
             .collect();
         assert!(samples.last().unwrap().iter().all(Option::is_some));
         let mut moving = 0;
+        let jump = tile_planner::MotionSpeed::default().jump_px();
         let boundaries: Vec<_> = packing
             .lifecycle
             .as_ref()
@@ -1375,7 +1386,7 @@ mod tests {
                 })
                 .collect();
             for (tick, &step) in steps.iter().enumerate() {
-                assert!(step.abs() <= 12.001, "{tick}/{repository}/{edge}: {step}");
+                assert!(step.abs() <= jump, "{tick}/{repository}/{edge}: {step}");
                 if step.abs() <= 0.001 {
                     continue;
                 }
@@ -1390,7 +1401,7 @@ mod tests {
                     && same_direction(steps[tick + 1])
                 {
                     assert!(
-                        (step.abs() - 12.0).abs() <= 0.001,
+                        (step - steps[tick - 1]).abs() <= 0.001,
                         "interior step {tick}/{repository}/{edge}: {step}; neighbours={:?}; boundaries={boundaries:?}; motion={}",
                         &steps[tick - 1..=tick + 1],
                         packing.lifecycle.as_ref().unwrap().inspect(tick)
@@ -1546,7 +1557,7 @@ mod tests {
                 assert!(
                     before.tile.is_none()
                         || after.tile.is_none()
-                        || loss.abs() <= 12.001,
+                        || loss.abs() <= tile_planner::MotionSpeed::default().jump_px(),
                     "repository {index} moved {loss} px at tick {tick}"
                 );
                 if loss.abs() > 0.001 {
@@ -1738,7 +1749,10 @@ mod tests {
                     let travel = (before.low - after.low)
                         .abs()
                         .max((before.high - after.high).abs());
-                    assert!((travel * framing::VIEWPORT * 0.5).max_element() <= 12.001);
+                    assert!(
+                        (travel * framing::VIEWPORT * 0.5).max_element()
+                            <= tile_planner::MotionSpeed::default().jump_px()
+                    );
                 }
             }
         }
@@ -1864,7 +1878,10 @@ mod tests {
             }
             previous = current;
         }
-        assert!(largest <= 12.001, "tile jumped {largest} reference pixels");
+        assert!(
+            largest <= tile_planner::MotionSpeed::default().jump_px(),
+            "tile jumped {largest} reference pixels"
+        );
         assert!(tiles(start.midpoint(end))[0].is_some());
         let cell = packing.gutter_field();
         let padding = Vec2::splat(packing.gutter_scale) / framing::VIEWPORT;

@@ -1175,7 +1175,13 @@ impl State {
             if avatar.commit != chosen.commit
                 && avatar.slot.as_ref().is_some_and(|s| s.dock != chosen.dock)
             {
-                self.avatars[member].group = None;
+                // It stays at its own dock, which still rides its tile's moving edge.
+                let gutter = self.layout.repositories[avatar.repository].gutter;
+                let avatar = &mut self.avatars[member];
+                avatar.group = None;
+                if let (Some(slot), Some(tile)) = (&mut avatar.slot, gutter) {
+                    slot.point = slot.dock.on_network(tile) + slot.offset;
+                }
             } else {
                 let seat = avatar
                     .group

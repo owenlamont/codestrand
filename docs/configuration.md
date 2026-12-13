@@ -55,8 +55,8 @@ For example, `overdue-tile-commits = 25`, `min-stable-rank-commits = 100` and
 `max-overdue-tile-pause = 0.5` allow a half-second pause to correct a tile after
 26 consecutive misplaced commits if its rank will hold for at least 100 more.
 
-`tile-motion-speed` multiplies the speed of tile edges. It accepts 0.25 through 2,
-inclusive, and defaults to 1. Doubling it doubles the edge speed limit while
+`tile-motion-speed` multiplies the speed of tile moves. It accepts 0.25 through 2,
+inclusive, and defaults to 1. Doubling it halves every tile move's duration while
 preserving the settled hold and archive fade durations.
 
 ## Advanced settings

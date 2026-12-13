@@ -133,8 +133,56 @@ fn reserve_transfer_width(
     Some(())
 }
 
+/// Opens `guest`'s column into the empty column `destination`, or closes the singleton
+/// column `source` into `destination`, as half a within-column swap.
+/// Opens `guest`'s column into the empty column `destination`, or closes the singleton
+/// column `source` into `destination`, as half a within-column swap. A singleton moving
+/// into an adjacent empty column only renames its column.
+fn pivot(builder: &mut Builder, source: usize, destination: usize) -> Option<()> {
+    let slots = Slots::from_layout(&builder.current);
+    aligned_columns(&builder.current, [source, destination])?;
+    if slots.0[source].len() == 1 && slots.0[destination].is_empty() {
+        builder.current.columns = slots
+            .apply(Action::Transfer {
+                source,
+                destination,
+            })
+            .columns();
+        return Some(());
+    }
+    let (target, guest, closing) = if slots.0[destination].is_empty() {
+        let guest = if source < destination {
+            *slots.0[source].last()?
+        } else {
+            slots.0[source][0]
+        };
+        builder.prepare_opening(source, guest)?;
+        (
+            builder.opening_target(source, destination, guest)?,
+            guest,
+            false,
+        )
+    } else {
+        let guest = slots.0[source][0];
+        (
+            builder.closing_target(source, destination, true)?,
+            guest,
+            true,
+        )
+    };
+    let motion = Swap::pivot(&builder.current, &target, guest, builder.space, closing)?;
+    builder.exchange(motion);
+    Some(())
+}
+
 fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<()> {
     let slots = Slots::from_layout(&builder.current);
+    if slots.0[destination].is_empty() || slots.0[source].len() == 1 {
+        return pivot(builder, source, destination);
+    }
+    if builder.slide_member(source, destination).is_some() {
+        return Some(());
+    }
     aligned_columns(&builder.current, [source, destination])?;
     let action = Action::Transfer {
         source,
@@ -335,6 +383,9 @@ pub(super) fn construct(
         Action::SettledSwap(first, second) => {
             swap(&mut builder, first, second)?;
         }
+        Action::SeamSwap { seam, rows } => {
+            builder.seam_swap(seam, &slots.seam_pairs(seam, rows))?;
+        }
         Action::Insert { from, to } | Action::AlignedInsert { from, to } => {
             let flat: Vec<_> = slots.0.iter().flatten().copied().collect();
             let passed = if from < to {
@@ -380,7 +431,9 @@ pub(super) fn construct(
             destination,
         } => {
             aligned_columns(current, 0..current.columns.len())?;
-            builder.transfer_adjacent(source, destination)?;
+            if builder.slide_member(source, destination).is_none() {
+                builder.transfer_adjacent(source, destination)?;
+            }
         }
         Action::Birth { member, .. } => birth(&mut builder, member, &expected, goal)?,
         Action::Archive { column, row } => {

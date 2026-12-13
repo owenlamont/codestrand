@@ -7,6 +7,7 @@ use glam::Vec2;
 
 use super::{Layout, Tile, geometry, swap::Swap};
 use crate::tile_planner::model::framing;
+use crate::tile_planner::timing::Move;
 
 #[derive(Debug)]
 pub(super) struct Insert {
@@ -112,7 +113,7 @@ impl Insert {
             tiles: vec![source.tiles[guest], Some(glass)],
             columns: Vec::new(),
         };
-        let motion = Swap::exchange(&combined, &[[0, 1]], space)?;
+        let motion = Swap::exchange(&combined, &[[0, 1]], space, Move::Insert)?;
         let mut insert = Self {
             source: source.clone(),
             target: source.clone(),

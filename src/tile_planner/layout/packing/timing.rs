@@ -2,7 +2,69 @@
 
 use crate::tile_planner::model::count;
 
-pub(super) const REFLOW_LINEAR_FRACTION: f32 = 1.0;
+/// A kind of tile move. Every move of one kind lasts the same time, however far its
+/// tiles travel or however large they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Move {
+    /// Tiles keep their places and change size: share changes, alignment and widening.
+    Resize,
+    /// A new tile grows from nothing while its neighbours make room.
+    Birth,
+    /// The neighbours of an archived tile close its gap.
+    ArchiveClose,
+    /// Two tiles in one column, or in one row across a seam, roll past each other.
+    Swap,
+    /// Two tiles that share part of a column seam flow past each other.
+    LiquidSwap,
+    /// A tile slides from the end of one column into the matching end of the next.
+    Transfer,
+    /// The end tile of a column pivots out to stand beside the rest of its column.
+    ColumnOpen,
+    /// A tile alone in its column pivots in to join the end of the next column.
+    ColumnClose,
+    /// A tile moves past several stack neighbours in its own column.
+    Insert,
+    /// A tile crosses a column seam past several tiles.
+    CrossColumnInsert,
+}
+
+impl Move {
+    /// Ticks at 60 per second that a move of this kind takes at the default tile motion
+    /// speed. This table is the one place to retune how long moves take.
+    #[expect(
+        clippy::match_same_arms,
+        reason = "one row per move kind, so each retunes on its own"
+    )]
+    pub(crate) const fn default_ticks(self) -> usize {
+        match self {
+            Self::Resize => 16,
+            Self::Birth => 20,
+            Self::ArchiveClose => 20,
+            Self::Transfer => 48,
+            Self::Swap => 60,
+            Self::ColumnOpen => 60,
+            Self::ColumnClose => 60,
+            Self::Insert => 72,
+            Self::CrossColumnInsert => 72,
+            Self::LiquidSwap => 80,
+        }
+    }
+
+    /// Every kind, in table order.
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 10] = [
+        Self::Resize,
+        Self::Birth,
+        Self::ArchiveClose,
+        Self::Swap,
+        Self::LiquidSwap,
+        Self::Transfer,
+        Self::ColumnOpen,
+        Self::ColumnClose,
+        Self::Insert,
+        Self::CrossColumnInsert,
+    ];
+}
 
 pub(crate) fn progress(elapsed: usize, duration: usize) -> f32 {
     if duration == 0 {
@@ -12,20 +74,52 @@ pub(crate) fn progress(elapsed: usize, duration: usize) -> f32 {
     }
 }
 
-/// Ticks for an edge to travel `travel_px` reference pixels at `step_px` per tick.
-/// Every planned move takes its length from here, so a fixed-duration policy is one
-/// change. Saturates at `u32::MAX` ticks.
-pub(crate) fn span_ticks(travel_px: f32, step_px: f32) -> usize {
-    let ticks = f64::from(travel_px / (REFLOW_LINEAR_FRACTION * step_px))
-        .ceil()
-        .clamp(0.0, f64::from(u32::MAX));
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped to the u32 range"
-    )]
-    let ticks = ticks as u32;
-    usize::try_from(ticks).unwrap_or(usize::MAX)
+/// Splits `ticks` into whole phase spans in proportion to `weights`, so every phase
+/// moves at about the same speed. A phase of zero weight gets no ticks; any other gets
+/// at least one, so the spans exceed `ticks` only when there are more phases than ticks.
+pub(crate) fn split<const N: usize>(ticks: usize, weights: [f32; N]) -> [usize; N] {
+    let moving = |weight: f32| weight > 0.0 && weight.is_finite();
+    let total: f64 = weights
+        .iter()
+        .filter(|&&weight| moving(weight))
+        .map(|&weight| f64::from(weight))
+        .sum();
+    let mut spans = [0; N];
+    if total <= 0.0 {
+        if let Some(last) = spans.last_mut() {
+            *last = ticks;
+        }
+        return spans;
+    }
+    // One tick for each moving phase, then the rest by weight, largest remainders first.
+    let floors = weights.iter().filter(|&&weight| moving(weight)).count();
+    let rest = f64::from(count(ticks.saturating_sub(floors)));
+    let mut remainders = [0.0_f64; N];
+    for ((span, remainder), &weight) in
+        spans.iter_mut().zip(&mut remainders).zip(&weights)
+    {
+        if !moving(weight) {
+            continue;
+        }
+        let share = rest * f64::from(weight) / total;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a share of a usize tick count"
+        )]
+        {
+            *span = 1 + share.floor() as usize;
+        }
+        *remainder = share - share.floor();
+    }
+    let mut order: Vec<usize> =
+        (0..N).filter(|&index| moving(weights[index])).collect();
+    order.sort_by(|&a, &b| remainders[b].total_cmp(&remainders[a]).then(a.cmp(&b)));
+    let spare = ticks.saturating_sub(spans.iter().sum());
+    for &index in order.iter().cycle().take(spare) {
+        spans[index] += 1;
+    }
+    spans
 }
 
 pub(crate) fn birth_ease(elapsed: usize, duration: usize) -> f32 {
@@ -59,6 +153,22 @@ pub(super) fn ease(elapsed: usize, duration: usize, ramp_fraction: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The search bounds a route's remaining duration by one resize per move.
+    #[test]
+    fn a_resize_is_the_shortest_move() {
+        let shortest = Move::ALL.map(Move::default_ticks).into_iter().min();
+        assert_eq!(shortest, Some(Move::Resize.default_ticks()));
+    }
+
+    #[test]
+    fn phase_spans_fill_the_duration_in_proportion() {
+        assert_eq!(split(60, [1.0, 1.0, 2.0]), [15, 15, 30]);
+        assert_eq!(split(10, [1.0, 1.0, 1.0]), [4, 3, 3]);
+        assert_eq!(split(10, [0.0, 3.0, 0.0]), [0, 10, 0]);
+        assert_eq!(split(12, [1000.0, 0.001]), [11, 1]);
+        assert_eq!(split(7, [0.0; 2]), [0, 7]);
+    }
 
     #[test]
     fn motion_holds_steady_speed_from_the_first_tick() {

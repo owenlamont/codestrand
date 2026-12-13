@@ -1,6 +1,6 @@
 use super::Space;
 #[cfg(test)]
-use super::swap::MAX_EDGE_STEP_PX;
+use super::swap::jump_px;
 use glam::Vec2;
 
 use super::{
@@ -10,6 +10,7 @@ use super::{
     swap::Rect,
 };
 use crate::tile_planner::model::{count, framing};
+use crate::tile_planner::timing::Move;
 
 #[derive(Debug)]
 pub(super) struct Transfer {
@@ -22,7 +23,7 @@ pub(super) struct Transfer {
     field: Tile,
     geometry_field: Tile,
     glass: Tile,
-    edge_step: f32,
+    ticks: usize,
     gap: f32,
     parks: [Tile; 2],
     spans: [usize; 5],
@@ -218,7 +219,7 @@ impl Transfer {
             field,
             geometry_field,
             glass,
-            edge_step: space.motion.speed.pixels_per_tick(),
+            ticks: space.motion.speed.ticks(Move::Transfer),
             gap,
             parks: [from.gutters[guest]?, target.gutters[guest]?],
             spans: [1; 5],
@@ -321,23 +322,10 @@ impl Transfer {
                 ))
             };
             self.distances[phase] = distance;
-            let ticks = (distance / self.edge_step).ceil();
-            if !ticks.is_finite() || f64::from(ticks) > f64::from(u32::MAX) {
-                return None;
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "finite nonnegative duration checked against u32 range"
-            )]
-            {
-                self.spans[phase] = (ticks as usize).max(1);
-            }
         }
-        let mut previous = self.frame(0);
+        self.spans = super::super::timing::split(self.ticks, self.distances);
         for tick in 0..=self.duration() {
-            let current = self.frame(tick);
-            let (geometry, head) = &current;
+            let (geometry, head) = &self.frame(tick);
             let covered = geometry
                 .parts
                 .iter()
@@ -354,8 +342,6 @@ impl Transfer {
                 || (self.inset(*head).pixels() + Vec2::splat(1e-3))
                     .cmplt(self.minimum_heads[guest])
                     .any()
-                || edge_step(&previous, &current, |cell| self.inset(cell))
-                    > self.edge_step + 1e-3
                 || geometry
                     .cells
                     .iter()
@@ -370,7 +356,6 @@ impl Transfer {
             {
                 return None;
             }
-            previous = current;
         }
         Some(())
     }
@@ -479,11 +464,7 @@ impl Transfer {
         }
         for (phase, &span) in self.spans.iter().enumerate() {
             if tick < span {
-                let progress = if self.distances[phase] == 0.0 {
-                    1.0
-                } else {
-                    (count(tick) * self.edge_step / self.distances[phase]).min(1.0)
-                };
+                let progress = super::super::timing::progress(tick, span);
                 return self.phase(phase, progress);
             }
             tick -= span;
@@ -819,8 +800,7 @@ mod tests {
             for tick in 0..=motion.duration() {
                 let frame = motion.sample(tick);
                 assert!(
-                    super::super::swap::edge_travel(&previous, &frame)
-                        <= MAX_EDGE_STEP_PX + 1e-3
+                    super::super::swap::edge_travel(&previous, &frame) <= jump_px()
                 );
                 assert!(
                     frame
@@ -844,8 +824,7 @@ mod tests {
             for tick in 0..=reverse.duration() {
                 let frame = reverse.sample(tick);
                 assert!(
-                    super::super::swap::edge_travel(&previous, &frame)
-                        <= MAX_EDGE_STEP_PX + 1e-3
+                    super::super::swap::edge_travel(&previous, &frame) <= jump_px()
                 );
                 previous = frame;
             }
@@ -890,10 +869,7 @@ mod tests {
         let parts = transfer.frame(middle + 2).0.parts;
         let notch =
             (parts[0].high.y - parts[1].high.y).abs() * framing::VIEWPORT.y * 0.5;
-        assert!(
-            notch <= 2.0 * MAX_EDGE_STEP_PX + 0.001,
-            "new notch {notch}px"
-        );
+        assert!(notch <= 2.0 * jump_px(), "new notch {notch}px");
     }
 
     #[test]
@@ -937,10 +913,7 @@ mod tests {
             let mut frame = from.clone();
             transfer.apply(&mut frame, tick);
             assert_eq!(frame.gutters[5], from.gutters[5]);
-            assert!(
-                super::super::swap::edge_travel(&previous, &frame)
-                    <= MAX_EDGE_STEP_PX + 1e-3
-            );
+            assert!(super::super::swap::edge_travel(&previous, &frame) <= jump_px());
             let geometry = transfer.frame(tick).0;
             let cells: Vec<_> = frame
                 .gutters
