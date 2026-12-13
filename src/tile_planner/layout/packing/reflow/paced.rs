@@ -1472,6 +1472,33 @@ pub(crate) mod tests {
         )
     }
 
+    /// The reversal's inserts alternate direction. A reversed insert starts from the
+    /// cells its passed rows hold, so none needs a resize first and each takes the
+    /// table's one duration; a resize there moved the rows only for the crossing to
+    /// move them straight back.
+    #[test]
+    fn reversed_inserts_take_one_insert_duration() {
+        let plan = reversal();
+        let ticks = Space::new(4.0, 1.0)
+            .motion
+            .speed
+            .ticks(crate::tile_planner::timing::Move::CrossColumnInsert);
+        let durations: Vec<_> = plan
+            .events
+            .iter()
+            .flat_map(|event| &event.sequence.motions)
+            .filter(|motion| {
+                matches!(motion.motion, super::super::construct::Motion::Across(_))
+            })
+            .map(|motion| motion.end - motion.start)
+            .collect();
+        assert!(durations.len() >= 4, "{durations:?}");
+        assert!(
+            durations.iter().all(|&duration| duration == ticks),
+            "{durations:?}"
+        );
+    }
+
     #[test]
     fn search_cost_is_the_same_on_one_thread_and_many() {
         let cost = |threads| {
