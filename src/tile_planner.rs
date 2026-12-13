@@ -120,7 +120,6 @@ impl MotionSpeed {
 
     /// Reference pixels no edge moves in one tick unless it jumps: twice the viewport's
     /// width over the shortest move in the duration table.
-    #[cfg(test)]
     pub(crate) fn jump_px(self) -> f32 {
         2.0 * model::framing::VIEWPORT.x
             / model::count(self.ticks(timing::Move::Resize))

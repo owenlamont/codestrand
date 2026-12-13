@@ -282,12 +282,16 @@ pub(super) struct Liquid {
     /// Whether seam-local `y` runs against world `y`.
     flip: bool,
     padding: f64,
+    /// The edge travel a head may make in one tick without jumping.
+    cap: f64,
     left: Quad,
     right: Quad,
     /// Where the first lane of the shared edge meets the second.
     lane: f64,
     /// Ticks of the fill, cross and retreat phases.
     pub(super) spans: [usize; 3],
+    /// Ticks of the whole move, from the fixed duration table.
+    ticks: usize,
     /// Both heads on every tick, until both arrive.
     heads: Vec<[Quad; 2]>,
 }
@@ -340,11 +344,11 @@ impl Liquid {
         let aspects = ends.map(|end| end.width() / end.height());
         let floors = pair.map(|id| from.minimum_head(id).as_dvec2());
         let (seam, first, last) = (p.x1, q.y0, p.y1);
-        // A head crosses inside both cells, so it fits the narrower one's glass.
-        let room = p.width().min(q.width()) - 2.0 * padding;
+        // Each head crosses at its final aspect into the other cell, whose glass bounds it.
+        let rooms = [q.width() - 2.0 * padding, p.width() - 2.0 * padding];
         let needs: [f64; 2] =
             std::array::from_fn(|k| floors[k].y.max(floors[k].x / aspects[k]));
-        if (0..2).any(|k| needs[k] * aspects[k] > room + EPSILON) {
+        if (0..2).any(|k| needs[k] * aspects[k] > rooms[k] + EPSILON) {
             return None;
         }
         let lowest = first + needs[0] + 2.0 * padding;
@@ -356,8 +360,8 @@ impl Liquid {
             .max(lowest)
             .min(highest.max(lowest));
         let heights = [
-            (lane - first - 2.0 * padding).min(room / aspects[0]),
-            (last - lane - 2.0 * padding).min(room / aspects[1]),
+            (lane - first - 2.0 * padding).min(rooms[0] / aspects[0]),
+            (last - lane - 2.0 * padding).min(rooms[1] / aspects[1]),
         ];
         let bands = [
             (first + padding, lane - padding),
@@ -377,17 +381,31 @@ impl Liquid {
                 x1: x0 + width,
                 y1: y + half,
             };
-            let (own, other) = (near(seam - padding - width), near(seam + padding));
-            if k == 0 { [own, other] } else { [other, own] }
+            // Before crossing, the head keeps its own glass's width and only leaves the
+            // rows outside its lane.
+            let own = Quad {
+                y0: starts[k].y0.max(low),
+                y1: starts[k].y1.min(high),
+                ..starts[k]
+            };
+            let other = if k == 0 {
+                near(seam + padding)
+            } else {
+                near(seam - padding - width)
+            };
+            [own, other]
         });
         let mut liquid = Self {
             pair,
             flip,
             padding,
+            // Glass is stored as `f32`, so a step at the cap could round past it.
+            cap: f64::from(space.motion.speed.jump_px()) - TOLERANCE,
             left: p,
             right: q,
             lane,
             spans: [0; 3],
+            ticks,
             heads: Vec::new(),
         };
         let travels = [
@@ -419,8 +437,8 @@ impl Liquid {
     }
 
     /// Moves each crossed head along its path to its final glass as far as its colour
-    /// allows, one tick at a time, spreading what is left of each path evenly over the
-    /// ticks left before tick `ticks`. Both ends of each path clear the head's floor and
+    /// and the edge cap allow, one tick at a time, and never slower than spreading what
+    /// is left of each path evenly over the ticks left before tick `ticks`. Both ends of each path clear the head's floor and
     /// its size moves monotonically between them.
     fn arrive(
         &mut self,
@@ -438,7 +456,7 @@ impl Liquid {
             let left = f64::from(u32::try_from(ticks + 1 - tick).ok()?);
             let regions = self.regions(tick);
             for k in 0..2 {
-                let stride = (paths[k].length - progress[k]) / left;
+                let stride = ((paths[k].length - progress[k]) / left).max(self.cap);
                 progress[k] =
                     self.advance(&paths[k], progress[k], stride, &regions[k])?;
             }
@@ -470,7 +488,7 @@ impl Liquid {
     }
 
     pub(super) fn duration(&self) -> usize {
-        (self.heads.len() - 1).max(self.spans.iter().sum())
+        self.ticks
     }
 
     pub(super) fn heap_bytes(&self) -> u128 {
@@ -751,8 +769,8 @@ mod tests {
         }
     }
 
-    /// Asserts that head `k` steps within the cap towards the other cell, shrinks only
-    /// until it has crossed, then grows at one aspect.
+    /// Asserts that head `k` steps within the cap towards the other cell, and once it has
+    /// crossed grows at one aspect and never shrinks.
     fn check_head_step(liquid: &Liquid, k: usize, tick: usize, step: f64) {
         let (old, new) = (liquid.head(tick - 1, k), liquid.head(tick, k));
         assert!(old.travel(new) <= step + 1e-3, "head step {k} at {tick}");
@@ -761,10 +779,6 @@ mod tests {
         assert!(advance >= -1e-6, "head {k} backtracks at {tick}");
         let growth = DVec2::new(new.width() - old.width(), new.height() - old.height());
         if tick <= liquid.spans[0] + liquid.spans[1] {
-            assert!(
-                growth.cmple(DVec2::splat(1e-6)).all(),
-                "head {k} grows early"
-            );
             return;
         }
         assert!(growth.cmpge(DVec2::splat(-1e-6)).all(), "head {k} shrinks");
@@ -887,6 +901,27 @@ mod tests {
         ]);
         Builder::columns(&mut layout, &[vec![2, 0], vec![1, 3]]);
         layout
+    }
+
+    #[test]
+    fn a_narrow_tile_crosses_as_tall_as_its_lane_into_a_wide_cell() {
+        let mut from = layout(&[
+            [0.0, 0.0, 480.0, 220.0],
+            [480.0, 0.0, 600.0, 300.0],
+            [0.0, 220.0, 480.0, 400.0],
+            [480.0, 300.0, 600.0, 400.0],
+        ]);
+        Builder::columns(&mut from, &[vec![2, 0], vec![1, 3]]);
+        let swap = landed(&from, [0, 1]);
+        certify(&from, &swap);
+        // Its own cell would cap a head at the wide cell's aspect well below the lane.
+        let liquid = liquid(&swap);
+        let k = usize::from(liquid.pair[1] == 1);
+        let own = if k == 0 { liquid.left } else { liquid.right };
+        let end = liquid.head(liquid.duration(), k);
+        let capped = (own.width() - 2.0 * liquid.padding) * end.height() / end.width();
+        let crossing = liquid.spans[0] + liquid.spans[1];
+        assert!(liquid.head(crossing, k).height() > 1.5 * capped);
     }
 
     #[test]
