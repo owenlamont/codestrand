@@ -124,7 +124,7 @@ fn coalesced_bursts_report_the_bound_and_keep_legal_geometry() {
         let active = vec![true; first.len()];
         let before = endpoint::select(space, &first, &active, &Layout::default());
         let goal = endpoint::select(space, &landed, &active, &before);
-        let bound = super::order_bound::estimate(&before, &goal).0;
+        let bound = super::order_bound::estimate(&before, &goal);
         let plan =
             super::search::plan(&before, &goal, space, 128 * 1024 * 1024, 0).unwrap();
         assert!(plan.primitives >= bound);

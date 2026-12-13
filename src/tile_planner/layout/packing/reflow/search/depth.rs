@@ -51,7 +51,7 @@ fn ordered_actions(current: &Layout, goal: &Layout) -> Vec<(usize, Action)> {
         .into_iter()
         .map(|action| {
             let undo = projected.apply_mut(action);
-            let remaining = bound.estimate_with(&projected, &mut tails).0;
+            let remaining = bound.estimate_with(&projected, &mut tails);
             projected.apply_mut(undo);
             (remaining, action)
         })

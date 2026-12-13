@@ -74,7 +74,7 @@ impl Route<'_> {
             return None;
         }
         Some(Plan {
-            lower_bound: order_bound::estimate(before, self.goal).0,
+            lower_bound: order_bound::estimate(before, self.goal),
             limit_hit: None,
             primitives: super::depth::cost(&self.actions),
             motions: self.motions,

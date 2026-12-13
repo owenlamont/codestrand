@@ -146,15 +146,16 @@ impl Budget {
 }
 
 fn estimate(layout: &Layout, goal: &Layout, space: Space) -> (usize, usize) {
-    let (count, duration) = order_bound::estimate(layout, goal);
-    // Any remaining motion takes at least the shortest move in the duration table.
+    let count = order_bound::estimate(layout, goal);
+    // Any remaining motion takes at least the shortest move in the duration table; a
+    // seam swap of any size is one move, so the bound does not grow with the count.
     let shortest = crate::tile_planner::timing::Move::Resize;
     let ticks = if super::swap::edge_travel(layout, goal) > 0.0 {
         space.motion.speed.ticks(shortest)
     } else {
         0
     };
-    (count, duration.max(ticks))
+    (count, ticks)
 }
 
 /// Compacts each edge's moves after their groups, first hoisting the column widths a
@@ -259,7 +260,7 @@ pub(super) fn plan_with_budget(
         plan.limit_hit = Some(LimitHit::Time);
         return Ok(Some(plan));
     }
-    if plan.primitives == order_bound::estimate(before, goal).0 {
+    if plan.primitives == order_bound::estimate(before, goal) {
         return Ok(Some(plan));
     }
     depth::improve(before, goal, space, limit, source_tick, plan, budget).map(Some)
@@ -804,9 +805,25 @@ mod tests {
                 rows: 0b111
             }]
         );
-        assert_eq!(plan.primitives, order_bound::estimate(&before, &goal).0);
+        assert_eq!(plan.primitives, order_bound::estimate(&before, &goal));
         super::super::sequence::Sequence::from_compact(before, goal, plan.motions)
             .audit(space);
+    }
+
+    #[test]
+    fn seven_crossed_rows_still_swap_in_one_move() {
+        let space = Space::new(4.0, 1.0);
+        let before = columns(&[7, 7]);
+        let goal =
+            (0..7).fold(before.clone(), |goal, row| goal.swapped(6 - row, 7 + row));
+        let plan = plan(&before, &goal, space, 128 * 1024 * 1024, 0).unwrap();
+        assert_eq!(
+            plan.actions,
+            [Action::SeamSwap {
+                seam: 1,
+                rows: 0b111_1111
+            }]
+        );
     }
 
     #[test]

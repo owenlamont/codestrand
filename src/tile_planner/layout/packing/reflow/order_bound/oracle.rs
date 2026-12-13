@@ -111,7 +111,7 @@ fn membership_cut_and_order_bounds_are_consistent_and_admissible() {
         let mut pending = VecDeque::from([goal]);
         while let Some(to) = pending.pop_front() {
             let after_bound = estimate(&layouts[to], target);
-            for &(from, duration) in &incoming[to] {
+            for &(from, _) in &incoming[to] {
                 let born = masks[to] & !masks[from];
                 let archived = masks[from] & !masks[to];
                 if born & !masks[goal] != 0 || archived & masks[goal] != 0 {
@@ -119,15 +119,8 @@ fn membership_cut_and_order_bounds_are_consistent_and_admissible() {
                 }
                 let before_bound = estimate(&layouts[from], target);
                 assert!(
-                    before_bound.0 <= 1 + after_bound.0,
+                    before_bound <= 1 + after_bound,
                     "count: {:?} -> {:?}, goal {:?}",
-                    states[from],
-                    states[to],
-                    states[goal]
-                );
-                assert!(
-                    before_bound.1 <= duration + after_bound.1,
-                    "duration: {:?} -> {:?}, goal {:?}",
                     states[from],
                     states[to],
                     states[goal]
@@ -140,8 +133,7 @@ fn membership_cut_and_order_bounds_are_consistent_and_admissible() {
         }
         for (state, distance) in layouts.iter().zip(distances) {
             assert!(
-                estimate(state, target).0
-                    <= distance.expect("directed graph connected")
+                estimate(state, target) <= distance.expect("directed graph connected")
             );
         }
     }

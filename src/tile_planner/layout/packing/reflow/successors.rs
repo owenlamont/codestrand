@@ -384,16 +384,6 @@ pub(super) fn construct(
             swap(&mut builder, first, second)?;
         }
         Action::SeamSwap { seam, rows } => {
-            // The search bounds a route's remaining time by five ticks a primitive, so a
-            // batch may stand for no more primitives than its own move covers.
-            if 5 * action.cost()
-                > space
-                    .motion
-                    .speed
-                    .ticks(crate::tile_planner::timing::Move::Swap)
-            {
-                return None;
-            }
             builder.seam_swap(seam, &slots.seam_pairs(seam, rows))?;
         }
         Action::Insert { from, to } | Action::AlignedInsert { from, to } => {

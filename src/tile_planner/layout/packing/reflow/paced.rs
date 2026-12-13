@@ -514,7 +514,7 @@ fn search_event(
         eprintln!(
             "tile planning reorder_deferred event={ready} repositories={} gap={}",
             target.tiles.iter().flatten().count(),
-            super::order_bound::estimate(current, target).0,
+            super::order_bound::estimate(current, target),
         );
         #[cfg(test)]
         DEFERRED_REORDERS.set(DEFERRED_REORDERS.get() + 1);
@@ -2003,7 +2003,7 @@ pub(crate) mod tests {
             eprintln!(
                 "CONSTRUCTIVE time={:?} bound={} count={} peak_bytes={} actions={:?}",
                 began.elapsed(),
-                super::super::order_bound::estimate(&opening, &target).0,
+                super::super::order_bound::estimate(&opening, &target),
                 plan.primitives,
                 plan.peak_bytes,
                 plan.actions
