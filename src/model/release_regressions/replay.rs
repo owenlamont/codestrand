@@ -77,6 +77,8 @@ pub(super) struct Replay {
     pub live_tile_frames: usize,
     pub settled_tile_frames: usize,
     pub floor_bound_tile_frames: usize,
+    pub longest_out_of_cap: usize,
+    pub out_of_cap_tile_ticks: usize,
     worst_density: Option<LayoutSample>,
     worst_fill: Option<LayoutSample>,
     floor_gap: Option<LayoutSample>,
@@ -85,6 +87,10 @@ pub(super) struct Replay {
 }
 
 impl Replay {
+    pub(super) fn density_error(&self) -> f32 {
+        self.worst_density.map_or(0.0, |sample| sample.value)
+    }
+
     pub(super) fn check_directory_transport(&self) -> TestCaseResult {
         prop_assert!(self.carried_directory_intervals > 0, "{self:?}");
         Ok(())
@@ -195,6 +201,7 @@ impl ContributorFrame {
 #[derive(Default)]
 struct Audit {
     report: Replay,
+    tile_geometry: crate::tile_planner::PlaybackAudit,
     directory_edges: DirectoryAudit,
     visible_files: BTreeMap<u64, (usize, Vec2)>,
     files: BTreeMap<u64, u64>,
@@ -392,6 +399,8 @@ impl Audit {
         exits.sort_unstable_by_key(|exit| exit.start);
         self.report.overlapping_exits =
             exits.windows(2).any(|pair| pair[1].start < pair[0].end);
+        self.report.longest_out_of_cap = self.tile_geometry.longest_out_of_cap;
+        self.report.out_of_cap_tile_ticks = self.tile_geometry.out_of_cap_tile_ticks;
         self.glyph_ratios
             .sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         if !self.glyph_ratios.is_empty() {
@@ -408,6 +417,11 @@ impl Audit {
         fault: Fault,
     ) -> TestCaseResult {
         let tick = sim.state.tick;
+        sim.packing
+            .audit_tick(&mut self.tile_geometry, sim.clock.rows(tick).0)
+            .map_err(|error| {
+                TestCaseError::fail(format!("playback tick {tick}: {error}"))
+            })?;
         self.report.ticks = u32::try_from(tick).unwrap();
         self.slots.observe(sim, self.report.ticks);
         self.treemap.observe(sim, self.report.ticks);

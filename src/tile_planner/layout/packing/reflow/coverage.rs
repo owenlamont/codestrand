@@ -48,6 +48,33 @@ pub(crate) fn gutter_bands(cell: Tile, padding: Vec2) -> impl Iterator<Item = Ti
     })
 }
 
+pub(super) fn gutters_connected(field: Tile, bands: &[Tile]) -> bool {
+    const ROUNDING: f32 = 1e-6;
+    let mut reached = Vec::new();
+    let mut pending = Vec::new();
+    for &band in bands {
+        if !band.high.cmpgt(band.low).all() {
+            continue;
+        }
+        if (band.low - field.low).min_element() <= ROUNDING
+            || (field.high - band.high).min_element() <= ROUNDING
+        {
+            reached.push(band);
+        } else {
+            pending.push(band);
+        }
+    }
+    let mut cursor = 0;
+    while let Some(&band) = reached.get(cursor) {
+        reached.extend(pending.extract_if(.., |other| {
+            let span = band.high.min(other.high) - band.low.max(other.low);
+            span.min_element() >= -ROUNDING && span.max_element() > ROUNDING
+        }));
+        cursor += 1;
+    }
+    pending.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,5 +109,23 @@ mod tests {
             let gutters: Vec<_> = gutter_bands(field, Vec2::splat(2.0)).collect();
             assert_eq!(uncovered(field, &gutters) > 0.0, width > 4.0);
         }
+    }
+
+    #[test]
+    fn an_interior_gutter_must_reach_the_perimeter() {
+        let field = Tile {
+            low: Vec2::ZERO,
+            high: Vec2::ONE,
+        };
+        let interior = Tile {
+            low: Vec2::splat(0.25),
+            high: Vec2::splat(0.75),
+        };
+        let outlet = Tile {
+            low: Vec2::new(0.0, 0.25),
+            high: Vec2::splat(0.5),
+        };
+        assert!(!gutters_connected(field, &[interior]));
+        assert!(gutters_connected(field, &[interior, outlet]));
     }
 }
