@@ -1,0 +1,1109 @@
+//! The liquid seam swap: two tiles that share part of a column seam trade places as two
+//! liquids flowing past each other, without first aligning their rows.
+//!
+//! In seam-local coordinates the left cell `P` holds tile A and the right cell `Q` holds
+//! tile B, and `y` runs so that `Q` starts where the shared edge starts and `P` ends where
+//! it ends. A crosses through the first lane of the shared edge, B through the second:
+//!
+//! 1. Fill: each incoming tile fills its lane on its own side of the shared edge.
+//! 2. Cross: regions hold while each head slides through its lane into the other cell.
+//! 3. Grow: each incoming tile grows beside a channel that keeps the outgoing tile
+//!    connected to its lane; a channel whose glass would erode away falls back.
+//! 4. Narrow: the channels narrow to nothing, leaving each tile in the other's cell.
+//!
+//! After crossing, each head slides along its lane until it is level across the seam
+//! with its final glass, then grows into that glass while moving to it. It advances as
+//! far as its own colour and the edge-speed cap allow, so it never shrinks and finishes
+//! translating and scaling on the same tick.
+
+use glam::DVec2;
+
+use super::{Layout, Space, Tile, swap::Rect};
+
+const EPSILON: f64 = 1e-6;
+/// Pixels a head may overhang its colour: tile geometry is stored as `f32`.
+const TOLERANCE: f64 = 1e-3;
+/// The channel's share of the narrower cell's width.
+const CHANNEL_SHARE: f64 = 0.3;
+/// Candidate head advances tried per tick; each must stay on colour.
+const HEAD_PROBES: u32 = 8;
+
+/// An axis-aligned rectangle in seam-local pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Quad {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+impl Quad {
+    fn width(self) -> f64 {
+        self.x1 - self.x0
+    }
+
+    fn height(self) -> f64 {
+        self.y1 - self.y0
+    }
+
+    fn present(self) -> bool {
+        self.width() > EPSILON && self.height() > EPSILON
+    }
+
+    fn grown(self, by: f64) -> Self {
+        Self {
+            x0: self.x0 - by,
+            y0: self.y0 - by,
+            x1: self.x1 + by,
+            y1: self.y1 + by,
+        }
+    }
+
+    fn centre(self) -> DVec2 {
+        DVec2::new(self.x0 + self.x1, self.y0 + self.y1) * 0.5
+    }
+
+    fn lerp(self, to: Self, t: f64) -> Self {
+        let mix = |a: f64, b: f64| a + (b - a) * t;
+        Self {
+            x0: mix(self.x0, to.x0),
+            y0: mix(self.y0, to.y0),
+            x1: mix(self.x1, to.x1),
+            y1: mix(self.y1, to.y1),
+        }
+    }
+
+    fn travel(self, to: Self) -> f64 {
+        [
+            self.x0 - to.x0,
+            self.y0 - to.y0,
+            self.x1 - to.x1,
+            self.y1 - to.y1,
+        ]
+        .into_iter()
+        .fold(0.0, |most, delta| most.max(delta.abs()))
+    }
+
+    /// A box of `width` and `aspect` centred on `centre`.
+    fn sized(centre: DVec2, width: f64, aspect: f64) -> Self {
+        let half = DVec2::new(width, width / aspect) * 0.5;
+        Self {
+            x0: centre.x - half.x,
+            y0: centre.y - half.y,
+            x1: centre.x + half.x,
+            y1: centre.y + half.y,
+        }
+    }
+
+    /// The parts of `self` outside `hole`.
+    fn minus(self, hole: Self) -> Vec<Self> {
+        let cut = Self {
+            x0: hole.x0.max(self.x0),
+            y0: hole.y0.max(self.y0),
+            x1: hole.x1.min(self.x1),
+            y1: hole.y1.min(self.y1),
+        };
+        if !cut.present() {
+            return vec![self];
+        }
+        [
+            Self { y1: cut.y0, ..self },
+            Self { y0: cut.y1, ..self },
+            Self {
+                x0: self.x0,
+                x1: cut.x0,
+                ..cut
+            },
+            Self {
+                x0: cut.x1,
+                x1: self.x1,
+                ..cut
+            },
+        ]
+        .into_iter()
+        .filter(|quad| quad.present())
+        .collect()
+    }
+}
+
+/// Whether the union of `quads` covers `target`, ignoring gaps no wider than
+/// [`TOLERANCE`], by splitting `target` along every quad edge inside it.
+#[cfg(test)]
+fn covered(target: Quad, quads: &[Quad]) -> bool {
+    let mut xs = vec![target.x0, target.x1];
+    let mut ys = vec![target.y0, target.y1];
+    for quad in quads {
+        xs.extend(
+            [quad.x0, quad.x1]
+                .into_iter()
+                .filter(|&x| x > target.x0 && x < target.x1),
+        );
+        ys.extend(
+            [quad.y0, quad.y1]
+                .into_iter()
+                .filter(|&y| y > target.y0 && y < target.y1),
+        );
+    }
+    xs.sort_by(f64::total_cmp);
+    ys.sort_by(f64::total_cmp);
+    xs.windows(2).filter(|x| x[1] - x[0] > TOLERANCE).all(|x| {
+        ys.windows(2).filter(|y| y[1] - y[0] > TOLERANCE).all(|y| {
+            let point = DVec2::new(x[0] + x[1], y[0] + y[1]) * 0.5;
+            quads.iter().any(|quad| {
+                point.x > quad.x0 - EPSILON
+                    && point.x < quad.x1 + EPSILON
+                    && point.y > quad.y0 - EPSILON
+                    && point.y < quad.y1 + EPSILON
+            })
+        })
+    })
+}
+
+/// Whether the pairwise disjoint `quads` cover `target`, comparing areas so no gap is
+/// too thin to count.
+fn inside(target: Quad, quads: &[Quad]) -> bool {
+    let area = target.width().max(0.0) * target.height().max(0.0);
+    let inside: f64 = quads
+        .iter()
+        .map(|quad| {
+            (target.x1.min(quad.x1) - target.x0.max(quad.x0)).max(0.0)
+                * (target.y1.min(quad.y1) - target.y0.max(quad.y0)).max(0.0)
+        })
+        .sum();
+    inside >= area * (1.0 - 1e-9)
+}
+
+/// Whether the pairwise disjoint `quads` cover `target` once it is inset by
+/// [`TOLERANCE`].
+fn fills(target: Quad, quads: &[Quad]) -> bool {
+    inside(target.grown(-TOLERANCE), quads)
+}
+
+/// The points of the region whose `by`-square stays inside it: the glass of a tile whose
+/// pairwise disjoint cells are `quads`, as disjoint rectangles merged into horizontal runs.
+fn eroded(quads: &[Quad], by: f64) -> Vec<Quad> {
+    if by <= EPSILON {
+        return quads.to_vec();
+    }
+    let mut xs: Vec<_> = quads
+        .iter()
+        .flat_map(|quad| [quad.x0 + by, quad.x1 - by])
+        .collect();
+    let mut ys: Vec<_> = quads
+        .iter()
+        .flat_map(|quad| [quad.y0 + by, quad.y1 - by])
+        .collect();
+    for values in [&mut xs, &mut ys] {
+        values.sort_by(f64::total_cmp);
+        values.dedup_by(|a, b| (*a - *b).abs() < EPSILON);
+    }
+    let mut runs: Vec<Quad> = Vec::new();
+    for y in ys.windows(2) {
+        let mut row: Vec<Quad> = Vec::new();
+        for x in xs.windows(2) {
+            let cell = Quad {
+                x0: x[0],
+                y0: y[0],
+                x1: x[1],
+                y1: y[1],
+            };
+            let square = Quad::sized(cell.centre(), 0.0, 1.0).grown(by);
+            if !cell.present() || !inside(square, quads) {
+                continue;
+            }
+            match row.last_mut() {
+                Some(last) if (last.x1 - cell.x0).abs() < EPSILON => last.x1 = cell.x1,
+                _ => row.push(cell),
+            }
+        }
+        for run in row {
+            match runs.iter_mut().find(|above| {
+                (above.y1 - run.y0).abs() < EPSILON
+                    && (above.x0 - run.x0).abs() < EPSILON
+                    && (above.x1 - run.x1).abs() < EPSILON
+            }) {
+                Some(above) => above.y1 = run.y1,
+                None => runs.push(run),
+            }
+        }
+    }
+    runs
+}
+
+/// A crossed head's way to its final glass: along its lane until level with the glass,
+/// then growing into it. Lengths are edge travel in pixels.
+struct Path {
+    crossed: Quad,
+    level: Quad,
+    end: Quad,
+    length: f64,
+}
+
+impl Path {
+    fn new(crossed: Quad, end: Quad) -> Self {
+        let shift = end.centre().x - crossed.centre().x;
+        let level = Quad {
+            x0: crossed.x0 + shift,
+            x1: crossed.x1 + shift,
+            ..crossed
+        };
+        Self {
+            crossed,
+            level,
+            end,
+            length: crossed.travel(level) + level.travel(end),
+        }
+    }
+
+    /// The head `along` pixels of edge travel from the crossing.
+    fn at(&self, along: f64) -> Quad {
+        let slide = self.crossed.travel(self.level);
+        if along <= slide {
+            let t = if slide > EPSILON { along / slide } else { 1.0 };
+            return self.crossed.lerp(self.level, t);
+        }
+        let grow = self.length - slide;
+        let t = if grow > EPSILON {
+            ((along - slide) / grow).min(1.0)
+        } else {
+            1.0
+        };
+        self.level.lerp(self.end, t)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Liquid {
+    /// A in the left cell, then B in the right.
+    pub(super) pair: [usize; 2],
+    /// Whether seam-local `y` runs against world `y`.
+    flip: bool,
+    padding: f64,
+    left: Quad,
+    right: Quad,
+    /// Where the first lane of the shared edge meets the second.
+    lane: f64,
+    channel: f64,
+    /// Ticks of the fill, cross, grow and narrow phases.
+    pub(super) spans: [usize; 4],
+    /// Both heads on every tick, until both arrive.
+    heads: Vec<[Quad; 2]>,
+}
+
+impl Liquid {
+    /// The swap of `pair`'s cells in `from`, or `None` when the tiles share no column
+    /// seam whose ends each belong to one of them, or the shared edge cannot pass both
+    /// heads at their floors.
+    pub(super) fn plan(from: &Layout, pair: [usize; 2], space: Space) -> Option<Self> {
+        let [mut a, mut b] = pair;
+        let mut left = Rect::from_tile(from.gutters[a]?);
+        let mut right = Rect::from_tile(from.gutters[b]?);
+        if (left.high.x - right.low.x).abs() > EPSILON {
+            std::mem::swap(&mut a, &mut b);
+            std::mem::swap(&mut left, &mut right);
+        }
+        if (left.high.x - right.low.x).abs() > EPSILON {
+            return None;
+        }
+        [true, false].into_iter().find_map(|flip| {
+            let local = |rect: Rect| to_local(rect, flip);
+            let (p, q) = (local(left), local(right));
+            let start = p.y0.max(q.y0);
+            let end = p.y1.min(q.y1);
+            let staggered =
+                (q.y0 - start).abs() < EPSILON && (p.y1 - end).abs() < EPSILON;
+            (staggered && end - start > EPSILON)
+                .then(|| Self::build(from, [a, b], flip, [p, q], space))
+                .flatten()
+        })
+    }
+
+    fn build(
+        from: &Layout,
+        pair: [usize; 2],
+        flip: bool,
+        [p, q]: [Quad; 2],
+        space: Space,
+    ) -> Option<Self> {
+        let padding = f64::from(space.gap) * 0.5;
+        let step = f64::from(space.motion.speed.pixels_per_tick());
+        let glass = |id: usize| Some(to_local(Rect::from_tile(from.tiles[id]?), flip));
+        let starts = [glass(pair[0])?, glass(pair[1])?];
+        let ends = [starts[1], starts[0]];
+        let aspects = ends.map(|end| end.width() / end.height());
+        let floors = pair.map(|id| from.minimum_head(id).as_dvec2());
+        let (seam, first, last) = (p.x1, q.y0, p.y1);
+        // A head crosses inside both cells, so it fits the narrower one's glass.
+        let room = p.width().min(q.width()) - 2.0 * padding;
+        let needs: [f64; 2] =
+            std::array::from_fn(|k| floors[k].y.max(floors[k].x / aspects[k]));
+        if (0..2).any(|k| needs[k] * aspects[k] > room + EPSILON) {
+            return None;
+        }
+        let lowest = first + needs[0] + 2.0 * padding;
+        let highest = last - needs[1] - 2.0 * padding;
+        if lowest > highest + TOLERANCE {
+            return None;
+        }
+        let lane = f64::midpoint(first, last)
+            .max(lowest)
+            .min(highest.max(lowest));
+        let heights = [
+            (lane - first - 2.0 * padding).min(room / aspects[0]),
+            (last - lane - 2.0 * padding).min(room / aspects[1]),
+        ];
+        let bands = [
+            (first + padding, lane - padding),
+            (lane + padding, last - padding),
+        ];
+        let lanes: [[Quad; 2]; 2] = std::array::from_fn(|k| {
+            let (low, high) = bands[k];
+            let half = heights[k] * 0.5;
+            let y = starts[k]
+                .centre()
+                .y
+                .clamp(low + half, (high - half).max(low + half));
+            let width = heights[k] * aspects[k];
+            let near = |x0: f64| Quad {
+                x0,
+                y0: y - half,
+                x1: x0 + width,
+                y1: y + half,
+            };
+            let (own, other) = (near(seam - padding - width), near(seam + padding));
+            if k == 0 { [own, other] } else { [other, own] }
+        });
+        let mut liquid = Self {
+            pair,
+            flip,
+            padding,
+            left: p,
+            right: q,
+            lane,
+            channel: CHANNEL_SHARE * p.width().min(q.width()),
+            spans: [0; 4],
+            heads: Vec::new(),
+        };
+        if liquid.channel <= 2.0 * padding + TOLERANCE {
+            return None;
+        }
+        let travels = [
+            (last - lane)
+                .max(lane - first)
+                .max(starts[0].travel(lanes[0][0]))
+                .max(starts[1].travel(lanes[1][0])),
+            lanes[0][0]
+                .travel(lanes[0][1])
+                .max(lanes[1][0].travel(lanes[1][1])),
+            (lane - p.y0).max(q.y1 - lane),
+            liquid.channel,
+        ];
+        liquid.spans = travels.map(|travel| span_ticks(travel, step).max(1));
+        let [fill, cross, ..] = liquid.spans;
+        for tick in 0..=fill + cross {
+            liquid.heads.push(std::array::from_fn(|k| {
+                if tick <= fill {
+                    starts[k].lerp(lanes[k][0], progress(tick, fill))
+                } else {
+                    lanes[k][0].lerp(lanes[k][1], progress(tick - fill, cross))
+                }
+            }));
+        }
+        liquid.arrive([lanes[0][1], lanes[1][1]], ends, step)?;
+        Some(liquid)
+    }
+
+    /// Moves each crossed head along its path to its final glass as far as its colour
+    /// and the edge cap allow, one tick at a time, until both arrive. Both ends of each
+    /// path clear the head's floor and its size moves monotonically between them.
+    fn arrive(&mut self, crossed: [Quad; 2], ends: [Quad; 2], step: f64) -> Option<()> {
+        let regions_end: usize = self.spans.iter().sum();
+        let limit = regions_end + 4 * self.heads.len() + 64;
+        let paths: [Path; 2] = std::array::from_fn(|k| Path::new(crossed[k], ends[k]));
+        let mut progress = [0.0_f64; 2];
+        let mut tick = self.heads.len();
+        while (0..2).any(|k| progress[k] < paths[k].length) {
+            if tick > limit {
+                return None;
+            }
+            let regions = self.regions(tick);
+            for k in 0..2 {
+                let reached =
+                    self.advance(&paths[k], progress[k], step, &regions[k])?;
+                let stuck = reached < paths[k].length && reached <= progress[k];
+                if tick >= regions_end && stuck {
+                    return None;
+                }
+                progress[k] = reached;
+            }
+            self.heads
+                .push(std::array::from_fn(|k| paths[k].at(progress[k])));
+            tick += 1;
+        }
+        Some(())
+    }
+
+    /// The furthest point along `path`, at most one step past `at`, whose head stays on
+    /// `colour`, probing the way there; `None` when the head at `at` itself is off it.
+    fn advance(&self, path: &Path, at: f64, step: f64, colour: &[Quad]) -> Option<f64> {
+        let on_colour = |at: f64| fills(path.at(at).grown(self.padding), colour);
+        let stride = (step - TOLERANCE) / f64::from(HEAD_PROBES);
+        let full = (at + stride * f64::from(HEAD_PROBES)).min(path.length);
+        if on_colour(full) {
+            return Some(full);
+        }
+        match (1..HEAD_PROBES)
+            .map(|probe| (at + stride * f64::from(probe)).min(path.length))
+            .take_while(|&next| on_colour(next))
+            .last()
+        {
+            Some(reached) => Some(reached),
+            None => on_colour(at).then_some(at),
+        }
+    }
+
+    pub(super) fn duration(&self) -> usize {
+        (self.heads.len() - 1).max(self.spans.iter().sum())
+    }
+
+    pub(super) fn heap_bytes(&self) -> u128 {
+        super::buffer_bytes(&self.heads)
+    }
+
+    /// Each tile's cells on `tick`: A's, then B's.
+    fn regions(&self, tick: usize) -> [Vec<Quad>; 2] {
+        let (p, q, seam, lane) = (self.left, self.right, self.left.x1, self.lane);
+        let quad = |x0, y0, x1, y1| Quad { x0, y0, x1, y1 };
+        let [fill, cross, grow, narrow] = self.spans;
+        let (a, b) = if tick <= fill + cross {
+            let f = progress(tick, fill);
+            let cut_p = p.y1 - f * (p.y1 - lane);
+            let cut_q = q.y0 + f * (lane - q.y0);
+            (
+                vec![quad(p.x0, p.y0, seam, cut_p), quad(seam, q.y0, q.x1, cut_q)],
+                vec![quad(p.x0, cut_p, seam, p.y1), quad(seam, cut_q, q.x1, q.y1)],
+            )
+        } else if tick <= fill + cross + grow {
+            let g = progress(tick - fill - cross, grow);
+            let (c, top, bottom) = (
+                self.channel,
+                lane - g * (lane - p.y0),
+                lane + g * (q.y1 - lane),
+            );
+            (
+                vec![
+                    quad(p.x0, p.y0, seam, top),
+                    quad(seam - c, top, seam, lane),
+                    quad(seam, q.y0, q.x1, lane),
+                    quad(seam + c, lane, q.x1, bottom),
+                ],
+                vec![
+                    quad(p.x0, lane, seam, p.y1),
+                    quad(p.x0, top, seam - c, lane),
+                    quad(seam, lane, seam + c, bottom),
+                    quad(seam, bottom, q.x1, q.y1),
+                ],
+            )
+        } else {
+            let w = self.channel * (1.0 - progress(tick - fill - cross - grow, narrow));
+            (
+                vec![
+                    quad(seam - w, p.y0, seam, lane),
+                    quad(seam, q.y0, q.x1, lane),
+                    quad(seam + w, lane, q.x1, q.y1),
+                ],
+                vec![
+                    quad(p.x0, lane, seam, p.y1),
+                    quad(p.x0, p.y0, seam - w, lane),
+                    quad(seam, lane, seam + w, q.y1),
+                ],
+            )
+        };
+        [a, b].map(|quads| quads.into_iter().filter(|quad| quad.present()).collect())
+    }
+
+    fn head(&self, tick: usize, k: usize) -> Quad {
+        self.heads[tick.min(self.heads.len() - 1)][k]
+    }
+
+    fn world(&self, quad: Quad) -> Tile {
+        from_local(quad, self.flip).tile()
+    }
+
+    /// Writes both tiles' heads and head cells into `frame`.
+    pub(super) fn apply(&self, frame: &mut Layout, tick: usize) {
+        for (k, &id) in self.pair.iter().enumerate() {
+            let head = self.head(tick, k);
+            frame.tiles[id] = Some(self.world(head));
+            frame.gutters[id] = Some(self.world(head.grown(self.padding)));
+        }
+    }
+
+    /// Each tile's glass outside its head, with no gutter between pieces of one tile and
+    /// no piece that rounds to nothing.
+    pub(super) fn trails(&self, tick: usize) -> Vec<(usize, Tile)> {
+        if tick == 0 || tick >= self.duration() {
+            return Vec::new();
+        }
+        let regions = self.regions(tick);
+        (0..2)
+            .flat_map(|k| {
+                let head = self.head(tick, k);
+                eroded(&regions[k], self.padding)
+                    .into_iter()
+                    .flat_map(move |glass| glass.minus(head))
+                    .map(move |tail| (self.pair[k], self.world(tail)))
+                    .filter(|(_, tail)| tail.high.cmpgt(tail.low).all())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Every cell of both tiles, for gutter cover.
+    #[cfg(test)]
+    pub(super) fn gutter_cells(&self, tick: usize) -> Vec<(Tile, glam::Vec2)> {
+        if tick == 0 || tick >= self.duration() {
+            return Vec::new();
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "a gutter fits f32")]
+        let gap = (2.0 * self.padding) as f32;
+        let padding =
+            glam::Vec2::splat(gap) / crate::tile_planner::model::framing::VIEWPORT;
+        self.regions(tick)
+            .into_iter()
+            .flatten()
+            .map(|quad| (self.world(quad), padding))
+            .collect()
+    }
+}
+
+fn progress(elapsed: usize, span: usize) -> f64 {
+    f64::from(super::super::timing::progress(elapsed, span))
+}
+
+/// Ticks for an edge to travel `travel` pixels at the configured speed.
+fn span_ticks(travel: f64, step: f64) -> usize {
+    #[expect(clippy::cast_possible_truncation, reason = "edge travel fits f32")]
+    super::super::timing::span_ticks(travel as f32, step as f32)
+}
+
+fn to_local(rect: Rect, flip: bool) -> Quad {
+    let sign = if flip { -1.0 } else { 1.0 };
+    let (a, b) = (rect.low.y * sign, rect.high.y * sign);
+    Quad {
+        x0: rect.low.x,
+        y0: a.min(b),
+        x1: rect.high.x,
+        y1: a.max(b),
+    }
+}
+
+fn from_local(quad: Quad, flip: bool) -> Rect {
+    let sign = if flip { -1.0 } else { 1.0 };
+    let (a, b) = (quad.y0 * sign, quad.y1 * sign);
+    Rect {
+        low: DVec2::new(quad.x0, a.min(b)),
+        high: DVec2::new(quad.x1, a.max(b)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::super::{
+        construct::{Builder, Motion},
+        sequence::Sequence,
+        swap::Swap,
+    };
+    use super::*;
+
+    const GAP: f32 = 4.0;
+
+    /// Design units across and up the field; `layout` stretches them onto it.
+    const DESIGN: DVec2 = DVec2::new(600.0, 400.0);
+
+    fn field() -> Rect {
+        Builder::new(Layout::default(), space()).field
+    }
+
+    /// Pixels per design unit along the seam.
+    fn scale() -> DVec2 {
+        let field = field();
+        (field.high - field.low) / DESIGN
+    }
+
+    /// A layout of design cells `[x0, y0, x1, y1]`, y up, stretched onto the field, each
+    /// tile's glass inset by half the gutter.
+    fn layout(cells: &[[f64; 4]]) -> Layout {
+        layout_with(GAP, cells)
+    }
+
+    /// [`layout`] with a `gap` px gutter.
+    fn layout_with(gap: f32, cells: &[[f64; 4]]) -> Layout {
+        let (low, scale) = (field().low, scale());
+        let rect = |r: [f64; 4], inset: f64| {
+            Rect {
+                low: low + DVec2::new(r[0], r[1]) * scale + inset,
+                high: low + DVec2::new(r[2], r[3]) * scale - inset,
+            }
+            .tile()
+        };
+        Layout {
+            gutters: cells.iter().map(|&cell| Some(rect(cell, 0.0))).collect(),
+            tiles: cells
+                .iter()
+                .map(|&cell| Some(rect(cell, f64::from(gap) * 0.5)))
+                .collect(),
+            ..Layout::default()
+        }
+    }
+
+    fn space() -> Space {
+        Space::new(GAP, 1.0)
+    }
+
+    fn area(quad: Quad) -> f64 {
+        quad.width() * quad.height()
+    }
+
+    fn overlap(a: Quad, b: Quad) -> f64 {
+        let w = a.x1.min(b.x1) - a.x0.max(b.x0);
+        let h = a.y1.min(b.y1) - a.y0.max(b.y0);
+        w.max(0.0) * h.max(0.0)
+    }
+
+    /// Whether `a` and `b` share an edge segment, to within `gap` across it.
+    fn touching(a: Quad, b: Quad, gap: f64) -> bool {
+        let along_x = a.x1.min(b.x1) - a.x0.max(b.x0);
+        let along_y = a.y1.min(b.y1) - a.y0.max(b.y0);
+        (along_x > EPSILON && along_y.abs() < gap)
+            || (along_y > EPSILON && along_x.abs() < gap)
+    }
+
+    /// Whether `quads` form one piece, joined by edges matching to within `gap`.
+    fn connected(quads: &[Quad], gap: f64) -> bool {
+        let mut reached = vec![false; quads.len()];
+        let mut stack = vec![0];
+        while let Some(index) = stack.pop() {
+            if std::mem::replace(&mut reached[index], true) {
+                continue;
+            }
+            stack.extend(
+                (0..quads.len())
+                    .filter(|&other| touching(quads[index], quads[other], gap)),
+            );
+        }
+        reached.into_iter().all(|reached| reached)
+    }
+
+    /// The single liquid of a one-pair landing swap.
+    fn liquid(swap: &Swap) -> &Liquid {
+        let [liquid] = swap.liquids() else {
+            panic!("the pair swaps as a liquid");
+        };
+        liquid
+    }
+
+    /// Asserts that on `tick` the two tiles partition the pair's cells, each tile is one
+    /// connected region of at most four rectangles, and each head sits on its own colour
+    /// above its floor.
+    fn check_regions(from: &Layout, liquid: &Liquid, tick: usize) {
+        let (p, q) = (liquid.left, liquid.right);
+        let regions = liquid.regions(tick);
+        let all: Vec<_> = regions.iter().flatten().copied().collect();
+        let total: f64 = all.iter().map(|&quad| area(quad)).sum();
+        assert!((total - area(p) - area(q)).abs() < 1e-3, "cover at {tick}");
+        for (index, &quad) in all.iter().enumerate() {
+            assert!(covered(quad, &[p, q]), "outside the pair at {tick}");
+            assert!(
+                all[..index]
+                    .iter()
+                    .all(|&other| overlap(quad, other) < 1e-6),
+                "overlap at {tick}"
+            );
+        }
+        for (k, quads) in regions.iter().enumerate() {
+            assert!(
+                quads.len() <= 4 && connected(quads, EPSILON),
+                "tile {k} at {tick}"
+            );
+            let head = liquid.head(tick, k);
+            assert!(
+                covered(head.grown(liquid.padding), quads),
+                "head {k} at {tick}"
+            );
+            let floor = from.minimum_head(liquid.pair[k]).as_dvec2();
+            let size = DVec2::new(head.width(), head.height());
+            assert!(size.cmpge(floor - 0.001).all(), "floor {k} at {tick}");
+        }
+    }
+
+    /// Asserts that each tile gains only ground within one step of its own region or of
+    /// the pair's outer boundary, so every cut moves at most one step a tick.
+    fn check_cuts(liquid: &Liquid, tick: usize, step: f64) {
+        let (p, q) = (liquid.left, liquid.right);
+        let frame = Quad {
+            x0: p.x0.min(q.x0),
+            y0: p.y0.min(q.y0),
+            x1: p.x1.max(q.x1),
+            y1: p.y1.max(q.y1),
+        }
+        .grown(2.0 * step);
+        let outside: Vec<_> = frame
+            .minus(p)
+            .into_iter()
+            .flat_map(|quad| quad.minus(q))
+            .collect();
+        let (before, after) = (liquid.regions(tick - 1), liquid.regions(tick));
+        for k in 0..2 {
+            let reach: Vec<_> = before[k]
+                .iter()
+                .chain(&outside)
+                .map(|quad| quad.grown(step + 1e-6))
+                .collect();
+            assert!(
+                after[k].iter().all(|&quad| covered(quad, &reach)),
+                "edge speed {k} at {tick}"
+            );
+        }
+    }
+
+    /// Asserts that head `k` steps within the cap towards the other cell, shrinks only
+    /// until it has crossed, then grows at one aspect.
+    fn check_head_step(liquid: &Liquid, k: usize, tick: usize, step: f64) {
+        let (old, new) = (liquid.head(tick - 1, k), liquid.head(tick, k));
+        assert!(old.travel(new) <= step + 1e-3, "head step {k} at {tick}");
+        let toward = if k == 0 { 1.0 } else { -1.0 };
+        let advance = (new.centre().x - old.centre().x) * toward;
+        assert!(advance >= -1e-6, "head {k} backtracks at {tick}");
+        let growth = DVec2::new(new.width() - old.width(), new.height() - old.height());
+        if tick <= liquid.spans[0] + liquid.spans[1] {
+            assert!(
+                growth.cmple(DVec2::splat(1e-6)).all(),
+                "head {k} grows early"
+            );
+            return;
+        }
+        assert!(growth.cmpge(DVec2::splat(-1e-6)).all(), "head {k} shrinks");
+        let aspect = |quad: Quad| quad.width() / quad.height();
+        assert!(
+            (aspect(new) - aspect(old)).abs() < 1e-6,
+            "head {k} distorts"
+        );
+    }
+
+    /// Asserts that each tile's head and tails on `tick` form one connected piece of glass.
+    fn check_glass(swap: &Swap, liquid: &Liquid, tick: usize) {
+        let (frame, tails) = (swap.sample(tick), swap.trails(tick));
+        for &id in &liquid.pair {
+            let parts: Vec<_> = std::iter::once(frame.tiles[id].unwrap())
+                .chain(tails.iter().filter(|tail| tail.0 == id).map(|tail| tail.1))
+                .map(|tile| to_local(Rect::from_tile(tile), liquid.flip))
+                .collect();
+            // Glass is stored as `f32`, so pieces of one tile meet only to within that.
+            assert!(connected(&parts, TOLERANCE), "glass {id} splits at {tick}");
+        }
+    }
+
+    /// Asserts the geometry rules of a liquid swap on every tick, then the scheduled
+    /// sequence's own audit of cover, overlap, floors and edge speed.
+    fn certify(from: &Layout, swap: &Swap) {
+        let liquid = liquid(swap);
+        let step = f64::from(space().motion.speed.pixels_per_tick());
+        let crossed = liquid.spans[0] + liquid.spans[1];
+        check_regions(from, liquid, 0);
+        for tick in 1..=liquid.duration() {
+            check_regions(from, liquid, tick);
+            check_cuts(liquid, tick, step);
+            check_head_step(liquid, 0, tick, step);
+            check_head_step(liquid, 1, tick, step);
+            check_glass(swap, liquid, tick);
+        }
+        // A head that grows after crossing stops growing on the tick it stops moving.
+        for k in 0..2 {
+            let last = liquid.head(liquid.duration(), k);
+            let first_tick = |done: &dyn Fn(Quad) -> bool| {
+                (crossed..=liquid.duration()).find(|&tick| done(liquid.head(tick, k)))
+            };
+            if liquid.head(crossed, k).width() < last.width() - 1e-6 {
+                assert_eq!(
+                    first_tick(&|head| (head.width() - last.width()).abs() < 1e-6),
+                    first_tick(&|head| head.centre().distance(last.centre()) < 1e-6),
+                    "head {k} stops translating and scaling apart"
+                );
+            }
+        }
+        let landed = swap.sample(swap.duration());
+        for (k, &id) in liquid.pair.iter().enumerate() {
+            let other = liquid.pair[1 - k];
+            assert_eq!(landed.gutters[id], from.gutters[other]);
+            let last = liquid.world(liquid.head(swap.duration(), k));
+            let size = (last.high - last.low)
+                - (landed.tiles[id].unwrap().high - landed.tiles[id].unwrap().low);
+            assert!(
+                size.abs().max_element() < 1e-5,
+                "head {k} lands on its glass"
+            );
+        }
+        for tick in 0..=swap.duration() {
+            let frame = swap.sample(tick);
+            for id in (0..from.tiles.len()).filter(|id| !liquid.pair.contains(id)) {
+                assert_eq!(frame.gutters[id], from.gutters[id], "neighbour {id} moved");
+            }
+        }
+        Sequence::new(
+            from.clone(),
+            swap.target().clone(),
+            vec![Motion::Exchange(Box::new(
+                Swap::landing(from, &[liquid.pair], space()).unwrap(),
+            ))],
+        )
+        .audit(space());
+    }
+
+    fn landed(from: &Layout, pair: [usize; 2]) -> Swap {
+        Swap::landing(from, &[pair], space()).expect("an eligible liquid swap")
+    }
+
+    /// The approved mock's cells, y up and squeezed into the design field: P and Q share
+    /// 140 of the seam's 400 units.
+    fn mock() -> Layout {
+        let y = |mock: f64| 400.0 * (1.0 - mock / 520.0);
+        layout(&[
+            [0.0, y(320.0), 300.0, y(100.0)],
+            [300.0, y(440.0), 600.0, y(180.0)],
+            [0.0, y(100.0), 300.0, 400.0],
+            [0.0, 0.0, 300.0, y(320.0)],
+            [300.0, y(180.0), 600.0, 400.0],
+            [300.0, 0.0, 600.0, y(440.0)],
+        ])
+    }
+
+    #[test]
+    fn the_approved_mock_pair_flows_past_each_other() {
+        let from = mock();
+        let swap = landed(&from, [0, 1]);
+        certify(&from, &swap);
+        assert!(liquid(&swap).flip, "A takes the upper lane, as in the mock");
+    }
+
+    /// Two bottom tiles, the left `shared` pixels tall and the right half the field,
+    /// so they share `shared` pixels of the seam, each under a neighbour.
+    fn staggered(shared: f64) -> Layout {
+        let top = shared / scale().y;
+        let mut layout = layout(&[
+            [0.0, 0.0, 300.0, top],
+            [300.0, 0.0, 600.0, 200.0],
+            [0.0, top, 300.0, 400.0],
+            [300.0, 200.0, 600.0, 400.0],
+        ]);
+        Builder::columns(&mut layout, &[vec![2, 0], vec![1, 3]]);
+        layout
+    }
+
+    #[test]
+    fn a_staggered_pair_at_the_threshold_swaps_as_a_liquid() {
+        // Two 16 px heads, each inside 2 px of glass inset on both sides of its lane.
+        let from = staggered(40.0);
+        certify(&from, &landed(&from, [0, 1]));
+    }
+
+    #[test]
+    fn a_channel_no_wider_than_the_gutters_falls_back() {
+        // At the widest gutter, 30% of a 62 px cell erodes away and would cut A's top
+        // band off from the rest of its glass.
+        let gap = 20.0;
+        let mut from = layout_with(
+            gap,
+            &[
+                [0.0, 0.0, 30.0, 82.0],
+                [30.0, 0.0, 90.0, 200.0],
+                [0.0, 82.0, 30.0, 400.0],
+                [30.0, 200.0, 90.0, 400.0],
+                [90.0, 0.0, 600.0, 400.0],
+            ],
+        );
+        Builder::columns(&mut from, &[vec![2, 0], vec![1, 3], vec![4]]);
+        let space = Space::new(gap, 1.0);
+        assert!(from.heads_fit());
+        assert!(Liquid::plan(&from, [0, 1], space).is_none());
+    }
+
+    #[test]
+    fn a_hairline_gutter_keeps_the_tiles_apart() {
+        // Erosion by a quarter of a thousandth of a pixel still keeps each tile's glass
+        // inside its own cells.
+        let gap = 0.0005;
+        let mut from = layout_with(
+            gap,
+            &[
+                [0.0, 0.0, 300.0, 120.0],
+                [300.0, 0.0, 600.0, 200.0],
+                [0.0, 120.0, 300.0, 400.0],
+                [300.0, 200.0, 600.0, 400.0],
+            ],
+        );
+        Builder::columns(&mut from, &[vec![2, 0], vec![1, 3]]);
+        let space = Space::new(gap, 1.0);
+        let swap = Swap::landing(&from, &[[0, 1]], space).unwrap();
+        assert_eq!(swap.liquids().len(), 1);
+        Sequence::new(
+            from.clone(),
+            swap.target().clone(),
+            vec![Motion::Exchange(Box::new(swap))],
+        )
+        .audit(space);
+    }
+
+    #[test]
+    fn below_the_threshold_the_rows_align_and_roll() {
+        let from = staggered(39.0);
+        assert!(Liquid::plan(&from, [0, 1], space()).is_none());
+        assert!(Swap::landing(&from, &[[0, 1]], space()).is_none());
+        let mut builder = Builder::new(from.clone(), space());
+        builder.roll(0, 1);
+        let kinds: Vec<_> = builder
+            .moves
+            .iter()
+            .map(|motion| matches!(motion, Motion::Exchange(_)))
+            .collect();
+        assert_eq!(kinds, [false, true, false], "align, roll, settle");
+        Sequence::new(from, builder.current, builder.moves).audit(space());
+    }
+
+    #[test]
+    fn a_full_height_pair_swaps_as_a_liquid() {
+        let from = layout(&[[0.0, 0.0, 300.0, 400.0], [300.0, 0.0, 600.0, 400.0]]);
+        certify(&from, &landed(&from, [0, 1]));
+    }
+
+    #[test]
+    fn a_tile_beside_a_singleton_swaps_with_it_in_one_move() {
+        let mut from = layout(&[
+            [0.0, 200.0, 300.0, 400.0],
+            [0.0, 0.0, 300.0, 200.0],
+            [300.0, 0.0, 600.0, 400.0],
+        ]);
+        Builder::columns(&mut from, &[vec![0, 1], vec![2]]);
+        let mut builder = Builder::new(from.clone(), space());
+        builder.roll(0, 2);
+        let [Motion::Exchange(swap)] = builder.moves.as_slice() else {
+            panic!("one liquid swap, no transfers");
+        };
+        certify(&from, swap);
+    }
+
+    #[test]
+    fn a_six_to_one_pair_swaps_as_a_liquid() {
+        let from = layout(&[
+            [0.0, 0.0, 300.0, 400.0],
+            [300.0, 0.0, 600.0, 400.0 / 6.0],
+            [300.0, 400.0 / 6.0, 600.0, 400.0],
+        ]);
+        let swap = landed(&from, [0, 1]);
+        let area = |id: usize| from.gutters[id].unwrap().area();
+        assert!((area(0) / area(1) - 6.0).abs() < 1e-4);
+        certify(&from, &swap);
+    }
+
+    #[test]
+    fn nested_rows_fall_back() {
+        // The right tile is shorter than the left at both ends of the shared edge.
+        let from = layout(&[
+            [0.0, 0.0, 300.0, 400.0],
+            [300.0, 100.0, 600.0, 300.0],
+            [300.0, 0.0, 600.0, 100.0],
+            [300.0, 300.0, 600.0, 400.0],
+        ]);
+        assert!(Liquid::plan(&from, [0, 1], space()).is_none());
+    }
+
+    #[test]
+    fn a_within_column_swap_lands_on_the_other_cell() {
+        let from = layout(&[[0.0, 0.0, 600.0, 60.0], [0.0, 60.0, 600.0, 400.0]]);
+        let swap = landed(&from, [0, 1]);
+        assert!(swap.liquids().is_empty());
+        let landed = swap.sample(swap.duration());
+        assert_eq!(landed.gutters[0], from.gutters[1]);
+        assert_eq!(landed.gutters[1], from.gutters[0]);
+        // Once the lanes have passed, each head's height moves straight to its final one.
+        let lanes = (0..swap.duration())
+            .find(|&tick| swap.rolling_phase(tick) == Some(2))
+            .unwrap();
+        for id in 0..2 {
+            let heights: Vec<_> = (lanes..=swap.duration())
+                .map(|tick| swap.sample(tick).tiles[id].unwrap().pixels().y)
+                .collect();
+            let end = *heights.last().unwrap();
+            assert!(
+                heights
+                    .windows(2)
+                    .all(|pair| (pair[1] - end).abs() <= (pair[0] - end).abs() + 1e-3),
+                "{id}: {heights:?}"
+            );
+        }
+        Sequence::new(
+            from.clone(),
+            swap.target().clone(),
+            vec![Motion::Exchange(Box::new(swap))],
+        )
+        .audit(space());
+    }
+
+    proptest! {
+        #![proptest_config({
+            let config = crate::tile_planner::property_config(32);
+            // Roughly two in three random pairs are ineligible.
+            proptest::test_runner::Config { max_global_rejects: 4 * config.cases, ..config }
+        })]
+        /// Any staggered pair whose shared edge passes both heads swaps as a liquid
+        /// that keeps every rule on every tick.
+        #[test]
+        fn eligible_staggered_pairs_keep_every_rule(
+            seam in 40u16..560,
+            mut cuts in prop::array::uniform4(0u16..=400),
+            flip in any::<bool>(),
+        ) {
+            // P spans the lower two cuts' outer pair, Q the upper: P below, Q above,
+            // sharing the middle stretch, with either end possibly flush.
+            cuts.sort_unstable();
+            let [low, first, last, high] = cuts.map(f64::from);
+            let seam = f64::from(seam);
+            prop_assume!((last - first) * scale().y >= 40.0 && last > low && high > first);
+            let mut cells = vec![[0.0, low, seam, last], [seam, first, 600.0, high]];
+            for (x0, x1, y0, y1) in [
+                (0.0, seam, 0.0, low),
+                (0.0, seam, last, 400.0),
+                (seam, 600.0, 0.0, first),
+                (seam, 600.0, high, 400.0),
+            ] {
+                if y1 > y0 {
+                    cells.push([x0, y0, x1, y1]);
+                }
+            }
+            if flip {
+                for cell in &mut cells {
+                    *cell = [cell[0], 400.0 - cell[3], cell[2], 400.0 - cell[1]];
+                }
+            }
+            let from = layout(&cells);
+            prop_assume!(from.heads_fit());
+            // Each head crosses at its final aspect and at least 16 px on both sides, so
+            // its lane must be tall enough and the narrower cell wide enough for it.
+            let aspect = |id: usize| {
+                let size = from.tiles[id].unwrap().pixels();
+                f64::from(size.x) / f64::from(size.y)
+            };
+            let needs = [aspect(1), aspect(0)].map(|aspect| 16.0_f64.max(16.0 / aspect));
+            let room = seam.min(600.0 - seam) * scale().x - f64::from(GAP);
+            prop_assume!(needs[0] * aspect(1) <= room && needs[1] * aspect(0) <= room);
+            prop_assume!(
+                (last - first) * scale().y >= needs[0] + needs[1] + 2.0 * f64::from(GAP)
+            );
+            let swap = Swap::landing(&from, &[[0, 1]], space());
+            prop_assert!(swap.is_some(), "{cells:?}");
+            certify(&from, &swap.unwrap());
+        }
+    }
+}

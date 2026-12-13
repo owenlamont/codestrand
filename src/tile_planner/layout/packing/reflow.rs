@@ -18,6 +18,8 @@ mod gallery;
 mod geometry;
 #[path = "reflow/insert.rs"]
 mod insert;
+#[path = "reflow/liquid.rs"]
+mod liquid;
 #[cfg(test)]
 #[path = "reflow/motion_checks.rs"]
 pub(crate) mod motion_checks;

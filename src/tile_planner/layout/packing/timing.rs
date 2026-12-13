@@ -12,6 +12,22 @@ pub(crate) fn progress(elapsed: usize, duration: usize) -> f32 {
     }
 }
 
+/// Ticks for an edge to travel `travel_px` reference pixels at `step_px` per tick.
+/// Every planned move takes its length from here, so a fixed-duration policy is one
+/// change. Saturates at `u32::MAX` ticks.
+pub(crate) fn span_ticks(travel_px: f32, step_px: f32) -> usize {
+    let ticks = f64::from(travel_px / (REFLOW_LINEAR_FRACTION * step_px))
+        .ceil()
+        .clamp(0.0, f64::from(u32::MAX));
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to the u32 range"
+    )]
+    let ticks = ticks as u32;
+    usize::try_from(ticks).unwrap_or(usize::MAX)
+}
+
 pub(crate) fn birth_ease(elapsed: usize, duration: usize) -> f32 {
     ease(elapsed, duration, birth_ramp(duration))
 }

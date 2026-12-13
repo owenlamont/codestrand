@@ -136,10 +136,15 @@ cover, disjoint finite geometry and the minimum side stay hard. No tile appears 
 its displayed birth begins.
 
 Tiles change place only by swap, transfer or insert; births, archives and share changes
-resize them. The default edge cap is 12 reference px per tick, scaled by
+resize them. Every swap lands both tiles directly in each other's cells. Two tiles
+sharing a column seam swap as a liquid: each head shrinks only to pass, crosses into
+its own lane and grows at one aspect into the other cell, so neighbours never move.
+When the shared edge is shorter than both heads plus gutters, the rows align first.
+The default edge cap is 12 reference px per tick, scaled by
 `--tile-motion-speed`. A resize moves at the cap with a shorter final tick;
-cross-column inserts also advance at the cap, then cover the remainder. Swaps and
-same-column insert phases split travel evenly over whole ticks. At default, a 25 px
+cross-column inserts also advance at the cap, then cover the remainder. Swap and
+same-column insert phases split travel evenly over whole ticks; a liquid head then
+grows into its cell at the cap. At default, a 25 px
 cross-column insert advances 12, 12 and 1 px. History advances during motion. The first
 commit needing a moving tile waits for it. Rays can land while a tile resizes in place
 or another tile is born by resizing. Rays land before a swap, transfer or insert. At
