@@ -820,7 +820,7 @@ fn default_tile_pacing_preserves_cover_speed_and_local_rays() {
     sim.packing.verify_tile_cover().unwrap();
     let report = replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
     assert!(
-        report.max_tile_step_px <= options.tile_motion.speed.pixels_per_tick() + 0.001,
+        report.max_tile_step_px <= options.tile_motion.speed.jump_px(),
         "{report:?}"
     );
 }
@@ -1188,8 +1188,7 @@ fn check_overlapping_exits(files: u8, shared: bool) -> Result<(), TestCaseError>
     );
     prop_assert!(report.overlapping_exits && report.arrivals_at_seam > 0);
     prop_assert!(
-        report.max_tile_step_px
-            <= Options::default().tile_motion.speed.pixels_per_tick() + 0.001
+        report.max_tile_step_px <= Options::default().tile_motion.speed.jump_px()
             && report.final_gap <= 1e-5,
         "{:?}",
         report

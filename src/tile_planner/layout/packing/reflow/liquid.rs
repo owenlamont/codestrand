@@ -27,30 +27,33 @@ const TOLERANCE: f64 = 1e-3;
 const CHANNEL_SHARE: f64 = 0.3;
 /// Candidate head advances tried per tick; each must stay on colour.
 const HEAD_PROBES: u32 = 8;
+/// The heads keep the last 1/`ARRIVAL_SHARE` of the move, after the regions settle,
+/// to land on their glass.
+const ARRIVAL_SHARE: usize = 8;
 
 /// An axis-aligned rectangle in seam-local pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Quad {
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
+pub(super) struct Quad {
+    pub(super) x0: f64,
+    pub(super) y0: f64,
+    pub(super) x1: f64,
+    pub(super) y1: f64,
 }
 
 impl Quad {
-    fn width(self) -> f64 {
+    pub(super) fn width(self) -> f64 {
         self.x1 - self.x0
     }
 
-    fn height(self) -> f64 {
+    pub(super) fn height(self) -> f64 {
         self.y1 - self.y0
     }
 
-    fn present(self) -> bool {
+    pub(super) fn present(self) -> bool {
         self.width() > EPSILON && self.height() > EPSILON
     }
 
-    fn grown(self, by: f64) -> Self {
+    pub(super) fn grown(self, by: f64) -> Self {
         Self {
             x0: self.x0 - by,
             y0: self.y0 - by,
@@ -63,7 +66,7 @@ impl Quad {
         DVec2::new(self.x0 + self.x1, self.y0 + self.y1) * 0.5
     }
 
-    fn lerp(self, to: Self, t: f64) -> Self {
+    pub(super) fn lerp(self, to: Self, t: f64) -> Self {
         let mix = |a: f64, b: f64| a + (b - a) * t;
         Self {
             x0: mix(self.x0, to.x0),
@@ -73,7 +76,7 @@ impl Quad {
         }
     }
 
-    fn travel(self, to: Self) -> f64 {
+    pub(super) fn travel(self, to: Self) -> f64 {
         [
             self.x0 - to.x0,
             self.y0 - to.y0,
@@ -96,7 +99,7 @@ impl Quad {
     }
 
     /// The parts of `self` outside `hole`.
-    fn minus(self, hole: Self) -> Vec<Self> {
+    pub(super) fn minus(self, hole: Self) -> Vec<Self> {
         let cut = Self {
             x0: hole.x0.max(self.x0),
             y0: hole.y0.max(self.y0),
@@ -181,7 +184,7 @@ fn fills(target: Quad, quads: &[Quad]) -> bool {
 
 /// The points of the region whose `by`-square stays inside it: the glass of a tile whose
 /// pairwise disjoint cells are `quads`, as disjoint rectangles merged into horizontal runs.
-fn eroded(quads: &[Quad], by: f64) -> Vec<Quad> {
+pub(super) fn eroded(quads: &[Quad], by: f64) -> Vec<Quad> {
     if by <= EPSILON {
         return quads.to_vec();
     }
@@ -294,7 +297,12 @@ impl Liquid {
     /// The swap of `pair`'s cells in `from`, or `None` when the tiles share no column
     /// seam whose ends each belong to one of them, or the shared edge cannot pass both
     /// heads at their floors.
-    pub(super) fn plan(from: &Layout, pair: [usize; 2], space: Space) -> Option<Self> {
+    pub(super) fn plan(
+        from: &Layout,
+        pair: [usize; 2],
+        space: Space,
+        ticks: usize,
+    ) -> Option<Self> {
         let [mut a, mut b] = pair;
         let mut left = Rect::from_tile(from.gutters[a]?);
         let mut right = Rect::from_tile(from.gutters[b]?);
@@ -313,7 +321,7 @@ impl Liquid {
             let staggered =
                 (q.y0 - start).abs() < EPSILON && (p.y1 - end).abs() < EPSILON;
             (staggered && end - start > EPSILON)
-                .then(|| Self::build(from, [a, b], flip, [p, q], space))
+                .then(|| Self::build(from, [a, b], flip, [p, q], space, ticks))
                 .flatten()
         })
     }
@@ -324,9 +332,9 @@ impl Liquid {
         flip: bool,
         [p, q]: [Quad; 2],
         space: Space,
+        ticks: usize,
     ) -> Option<Self> {
         let padding = f64::from(space.gap) * 0.5;
-        let step = f64::from(space.motion.speed.pixels_per_tick());
         let glass = |id: usize| Some(to_local(Rect::from_tile(from.tiles[id]?), flip));
         let starts = [glass(pair[0])?, glass(pair[1])?];
         let ends = [starts[1], starts[0]];
@@ -398,7 +406,10 @@ impl Liquid {
             (lane - p.y0).max(q.y1 - lane),
             liquid.channel,
         ];
-        liquid.spans = travels.map(|travel| span_ticks(travel, step).max(1));
+        let regions = ticks - ticks / ARRIVAL_SHARE;
+        #[expect(clippy::cast_possible_truncation, reason = "edge travel fits f32")]
+        let weights = travels.map(|travel| travel as f32);
+        liquid.spans = super::super::timing::split(regions, weights);
         let [fill, cross, ..] = liquid.spans;
         for tick in 0..=fill + cross {
             liquid.heads.push(std::array::from_fn(|k| {
@@ -409,32 +420,33 @@ impl Liquid {
                 }
             }));
         }
-        liquid.arrive([lanes[0][1], lanes[1][1]], ends, step)?;
+        liquid.arrive([lanes[0][1], lanes[1][1]], ends, ticks)?;
         Some(liquid)
     }
 
     /// Moves each crossed head along its path to its final glass as far as its colour
-    /// and the edge cap allow, one tick at a time, until both arrive. Both ends of each
-    /// path clear the head's floor and its size moves monotonically between them.
-    fn arrive(&mut self, crossed: [Quad; 2], ends: [Quad; 2], step: f64) -> Option<()> {
-        let regions_end: usize = self.spans.iter().sum();
-        let limit = regions_end + 4 * self.heads.len() + 64;
+    /// allows, one tick at a time, spreading what is left of each path evenly over the
+    /// ticks left before tick `ticks`. Both ends of each path clear the head's floor and
+    /// its size moves monotonically between them.
+    fn arrive(
+        &mut self,
+        crossed: [Quad; 2],
+        ends: [Quad; 2],
+        ticks: usize,
+    ) -> Option<()> {
         let paths: [Path; 2] = std::array::from_fn(|k| Path::new(crossed[k], ends[k]));
         let mut progress = [0.0_f64; 2];
         let mut tick = self.heads.len();
         while (0..2).any(|k| progress[k] < paths[k].length) {
-            if tick > limit {
+            if tick > ticks {
                 return None;
             }
+            let left = f64::from(u32::try_from(ticks + 1 - tick).ok()?);
             let regions = self.regions(tick);
             for k in 0..2 {
-                let reached =
-                    self.advance(&paths[k], progress[k], step, &regions[k])?;
-                let stuck = reached < paths[k].length && reached <= progress[k];
-                if tick >= regions_end && stuck {
-                    return None;
-                }
-                progress[k] = reached;
+                let stride = (paths[k].length - progress[k]) / left;
+                progress[k] =
+                    self.advance(&paths[k], progress[k], stride, &regions[k])?;
             }
             self.heads
                 .push(std::array::from_fn(|k| paths[k].at(progress[k])));
@@ -443,17 +455,18 @@ impl Liquid {
         Some(())
     }
 
-    /// The furthest point along `path`, at most one step past `at`, whose head stays on
+    /// The furthest point along `path`, at most `step` past `at`, whose head stays on
     /// `colour`, probing the way there; `None` when the head at `at` itself is off it.
     fn advance(&self, path: &Path, at: f64, step: f64, colour: &[Quad]) -> Option<f64> {
         let on_colour = |at: f64| fills(path.at(at).grown(self.padding), colour);
-        let stride = (step - TOLERANCE) / f64::from(HEAD_PROBES);
-        let full = (at + stride * f64::from(HEAD_PROBES)).min(path.length);
-        if on_colour(full) {
-            return Some(full);
+        let reach = |probe: u32| {
+            (at + step * f64::from(probe) / f64::from(HEAD_PROBES)).min(path.length)
+        };
+        if on_colour(reach(HEAD_PROBES)) {
+            return Some(reach(HEAD_PROBES));
         }
         match (1..HEAD_PROBES)
-            .map(|probe| (at + stride * f64::from(probe)).min(path.length))
+            .map(reach)
             .take_while(|&next| on_colour(next))
             .last()
         {
@@ -579,12 +592,6 @@ impl Liquid {
 
 fn progress(elapsed: usize, span: usize) -> f64 {
     f64::from(super::super::timing::progress(elapsed, span))
-}
-
-/// Ticks for an edge to travel `travel` pixels at the configured speed.
-fn span_ticks(travel: f64, step: f64) -> usize {
-    #[expect(clippy::cast_possible_truncation, reason = "edge travel fits f32")]
-    super::super::timing::span_ticks(travel as f32, step as f32)
 }
 
 fn to_local(rect: Rect, flip: bool) -> Quad {
@@ -807,10 +814,15 @@ mod tests {
     }
 
     /// Asserts the geometry rules of a liquid swap on every tick, then the scheduled
-    /// sequence's own audit of cover, overlap, floors and edge speed.
+    /// sequence's own audit of cover, overlap, floors and continuity.
     fn certify(from: &Layout, swap: &Swap) {
         let liquid = liquid(swap);
-        let step = f64::from(space().motion.speed.pixels_per_tick());
+        let speed = space().motion.speed;
+        assert_eq!(
+            swap.duration(),
+            speed.ticks(crate::tile_planner::timing::Move::LiquidSwap)
+        );
+        let step = f64::from(speed.jump_px());
         let crossed = liquid.spans[0] + liquid.spans[1];
         check_regions(from, liquid, 0);
         for tick in 1..=liquid.duration() {
@@ -927,7 +939,7 @@ mod tests {
         Builder::columns(&mut from, &[vec![2, 0], vec![1, 3], vec![4]]);
         let space = Space::new(gap, 1.0);
         assert!(from.heads_fit());
-        assert!(Liquid::plan(&from, [0, 1], space).is_none());
+        assert!(Liquid::plan(&from, [0, 1], space, 80).is_none());
     }
 
     #[test]
@@ -959,7 +971,7 @@ mod tests {
     #[test]
     fn below_the_threshold_the_rows_align_and_roll() {
         let from = staggered(39.0);
-        assert!(Liquid::plan(&from, [0, 1], space()).is_none());
+        assert!(Liquid::plan(&from, [0, 1], space(), 80).is_none());
         assert!(Swap::landing(&from, &[[0, 1]], space()).is_none());
         let mut builder = Builder::new(from.clone(), space());
         builder.roll(0, 1);
@@ -1016,7 +1028,7 @@ mod tests {
             [300.0, 0.0, 600.0, 100.0],
             [300.0, 300.0, 600.0, 400.0],
         ]);
-        assert!(Liquid::plan(&from, [0, 1], space()).is_none());
+        assert!(Liquid::plan(&from, [0, 1], space(), 80).is_none());
     }
 
     #[test]

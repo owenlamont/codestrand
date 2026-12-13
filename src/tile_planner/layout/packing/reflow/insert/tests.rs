@@ -44,10 +44,7 @@ pub(super) fn audit(
             * framing::VIEWPORT
             * 0.5)
             .max_element();
-        assert!(
-            step <= swap::MAX_EDGE_STEP_PX + 0.001,
-            "head step {tick}/{id}: {step}"
-        );
+        assert!(step <= swap::jump_px(), "head step {tick}/{id}: {step}");
         let parts: Vec<_> = std::iter::once(head)
             .chain(
                 tails
@@ -104,6 +101,15 @@ fn a_tile_inserts_three_places_up_one_column() {
         Builder::columns(&mut source, &[vec![0, 1, 2, 3]]);
         let insert =
             Insert::plan(&source, 3, &[0, 1, 2], Space::new(4.0, 1.0)).unwrap();
+        // Each phase's fastest step, which every moving boundary of the phase shares.
+        let mut peaks = [0.0_f32; 4];
+        for tick in 1..insert.duration() {
+            if let Some(phase) = insert.motion.rolling_phase(tick - 1) {
+                let step =
+                    swap::edge_travel(&insert.frame(tick - 1).0, &insert.frame(tick).0);
+                peaks[phase] = peaks[phase].max(step);
+            }
+        }
         let mut previous = source.clone();
         for tick in 0..=insert.duration() {
             let (frame, tails) = insert.frame(tick);
@@ -114,7 +120,8 @@ fn a_tile_inserts_three_places_up_one_column() {
                     == insert.motion.rolling_phase(tick + 1)
             {
                 let next = insert.frame(tick + 1).0;
-                assert_cut_velocity(&previous, &frame, &next, tick);
+                let phase = insert.motion.rolling_phase(tick).unwrap();
+                assert_cut_velocity(&previous, &frame, &next, tick, 0.5 * peaks[phase]);
             }
             previous = frame;
         }
@@ -312,7 +319,15 @@ fn cross_insert_rejects_a_staggered_column_seam() {
     );
 }
 
-fn assert_cut_velocity(previous: &Layout, frame: &Layout, next: &Layout, tick: usize) {
+/// Asserts that no boundary creeps along below `slow` reference pixels a tick for two
+/// ticks running.
+fn assert_cut_velocity(
+    previous: &Layout,
+    frame: &Layout,
+    next: &Layout,
+    tick: usize,
+    slow: f32,
+) {
     for id in 0..3 {
         for edge in [0, 1] {
             let coordinate = |layout: &Layout| {
@@ -327,9 +342,7 @@ fn assert_cut_velocity(previous: &Layout, frame: &Layout, next: &Layout, tick: u
             let second =
                 (coordinate(next) - coordinate(frame)) * framing::VIEWPORT.y * 0.5;
             assert!(
-                !(first * second > 0.001
-                    && first.abs() < swap::MAX_EDGE_STEP_PX * 0.75
-                    && second.abs() < swap::MAX_EDGE_STEP_PX * 0.75),
+                !(first * second > 0.001 && first.abs() < slow && second.abs() < slow),
                 "sustained slow boundary {tick}/{id}/{edge}: {first}/{second}"
             );
         }

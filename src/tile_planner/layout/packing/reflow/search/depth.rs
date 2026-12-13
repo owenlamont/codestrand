@@ -67,7 +67,10 @@ fn affected_columns(
 ) -> Option<(usize, usize)> {
     if !matches!(
         action,
-        Action::Swap(..) | Action::SettledSwap(..) | Action::Insert { .. }
+        Action::Swap(..)
+            | Action::SettledSwap(..)
+            | Action::Insert { .. }
+            | Action::SeamSwap { .. }
     ) {
         return None;
     }
@@ -180,7 +183,7 @@ impl Worker<'_> {
         }
         self.check(buffer_bytes(path))?;
         let bound = estimate(current, self.goal, self.space);
-        let count = path.len();
+        let count = cost(path);
         if count + bound.0 > self.threshold {
             self.outcome.next = self.outcome.next.min(count + bound.0);
             return Ok(());
@@ -220,7 +223,7 @@ impl Worker<'_> {
             if !self.spend(0) {
                 break;
             }
-            let required = count + 1 + remaining;
+            let required = count + action.cost() + remaining;
             if required > self.threshold {
                 self.outcome.next = self.outcome.next.min(required);
                 continue;
@@ -306,9 +309,9 @@ impl Layer<'_> {
             });
         }
         Ok(Plan {
-            lower_bound: best.actions.len(),
+            lower_bound: cost(&best.actions),
             limit_hit: stopped,
-            primitives: best.actions.len(),
+            primitives: cost(&best.actions),
             motions,
             groups,
             expanded: progress.expanded,
@@ -360,8 +363,8 @@ impl Layer<'_> {
         let Some((remaining, action)) = first else {
             return worker.visit(self.before, 0, &mut Vec::new(), None);
         };
-        if 1 + remaining > self.threshold {
-            worker.outcome.next = 1 + remaining;
+        if action.cost() + remaining > self.threshold {
+            worker.outcome.next = action.cost() + remaining;
             return Ok(());
         }
         if !worker.spend(1) {
@@ -406,6 +409,11 @@ impl Layer<'_> {
     }
 }
 
+/// The primitives a route of `actions` stands for.
+pub(super) fn cost(actions: &[Action]) -> usize {
+    actions.iter().map(|action| action.cost()).sum()
+}
+
 fn replay(
     before: &Layout,
     goal: &Layout,
@@ -413,23 +421,19 @@ fn replay(
     actions: &[Action],
 ) -> (Vec<Compact>, Vec<Group>) {
     let mut current = before.clone();
-    let mut motions = Vec::new();
-    let mut groups = Vec::new();
+    let mut edges = Vec::new();
     for &action in actions {
         let edge = successors::construct(&current, goal, space, action)
             .expect("winning geometry reproducible");
-        let mut group = Group::new(0, &current, &edge.current);
+        edges.push((Group::new(0, &current, &edge.current), edge.moves));
         current = edge.current;
-        motions.extend(edge.moves.into_iter().filter_map(Compact::new));
-        group.end = motions.len();
-        groups.push(group);
     }
-    let mut group = Group::new(0, &current, goal);
-    let mut terminal = Builder::new(current, space);
+    let mut terminal = Builder::new(current.clone(), space);
     terminal.resize(goal.clone());
-    motions.extend(terminal.moves.into_iter().filter_map(Compact::new));
-    group.end = motions.len();
-    groups.push(group);
+    edges.push((Group::new(0, &current, goal), terminal.moves));
+    let mut motions = Vec::new();
+    let mut groups = Vec::new();
+    super::compact_edges(edges, space, &mut motions, &mut groups);
     (motions, groups)
 }
 struct Progress {

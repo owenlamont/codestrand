@@ -852,9 +852,9 @@ impl Sequence {
                 layout = self.after.clone();
             }
             if super::swap::edge_travel(&previous, &layout)
-                > space.motion.speed.pixels_per_tick() + 0.001
+                > space.motion.speed.jump_px()
             {
-                return Err(format!("head step at {tick}"));
+                return Err(format!("head jump at {tick}"));
             }
             let rectangles = self.audit_frame(&layout, tick, &active, space)?;
             let closing = self
@@ -1009,7 +1009,7 @@ mod tests {
             let current = sequence.sample(tick);
             assert!(
                 super::super::swap::edge_travel(&previous, &current)
-                    <= super::super::swap::MAX_EDGE_STEP_PX + 0.001,
+                    <= super::super::swap::jump_px(),
                 "tick={tick}"
             );
             assert!(

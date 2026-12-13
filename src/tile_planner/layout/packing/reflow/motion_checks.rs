@@ -21,8 +21,10 @@ pub(crate) fn history_timing(
                 source.saturating_add(60) >= start || !visible,
                 "early birth at tick {tick}, repository {repository}"
             );
+            // A closing tile may vanish any time after its exit starts: closes have a
+            // fixed duration, not one that fills the exit window.
             let alive = source >= end.saturating_add(60)
-                && exit.is_none_or(|exit| now.saturating_add(60) < exit.end);
+                && exit.is_none_or(|exit| now.saturating_add(60) < exit.start);
             ensure!(
                 !alive || visible,
                 "missing live tile at tick {tick}, repository {repository}"

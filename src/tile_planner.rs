@@ -92,26 +92,42 @@ pub struct Services<'a> {
     pub flight: usize,
 }
 
+/// How fast tiles move, as a multiple of the default; every move's duration divides by
+/// it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EdgeSpeed(pub f32);
+pub struct MotionSpeed(pub f32);
 
-impl Default for EdgeSpeed {
+impl Default for MotionSpeed {
     fn default() -> Self {
         Self(1.0)
     }
 }
 
-const MAX_EDGE_STEP_PX: f32 = 12.0;
+impl MotionSpeed {
+    /// Ticks a move of `kind` takes at this speed: at least one.
+    pub(crate) fn ticks(self, kind: timing::Move) -> usize {
+        let ticks = (model::count(kind.default_ticks()) / self.0).round();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a table entry divided by a speed of at least 0.25"
+        )]
+        let ticks = ticks.clamp(1.0, 1e6) as usize;
+        ticks
+    }
 
-impl EdgeSpeed {
-    pub fn pixels_per_tick(self) -> f32 {
-        MAX_EDGE_STEP_PX * self.0
+    /// Reference pixels no edge moves in one tick unless it jumps: twice the viewport's
+    /// width over the shortest move in the duration table.
+    #[cfg(test)]
+    pub(crate) fn jump_px(self) -> f32 {
+        2.0 * model::framing::VIEWPORT.x
+            / model::count(self.ticks(timing::Move::Resize))
     }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MotionOptions {
-    pub speed: EdgeSpeed,
+    pub speed: MotionSpeed,
     pub max_reorder_lag: u32,
     pub overdue_commits: usize,
     pub stable_commits: u64,

@@ -1,6 +1,7 @@
 use super::super::Space;
 use super::super::{Layout, Tile, geometry, swap, transfer};
-use crate::tile_planner::model::framing;
+use crate::tile_planner::model::{count, framing};
+use crate::tile_planner::timing::Move;
 use glam::Vec2;
 
 #[derive(Debug)]
@@ -13,7 +14,8 @@ pub(in super::super) struct Cross {
     end_cells: Vec<Tile>,
     field: Tile,
     gap: Vec2,
-    edge_step: f32,
+    /// Reference pixels each phase's edges move a tick.
+    steps: [f32; 5],
     spans: [usize; 5],
     turn: usize,
     preparation: Option<Box<super::super::construct::Motion>>,
@@ -240,15 +242,28 @@ impl Cross {
             end_cells,
             field,
             gap: padding,
-            edge_step: space.motion.speed.pixels_per_tick(),
+            steps: [0.0; 5],
             spans: [1; 5],
             turn,
             preparation: None,
         };
-        for phase in 0..5 {
-            motion.spans[phase] = motion.phase_ticks(phase)?;
-        }
+        motion.time(space.motion.speed.ticks(Move::CrossColumnInsert))?;
         Some(motion)
+    }
+
+    /// Splits `ticks` over the phases by travel and sets each phase's edge speed.
+    fn time(&mut self, ticks: usize) -> Option<()> {
+        let mut lengths = [0.0; 5];
+        for (phase, length) in lengths.iter_mut().enumerate() {
+            *length = self.phase_travel(phase)?;
+        }
+        self.spans = super::super::super::timing::split(ticks, lengths);
+        for ((step, length), &span) in
+            self.steps.iter_mut().zip(lengths).zip(&self.spans)
+        {
+            *step = if span == 0 { 0.0 } else { length / count(span) };
+        }
+        Some(())
     }
 
     fn inserted_layout(
@@ -277,7 +292,8 @@ impl Cross {
         target
     }
 
-    fn phase_ticks(&self, phase: usize) -> Option<usize> {
+    /// The longest edge travel of `phase`, in reference pixels.
+    fn phase_travel(&self, phase: usize) -> Option<f32> {
         let pixels = framing::VIEWPORT * 0.5;
         let head_travel = self.heads[phase]
             .iter()
@@ -301,7 +317,7 @@ impl Cross {
         if !length.is_finite() {
             return None;
         }
-        Some(super::super::super::timing::span_ticks(length, self.edge_step).max(1))
+        Some(length)
     }
 
     fn raw(&self, phase: usize, t: f32) -> Vec<(usize, Tile)> {
@@ -390,7 +406,7 @@ impl Cross {
             .zip(self.raw(phase, 1.0))
             .map(|((id, from), (other, to))| {
                 assert_eq!(id, other);
-                (id, advance(from, to, tick, self.edge_step))
+                (id, advance(from, to, tick, self.steps[phase]))
             })
             .filter(|(_, cell)| cell.high.cmpgt(cell.low).all())
             .collect()
@@ -441,7 +457,7 @@ impl Cross {
                 self.heads[phase][local],
                 self.heads[phase + 1][local],
                 tick,
-                self.edge_step,
+                self.steps[phase],
             );
             layout.tiles[id] = Some(head);
             layout.gutters[id] = Some(Tile {

@@ -34,6 +34,26 @@ pub(super) enum Action {
         column: usize,
         row: usize,
     },
+    /// Every pair whose bit is set in `rows` swaps across the seam before column `seam`
+    /// in one move. Bit `k` pairs the `k`th tile from the seam's shared end on each side.
+    SeamSwap {
+        seam: usize,
+        rows: u32,
+    },
+}
+
+impl Action {
+    /// The primitives the action stands for: one per flat-adjacent swap it could replace.
+    /// A seam-end pair is flat-adjacent; any other pair can cut the order bound by two,
+    /// so it counts twice and the bound stays admissible.
+    pub fn cost(self) -> usize {
+        match self {
+            Self::SeamSwap { rows, .. } => {
+                2 * rows.count_ones() as usize - (rows & 1) as usize
+            }
+            _ => 1,
+        }
+    }
 }
 
 impl Slots {
@@ -62,6 +82,15 @@ impl Slots {
     pub fn heap_bytes(&self) -> u128 {
         super::buffer_bytes(&self.0)
             + self.0.iter().map(super::buffer_bytes).sum::<u128>()
+    }
+
+    /// The member pairs of a seam swap, left column first.
+    pub fn seam_pairs(&self, seam: usize, rows: u32) -> Vec<[usize; 2]> {
+        let (left, right) = (&self.0[seam - 1], &self.0[seam]);
+        (0..left.len().min(right.len()))
+            .filter(|&row| rows >> row & 1 == 1)
+            .map(|row| [left[left.len() - 1 - row], right[row]])
+            .collect()
     }
 
     pub fn apply(&self, action: Action) -> Self {
@@ -143,6 +172,19 @@ impl Slots {
                     row,
                 }
             }
+            Action::SeamSwap { seam, rows } => {
+                let length = self.0[seam - 1].len();
+                for row in (0..length.min(self.0[seam].len()))
+                    .filter(|&row| rows >> row & 1 == 1)
+                {
+                    let (left, right) = self.0.split_at_mut(seam);
+                    std::mem::swap(
+                        &mut left[seam - 1][length - 1 - row],
+                        &mut right[0][row],
+                    );
+                }
+                action
+            }
         }
     }
 
@@ -187,6 +229,21 @@ impl Slots {
                 }
             }
         }
+        for seam in 1..self.0.len() {
+            let goal_column =
+                |id: usize| goal.0.iter().position(|members| members.contains(&id));
+            let (left, right) = (&self.0[seam - 1], &self.0[seam]);
+            let rows = (0..left.len().min(right.len()).min(32))
+                .filter(|&row| {
+                    goal_column(left[left.len() - 1 - row])
+                        .is_some_and(|column| column >= seam)
+                        && goal_column(right[row]).is_some_and(|column| column < seam)
+                })
+                .fold(0_u32, |rows, row| rows | 1 << row);
+            if rows.count_ones() >= 2 {
+                actions.push(Action::SeamSwap { seam, rows });
+            }
+        }
         actions.push(Action::Open);
         if self.0.last().is_some_and(Vec::is_empty) {
             actions.push(Action::Close);
@@ -227,7 +284,12 @@ mod tests {
             (1..=8).flat_map(|count| (0..=count).map(move |split| (count, split)))
         {
             let before = Slots(vec![(0..split).collect(), (split..count).collect()]);
-            for goal in [before.clone(), Slots(vec![vec![count], Vec::new()])] {
+            let crossed = Slots(vec![before.0[1].clone(), before.0[0].clone()]);
+            for goal in [
+                before.clone(),
+                Slots(vec![vec![count], Vec::new()]),
+                crossed,
+            ] {
                 let mut scratch = before.clone();
                 for action in before.actions(&goal) {
                     let undo = scratch.apply_mut(action);

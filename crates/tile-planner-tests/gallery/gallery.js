@@ -121,13 +121,19 @@ function phase(motion, tick) {
   return "";
 }
 
+// A motion's fixed duration, in layout ticks and in seconds.
+function duration(motion) {
+  const ticks = motion.end - motion.start;
+  return `${ticks} ticks (${(ticks / TICKS_PER_SECOND).toFixed(2)} s)`;
+}
+
 function describe(motion, tick) {
   const names = motion.members.map(name).join("");
   const pairs = (motion.detail.swaps ?? []).map((pair) => pair.map(name).join("↔")).join(" ");
   const guest = motion.detail.transfer ?? null;
   const subject = pairs || (guest !== null ? `guest ${name(guest)}` : names);
   const ratios = motion.area_ratios.map((ratio) => ` area ${ratio.toFixed(1)}:1`).join("");
-  return `${motion.primitive} ${subject}${ratios}${phase(motion, tick)}`;
+  return `${motion.primitive} ${subject}${ratios}${phase(motion, tick)}, ${duration(motion)}`;
 }
 
 function drawTimeline(scenario, index) {
@@ -172,6 +178,8 @@ function select(slug) {
   frames = current.frames.length;
   document.getElementById("title").textContent = current.title;
   document.getElementById("summary").textContent = current.summary;
+  document.getElementById("durations").textContent = "Durations: " +
+    current.motions.map((motion) => `${motion.primitive} ${duration(motion)}`).join("; ");
   document.getElementById("source").textContent =
     `Source: ${current.source}. Each label below is confirmed by the planner's trace.`;
   const shows = document.getElementById("shows");

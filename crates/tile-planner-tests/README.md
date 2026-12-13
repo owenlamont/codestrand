@@ -13,7 +13,7 @@ another repository column at the minimum tile side.
 A legal route finishes before budgeted improvement. The application defaults to five
 seconds per event; a baseline can exceed that budget. Search reports the achieved move
 count, lower bound and unproven gap. Swaps, transfers, inserts and lifecycle changes
-preserve cover and move edges at up to 12 reference pixels per tick. Outstanding rays
+preserve cover and take one fixed duration per move kind. Outstanding rays
 drain before their tiles move; unaffected services advance with history.
 
 `plan_with_head_sizes` accepts title-sized head floors. If the candidates cannot fit
