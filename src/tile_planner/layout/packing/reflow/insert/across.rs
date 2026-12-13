@@ -207,19 +207,6 @@ impl Across {
         let mut builder = super::super::construct::Builder::new(source.clone(), space);
         builder.resize(result.target.clone());
         result.preparation = builder.moves;
-        let prepared: usize = result
-            .preparation
-            .iter()
-            .map(super::super::construct::Motion::duration)
-            .sum();
-        // The whole reverse insert keeps the table duration, like the forward one.
-        result.motion.fit_within(
-            space
-                .motion
-                .speed
-                .ticks(crate::tile_planner::timing::Move::CrossColumnInsert)
-                .saturating_sub(prepared),
-        )?;
         result.target = candidate;
         result.source = source.clone();
         result.reverse = true;
@@ -497,15 +484,6 @@ mod tests {
         assert_eq!(declared.len(), 6, "preparation span");
         assert_eq!(declared.iter().sum::<usize>(), prepared.duration());
         assert!(holds_phase_speed(&prepared, &declared));
-
-        // Preparation counts towards the table duration in both directions.
-        let table = Space::new(4.0, 1.0)
-            .motion
-            .speed
-            .ticks(crate::tile_planner::timing::Move::CrossColumnInsert);
-        for motion in [&forward, &reverse, &prepared] {
-            assert_eq!(motion.duration(), table);
-        }
     }
 
     fn audit_motion(motion: &Across) {

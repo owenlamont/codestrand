@@ -82,7 +82,6 @@ impl Cross {
         builder.resize(aligned);
         motion.preparation = builder.moves.pop().map(Box::new);
         motion.source = source.clone();
-        motion.fit_within(space.motion.speed.ticks(Move::CrossColumnInsert))?;
         Some(motion)
     }
 
@@ -149,7 +148,6 @@ impl Cross {
         builder.resize(aligned);
         motion.preparation = builder.moves.pop().map(Box::new);
         motion.source = source.clone();
-        motion.fit_within(space.motion.speed.ticks(Move::CrossColumnInsert))?;
         Some(motion)
     }
 
@@ -251,15 +249,6 @@ impl Cross {
         };
         motion.time(space.motion.speed.ticks(Move::CrossColumnInsert))?;
         Some(motion)
-    }
-
-    /// Retimes the crossing so that it and any preparation take `total` ticks together.
-    pub fn fit_within(&mut self, total: usize) -> Option<()> {
-        let prepared = self
-            .preparation
-            .as_ref()
-            .map_or(0, |motion| motion.duration());
-        self.time(total.saturating_sub(prepared).max(1))
     }
 
     /// Splits `ticks` over the phases by travel and sets each phase's edge speed.
