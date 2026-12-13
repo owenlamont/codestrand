@@ -2,7 +2,7 @@ use super::super::{
     columns::Column,
     search::{Budget, Plan, builder_bytes, constructive::held_route},
     successors,
-    topology::Action,
+    topology::Slots,
 };
 use super::{
     CastPolicy, Event, Layout, Sequence, Space, after_archive_fade, clock::Clock,
@@ -19,6 +19,21 @@ pub(super) struct Attempt<'a, 'services> {
     pub arrived: usize,
     pub layout: usize,
     pub remaining: u128,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIFECYCLE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Plans on this thread with births, archives and share changes only, never a
+/// discretionary reorder: the schedule a discretionary move must not delay.
+#[cfg(test)]
+pub(crate) fn lifecycle_only<T>(run: impl FnOnce() -> T) -> T {
+    LIFECYCLE_ONLY.set(true);
+    let result = run();
+    LIFECYCLE_ONLY.set(false);
+    result
 }
 
 pub(super) struct Window {
@@ -289,6 +304,24 @@ impl Attempt<'_, '_> {
             return Ok((self.ranked(debt, birth, memory, budget)?, None));
         }
         let current_counts = counts(window.counts_at);
+        #[cfg(test)]
+        if LIFECYCLE_ONLY.get() {
+            let arriving = lag == u32::MAX
+                && self
+                    .target
+                    .tiles
+                    .iter()
+                    .zip(&self.current.tiles)
+                    .any(|(after, before)| after.is_some() && before.is_none());
+            let ranks = arriving.then(|| counts(window.forecast_at));
+            let cached = debt.ranked.as_ref().map_or(0, |event| event.cache_bytes());
+            if let Some(held) =
+                self.mandatory(&current_counts, cached, ranks.as_deref())
+            {
+                let changed = held.sequence.before != held.sequence.after;
+                return Ok((changed.then_some(held), None));
+            }
+        }
         let deadline = since.and_then(|since| self.clock.deadline(since, lag as usize));
         if since.is_some()
             && deadline.is_none_or(|tick| self.ready < tick)
@@ -337,21 +370,29 @@ impl Attempt<'_, '_> {
         Ok((ranked, retry))
     }
 
+    /// The first discretionary move, best first, that brings the layout closer to the
+    /// target and can start without delaying any commit.
     fn independent_move(
         &self,
-        counts: &[f32],
         latest: usize,
         budget: Budget,
         remaining: u128,
         debt: &Debt,
     ) -> Option<(Event, bool)> {
-        let order: Vec<_> = self
-            .current
-            .columns
-            .iter()
-            .flat_map(Column::members)
+        let goal = Slots::from_layout(self.target);
+        let present = Slots::from_layout(self.current);
+        let disorder = present.disorder(&goal);
+        let mut candidates: Vec<_> = present
+            .actions(&goal)
+            .into_iter()
+            .filter(|action| action.is_discretionary())
+            .filter_map(|action| {
+                let after = present.apply(action).disorder(&goal);
+                (after < disorder).then_some((after, action))
+            })
             .collect();
-        for from in 1..order.len() {
+        candidates.sort_unstable();
+        for (_, action) in candidates {
             if budget
                 .deadline
                 .is_some_and(|limit| std::time::Instant::now() >= limit)
@@ -362,62 +403,46 @@ impl Attempt<'_, '_> {
                 );
                 break;
             }
-            let guest = order[from];
-            if counts[order[from - 1]] >= counts[guest] {
+            let Some(step) =
+                successors::construct(self.current, self.target, self.space, action)
+            else {
+                continue;
+            };
+            if builder_bytes(&step) > remaining || !geometry_is_legal(&step.current) {
                 continue;
             }
-            let to = order[..from]
-                .iter()
-                .rposition(|&id| counts[id] >= counts[guest])
-                .map_or(0, |position| position + 1);
-            for action in [
-                Action::Insert { from, to },
-                Action::Swap(order[from - 1], guest),
-            ] {
-                let Some(step) = successors::construct(
-                    self.current,
-                    self.target,
-                    self.space,
-                    action,
-                ) else {
-                    continue;
-                };
-                if builder_bytes(&step) > remaining || !geometry_is_legal(&step.current)
-                {
-                    continue;
-                }
-                let sequence =
-                    Sequence::new(self.current.clone(), step.current, step.moves);
-                let mut event = self.schedule_sequence(sequence, None, 1);
-                let can_pause = self.can_pause(&event, debt);
-                let motion_end = event.start + event.sequence.ticks;
-                let idle = self.space.motion.max_reorder_lag != u32::MAX
-                    && motion_end <= latest + (self.arrived - self.ready)
-                    && self
-                        .clock
-                        .next_service(self.arrived)
-                        .is_some_and(|next| motion_end <= next);
-                let start = if can_pause || idle {
-                    event.start
-                } else if let Some(start) =
+            let sequence =
+                Sequence::new(self.current.clone(), step.current, step.moves);
+            let mut event = self.schedule_sequence(sequence, None, 1);
+            let can_pause = self.can_pause(&event, debt);
+            // A discretionary move never makes a commit wait: it starts at once when that
+            // delays nothing, or else behind an unrelated cast.
+            let delays = |event: &Event| self.clock.cost(event).0 > 0;
+            if !can_pause
+                && (delays(&event)
+                    || event.start + event.sequence.ticks
+                        > latest + (self.arrived - self.ready))
+            {
+                let Some(start) =
                     self.clock
                         .service_window(event.start, &event.sequence, latest)
-                {
-                    start
-                } else {
+                else {
                     continue;
                 };
                 event.end += start - event.start;
                 event.start = start;
-                if event.cache_bytes() > remaining {
+                if delays(&event) {
                     continue;
                 }
-                #[cfg(test)]
-                {
-                    event.independent = true;
-                }
-                return Some((event, can_pause));
             }
+            if event.cache_bytes() > remaining {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                event.independent = true;
+            }
+            return Some((event, can_pause));
         }
         None
     }
@@ -453,7 +478,7 @@ impl Attempt<'_, '_> {
             (held, retry)
         } else {
             let remaining = self.remaining.saturating_sub(cached + held.cache_bytes());
-            match self.independent_move(counts, latest, budget, remaining, debt) {
+            match self.independent_move(latest, budget, remaining, debt) {
                 Some((step, can_pause)) if step.start == self.arrived || can_pause => {
                     let end = step.end;
                     (step, end)

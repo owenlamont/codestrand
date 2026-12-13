@@ -1667,14 +1667,13 @@ pub(crate) mod tests {
         order
     }
 
+    /// The pair away from the served tile sorts while its rays land, whether the casts
+    /// form one visit or separate ones, since the move delays no commit.
     #[test]
     fn a_busy_inversion_leaves_an_independent_pair_free_to_sort() {
-        assert_eq!(independent_order_during_casts(12), [0, 1, 3, 2]);
-    }
-
-    #[test]
-    fn an_independent_move_waits_when_rays_land_between_casts() {
-        assert_eq!(independent_order_during_casts(1), [0, 1, 2, 3]);
+        for flight in [1, 12] {
+            assert_eq!(independent_order_during_casts(flight), [0, 1, 3, 2]);
+        }
     }
 
     pub(crate) fn inversion_with_services(
@@ -1904,6 +1903,95 @@ pub(crate) mod tests {
     }
     use super::*;
     use proptest::prelude::*;
+
+    /// Count rows and commits for 3 to 8 repositories whose counts change only at
+    /// commits, which arrive 1 to 79 ticks apart.
+    fn service_history()
+    -> impl Strategy<Value = (Vec<Vec<f32>>, Vec<crate::tile_planner::Service>)> {
+        (3_usize..=8)
+            .prop_flat_map(|repositories| {
+                (
+                    prop::collection::vec(1_u8..100, repositories),
+                    prop::collection::vec(
+                        (1_usize..80, 0..repositories, -30_i16..50),
+                        1..40,
+                    ),
+                )
+            })
+            .prop_map(|(initial, changes)| {
+                let mut counts: Vec<f32> = initial.into_iter().map(f32::from).collect();
+                let mut rows = vec![counts.clone()];
+                let mut commits = Vec::new();
+                for (gap, repository, delta) in changes {
+                    rows.extend(std::iter::repeat_n(counts.clone(), gap - 1));
+                    counts[repository] =
+                        (counts[repository] + f32::from(delta)).max(1.0);
+                    commits.push(crate::tile_planner::Service {
+                        tick: rows.len(),
+                        repository,
+                    });
+                    rows.push(counts.clone());
+                }
+                rows.extend(std::iter::repeat_n(counts, 600));
+                (rows, commits)
+            })
+    }
+
+    /// The longest run of ticks over which `disordered` holds for the sampled layout.
+    fn longest_run(plan: &Program, disordered: impl Fn(&Layout) -> bool) -> usize {
+        let (mut run, mut longest) = (0, 0);
+        for tick in 0..=plan.last_tick() {
+            run = if disordered(&plan.sample(tick)) {
+                run + 1
+            } else {
+                0
+            };
+            longest = longest.max(run);
+        }
+        longest
+    }
+
+    proptest! {
+        #![proptest_config(crate::tile_planner::property_config(4))]
+
+        /// Discretionary reorders never serve a commit later than the schedule with
+        /// lifecycle moves only, and every tick keeps the hard geometry.
+        #[test]
+        fn discretionary_moves_add_no_wait((rows, commits) in service_history()) {
+            let repositories = rows[0].len();
+            let births = vec![(0, 0); repositories];
+            let archives = vec![None; repositories];
+            let mut space = Space::new(4.0, 1.0);
+            space.motion.max_reorder_lag = u32::MAX;
+            let compile = || {
+                Program::compile_with_services(
+                    Timeline { live_items: &rows, births: &births, archives: &archives },
+                    space,
+                    512 << 20,
+                    None,
+                    crate::tile_planner::Services { commits: &commits, lifetime: 158, flight: 55 },
+                )
+                .unwrap()
+            };
+            let full = compile();
+            let lifecycle = admission::lifecycle_only(compile);
+            for event in &full.events {
+                event.sequence.audit(space);
+            }
+            for (index, commit) in commits.iter().enumerate() {
+                prop_assert!(
+                    full.pacing().service_tick(index, commit.tick)
+                        <= lifecycle.pacing().service_tick(index, commit.tick),
+                    "commit {index} at tick {}", commit.tick
+                );
+            }
+            let width = longest_run(&full, |layout| endpoint::width_inversions(layout) > 0);
+            let area = longest_run(&full, |layout| {
+                super::super::motion_checks::width_then_area_order(layout).is_err()
+            });
+            eprintln!("longest width inversion {width} ticks, width or area {area} ticks");
+        }
+    }
 
     #[test]
     fn nearby_archive_and_birth_do_not_move_survivors_out_and_back() {
