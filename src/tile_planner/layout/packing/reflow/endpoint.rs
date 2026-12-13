@@ -552,10 +552,13 @@ fn select_order(
     let bands = if weights.len() != 2
         && previous.tiles.iter().flatten().count() == order.len()
     {
+        // Columns stand widest first on screen; the cuts follow them in count order.
+        let rank = |id: usize| order.iter().position(|&other| other == id);
+        let mut previous_columns: Vec<_> = previous.columns.iter().collect();
+        previous_columns.sort_by_key(|column| column.members().filter_map(rank).min());
         let mut cut = 0;
-        let cuts: Vec<_> = previous
-            .columns
-            .iter()
+        let cuts: Vec<_> = previous_columns
+            .into_iter()
             .map(|column| {
                 cut += column.members().count();
                 cut
@@ -565,8 +568,51 @@ fn select_order(
     } else {
         bands
     };
-    let layout = place(space, order, bands, geometry.height, result);
+    let (order, bands) = widest_first(order, bands);
+    let layout = place(space, &order, bands, geometry.height, result);
     layout.heads_fit().then_some(layout)
+}
+
+/// Reorders whole columns so they descend in width from the left, keeping each column's
+/// members and row heights; ties keep the count order.
+fn widest_first(order: &[usize], mut bands: Vec<Band>) -> (Vec<usize>, Vec<Band>) {
+    bands.sort_by(|a, b| b.width.total_cmp(&a.width).then(a.start.cmp(&b.start)));
+    let mut sorted = Vec::with_capacity(order.len());
+    for band in &mut bands {
+        let members = &order[band.start..band.stop];
+        band.start = sorted.len();
+        sorted.extend_from_slice(members);
+        band.stop = sorted.len();
+    }
+    (sorted, bands)
+}
+
+/// Each column's cell width in reference pixels, left to right.
+#[cfg(test)]
+pub(super) fn column_widths(layout: &Layout) -> Vec<f32> {
+    layout
+        .columns
+        .iter()
+        .filter_map(|column| {
+            column
+                .members()
+                .filter_map(|id| layout.gutters[id])
+                .reduce(|a, b| Tile {
+                    low: a.low.min(b.low),
+                    high: a.high.max(b.high),
+                })
+                .map(|span| span.pixels().x)
+        })
+        .collect()
+}
+
+/// Adjacent column pairs whose left column is narrower than its right by more than a pixel.
+#[cfg(test)]
+pub(super) fn width_inversions(layout: &Layout) -> usize {
+    column_widths(layout)
+        .windows(2)
+        .filter(|pair| pair[0] + 1.0 < pair[1])
+        .count()
 }
 
 fn place(
@@ -815,8 +861,29 @@ mod tests {
         }
     }
 
+    /// Asserts the target order: columns descend in width from the left, and each column's
+    /// tiles descend in visible area.
+    fn assert_width_first(layout: &Layout) {
+        assert_eq!(
+            width_inversions(layout),
+            0,
+            "column widths: {:?}",
+            column_widths(layout)
+        );
+        for column in &layout.columns {
+            let areas: Vec<_> = column
+                .members()
+                .map(|id| layout.tiles[id].unwrap().area())
+                .collect();
+            assert!(
+                areas.windows(2).all(|pair| pair[0] + 1e-6 >= pair[1]),
+                "visible areas in a column: {areas:?}"
+            );
+        }
+    }
+
     #[test]
-    fn equal_counts_across_columns_keep_visible_area_order() {
+    fn equal_counts_across_columns_keep_width_then_area_order() {
         let counts = [
             23.0, 38.0, 20.0, 24.0, 34.0, 9.0, 7.0, 23.0, 20.0, 12.0, 6.0, 27.0, 22.0,
             42.0,
@@ -827,19 +894,7 @@ mod tests {
             &[true; 14],
             &Layout::default(),
         );
-        let tiles: Vec<_> = layout
-            .columns
-            .iter()
-            .flat_map(Column::members)
-            .map(|id| layout.tiles[id].unwrap())
-            .collect();
-        assert!(
-            tiles
-                .windows(2)
-                .all(|pair| pair[0].area() + 1e-6 >= pair[1].area()),
-            "visible areas: {:?}",
-            tiles.iter().map(|tile| tile.area()).collect::<Vec<_>>()
-        );
+        assert_width_first(&layout);
     }
 
     #[test]
@@ -861,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn extreme_counts_keep_exact_order_and_asymmetric_caps() {
+    fn extreme_counts_keep_width_then_area_order_and_asymmetric_caps() {
         for repositories in [1, 2, 3, 4, 8, 16, 32, 64, 128, 256] {
             let counts: Vec<_> = (0..repositories)
                 .map(|id| if id == 0 { 100_000.0 } else { 1.0 })
@@ -872,17 +927,7 @@ mod tests {
                 &vec![true; repositories],
                 &Layout::default(),
             );
-            let cells: Vec<_> = layout
-                .columns
-                .iter()
-                .flat_map(Column::members)
-                .map(|id| layout.tiles[id].unwrap())
-                .collect();
-            assert!(
-                cells
-                    .windows(2)
-                    .all(|pair| pair[0].area() + 1e-6 >= pair[1].area())
-            );
+            assert_width_first(&layout);
             for tile in layout.tiles.into_iter().flatten() {
                 assert!(tile.pixels().min_element() >= 16.0 - 0.001);
                 assert!((0.5 - 1e-5..=5.0 + 1e-5).contains(&tile.ground_aspect()));

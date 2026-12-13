@@ -766,7 +766,8 @@ fn check_changing(
 }
 
 /// Two rows for `repositories` tiles plan a certified schedule; up to 16 tiles, the
-/// final layout also keeps every tile, the aspect limits and descending sizes.
+/// final layout also keeps every tile, the aspect limits, columns descending in width and
+/// tiles descending in area within each column.
 fn check_two_rows(counts: &[u16], repositories: usize) -> Result<(), TestCaseError> {
     let rows: Vec<Vec<f32>> = counts
         .chunks(repositories)
@@ -793,11 +794,8 @@ fn check_two_rows(counts: &[u16], repositories: usize) -> Result<(), TestCaseErr
     for tile in last.tiles.iter().flatten() {
         prop_assert!((0.5 - 1e-5..=5.0 + 1e-5).contains(&tile.ground_aspect()));
     }
-    let order: Vec<_> = last
-        .order()
-        .map(|id| last.gutters[id].unwrap().area())
-        .collect();
-    prop_assert!(order.windows(2).all(|pair| pair[0] + 1e-6 >= pair[1]));
+    checks::width_then_area_order(&last)
+        .map_err(|error| TestCaseError::fail(error.to_string()))?;
     Ok(())
 }
 

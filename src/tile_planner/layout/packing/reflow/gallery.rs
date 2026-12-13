@@ -306,7 +306,7 @@ fn reorder_scenarios() -> Vec<Scenario> {
             "The end tile of a stacked pair pivots out to stand beside it in a new column.",
             &[ColumnOpen],
         ),
-        Scenario::jump(&[62.0, 46.0, 44.0], &[56.0, 44.0, 34.0]).named(
+        Scenario::jump(&[62.0, 46.0, 44.0], &[80.0, 30.0, 20.0]).named(
             "column-close",
             "Column close",
             "A singleton column pivots into the end of its neighbour's stack, leaving two \

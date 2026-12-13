@@ -2401,13 +2401,13 @@ pub(crate) mod tests {
         space.motion.speed = crate::tile_planner::MotionSpeed(0.5);
         let mut rows = vec![vec![6.0, 5.0, 4.0, 3.0, 2.0, 0.0]; 501];
         for row in &mut rows[1..62] {
-            *row = vec![4.0, 5.0, 6.0, 3.0, 2.0, 0.0];
+            *row = vec![5.0, 6.0, 3.0, 4.0, 2.0, 0.0];
         }
         for row in &mut rows[62..123] {
-            *row = vec![4.0, 5.0, 6.0, 3.0, 2.0, 1.0];
+            *row = vec![5.0, 6.0, 3.0, 4.0, 2.0, 1.0];
         }
         for row in &mut rows[123..] {
-            *row = vec![4.0, 5.0, 6.0, 3.0, 1.0, 2.0];
+            *row = vec![5.0, 6.0, 3.0, 4.0, 1.0, 2.0];
         }
         let services = [(1, 0), (62, 5), (123, 5), (184, 0), (185, 5)].map(
             |(tick, repository)| crate::tile_planner::Service { tick, repository },
@@ -2568,7 +2568,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_deferred_birth_recuts_when_the_last_column_is_full() {
-        let mut rows = vec![vec![10.0; 6]; 400];
+        // Two large tiles make the first column the wider one, so the full column is last.
+        let mut rows = vec![vec![30.0, 30.0, 10.0, 10.0, 10.0, 10.0]; 400];
         for row in &mut rows[..200] {
             row[5] = 0.0;
         }
@@ -2595,7 +2596,7 @@ pub(crate) mod tests {
         assert_eq!(columns(&plan.opening), [vec![0, 1], vec![2, 3, 4]]);
         assert_eq!(
             columns(&plan.events[0].sequence.after),
-            [vec![0, 1, 2], vec![3, 4, 5]]
+            [vec![0, 1], vec![2, 3], vec![4, 5]]
         );
         super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
             .unwrap();
@@ -3087,13 +3088,7 @@ pub(crate) mod tests {
                 .collect();
             let plan = audited_jump(&rows);
             let settled = plan.sample(plan.layout_tick(plan.source_end));
-            let areas: Vec<_> = settled
-                .columns
-                .iter()
-                .flat_map(super::super::columns::Column::members)
-                .map(|id| settled.gutters[id].unwrap().area())
-                .collect();
-            assert!(areas.is_sorted_by(|a, b| a + 1e-6 >= *b));
+            super::super::motion_checks::width_then_area_order(&settled).unwrap();
             for tile in settled.tiles.iter().flatten() {
                 assert!((0.5 - 1e-5..=5.0 + 1e-5).contains(&tile.ground_aspect()));
             }

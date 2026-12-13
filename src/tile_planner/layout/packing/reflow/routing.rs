@@ -758,7 +758,7 @@ mod tests {
         let space = Space::new(4.0, 1.0);
         let before = super::super::endpoint::select(
             space,
-            &[10.0, 8.0, 6.0, 4.0],
+            &[10.0, 9.0, 5.0, 4.0],
             &[true; 4],
             &Layout::default(),
         );
@@ -960,7 +960,7 @@ mod tests {
         let space = Space::new(4.0, 1.0);
         let before = super::super::endpoint::select(
             space,
-            &[10.0, 12.0, 4.0, 2.0, 2.0],
+            &[10.0, 16.0, 4.0, 3.0, 3.0],
             &[true; 5],
             &Layout::default(),
         );

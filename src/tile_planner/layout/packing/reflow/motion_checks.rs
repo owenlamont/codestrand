@@ -212,3 +212,24 @@ pub(crate) fn verify(
     }
     Ok(())
 }
+
+/// Fails unless the columns of `layout` descend in width from the left and each column's
+/// tiles descend in cell area.
+pub(crate) fn width_then_area_order(layout: &super::Layout) -> anyhow::Result<()> {
+    ensure!(
+        super::endpoint::width_inversions(layout) == 0,
+        "column widths {:?}",
+        super::endpoint::column_widths(layout)
+    );
+    for column in &layout.columns {
+        let areas: Vec<_> = column
+            .members()
+            .filter_map(|id| layout.gutters[id].map(Tile::area))
+            .collect();
+        ensure!(
+            areas.is_sorted_by(|a, b| a + 1e-6 >= *b),
+            "cell areas in a column {areas:?}"
+        );
+    }
+    Ok(())
+}
