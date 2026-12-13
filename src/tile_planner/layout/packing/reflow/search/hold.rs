@@ -264,17 +264,10 @@ pub(super) fn layouts(
         .collect();
     if !arriving.is_empty() {
         candidates.sort_by_cached_key(|layout| {
-            let first = layout
-                .order()
-                .next()
-                .and_then(|id| layout.tiles[id])
-                .unwrap();
-            let largest_first = layout
-                .tiles
-                .iter()
-                .flatten()
-                .all(|tile| tile.area() <= first.area() + 1e-6);
-            (!largest_first, share_error(layout, &weights).to_bits())
+            (
+                super::super::endpoint::width_inversions(layout),
+                share_error(layout, &weights).to_bits(),
+            )
         });
     }
     for layout in candidates {

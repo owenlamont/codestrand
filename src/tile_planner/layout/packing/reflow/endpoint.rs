@@ -275,23 +275,11 @@ impl Field {
                 )
             })
             .collect::<Option<_>>()?;
-        fitted
-            .windows(2)
-            .all(|pair| self.ordered(&pair[0], &pair[1]))
-            .then_some(fitted)
-    }
-
-    fn ordered(&self, before: &Band, after: &Band) -> bool {
-        (before.width - self.gap)
-            * (before.heights.last().expect("nonempty band") - self.gap)
-            + 1e-8
-            >= (after.width - self.gap) * (after.heights[0] - self.gap)
+        Some(fitted)
     }
 
     fn extensions(
-        &self,
         band: &Band,
-        bands: &[Band],
         states: &[State],
         previous: &[usize],
         cuts: &[usize],
@@ -300,10 +288,6 @@ impl Field {
         let mut best = vec![None::<(usize, Score)>; band.start + 2];
         for &index in previous {
             let previous = &states[index];
-            let last = &bands[previous.band];
-            if !self.ordered(last, band) {
-                continue;
-            }
             let columns = previous.columns + 1;
             let displacement = cuts.get(columns - 1).map_or_else(
                 || if cuts.is_empty() { 0 } else { members },
@@ -361,21 +345,18 @@ impl Field {
                     bands.push(band);
                     continue;
                 }
-                for (columns, (previous, score)) in self
-                    .extensions(
-                        &band,
-                        &bands,
-                        &states,
-                        &ending[start],
-                        cuts,
-                        weights.len(),
-                    )
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(columns, candidate)| {
-                        candidate.map(|candidate| (columns, candidate))
-                    })
-                {
+                for (columns, (previous, score)) in Self::extensions(
+                    &band,
+                    &states,
+                    &ending[start],
+                    cuts,
+                    weights.len(),
+                )
+                .into_iter()
+                .enumerate()
+                .filter_map(|(columns, candidate)| {
+                    candidate.map(|candidate| (columns, candidate))
+                }) {
                     ending[stop].push(states.len());
                     states.push(State {
                         band: band_index,
@@ -588,7 +569,6 @@ fn widest_first(order: &[usize], mut bands: Vec<Band>) -> (Vec<usize>, Vec<Band>
 }
 
 /// Each column's cell width in reference pixels, left to right.
-#[cfg(test)]
 pub(super) fn column_widths(layout: &Layout) -> Vec<f32> {
     layout
         .columns
@@ -607,7 +587,6 @@ pub(super) fn column_widths(layout: &Layout) -> Vec<f32> {
 }
 
 /// Adjacent column pairs whose left column is narrower than its right by more than a pixel.
-#[cfg(test)]
 pub(super) fn width_inversions(layout: &Layout) -> usize {
     column_widths(layout)
         .windows(2)

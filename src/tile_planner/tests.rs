@@ -9,15 +9,24 @@ fn plan(timeline: Timeline<'_>, gutter: f32) -> Result<Planned, super::Error> {
 
 #[test]
 fn title_floor_fallback_preserves_motion_and_recovers() {
-    let mut counts = vec![vec![10.0; 3]; 4000];
-    counts[100..2000].fill(vec![1.0, 10.0, 10.0]);
-    let heads = [908.0, 26.0, 26.0].map(|width| glam::Vec2::new(width, 16.0));
+    // While a fourth tile with a title wider than any column can spare lives, no layout
+    // fits every title; once it is archived the 908 px title fits again.
+    let mut counts = vec![vec![10.0; 4]; 4000];
+    for row in &mut counts[..100] {
+        row[3] = 0.0;
+    }
+    let mut archives = [None; 4];
+    archives[3] = Some(RepositoryExit {
+        start: 2000,
+        end: 2000,
+    });
+    let heads = [908.0, 26.0, 26.0, 1100.0].map(|width| glam::Vec2::new(width, 16.0));
     for budget in [std::time::Duration::ZERO, std::time::Duration::from_secs(5)] {
         let plan = super::plan_with_head_sizes(
             Timeline {
                 live_items: &counts,
-                births: &[(0, 0); 3],
-                archives: &[None; 3],
+                births: &[(0, 0), (0, 0), (0, 0), (100, 100)],
+                archives: &archives,
             },
             4.0,
             128 * 1024 * 1024,
@@ -35,7 +44,9 @@ fn title_floor_fallback_preserves_motion_and_recovers() {
         assert!(!opening.allow_title_gap);
         assert!(fallback.allow_title_gap);
         assert!(!recovered.allow_title_gap);
-        assert!(fallback.tiles[0].unwrap().pixels().x < heads[0].x);
+        assert!((0..4).any(|id| {
+            fallback.tiles[id].is_some_and(|tile| tile.pixels().x < heads[id].x)
+        }));
         assert!(recovered.tiles[0].unwrap().pixels().x >= heads[0].x);
         assert_eq!(recovered.minimum_heads.as_ref(), heads);
     }
