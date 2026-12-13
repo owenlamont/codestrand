@@ -448,6 +448,57 @@ pub(super) fn construct(
 mod tests {
     use super::*;
 
+    /// A guest half the field tall moves beside four short tiles: the next column recuts
+    /// first, so the guest slides whole rather than squeezing through a band.
+    #[test]
+    fn a_tall_guest_slides_into_a_column_of_short_tiles() {
+        let space = Space::new(4.0, 1.0);
+        let mut before = Layout {
+            allow_title_gap: false,
+            minimum_heads: std::sync::Arc::default(),
+            tiles: vec![None; 6],
+            gutters: vec![None; 6],
+            columns: Vec::new(),
+        };
+        let builder = Builder::new(before.clone(), space);
+        let middle = f64::midpoint(builder.field.low.x, builder.field.high.x);
+        builder.column(&mut before, &[0, 1], 0, builder.field.low.x, middle, None);
+        builder.column(
+            &mut before,
+            &[2, 3, 4, 5],
+            1,
+            middle,
+            builder.field.high.x,
+            None,
+        );
+        Builder::columns(&mut before, &[vec![0, 1], vec![2, 3, 4, 5]]);
+        let guest_height = |layout: &Layout| layout.gutters[1].unwrap().pixels().y;
+        let route = construct(
+            &before,
+            &before,
+            space,
+            Action::Transfer {
+                source: 0,
+                destination: 1,
+            },
+        )
+        .unwrap();
+        let kinds: Vec<_> = route
+            .moves
+            .iter()
+            .filter_map(|motion| match motion {
+                Motion::Exchange(swap) => {
+                    Some(swap.inspect(&[0, 1, 2, 3, 4, 5])["lone"].clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, [serde_json::json!("slide")]);
+        assert!((guest_height(&route.current) - guest_height(&before)).abs() < 1e-3);
+        super::super::sequence::Sequence::new(before, route.current, route.moves)
+            .audit(space);
+    }
+
     #[test]
     fn splitting_a_narrow_column_reserves_title_width() {
         let space = Space::new(4.0, 1.0);

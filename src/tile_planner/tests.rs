@@ -949,6 +949,27 @@ fn a_tile_opening_into_an_empty_left_column_lands_there() {
     .unwrap();
 }
 
+#[test]
+/// Repository 1 empties to the smallest tile, then a column closes over it; the close
+/// used to squeeze it below the minimum side.
+fn a_column_close_keeps_a_tiny_neighbour_above_the_minimum_side() {
+    check_changing(
+        &History::changing(
+            &[13, 57, 84, 95, 33, 77, 17, 83],
+            &[
+                (241, 1, 53),
+                (204, 0, 217),
+                (203, 1, 317),
+                (110, 1, 26),
+                (75, 0, 182),
+                (125, 4, 34),
+            ],
+        ),
+        (5, 2.0, 14, false),
+    )
+    .unwrap();
+}
+
 /// Two liquid swaps run at once; each head floats inside its own glass, and the gutter
 /// around it lies under that glass rather than cut off from the field's edge.
 #[test]
