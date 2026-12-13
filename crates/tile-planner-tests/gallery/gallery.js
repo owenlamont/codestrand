@@ -5,8 +5,6 @@ const SLOW_FACTOR = 4;
 const HOLD_SECONDS = 0.6;
 const FILLS = ["#0b6f80", "#7a1f6e", "#7a5c00", "#3d6b14", "#4b3a8c", "#8a3a14"];
 const HEADS = ["#3fe3ff", "#ff5ad8", "#ffc94a", "#9dff5a", "#a98bff", "#ff8a4a"];
-const IDLE_FILL = "#2a2f3d";
-const IDLE_HEAD = "#56607a";
 
 const view = document.getElementById("view");
 const timeline = document.getElementById("timeline");
@@ -53,7 +51,7 @@ function draw(scene) {
   // Strokes and text keep the mock's on-screen size, whose view was 640 units wide.
   const scale = scene.viewBox[2] / 640;
   for (const tile of tiles) {
-    const fill = tile.active ? FILLS[tile.colour % FILLS.length] : IDLE_FILL;
+    const fill = FILLS[tile.colour % FILLS.length];
     // Matches the renderer: grey by a fifth of the fade, gone when it ends.
     const group = element(view, "g", { opacity: 1 - tile.fade });
     // Quads of one tile carry no inner gutter, so the tile reads as one shape.
@@ -64,7 +62,7 @@ function draw(scene) {
   }
   for (const tile of tiles) {
     if (!tile.head) continue;
-    const colour = tile.active ? HEADS[tile.colour % HEADS.length] : IDLE_HEAD;
+    const colour = HEADS[tile.colour % HEADS.length];
     const group = element(view, "g", { opacity: 1 - tile.fade });
     box(group, tile.head, 4 * scale, { fill: "none", stroke: colour, "stroke-width": 1.5 * scale, rx: 4 * scale });
     if (tile.head.y1 - tile.head.y0 > 24 * scale) {
@@ -83,8 +81,6 @@ function draw(scene) {
 // Planned scenarios: exported by the tile planner's gallery test.
 function plannedScene(scenario, index) {
   const frame = scenario.frames[index];
-  const tick = scenario.first_tick + index;
-  const active = new Set(activeMotions(scenario, tick).flatMap((motion) => motion.members));
   const fades = new Map(frame.fades);
   const tails = new Map();
   for (const [id, q] of frame.tails) tails.set(id, [...(tails.get(id) ?? []), rect(q)]);
@@ -96,7 +92,6 @@ function plannedScene(scenario, index) {
     tiles: [...ids].sort((a, b) => a - b).map((id) => ({
       name: name(id),
       colour: id,
-      active: active.has(id) || fades.has(id),
       fade: fades.get(id) ?? 0,
       head: heads.get(id) ?? null,
       quads: [...(heads.has(id) ? [heads.get(id)] : []), ...(tails.get(id) ?? [])],
