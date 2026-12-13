@@ -1029,6 +1029,9 @@ fn generated_histories_keep_every_playback_invariant() {
     );
     let largest = std::cell::Cell::new([0_usize; 4]);
     let settling = std::cell::Cell::new(0);
+    let density = std::cell::Cell::new(0.0_f32);
+    let longest_out_of_cap = std::cell::Cell::new(0);
+    let out_of_cap_tile_ticks = std::cell::Cell::new(0);
     let cases = prop_oneof![
         1 => (histories, variations())
             .prop_map(|(history, variation)| Case::History(history, variation)),
@@ -1052,14 +1055,19 @@ fn generated_histories_keep_every_playback_invariant() {
             let reached = [labels.len(), events.len(), depth, name];
             largest.set(std::array::from_fn(|i| largest.get()[i].max(reached[i])));
             let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
-            replay_checked(events, &labels, &options, limit, |sim| {
+            let report = replay_checked(events, &labels, &options, limit, |sim| {
                 let violation = settled.and_then(|counts| {
                     crate::model::quality::tests::incomparable_glyphs(sim, &counts)
                 });
                 prop_assert!(violation.is_none(), "file glyph widths: {violation:?}");
                 Ok(())
-            })?
-            .check_glyph_exemptions()
+            })?;
+            density.set(density.get().max(report.density_error()));
+            longest_out_of_cap
+                .set(longest_out_of_cap.get().max(report.longest_out_of_cap));
+            out_of_cap_tile_ticks
+                .set(out_of_cap_tile_ticks.get() + report.out_of_cap_tile_ticks);
+            report.check_glyph_exemptions()
         })
         .unwrap_or_else(|error| panic!("generated playback seed {seed:?}: {error}"));
     let [repositories, commits, depth, name] = largest.get();
@@ -1067,6 +1075,13 @@ fn generated_histories_keep_every_playback_invariant() {
         "Largest generated history: {repositories} repositories, {commits} commits, \
          path depth {depth}, label {name} characters; {} glyph-settling cases",
         settling.get()
+    );
+    println!(
+        "Worst settled density error {:.1}%; out of aspect during motion: {} tile-ticks, \
+         longest stretch {} ticks",
+        100.0 * density.get(),
+        out_of_cap_tile_ticks.get(),
+        longest_out_of_cap.get()
     );
 }
 

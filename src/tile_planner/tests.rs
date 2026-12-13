@@ -948,3 +948,35 @@ fn a_tile_opening_into_an_empty_left_column_lands_there() {
     )
     .unwrap();
 }
+
+/// Two liquid swaps run at once; each head floats inside its own glass, and the gutter
+/// around it lies under that glass rather than cut off from the field's edge.
+#[test]
+fn concurrent_liquid_swaps_keep_visible_gutters_connected() {
+    let counts = [
+        18, 14, 39, 6, 42, 58, 3, 26, 47, 90, 59, 27, 1, 17, 22, 7, 61, 84, 21, 17, 48,
+        60, 28, 61, 68, 82, 62, 39, 33, 74, 44, 49,
+    ];
+    check_two_rows(&counts, 16).unwrap();
+}
+
+/// An archive and a birth interrupt a reorder; the interrupted layout used to settle a
+/// tile taller than the 2:1 cap.
+#[test]
+fn an_interrupted_reorder_settles_inside_the_aspect_caps() {
+    check_changing(
+        &History::changing(
+            &[38, 15, 59, 50, 4, 17, 9, 38],
+            &[
+                (12, 0, 285),
+                (85, 2, 161),
+                (137, 0, 160),
+                (87, 0, 143),
+                (35, 4, 389),
+                (158, 2, 260),
+            ],
+        ),
+        (u32::MAX, 2.0, 217, false),
+    )
+    .unwrap();
+}
