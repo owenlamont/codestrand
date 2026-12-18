@@ -644,23 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn a_roll_beside_a_title_too_wide_for_two_lanes_is_refused() {
-        let space = Space::new(4.0, 1.0);
-        let mut stacked = Layout {
-            minimum_heads: [Vec2::new(1000.0, 16.0), Vec2::splat(16.0)].into(),
-            tiles: vec![None; 2],
-            gutters: vec![None; 2],
-            ..Layout::default()
-        };
-        let mut builder = Builder::new(stacked.clone(), space);
-        let (left, right) = (builder.field.low.x, builder.field.high.x);
-        builder.column(&mut stacked, &[0, 1], 0, left, right, None);
-        Builder::columns(&mut stacked, &[vec![0, 1]]);
-        builder.current = stacked;
-        assert_eq!(builder.try_roll(0, 1), None);
-    }
-
-    #[test]
     fn preparation_resize_uses_the_swap_speed_curve() {
         let space = Space::new(4.0, 1.0);
         let before = super::super::endpoint::select(

@@ -11,6 +11,11 @@ pub(super) const TALL_CAP: f64 = 2.0;
 /// Rank 4's share tolerance, within which column widths may be evened into order.
 const SHARE_TOLERANCE: f64 = 0.2;
 
+/// The smallest head every tile keeps.
+fn minimum() -> glam::DVec2 {
+    glam::DVec2::splat(f64::from(MIN_TILE_SIDE_PX))
+}
+
 fn count_f64(count: usize) -> f64 {
     f64::from(u32::try_from(count).expect("bounded columns"))
 }
@@ -72,32 +77,12 @@ struct Field {
     width: f64,
     height: f64,
     gap: f64,
-    minimum_heads: Vec<glam::DVec2>,
-    fit_titles: bool,
     /// Keeps each column no wider than the one before it in count order, so the columns
     /// descend in width and the tiles in area along the snake without reordering.
     ordered: bool,
 }
 
 impl Field {
-    fn minimum(&self, start: usize, stop: usize) -> glam::DVec2 {
-        self.minimum_heads
-            .get(start..stop)
-            .unwrap_or_default()
-            .iter()
-            .copied()
-            .fold(
-                glam::DVec2::splat(f64::from(MIN_TILE_SIDE_PX)),
-                glam::DVec2::max,
-            )
-    }
-
-    fn minimum_width(&self, start: usize, stop: usize) -> f64 {
-        let rows = f64::from(u32::try_from(stop - start).expect("bounded rows"));
-        (self.minimum(start, stop).x + self.gap + 0.001)
-            .max((self.height / rows - self.gap) / TALL_CAP + self.gap)
-    }
-
     fn pair(&self, weights: &[f64], previous_columns: usize) -> Option<Vec<Band>> {
         if weights.len() != 2 {
             return None;
@@ -110,10 +95,7 @@ impl Field {
         };
         let width = self.width - self.gap;
         let height = self.height - self.gap;
-        let floor = self.minimum_heads.iter().copied().fold(
-            glam::DVec2::splat(f64::from(MIN_TILE_SIDE_PX)),
-            glam::DVec2::max,
-        ) + glam::DVec2::splat(0.001);
+        let floor = minimum() + glam::DVec2::splat(0.001);
         let stacked = split(
             self.height - 2.0 * self.gap,
             floor.y.max(width / WIDE_CAP),
@@ -192,23 +174,7 @@ impl Field {
             (1.0 - blend) * mass
                 + blend / f64::from(u32::try_from(columns).expect("bounded columns"))
         };
-        let members =
-            f64::from(u32::try_from(selected.len()).expect("bounded repositories"));
-        let compensation = if self.fit_titles {
-            // More rows lose more visible area to gutters. These width corrections
-            // sum to zero across the selected columns, preserving the field width.
-            let mean = f64::from(u32::try_from(weights.len()).expect("bounded rows"))
-                / f64::from(u32::try_from(columns).expect("bounded columns"));
-            self.gap * (members - mean)
-        } else {
-            0.0
-        };
-        let width = self.width * share + compensation;
-        let width = if self.fit_titles {
-            width.max(self.minimum_width(start, stop))
-        } else {
-            width
-        };
+        let width = self.width * share;
         self.fitted_band(weights, start, stop, total, width)
     }
 
@@ -223,7 +189,7 @@ impl Field {
         let selected = &weights[start..stop];
         let members =
             f64::from(u32::try_from(selected.len()).expect("bounded repositories"));
-        let minimum = self.minimum(start, stop);
+        let minimum = minimum();
         let low = (minimum.y + self.gap + 0.001)
             .max((width - self.gap) / WIDE_CAP + self.gap);
         let high = TALL_CAP * (width - self.gap) + self.gap;
@@ -268,46 +234,6 @@ impl Field {
             heights,
             cost,
         })
-    }
-
-    fn fit_columns(&self, weights: &[f64], bands: &[Band]) -> Option<Vec<Band>> {
-        let floors: Vec<_> = bands
-            .iter()
-            .map(|band| self.minimum_width(band.start, band.stop))
-            .collect();
-        if floors.iter().sum::<f64>() > self.width {
-            return None;
-        }
-        let mut low = 0.0;
-        let mut high = 1.0;
-        for _ in 0..WATER_FILL_STEPS {
-            let factor = f64::midpoint(low, high);
-            let width: f64 = bands
-                .iter()
-                .zip(&floors)
-                .map(|(band, &floor)| (band.width * factor).max(floor))
-                .sum();
-            if width < self.width {
-                low = factor;
-            } else {
-                high = factor;
-            }
-        }
-        let total = weights.iter().sum();
-        let fitted: Vec<_> = bands
-            .iter()
-            .zip(floors)
-            .map(|(band, floor)| {
-                self.fitted_band(
-                    weights,
-                    band.start,
-                    band.stop,
-                    total,
-                    (band.width * high).max(floor),
-                )
-            })
-            .collect::<Option<_>>()?;
-        Some(fitted)
     }
 
     fn extensions(
@@ -420,7 +346,7 @@ impl Field {
             .iter()
             .filter(|&&index| columns == 0 || states[index].columns == columns)
             .filter_map(|&best| {
-                let mut best_score = score(best);
+                let best_score = score(best);
                 let mut cursor = Some(best);
                 let mut result = Vec::new();
                 while let Some(index) = cursor {
@@ -428,10 +354,6 @@ impl Field {
                     cursor = states[index].previous;
                 }
                 result.reverse();
-                if self.fit_titles {
-                    result = self.fit_columns(weights, &result)?;
-                    best_score.cost = result.iter().map(|band| band.cost).sum();
-                }
                 if self.ordered && !descending(&result) {
                     return None;
                 }
@@ -498,45 +420,6 @@ impl Field {
         Some((weights, bands, blend))
     }
 
-    /// Among one partition per column count and `bands`, the one whose widest-first
-    /// arrangement has the fewest snake area inversions, with that count.
-    fn fewest_inversions(
-        &self,
-        weights: &[f64],
-        blend: f64,
-        bands: Vec<Band>,
-    ) -> (usize, Vec<Band>) {
-        let inversions = |bands: &[Band]| {
-            let mut columns = bands.to_vec();
-            columns.sort_by(|a, b| {
-                b.width.total_cmp(&a.width).then(a.start.cmp(&b.start))
-            });
-            let areas: Vec<_> = columns
-                .iter()
-                .flat_map(|band| {
-                    band.heights.iter().map(move |height| band.width * height)
-                })
-                .collect();
-            areas
-                .iter()
-                .enumerate()
-                .map(|(index, area)| {
-                    areas[index + 1..]
-                        .iter()
-                        .filter(|later| *later > area)
-                        .count()
-                })
-                .sum::<usize>()
-        };
-        (1..=weights.len())
-            .filter_map(|columns| self.partition(weights, &[], columns, blend))
-            .map(|(_, bands)| bands)
-            .chain(std::iter::once(bands))
-            .map(|bands| (inversions(&bands), bands))
-            .min_by_key(|(count, _)| *count)
-            .expect("the given bands are a candidate")
-    }
-
     /// `bands` with widths evened where a later column is wider than an earlier one, when
     /// every column stays within the rank 4 tolerance of its share and still fits.
     fn rebalanced(&self, weights: &[f64], bands: &[Band]) -> Option<Vec<Band>> {
@@ -574,7 +457,7 @@ impl Field {
     }
 
     fn choose(&self, weights: &[f64], cuts: &[usize], blend: f64) -> Option<Vec<Band>> {
-        if blend == 0.0 && !self.fit_titles {
+        if blend == 0.0 {
             return self
                 .partition(weights, cuts, 0, blend)
                 .map(|(_, bands)| bands);
@@ -614,48 +497,8 @@ pub(super) fn select(
         .filter_map(|(id, &live)| live.then_some(id))
         .collect();
     order.sort_by(|&a, &b| counts[b].total_cmp(&counts[a]).then(a.cmp(&b)));
-    if let Some(layout) = select_order(space, counts, &order, previous, false) {
-        return layout;
-    }
-    for descending in [false, true] {
-        order.sort_by(|&a, &b| {
-            counts[b]
-                .total_cmp(&counts[a])
-                .then_with(|| {
-                    let widths = previous
-                        .requested_head(a)
-                        .x
-                        .total_cmp(&previous.requested_head(b).x);
-                    if descending { widths.reverse() } else { widths }
-                })
-                .then(a.cmp(&b))
-        });
-        if let Some(layout) = select_order(space, counts, &order, previous, false)
-            .or_else(|| select_order(space, counts, &order, previous, true))
-        {
-            return layout;
-        }
-    }
-    order.sort_by(|&a, &b| counts[b].total_cmp(&counts[a]).then(a.cmp(&b)));
-    let geometry_only = Layout {
-        minimum_heads: std::sync::Arc::default(),
-        allow_title_gap: false,
-        ..previous.clone()
-    };
-    let mut fallback = select_order(space, counts, &order, &geometry_only, false)
-        .expect("geometry-only baseline fits valid live counts");
-    let gap = order.iter().fold(glam::Vec2::ZERO, |gap, &id| {
-        gap.max(previous.requested_head(id) - fallback.tiles[id].unwrap().pixels())
-    });
-    eprintln!(
-        "tile planning title_floor_gap_px={}x{} repositories={}",
-        gap.x,
-        gap.y,
-        order.len()
-    );
-    fallback.minimum_heads = previous.minimum_heads.clone();
-    fallback.allow_title_gap = true;
-    fallback
+    select_order(space, counts, &order, previous)
+        .expect("valid live counts have a legal endpoint")
 }
 
 fn select_order(
@@ -663,11 +506,9 @@ fn select_order(
     counts: &[f32],
     order: &[usize],
     previous: &Layout,
-    fit_titles: bool,
 ) -> Option<Layout> {
     let result = Layout {
-        minimum_heads: previous.minimum_heads.clone(),
-        allow_title_gap: false,
+        minimum_heads: std::sync::Arc::default(),
         tiles: vec![None; counts.len()],
         gutters: vec![None; counts.len()],
         columns: Vec::new(),
@@ -681,11 +522,6 @@ fn select_order(
         width: size.x,
         height: size.y,
         gap: f64::from(space.gap),
-        minimum_heads: order
-            .iter()
-            .map(|&id| previous.requested_head(id).as_dvec2())
-            .collect(),
-        fit_titles,
         ordered: true,
     };
     let weights: Vec<_> = order
@@ -696,7 +532,6 @@ fn select_order(
     // its order by flattening the shares further.
     let unordered = Field {
         ordered: false,
-        minimum_heads: geometry.minimum_heads.clone(),
         ..geometry
     };
     let (weights, bands, blend) =
@@ -706,9 +541,9 @@ fn select_order(
         .map(|(_, bands, _)| bands)
         .or_else(|| unordered.rebalanced(&weights, &bands))
         .unwrap_or_else(|| {
-            let (inversions, bands) = unordered.fewest_inversions(&weights, blend, bands);
+            // Only the aspect caps can leave no snake-ordered partition.
             eprintln!(
-                "tile planning snake_order_fallback repositories={} inversions={inversions}",
+                "tile planning snake_order_fallback repositories={}",
                 order.len()
             );
             bands
@@ -825,103 +660,18 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    #[test]
-    fn a_wide_title_reserves_its_column_before_width_is_redistributed() {
-        let previous = Layout {
-            minimum_heads: [908.0, 26.0, 26.0]
-                .map(|width| glam::Vec2::new(width, 16.0))
-                .into(),
-            ..Layout::default()
-        };
-        let space = Space::new(4.0, 1.0);
-        let layout = select(space, &[10.0; 3], &[true; 3], &previous);
-        assert!(!layout.allow_title_gap);
-        assert!(layout.heads_fit());
-        let total: f32 = layout.tiles.iter().flatten().map(|tile| tile.area()).sum();
-        for tile in layout.tiles.iter().flatten() {
-            assert!((0.8 / 3.0..=1.2 / 3.0).contains(&(tile.area() / total)));
-            assert!((1.0 / 3.5..=3.5).contains(&tile.ground_aspect()));
-        }
-        super::super::sequence::Sequence::new(layout.clone(), layout, Vec::new())
-            .audit(space);
-    }
-
-    #[test]
-    fn an_infeasible_title_floor_keeps_playback_and_can_recover() {
-        let previous = Layout {
-            minimum_heads: vec![glam::Vec2::new(500.0, 16.0); 12].into(),
-            ..Layout::default()
-        };
-        let space = Space::new(4.0, 1.0);
-        let crowded = select(space, &[1.0; 12], &[true; 12], &previous);
-        assert!(crowded.allow_title_gap);
-        assert!(crowded.heads_fit());
-        assert_eq!(crowded.minimum_heads, previous.minimum_heads);
-        let mut active = [false; 12];
-        active[0] = true;
-        let recovered = select(space, &[1.0; 12], &active, &crowded);
-        assert!(!recovered.allow_title_gap);
-        assert!(recovered.heads_fit());
-    }
-
-    #[test]
-    fn a_title_wider_than_the_glass_uses_the_reported_fallback() {
-        let space = Space::new(4.0, 1.0);
-        let width = space.field(super::super::super::GUTTER_MARGIN).pixels().x;
-        let previous = Layout {
-            minimum_heads: [glam::Vec2::new(width, 16.0), glam::Vec2::splat(16.0)]
-                .into(),
-            ..Layout::default()
-        };
-        let layout = select(space, &[1.0; 2], &[true; 2], &previous);
-        assert!(layout.allow_title_gap);
-        assert!(layout.heads_fit());
-    }
-
     proptest! {
         #![proptest_config(crate::tile_planner::property_config(32))]
         #[test]
-        fn arbitrary_title_floors_keep_a_legal_endpoint(
-            entries in prop::collection::vec((1u16..100, 16u16..1500, 16u16..200), 1..9),
+        fn arbitrary_counts_keep_a_legal_endpoint(
+            counts in prop::collection::vec(1u16..100, 1..9),
         ) {
-            let counts: Vec<_> = entries.iter().map(|&(count, _, _)| f32::from(count)).collect();
-            let previous = Layout {
-                minimum_heads: entries.iter().map(|&(_, width, height)| {
-                    glam::Vec2::new(f32::from(width), f32::from(height))
-                }).collect(),
-                ..Layout::default()
-            };
+            let counts: Vec<_> = counts.into_iter().map(f32::from).collect();
             let space = Space::new(4.0, 1.0);
-            let layout = select(space, &counts, &vec![true; entries.len()], &previous);
+            let layout = select(space, &counts, &vec![true; counts.len()], &Layout::default());
             prop_assert!(layout.heads_fit());
             super::super::sequence::Sequence::new(layout.clone(), layout, Vec::new())
                 .audit(space);
-        }
-    }
-
-    #[test]
-    fn equal_rank_tiles_can_group_their_wide_titles() {
-        let previous = Layout {
-            minimum_heads: vec![
-                glam::Vec2::new(800.0, 16.0),
-                glam::Vec2::new(24.0, 16.0),
-                glam::Vec2::new(800.0, 16.0),
-            ]
-            .into(),
-            ..Layout::default()
-        };
-        for gap in [0.0, 4.0] {
-            for counts in [[11.0, 10.0, 10.0], [11.0, 11.0, 10.0]] {
-                let space = Space::new(gap, 1.0);
-                let layout = select(space, &counts, &[true; 3], &previous);
-                assert!(layout.heads_fit());
-                super::super::sequence::Sequence::new(
-                    layout.clone(),
-                    layout,
-                    Vec::new(),
-                )
-                .audit(space);
-            }
         }
     }
 
@@ -952,8 +702,6 @@ mod tests {
                 width,
                 height,
                 gap: 4.0,
-                minimum_heads: Vec::new(),
-                fit_titles: false,
                 ordered: false,
             };
             let bands = field.pair(&[75.0, 25.0], 0).unwrap();
@@ -984,8 +732,6 @@ mod tests {
             width: 1248.0,
             height: 636.0,
             gap: 4.0,
-            minimum_heads: Vec::new(),
-            fit_titles: false,
             ordered: false,
         };
         for count in [1, 2, 4, 8, 16, 32, 64, 128, 256] {

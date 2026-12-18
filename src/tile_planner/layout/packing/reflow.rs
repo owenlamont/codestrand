@@ -54,8 +54,9 @@ pub struct Layout {
     pub tiles: Vec<Option<Tile>>,
     pub gutters: Vec<Option<Tile>>,
     pub(crate) columns: Vec<columns::Column>,
+    /// Per-tile head floors a motion sets, such as an insert's combined tile; empty
+    /// means every head keeps the minimum side.
     pub(crate) minimum_heads: std::sync::Arc<[glam::Vec2]>,
-    pub(crate) allow_title_gap: bool,
 }
 
 fn aspect_fits(tile: Tile) -> bool {
@@ -76,13 +77,6 @@ impl Layout {
     }
 
     fn minimum_head(&self, id: usize) -> glam::Vec2 {
-        if self.allow_title_gap {
-            return glam::Vec2::splat(super::MIN_TILE_SIDE_PX);
-        }
-        self.requested_head(id)
-    }
-
-    fn requested_head(&self, id: usize) -> glam::Vec2 {
         self.minimum_heads
             .get(id)
             .copied()

@@ -53,7 +53,6 @@ struct Scenario {
     archives: Vec<Option<RepositoryExit>>,
     planning_time: Option<Duration>,
     /// Title floors in pixels, one per repository; empty for the 16 px floor.
-    heads: Vec<glam::Vec2>,
     /// The least area ratio, larger over smaller, that the most unequal swap must reach.
     swap_area_ratio: f32,
     /// Commits the planner must serve, each casting rays to its repository.
@@ -80,7 +79,6 @@ impl Scenario {
             births: vec![(0, 0); repositories],
             archives: vec![None; repositories],
             planning_time: None,
-            heads: Vec::new(),
             swap_area_ratio: 1.0,
             commits: Vec::new(),
             max_reorder_lag: 0,
@@ -104,7 +102,7 @@ impl Scenario {
     }
 
     fn plan(&self) -> Program {
-        crate::tile_planner::plan_with_head_sizes(
+        crate::tile_planner::plan_with_options(
             Timeline {
                 live_items: &self.rows,
                 births: &self.births,
@@ -118,7 +116,6 @@ impl Scenario {
                 lifetime: COMMIT_TICKS,
                 flight: COMMIT_TICKS,
             },
-            &self.heads,
             MotionOptions {
                 max_reorder_lag: self.max_reorder_lag,
                 ..MotionOptions::default()
@@ -217,9 +214,7 @@ fn lifecycle_scenarios() -> Vec<Scenario> {
 
 /// One pair trading places, within a column, across a seam, and at the fallback.
 fn swap_scenarios() -> Vec<Scenario> {
-    use Transition::{
-        AlignedCrossColumnSwap, CrossColumnSwap, LiquidSwap, WithinColumnSwap,
-    };
+    use Transition::{CrossColumnSwap, LiquidSwap, WithinColumnSwap};
     let baseline_only = Scenario {
         planning_time: Some(Duration::ZERO),
         ..Scenario::jump(&[51.0, 35.0, 33.0], &[51.0, 33.0, 35.0])
@@ -237,28 +232,6 @@ fn swap_scenarios() -> Vec<Scenario> {
             "Two tiles that share part of the seam flow past each other in two lanes and \
              land in each other's cells. Their neighbours stay still.",
             &[CrossColumnSwap, LiquidSwap],
-        ),
-        Scenario {
-            heads: vec![glam::Vec2::new(16.0, 115.0); 4],
-            ..Scenario::jump(&[20.0, 12.0, 10.0, 8.0], &[20.0, 10.0, 12.0, 8.0])
-        }
-        .named(
-            "threshold-overlap-swap",
-            "Staggered swap at the overlap threshold",
-            "Titles 115 px tall, the tallest that still fit: the staggered pair flows past \
-             each other without aligning rows first. One pixel taller and the rows align.",
-            &[CrossColumnSwap, LiquidSwap],
-        ),
-        Scenario {
-            heads: vec![glam::Vec2::new(16.0, 130.0); 4],
-            ..Scenario::jump(&[20.0, 12.0, 10.0, 8.0], &[20.0, 10.0, 12.0, 8.0])
-        }
-        .named(
-            "short-overlap-swap",
-            "Short-overlap swap (fallback)",
-            "Titles 130 px tall leave the shared edge too short for both heads to pass, so \
-             the rows align first, the pair flows past each other, and the rows settle.",
-            &[AlignedCrossColumnSwap, CrossColumnSwap, LiquidSwap],
         ),
         Scenario {
             swap_area_ratio: 6.0,
@@ -376,7 +349,7 @@ fn reorder_scenarios() -> Vec<Scenario> {
 
 /// Discretionary reorders at unlimited lag while one repository keeps receiving commits.
 fn goal_scenarios() -> Vec<Scenario> {
-    use Transition::{CrossColumnInsert, WithinColumnSwap};
+    use Transition::CrossColumnInsert;
     vec![
         Scenario::jump(&[6.0, 20.0, 15.0, 12.0], &[30.0, 20.0, 15.0, 12.0]).named(
             "largest-tile-leads-the-snake",
@@ -394,22 +367,6 @@ fn goal_scenarios() -> Vec<Scenario> {
                  joins D and E in the narrow column, still in descending area.",
                 &[CrossColumnInsert],
             ),
-        Scenario {
-            heads: vec![
-                glam::Vec2::splat(16.0),
-                glam::Vec2::splat(16.0),
-                glam::Vec2::new(1000.0, 16.0),
-            ],
-            ..Scenario::jump(&[20.0, 30.0, 50.0], &[50.0, 30.0, 20.0])
-        }
-        .named(
-            "wide-title-breaks-snake-order",
-            "Wide title breaks snake order",
-            "C has the fewest files but a 1000 px title. No column order that narrows to \
-             the right fits it within the aspect caps, so C takes the wide column alone \
-             and the planner logs snake_order_fallback.",
-            &[WithinColumnSwap],
-        ),
     ]
 }
 

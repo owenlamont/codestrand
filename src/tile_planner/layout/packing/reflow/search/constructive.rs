@@ -552,12 +552,7 @@ pub(in super::super) fn held_route(
     birth_ranks: Option<&[f32]>,
 ) -> Result<(Layout, Plan), Stuck> {
     let over = Cell::new(None);
-    let untitled = Layout {
-        allow_title_gap: true,
-        ..before.clone()
-    };
-    let (held, plan) = [before, &untitled]
-        .into_iter()
+    let (held, plan) = std::iter::once(before)
         .flat_map(|start| {
             let mut survivors = Route {
                 goal,
@@ -590,12 +585,6 @@ pub(in super::super) fn held_route(
             reach(start, &held, space, limit, &over).map(|plan| (held, plan))
         })
         .ok_or_else(|| over.get().map_or(Stuck::Field, Stuck::Memory))?;
-    if held.allow_title_gap && !before.allow_title_gap {
-        eprintln!(
-            "tile planning deferred_title_gap repositories={}",
-            held.tiles.iter().flatten().count()
-        );
-    }
     Ok((held, plan))
 }
 

@@ -178,9 +178,8 @@ pub(super) fn ranks(
 
 impl Attempt<'_, '_> {
     pub fn schedule(&self, plan: Plan, target: Layout, birth: Option<usize>) -> Event {
-        let mut before = self.current.clone();
-        before.allow_title_gap |= target.allow_title_gap;
-        let sequence = Sequence::grouped(before, target, plan.motions, plan.groups);
+        let sequence =
+            Sequence::grouped(self.current.clone(), target, plan.motions, plan.groups);
         self.schedule_sequence(sequence, birth, plan.primitives)
     }
 
@@ -282,9 +281,7 @@ impl Attempt<'_, '_> {
             birth_ranks,
         )
         .ok()?;
-        if !geometry_is_legal(&held)
-            || (held.allow_title_gap && !self.target.allow_title_gap)
-        {
+        if !geometry_is_legal(&held) {
             return None;
         }
         Some(self.schedule(plan, held, None))

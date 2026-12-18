@@ -116,10 +116,11 @@ until a repository or commit arrives. Births and tile motions leave no uncovered
 non-gutter area; whole-playback checks allow only floating-point rounding tolerance.
 Cover counts heads and tails.
 
-Columns aim to descend in width from the left, then tiles in area within each column.
-With positive reorder lag tiles may hold order while commits run. Shares follow
-live file and directory counts within rank 2 and the title floors; the two-tile solver
-minimises the worst relative deviation. Rank 4 is best effort, never a reason to refuse.
+Columns aim to descend in width from the left and tile areas along the snake, so a tile
+in a later column is smaller than every tile before it. With positive reorder lag tiles
+may hold order while commits run. Shares follow live file and directory counts within
+rank 2, and titles never constrain tile size; the two-tile solver minimises the worst
+relative deviation. Rank 4 is best effort, never a reason to refuse.
 The generated check of ranks 4 and 5 is currently ignored. Coverage is live files ×
 glyph width² ÷ tile area. Layouts never reserve space for a lifetime peak.
 
@@ -155,16 +156,15 @@ commits. A settled order holds for at least 3 s. At maximum lag, births and shar
 changes can use that hold, and existing tiles can start a cast during an in-place
 resize. A discretionary reorder never makes a commit wait: it starts at once or during
 service to unaffected repositories only when it delays no commit.
-During motion, content and title stay in a head that keeps the title floor and the
-minimum side; tails are plain tile background.
+During motion, content and title stay in a head that keeps the minimum side; tails are
+plain tile background.
 Rank 2's aspect caps apply to settled tiles, and its minimum side is waived only while
 a tile enters or leaves.
 
-A title shows from birth as soon as it fits and keeps at least 4 px of ink. When no
-layout fits every title floor, keep cover and the minimum side, log the shortfall and
-restore the floors at the next layout that fits. Births and moved tiles are exempt from
-ranks 4–5 until a settle time after they finish, with a 10 s backstop. Directories may
-move smoothly within the motion speed limits, but they never jump.
+A title shows from birth whenever its ink is at least 4 px from the current camera and
+hides otherwise. Births and moved tiles are exempt from ranks 4–5 until a settle time
+after they finish, with a 10 s backstop. Directories may move smoothly within the motion
+speed limits, but they never jump.
 
 ### Motion budget
 

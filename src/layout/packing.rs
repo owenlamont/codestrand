@@ -368,8 +368,7 @@ impl Packing {
                 }
             })
             .collect();
-        let minimum_heads = crate::scene::minimum_title_sizes(&labels);
-        let planned = tile_planner::plan_with_head_sizes(
+        let planned = tile_planner::plan_with_options(
             tile_planner::Timeline {
                 live_items: &items,
                 births: &windows,
@@ -379,7 +378,6 @@ impl Packing {
             memory_limit,
             planning_time,
             services,
-            &minimum_heads,
             motion,
         )?;
         let growth = planned.growth;

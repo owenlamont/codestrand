@@ -583,21 +583,8 @@ fn check_memory(
     Ok(())
 }
 
-fn opening_layout(
-    space: Space,
-    counts: &[f32],
-    active: &[bool],
-    minimum_heads: &[glam::Vec2],
-) -> Layout {
-    endpoint::select(
-        space,
-        counts,
-        active,
-        &Layout {
-            minimum_heads: minimum_heads.into(),
-            ..Layout::default()
-        },
-    )
+fn opening_layout(space: Space, counts: &[f32], active: &[bool]) -> Layout {
+    endpoint::select(space, counts, active, &Layout::default())
 }
 
 fn after_archive_fade(
@@ -713,7 +700,6 @@ impl Program {
     pub(crate) fn occupied_transfer_heads(space: Space) -> Vec<[super::Tile; 3]> {
         let mut builder = Builder::new(Layout::default(), space);
         let mut layout = Layout {
-            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 4],
             gutters: vec![None; 4],
@@ -754,7 +740,6 @@ impl Program {
     ) -> Vec<super::Tile> {
         let mut builder = Builder::new(Layout::default(), space);
         let mut layout = Layout {
-            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; members + 1],
             gutters: vec![None; members + 1],
@@ -817,7 +802,6 @@ impl Program {
             2 * 1024 * 1024 * 1024,
             None,
             crate::tile_planner::Services::default(),
-            &[],
         )
         .expect("test plan fits RAM budget")
     }
@@ -847,31 +831,12 @@ impl Program {
         )
     }
 
-    #[cfg(test)]
     pub fn compile_with_services(
         timeline: Timeline<'_>,
         space: Space,
         memory_limit: u128,
         planning_time: Option<Duration>,
         services: crate::tile_planner::Services<'_>,
-    ) -> Result<Self, crate::tile_planner::Error> {
-        Self::compile_with_head_sizes(
-            timeline,
-            space,
-            memory_limit,
-            planning_time,
-            services,
-            &[],
-        )
-    }
-
-    pub fn compile_with_head_sizes(
-        timeline: Timeline<'_>,
-        space: Space,
-        memory_limit: u128,
-        planning_time: Option<Duration>,
-        services: crate::tile_planner::Services<'_>,
-        minimum_heads: &[glam::Vec2],
     ) -> Result<Self, crate::tile_planner::Error> {
         Self::compile_bounded(
             timeline,
@@ -880,7 +845,6 @@ impl Program {
             memory_limit,
             planning_time,
             services,
-            minimum_heads,
         )
     }
 
@@ -891,11 +855,9 @@ impl Program {
         memory_limit: u128,
         planning_time: Option<Duration>,
         services: crate::tile_planner::Services<'_>,
-        minimum_heads: &[glam::Vec2],
     ) -> Result<Self, crate::tile_planner::Error> {
         let counts = landed_counts(timeline);
-        let opening =
-            opening_layout(space, &counts(0), &active(timeline, 0), minimum_heads);
+        let opening = opening_layout(space, &counts(0), &active(timeline, 0));
         let mut program = Self {
             opening,
             events: Events::default(),
@@ -959,7 +921,7 @@ impl Program {
                     &landed_counts,
                 )
             };
-            let (mut current, layout, target, pending_birth) =
+            let (current, layout, target, pending_birth) =
                 current_target(opening, events, arrived, &mut retained, target_for);
             let debt_since = debt.first_inversion(
                 &states[first.min(selected)..=selected],
@@ -980,7 +942,6 @@ impl Program {
             if target == current {
                 continue;
             }
-            current.allow_title_gap |= target.allow_title_gap;
             let baseline =
                 retained + super::buffer_bytes(events) + clock.retained_bytes();
             let memory = (baseline, memory_limit);
@@ -2654,109 +2615,10 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn a_deferred_birth_recuts_when_the_last_column_is_full() {
-        // Two large tiles make the first column the wider one, so the full column is last.
-        let mut rows = vec![vec![30.0, 30.0, 10.0, 10.0, 10.0, 10.0]; 400];
-        for row in &mut rows[..200] {
-            row[5] = 0.0;
-        }
-        let births = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (110, 200)];
-        // Heads 200 px tall leave room for three rows in a column.
-        let heads = [glam::Vec2::new(26.0, 200.0); 6];
-        super::super::search::BACKSTOP_WORK.set(Some(0));
-        let plan = Program::compile_bounded(
-            Timeline {
-                live_items: &rows,
-                births: &births,
-                archives: &[None; 6],
-            },
-            Space::new(4.0, 1.0),
-            MEMBERSHIP_LOOK_AHEAD_TICKS,
-            2 * 1024 * 1024 * 1024,
-            None,
-            crate::tile_planner::Services::default(),
-            &heads,
-        );
-        super::super::search::BACKSTOP_WORK.set(None);
-        let plan = plan.unwrap();
-        let columns = |layout| super::super::topology::Slots::from_layout(layout).0;
-        assert_eq!(columns(&plan.opening), [vec![0, 1], vec![2, 3, 4]]);
-        assert_eq!(
-            columns(&plan.events[0].sequence.after),
-            [vec![0, 1], vec![2, 3], vec![4, 5]]
-        );
-        super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
-            .unwrap();
-    }
-
-    /// Three equal repositories, the last born at tick 200 beside a first whose
-    /// title is 1,000 px wide, with every title `title_height` px tall.
-    fn birth_beside_a_wide_title(
-        title_height: f32,
-    ) -> Result<Program, crate::tile_planner::Error> {
-        let mut rows = vec![vec![10.0; 3]; 400];
-        for row in &mut rows[..200] {
-            row[2] = 0.0;
-        }
-        let mut heads = [glam::Vec2::new(26.0, title_height); 3];
-        heads[0].x = 1000.0;
-        Program::compile_bounded(
-            Timeline {
-                live_items: &rows,
-                births: &[(0, 0), (0, 0), (200, 300)],
-                archives: &[None; 3],
-            },
-            Space::new(4.0, 1.0),
-            MEMBERSHIP_LOOK_AHEAD_TICKS,
-            2 * 1024 * 1024 * 1024,
-            None,
-            crate::tile_planner::Services::default(),
-            &heads,
-        )
-    }
-
-    fn assert_settled_beside_the_wide_title(plan: &Program) {
-        let settled = plan.sample(plan.last_tick());
-        assert_eq!(
-            super::super::topology::Slots::from_layout(&settled).0,
-            [vec![0], vec![1, 2]]
-        );
-        assert!(settled.heads_fit());
-        for tile in settled.tiles.iter().flatten() {
-            assert!((0.5..=5.0).contains(&tile.ground_aspect()), "{tile:?}");
-        }
-        super::super::motion_checks::hard(plan, plan.field(), 4.0, 400).unwrap();
-        for event in &plan.events {
-            event.sequence.audit(Space::new(4.0, 1.0));
-        }
-    }
-
-    #[test]
-    fn a_birth_beside_a_wide_title_reaches_the_sorted_layout() {
-        for title_height in [200.0, 220.0] {
-            DEFERRED_REORDERS.set(0);
-            let plan = birth_beside_a_wide_title(title_height).unwrap();
-            assert_eq!(DEFERRED_REORDERS.get(), 0, "{title_height}");
-            assert_settled_beside_the_wide_title(&plan);
-        }
-    }
-
-    #[test]
-    fn a_deferred_birth_beside_a_wide_title_settles_inside_the_aspect_caps() {
-        for title_height in [200.0, 220.0] {
-            super::super::search::BACKSTOP_WORK.set(Some(0));
-            let plan = birth_beside_a_wide_title(title_height);
-            super::super::search::BACKSTOP_WORK.set(None);
-            assert_settled_beside_the_wide_title(&plan.unwrap());
-        }
-    }
-
     /// Two columns of two whose top tiles have traded places but kept their own widths,
     /// leaving each column with two widths.
-    fn staggered_columns(space: Space, titles: &[glam::Vec2]) -> Layout {
+    fn staggered_columns(space: Space) -> Layout {
         let mut aligned = Layout {
-            minimum_heads: titles.into(),
             tiles: vec![None; 5],
             gutters: vec![None; 5],
             ..Layout::default()
@@ -2782,7 +2644,7 @@ pub(crate) mod tests {
     #[test]
     fn a_deferred_archive_and_birth_from_staggered_columns_keep_tiles_apart() {
         let space = Space::new(4.0, 1.0);
-        let staggered = staggered_columns(space, &[]);
+        let staggered = staggered_columns(space);
         let target = endpoint::select(
             space,
             &[10.0; 5],
@@ -2799,34 +2661,6 @@ pub(crate) mod tests {
         assert_eq!(held.tiles[3], None);
         assert!(held.tiles[4].is_some());
         Sequence::grouped(staggered, held, route.motions, route.groups).audit(space);
-    }
-
-    #[test]
-    fn a_deferred_archive_lets_titles_yield_when_staggered_columns_cannot_align() {
-        let space = Space::new(4.0, 1.0);
-        let (narrow, wide) = (glam::Vec2::splat(16.0), glam::Vec2::new(700.0, 16.0));
-        // Staggering leaves the two 700 px titles in different columns.
-        let staggered = staggered_columns(space, &[narrow, narrow, wide, wide, narrow]);
-        let target = endpoint::select(
-            space,
-            &[10.0; 5],
-            &[true, false, true, true, false],
-            &staggered,
-        );
-        let (held, route) = super::super::search::constructive::membership_only(
-            &staggered,
-            &target,
-            space,
-            u128::MAX,
-        )
-        .unwrap();
-        assert!(held.allow_title_gap);
-        assert_eq!(held.tiles[1], None);
-        let untitled = Layout {
-            allow_title_gap: true,
-            ..staggered
-        };
-        Sequence::grouped(untitled, held, route.motions, route.groups).audit(space);
     }
 
     #[test]
@@ -2920,7 +2754,7 @@ pub(crate) mod tests {
     #[test]
     fn a_deferred_route_over_the_memory_limit_reports_the_limit() {
         let space = Space::new(4.0, 1.0);
-        let staggered = staggered_columns(space, &[]);
+        let staggered = staggered_columns(space);
         let target = endpoint::select(
             space,
             &[10.0; 5],

@@ -677,7 +677,6 @@ mod tests {
         }
         let total = if opening { count } else { 2 * count - 1 };
         let mut layout = Layout {
-            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; total],
             gutters: vec![None; total],
@@ -810,7 +809,6 @@ mod tests {
     fn a_stack_of_three_opens_by_pivoting_its_end_tile() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 3],
             gutters: vec![None; 3],
@@ -896,7 +894,6 @@ mod tests {
     fn a_column_open_takes_the_next_widths_and_leaves_its_row_cut_for_after() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 3],
             gutters: vec![None; 3],

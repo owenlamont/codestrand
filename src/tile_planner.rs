@@ -196,24 +196,22 @@ pub fn plan_with_services(
     planning_time: Option<std::time::Duration>,
     services: Services<'_>,
 ) -> Result<Planned, Error> {
-    plan_with_head_sizes(
+    plan_with_options(
         timeline,
         gutter,
         memory_limit,
         planning_time,
         services,
-        &[],
         MotionOptions::default(),
     )
 }
 
-pub fn plan_with_head_sizes(
+pub fn plan_with_options(
     timeline: Timeline<'_>,
     gutter: f32,
     memory_limit: u128,
     planning_time: Option<std::time::Duration>,
     services: Services<'_>,
-    minimum_heads: &[glam::Vec2],
     motion: MotionOptions,
 ) -> Result<Planned, Error> {
     #[cfg(test)]
@@ -226,7 +224,6 @@ pub fn plan_with_head_sizes(
         memory_limit,
         planning_time,
         services,
-        minimum_heads,
         motion,
     )
 }
