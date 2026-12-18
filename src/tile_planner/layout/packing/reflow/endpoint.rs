@@ -441,20 +441,27 @@ impl Field {
     }
 
     /// The columns for `weights` in count order, keeping `previous`'s cuts where it holds
-    /// every tile, with the weights the chosen partition floors.
+    /// every tile, with the weights the chosen partition floors and its blend. Only
+    /// `blend` is tried when it is given.
     fn select_bands(
         &self,
         weights: &[f64],
         previous: &Layout,
         order: &[usize],
-    ) -> Option<(Vec<f64>, Vec<Band>)> {
+        blend: Option<f64>,
+    ) -> Option<(Vec<f64>, Vec<Band>, f64)> {
+        let fixed = blend;
         let maximum = weights[0];
         let pair = self.pair(weights, previous.columns.len());
         let (weights, bands, blend) = pair
+            .filter(|_| fixed.is_none_or(|fixed| fixed.abs() <= f64::EPSILON))
             .map(|bands| (weights.to_vec(), bands, 0.0))
             .or_else(|| {
                 (0..=FLOOR_STEPS).find_map(|step| {
                     let blend = f64::from(step) / f64::from(FLOOR_STEPS);
+                    if fixed.is_some_and(|fixed| (fixed - blend).abs() > f64::EPSILON) {
+                        return None;
+                    }
                     let floor = maximum * blend;
                     let adjusted: Vec<_> =
                         weights.iter().map(|weight| weight.max(floor)).collect();
@@ -488,7 +495,46 @@ impl Field {
         } else {
             bands
         };
-        Some((weights, bands))
+        Some((weights, bands, blend))
+    }
+
+    /// Among one partition per column count and `bands`, the one whose widest-first
+    /// arrangement has the fewest snake area inversions, with that count.
+    fn fewest_inversions(
+        &self,
+        weights: &[f64],
+        blend: f64,
+        bands: Vec<Band>,
+    ) -> (usize, Vec<Band>) {
+        let inversions = |bands: &[Band]| {
+            let mut columns = bands.to_vec();
+            columns.sort_by(|a, b| {
+                b.width.total_cmp(&a.width).then(a.start.cmp(&b.start))
+            });
+            let areas: Vec<_> = columns
+                .iter()
+                .flat_map(|band| {
+                    band.heights.iter().map(move |height| band.width * height)
+                })
+                .collect();
+            areas
+                .iter()
+                .enumerate()
+                .map(|(index, area)| {
+                    areas[index + 1..]
+                        .iter()
+                        .filter(|later| *later > area)
+                        .count()
+                })
+                .sum::<usize>()
+        };
+        (1..=weights.len())
+            .filter_map(|columns| self.partition(weights, &[], columns, blend))
+            .map(|(_, bands)| bands)
+            .chain(std::iter::once(bands))
+            .map(|bands| (inversions(&bands), bands))
+            .min_by_key(|(count, _)| *count)
+            .expect("the given bands are a candidate")
     }
 
     /// `bands` with widths evened where a later column is wider than an earlier one, when
@@ -646,23 +692,27 @@ fn select_order(
         .iter()
         .map(|&id| f64::from(counts[id].max(1.0)))
         .collect();
-    let bands =
-        if let Some((_, bands)) = geometry.select_bands(&weights, previous, order) {
+    // The ordered attempt runs at the blend the unordered one needs, so it never buys
+    // its order by flattening the shares further.
+    let unordered = Field {
+        ordered: false,
+        minimum_heads: geometry.minimum_heads.clone(),
+        ..geometry
+    };
+    let (weights, bands, blend) =
+        unordered.select_bands(&weights, previous, order, None)?;
+    let bands = geometry
+        .select_bands(&weights, previous, order, Some(blend))
+        .map(|(_, bands, _)| bands)
+        .or_else(|| unordered.rebalanced(&weights, &bands))
+        .unwrap_or_else(|| {
+            let (inversions, bands) = unordered.fewest_inversions(&weights, blend, bands);
+            eprintln!(
+                "tile planning snake_order_fallback repositories={} inversions={inversions}",
+                order.len()
+            );
             bands
-        } else {
-            let unordered = Field {
-                ordered: false,
-                ..geometry
-            };
-            let (weights, bands) = unordered.select_bands(&weights, previous, order)?;
-            unordered.rebalanced(&weights, &bands).unwrap_or_else(|| {
-                eprintln!(
-                    "tile planning snake_order_fallback repositories={}",
-                    order.len()
-                );
-                bands
-            })
-        };
+        });
     let (order, bands) = widest_first(order, bands);
     let layout = place(space, &order, bands, geometry.height, result);
     layout.heads_fit().then_some(layout)
