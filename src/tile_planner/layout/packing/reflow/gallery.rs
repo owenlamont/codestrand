@@ -8,10 +8,12 @@ use serde_json::{Value, json};
 
 use super::{Layout, Tile, construct::Motion, paced::Program};
 use crate::tile_planner::model::framing;
-use crate::tile_planner::{MotionOptions, RepositoryExit, Services, Timeline};
+use crate::tile_planner::{MotionOptions, RepositoryExit, Service, Services, Timeline};
 
 /// Ticks a jump scenario holds its second count row, long enough for any route.
 const HOLD_TICKS: usize = 900;
+/// Ticks each commit's rays take to land.
+const COMMIT_TICKS: usize = 12;
 /// Ticks of still frames kept before the first motion and after the last.
 const MARGIN_TICKS: usize = 30;
 
@@ -54,6 +56,9 @@ struct Scenario {
     heads: Vec<glam::Vec2>,
     /// The least area ratio, larger over smaller, that the most unequal swap must reach.
     swap_area_ratio: f32,
+    /// Commits the planner must serve, each casting rays to its repository.
+    commits: Vec<Service>,
+    max_reorder_lag: u32,
 }
 
 impl Scenario {
@@ -77,6 +82,8 @@ impl Scenario {
             planning_time: None,
             heads: Vec::new(),
             swap_area_ratio: 1.0,
+            commits: Vec::new(),
+            max_reorder_lag: 0,
         }
     }
 
@@ -106,9 +113,16 @@ impl Scenario {
             4.0,
             128 << 20,
             self.planning_time,
-            Services::default(),
+            Services {
+                commits: &self.commits,
+                lifetime: COMMIT_TICKS,
+                flight: COMMIT_TICKS,
+            },
             &self.heads,
-            MotionOptions::default(),
+            MotionOptions {
+                max_reorder_lag: self.max_reorder_lag,
+                ..MotionOptions::default()
+            },
         )
         .expect("gallery timelines are valid")
         .plan
@@ -126,6 +140,7 @@ fn scenarios() -> Vec<Scenario> {
     let mut scenarios = lifecycle_scenarios();
     scenarios.extend(swap_scenarios());
     scenarios.extend(reorder_scenarios());
+    scenarios.extend(admission_scenarios());
     scenarios
 }
 
@@ -223,6 +238,17 @@ fn swap_scenarios() -> Vec<Scenario> {
             &[CrossColumnSwap, LiquidSwap],
         ),
         Scenario {
+            heads: vec![glam::Vec2::new(16.0, 115.0); 4],
+            ..Scenario::jump(&[20.0, 12.0, 10.0, 8.0], &[20.0, 10.0, 12.0, 8.0])
+        }
+        .named(
+            "threshold-overlap-swap",
+            "Staggered swap at the overlap threshold",
+            "Titles 115 px tall, the tallest that still fit: the staggered pair flows past \
+             each other without aligning rows first. One pixel taller and the rows align.",
+            &[CrossColumnSwap, LiquidSwap],
+        ),
+        Scenario {
             heads: vec![glam::Vec2::new(16.0, 130.0); 4],
             ..Scenario::jump(&[20.0, 12.0, 10.0, 8.0], &[20.0, 10.0, 12.0, 8.0])
         }
@@ -293,6 +319,17 @@ fn reorder_scenarios() -> Vec<Scenario> {
             "Both rows of a 2×2 grid flow past each other across the seam in one move.",
             &[SeamBatch, CrossColumnSwap, LiquidSwap],
         ),
+        Scenario::jump(
+            &[12.0, 11.0, 10.0, 9.0, 8.0, 7.0],
+            &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+        )
+        .named(
+            "full-seam-batch",
+            "Full two-column batch",
+            "Every row of a 3×2 grid crosses the seam: the rows align, all six tiles flow \
+             past each other in one move, and the rows settle.",
+            &[SeamBatch, CrossColumnSwap, LiquidSwap],
+        ),
         Scenario::jump(&[51.0, 35.0, 33.0], &[77.0, 36.0, 33.0]).named(
             "transfer",
             "Transfer",
@@ -329,6 +366,50 @@ fn reorder_scenarios() -> Vec<Scenario> {
             "The top tile of the last column crosses the seam to the top of the first.",
             &[CrossColumnInsert],
         ),
+    ]
+}
+
+/// Discretionary reorders at unlimited lag while one repository keeps receiving commits.
+fn admission_scenarios() -> Vec<Scenario> {
+    use Transition::{
+        CrossColumnInsert, ParallelSwaps, ShareResize, Transfer, WithinColumnSwap,
+    };
+    let busy = |first: &[f32], counts: &[f32], last_commit: usize| {
+        let mut rows = vec![counts.to_vec(); HOLD_TICKS];
+        rows[0] = first.to_vec();
+        Scenario {
+            commits: (1..=last_commit)
+                .step_by(10)
+                .map(|tick| Service {
+                    tick,
+                    repository: 0,
+                })
+                .collect(),
+            max_reorder_lag: u32::MAX,
+            ..Scenario::steady(rows)
+        }
+    };
+    vec![
+        busy(
+            &[30.0, 12.0, 13.0, 10.0, 11.0],
+            &[30.0, 13.0, 12.0, 11.0, 10.0],
+            391,
+        )
+        .named(
+            "disjoint-moves-during-cast",
+            "Disjoint moves during an unrelated cast",
+            "While commits land on A, both other columns swap their pairs at once: neither \
+             move touches A, so no commit waits.",
+            &[ParallelSwaps, WithinColumnSwap],
+        ),
+        busy(&[30.0, 6.0, 5.0], &[10.0, 12.0, 11.0], 291)
+            .named(
+                "wide-right-fixed-when-quiet",
+                "Wide right column fixed when quiet",
+                "B and C grow until their column is wider than A's, but the fix moves A, which \
+                 is receiving commits; it starts the tick A's last rays land.",
+                &[CrossColumnInsert, ShareResize, Transfer],
+            ),
     ]
 }
 
@@ -739,6 +820,10 @@ fn export(scenario: &Scenario) -> Value {
             "planner"
         },
         "field": pixels(plan.field()),
+        "commit_ticks": COMMIT_TICKS,
+        "commits": scenario.commits.iter().enumerate().map(|(index, service)| {
+            json!([plan.pacing().service_tick(index, service.tick), service.repository])
+        }).collect::<Vec<_>>(),
         "repositories": scenario.births.len(),
         "first_tick": first,
         "events": spans,
