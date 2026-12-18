@@ -1,13 +1,15 @@
-//! A transfer across a column seam as a slide: the guest keeps its whole rectangle and
-//! slides sideways from the end of one column into the matching end of the next.
+//! A transfer across a column seam as a slide: the guest keeps its height and slides
+//! sideways from the end of one column into the matching end of the next, taking the
+//! destination's width as it crosses.
 //!
 //! In seam-local coordinates the seam is at `x = 0`, the source column spans
-//! `-width..0` and the destination `0..width`, and the guest's band is `0..height`
-//! along both columns from the end the transfer uses.
+//! `-source..0` and the destination `0..destination`, and the guest's band is
+//! `0..height` along both columns from the end the transfer uses.
 //!
 //! 1. Give way: the destination's end tile shrinks its head out of the band.
-//! 2. Slide: the guest crosses the seam; the source's end tile takes the band behind
-//!    it while the destination's end tile gives the band up ahead of it.
+//! 2. Slide: the guest crosses the seam, each edge moving one way only; the source's end
+//!    tile takes the band behind it while the destination's end tile gives the band up
+//!    ahead of it.
 //! 3. Fill: the source's end tile grows its head into the band.
 
 use super::{
@@ -27,7 +29,9 @@ pub(super) struct Slide {
     yielder: usize,
     affected: [usize; 3],
     frame: Frame,
-    width: f64,
+    /// The source and destination column widths.
+    source: f64,
+    destination: f64,
     /// The guest's extent along the columns.
     band: f64,
     /// The far edges of the filler and the yielder along their columns.
@@ -87,6 +91,7 @@ impl Slide {
         let guest_local = frame.local(start);
         let band = guest_local.y1;
         let width = -guest_local.x0;
+        let reach = frame.local(end).x1;
         let filler = neighbour(from, source, band)?;
         let yielder = neighbour(from, destination, 0.0)?;
         let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
@@ -101,11 +106,11 @@ impl Slide {
         let yielder_far = frame.local(cell(from, yielder)?).y1;
         let shapes_match = near(guest_local.x1, 0.0)
             && near(guest_local.y0, 0.0)
-            && expect(end, 0.0, width, 0.0, band)
+            && expect(end, 0.0, reach, 0.0, band)
             && expect(cell(from, filler)?, -width, 0.0, band, filler_far)
             && expect(cell(target, filler)?, -width, 0.0, 0.0, filler_far)
-            && expect(cell(from, yielder)?, 0.0, width, 0.0, yielder_far)
-            && expect(cell(target, yielder)?, 0.0, width, band, yielder_far);
+            && expect(cell(from, yielder)?, 0.0, reach, 0.0, yielder_far)
+            && expect(cell(target, yielder)?, 0.0, reach, band, yielder_far);
         let others_hold = (0..from.gutters.len())
             .filter(|&id| ![guest, filler, yielder].contains(&id))
             .all(|id| from.gutters[id] == target.gutters[id]);
@@ -118,7 +123,8 @@ impl Slide {
             yielder,
             affected: [guest, filler, yielder],
             frame,
-            width,
+            source: width,
+            destination: reach,
             band,
             filler_far,
             yielder_far,
@@ -126,7 +132,7 @@ impl Slide {
             spans: [0; 3],
         };
         #[expect(clippy::cast_possible_truncation, reason = "pixel travel fits f32")]
-        let travels = [band as f32, width as f32, band as f32];
+        let travels = [band as f32, width.max(reach) as f32, band as f32];
         slide.spans = split(space.motion.speed.ticks(Move::Transfer), travels);
         Some(slide)
     }
@@ -170,29 +176,30 @@ impl Slide {
     fn cells(&self, index: usize, tick: usize) -> (Quad, Vec<Quad>) {
         let [give, slide, fill] = self.progress(tick);
         let quad = |x0, y0, x1, y1| Quad { x0, y0, x1, y1 };
-        let width = self.width;
-        let crossed = width * slide;
+        let (source, destination) = (self.source, self.destination);
+        let trailing = source * (slide - 1.0);
+        let leading = destination * slide;
         match index {
             0 => {
-                let cell = quad(crossed - width, 0.0, crossed, self.band);
+                let cell = quad(trailing, 0.0, leading, self.band);
                 (cell, vec![cell])
             }
             1 => {
-                let head = quad(-width, self.band, 0.0, self.filler_far)
-                    .lerp(quad(-width, 0.0, 0.0, self.filler_far), fill);
-                let behind = quad(-width, 0.0, crossed - width, self.band);
+                let head = quad(-source, self.band, 0.0, self.filler_far)
+                    .lerp(quad(-source, 0.0, 0.0, self.filler_far), fill);
+                let behind = quad(-source, 0.0, trailing, self.band);
                 (
                     head,
-                    vec![quad(-width, self.band, 0.0, self.filler_far), behind],
+                    vec![quad(-source, self.band, 0.0, self.filler_far), behind],
                 )
             }
             _ => {
-                let head = quad(0.0, 0.0, width, self.yielder_far)
-                    .lerp(quad(0.0, self.band, width, self.yielder_far), give);
-                let ahead = quad(crossed, 0.0, width, self.band);
+                let head = quad(0.0, 0.0, destination, self.yielder_far)
+                    .lerp(quad(0.0, self.band, destination, self.yielder_far), give);
+                let ahead = quad(leading, 0.0, destination, self.band);
                 (
                     head,
-                    vec![quad(0.0, self.band, width, self.yielder_far), ahead],
+                    vec![quad(0.0, self.band, destination, self.yielder_far), ahead],
                 )
             }
         }

@@ -313,7 +313,8 @@ impl Builder {
     }
 
     /// Slides the end tile of column `source` into the matching end of the adjacent
-    /// column `destination`, after evening the two columns' widths: the guest keeps its
+    /// column `destination`, evening the two columns' widths first only when the seam
+    /// leaves either below its minimum width: the guest keeps its
     /// rectangle, its source neighbour takes the band it leaves and the destination's
     /// end tile gives that band up. When the end tile is too short for that, the
     /// destination's members first take their heights after the slide, in proportion to
@@ -352,7 +353,6 @@ impl Builder {
         let right_column = source.max(destination);
         let left = self.cell(columns[left_column][0]).low.x;
         let right = self.cell(columns[right_column][0]).high.x;
-        let cut = f64::midpoint(left, right);
         let floor =
             [left_column, right_column]
                 .into_iter()
@@ -361,35 +361,66 @@ impl Builder {
                         .max(self.minimum_width(&columns[index]))
                         .max(self.minimum_width(&target_columns[index]))
                 });
-        if cut - left < floor {
-            return None;
-        }
-        let span = |index: usize| {
-            if index == left_column {
-                (left, cut)
-            } else {
-                (cut, right)
+        // Keep the seam where it stands when both columns fit, so a slide straight after
+        // another move never drags the seam back; otherwise even the widths.
+        let seam = self.cell(columns[left_column][0]).high.x;
+        let slide_at = |cut: f64| {
+            if cut - left < floor || right - cut < floor {
+                return None;
             }
+            let span = |index: usize| {
+                if index == left_column {
+                    (left, cut)
+                } else {
+                    (cut, right)
+                }
+            };
+            let mut aligned = self.current.clone();
+            for index in [left_column, right_column] {
+                let (low, high) = span(index);
+                for &id in &columns[index] {
+                    let mut cell = self.cell(id);
+                    (cell.low.x, cell.high.x) = (low, high);
+                    self.put(&mut aligned, id, cell);
+                }
+            }
+            self.make_room_for_band(
+                &mut aligned,
+                destination,
+                span(destination),
+                [guest, yielder],
+            )?;
+            let after = self.slid(
+                &aligned,
+                span(destination),
+                [guest, filler, yielder],
+                &target_columns,
+            )?;
+            Swap::slide(&aligned, &after, guest, self.space)
+                .map(|motion| (aligned, motion))
         };
-        let mut aligned = self.current.clone();
-        for index in [left_column, right_column] {
-            let (low, high) = span(index);
-            for &id in &columns[index] {
-                let mut cell = self.cell(id);
-                (cell.low.x, cell.high.x) = (low, high);
-                self.put(&mut aligned, id, cell);
-            }
-        }
-        self.make_room_for_band(
-            &mut aligned,
-            destination,
-            span(destination),
-            [guest, yielder],
-        )?;
+        let (aligned, motion) = [seam, f64::midpoint(left, right)]
+            .into_iter()
+            .find_map(slide_at)?;
+        self.resize(aligned);
+        self.exchange(motion);
+        Some(())
+    }
+
+    /// `aligned` after `guest` slides into the column span `span` of its destination:
+    /// `filler` takes the band behind it and `yielder` gives the band up. `None` when a
+    /// head no longer fits.
+    fn slid(
+        &self,
+        aligned: &Layout,
+        span: (f64, f64),
+        [guest, filler, yielder]: [usize; 3],
+        target_columns: &[Vec<usize>],
+    ) -> Option<Layout> {
         let cell =
             |id: usize| Rect::from_tile(aligned.gutters[id].expect("aligned member"));
         let mut after = aligned.clone();
-        let (low, high) = span(destination);
+        let (low, high) = span;
         let mut slid = cell(guest);
         (slid.low.x, slid.high.x) = (low, high);
         self.put(&mut after, guest, slid);
@@ -404,17 +435,14 @@ impl Builder {
             given.low.y = slid.high.y;
         }
         self.put(&mut after, yielder, given);
-        Self::columns(&mut after, &target_columns);
+        Self::columns(&mut after, target_columns);
         if [guest, filler, yielder]
             .into_iter()
             .any(|id| !after.head_fits(id, after.tiles[id].expect("slid member")))
         {
             return None;
         }
-        let motion = Swap::slide(&aligned, &after, guest, self.space)?;
-        self.resize(aligned);
-        self.exchange(motion);
-        Some(())
+        Some(after)
     }
 
     /// When `yielder` is too short to give up `guest`'s band and keep the minimum side,
