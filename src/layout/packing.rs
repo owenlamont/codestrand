@@ -1485,9 +1485,10 @@ mod tests {
                 .flatten()
                 .map(|tile| f64::from(tile.area()))
                 .sum::<f64>();
+            // Gutter cells hold heads only; tails take the rest while a tile moves.
             let swap = (0..30)
                 .any(|repo| packing.exchanging(u64::try_from(tick).unwrap(), repo));
-            if !swap {
+            if !swap && packing.trails(u64::try_from(tick).unwrap()).is_empty() {
                 assert!((area - f64::from(field.area())).abs() < 2e-6, "{tick}");
             }
             assert!(
@@ -1519,6 +1520,7 @@ mod tests {
             }
             previous = placement;
         }
+        packing.verify_tile_cover().unwrap();
         let replay = Packing::before_service(&rows);
         for tick in [0, 60, 700, 1599] {
             let (_, origins, scales) = packing.sample(tick).unwrap();
