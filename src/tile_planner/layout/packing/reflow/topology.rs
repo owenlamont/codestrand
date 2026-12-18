@@ -74,8 +74,9 @@ fn batched(rows: u64, row: usize) -> bool {
 
 impl Slots {
     /// How far the slots are from `goal`: tiles outside their goal column, then pairs that
-    /// share a column in both but stand in the other order.
-    pub fn disorder(&self, goal: &Self) -> (usize, usize) {
+    /// share a column in both but stand in the other order, then pairs in the other order
+    /// along the snake.
+    pub fn disorder(&self, goal: &Self) -> (usize, usize, usize) {
         let column = |slots: &Self, id: usize| {
             slots.0.iter().position(|members| members.contains(&id))
         };
@@ -105,7 +106,20 @@ impl Slots {
                 })
             })
             .count();
-        (misplaced, inverted)
+        let snake: Vec<_> = self.0.iter().flatten().copied().collect();
+        let wanted: Vec<_> = goal.0.iter().flatten().copied().collect();
+        let rank = |id| wanted.iter().position(|&other| other == id);
+        let crossed = snake
+            .iter()
+            .enumerate()
+            .flat_map(|(at, &first)| {
+                snake[at + 1..].iter().map(move |&second| (first, second))
+            })
+            .filter(|&(first, second)| {
+                rank(first).zip(rank(second)).is_some_and(|(a, b)| a > b)
+            })
+            .count();
+        (misplaced, inverted, crossed)
     }
 
     pub fn from_layout(layout: &Layout) -> Self {

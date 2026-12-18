@@ -413,38 +413,47 @@ impl Attempt<'_, '_> {
             }
             let sequence =
                 Sequence::new(self.current.clone(), step.current, step.moves);
-            let mut event = self.schedule_sequence(sequence, None, 1);
-            let can_pause = self.can_pause(&event, debt);
-            // A discretionary move never makes a commit wait: it starts at once when that
-            // delays nothing, or else behind an unrelated cast.
-            let delays = |event: &Event| self.clock.cost(event).0 > 0;
-            if !can_pause
-                && (delays(&event)
-                    || event.start + event.sequence.ticks
-                        > latest + (self.arrived - self.ready))
-            {
-                let Some(start) =
-                    self.clock
-                        .service_window(event.start, &event.sequence, latest)
-                else {
-                    continue;
-                };
-                event.end += start - event.start;
-                event.start = start;
-                if delays(&event) {
-                    continue;
-                }
+            let event = self.schedule_sequence(sequence, None, 1);
+            if let Some(admitted) = self.admit(event, latest, remaining, debt) {
+                return Some(admitted);
             }
-            if event.cache_bytes() > remaining {
-                continue;
-            }
-            #[cfg(test)]
-            {
-                event.independent = true;
-            }
-            return Some((event, can_pause));
         }
         None
+    }
+
+    /// `event` moved to start when it delays no commit, at once or else behind an
+    /// unrelated cast; `None` when no such start fits or its cache would not.
+    fn admit(
+        &self,
+        mut event: Event,
+        latest: usize,
+        remaining: u128,
+        debt: &Debt,
+    ) -> Option<(Event, bool)> {
+        let can_pause = self.can_pause(&event, debt);
+        let delays = |event: &Event| self.clock.cost(event).0 > 0;
+        if !can_pause
+            && (delays(&event)
+                || event.start + event.sequence.ticks
+                    > latest + (self.arrived - self.ready))
+        {
+            let start =
+                self.clock
+                    .service_window(event.start, &event.sequence, latest)?;
+            event.end += start - event.start;
+            event.start = start;
+            if delays(&event) {
+                return None;
+            }
+        }
+        if event.cache_bytes() > remaining {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            event.independent = true;
+        }
+        Some((event, can_pause))
     }
 
     fn can_pause(&self, event: &Event, debt: &Debt) -> bool {
