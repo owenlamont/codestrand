@@ -86,6 +86,21 @@ impl<'a> Clock<'a> {
             .map(|service| service.tick + self.padding)
     }
 
+    /// Layout tick by which every cast of the visit under way at `layout`, or else of the
+    /// next visit, has landed.
+    pub fn visit_released(&self, layout: usize) -> Option<usize> {
+        let pending = &self.services[self.cursor..];
+        let first = pending.partition_point(|service| {
+            service.tick + self.padding + self.lifetime < layout
+        });
+        let visit = pending[first..]
+            .chunk_by(|a, b| {
+                a.repository == b.repository && b.tick - a.tick <= self.flight
+            })
+            .next()?;
+        Some(visit.last()?.tick + self.padding + self.lifetime)
+    }
+
     /// Start a move behind an unrelated cast. Staying within a single repository
     /// visit avoids a gap while the contributor departs for a different tile.
     pub fn service_window(

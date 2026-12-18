@@ -370,8 +370,9 @@ impl Attempt<'_, '_> {
         Ok((ranked, retry))
     }
 
-    /// The first discretionary move, best first, that brings the layout closer to the
-    /// target and can start without delaying any commit.
+    /// The first discretionary move that brings the layout closer to the target and can
+    /// start without delaying any commit: the whole route first, which batches disjoint
+    /// moves, then single actions, best first.
     fn independent_move(
         &self,
         latest: usize,
@@ -379,6 +380,21 @@ impl Attempt<'_, '_> {
         remaining: u128,
         debt: &Debt,
     ) -> Option<(Event, bool)> {
+        if let Ok(Some(plan)) = super::super::search::plan_with_budget(
+            self.current,
+            self.target,
+            self.space,
+            remaining,
+            self.ready,
+            budget,
+        ) && let Some(admitted) = self.admit(
+            self.schedule(plan, self.target.clone(), None),
+            latest,
+            remaining,
+            debt,
+        ) {
+            return Some(admitted);
+        }
         let goal = Slots::from_layout(self.target);
         let present = Slots::from_layout(self.current);
         let disorder = present.disorder(&goal);
@@ -494,10 +510,17 @@ impl Attempt<'_, '_> {
                 }
                 Some((step, _)) => (held, step.start),
                 None => {
+                    // A move a busy tile blocks can start once that tile's casts land.
+                    let released = self
+                        .clock
+                        .visit_released(self.arrived)
+                        .map(|tick| self.ready + tick.saturating_sub(self.arrived));
                     let retry = debt
                         .forecast
                         .next_overdue(self.current, self.clock, self.space.motion)
-                        .map_or(latest, |tick| latest.min(tick));
+                        .into_iter()
+                        .chain(released)
+                        .fold(latest, usize::min);
                     (held, self.arrived + retry.saturating_sub(self.ready).max(1))
                 }
             }
