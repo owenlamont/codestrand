@@ -342,9 +342,15 @@ impl Liquid {
         let starts = [glass(pair[0])?, glass(pair[1])?];
         let ends = [starts[1], starts[0]];
         let aspects = ends.map(|end| end.width() / end.height());
+        // A head narrowing into the other cell keeps its start aspect's width while it can,
+        // so its content holds the largest scale its lane allows until it switches aspect.
+        let widest: [f64; 2] = std::array::from_fn(|k| {
+            (starts[k].width() / starts[k].height()).max(aspects[k])
+        });
         let floors = pair.map(|id| from.minimum_head(id).as_dvec2());
         let (seam, first, last) = (p.x1, q.y0, p.y1);
-        // Each head crosses at its final aspect into the other cell, whose glass bounds it.
+        // Each head crosses into the other cell, whose glass bounds it, at least as wide as
+        // its final aspect needs.
         let rooms = [q.width() - 2.0 * padding, p.width() - 2.0 * padding];
         let needs: [f64; 2] =
             std::array::from_fn(|k| floors[k].y.max(floors[k].x / aspects[k]));
@@ -367,33 +373,14 @@ impl Liquid {
             (first + padding, lane - padding),
             (lane + padding, last - padding),
         ];
-        let lanes: [[Quad; 2]; 2] = std::array::from_fn(|k| {
-            let (low, high) = bands[k];
-            let half = heights[k] * 0.5;
-            let y = starts[k]
-                .centre()
-                .y
-                .clamp(low + half, (high - half).max(low + half));
-            let width = heights[k] * aspects[k];
-            let near = |x0: f64| Quad {
-                x0,
-                y0: y - half,
-                x1: x0 + width,
-                y1: y + half,
-            };
-            // Before crossing, the head keeps its own glass's width and only leaves the
-            // rows outside its lane.
-            let own = Quad {
-                y0: starts[k].y0.max(low),
-                y1: starts[k].y1.min(high),
-                ..starts[k]
-            };
-            let other = if k == 0 {
-                near(seam + padding)
+        let lanes: [[Quad; 3]; 2] = std::array::from_fn(|k| {
+            let far = if k == 0 {
+                q.x1 - padding
             } else {
-                near(seam - padding - width)
+                p.x0 + padding
             };
-            [own, other]
+            let size = DVec2::new((heights[k] * widest[k]).min(rooms[k]), heights[k]);
+            lane_path(k, starts[k], ends[k], bands[k], size, widest[k], far)
         });
         let mut liquid = Self {
             pair,
@@ -413,9 +400,7 @@ impl Liquid {
                 .max(lane - first)
                 .max(starts[0].travel(lanes[0][0]))
                 .max(starts[1].travel(lanes[1][0])),
-            lanes[0][0]
-                .travel(lanes[0][1])
-                .max(lanes[1][0].travel(lanes[1][1])),
+            crossing(&lanes[0], 1.0).1.max(crossing(&lanes[1], 1.0).1),
             (seam - p.x0).max(q.x1 - seam),
         ];
         let regions = ticks - ticks / ARRIVAL_SHARE;
@@ -428,11 +413,11 @@ impl Liquid {
                 if tick <= fill {
                     starts[k].lerp(lanes[k][0], progress(tick, fill))
                 } else {
-                    lanes[k][0].lerp(lanes[k][1], progress(tick - fill, cross))
+                    crossing(&lanes[k], progress(tick - fill, cross)).0
                 }
             }));
         }
-        liquid.arrive([lanes[0][1], lanes[1][1]], ends, ticks)?;
+        liquid.arrive([lanes[0][2], lanes[1][2]], ends, ticks)?;
         Some(liquid)
     }
 
@@ -581,6 +566,76 @@ impl Liquid {
             .map(|quad| (self.world(quad), padding))
             .collect()
     }
+}
+
+/// Head `k`'s way through its lane: from `start` clipped to the lane, to the crossed head
+/// of `size` against `end`'s near edge, by way of the widest box at aspect `widest` the
+/// lane holds short of the other cell's `far` side.
+fn lane_path(
+    k: usize,
+    start: Quad,
+    end: Quad,
+    (low, high): (f64, f64),
+    size: DVec2,
+    widest: f64,
+    far: f64,
+) -> [Quad; 3] {
+    let half = size.y * 0.5;
+    let y = start
+        .centre()
+        .y
+        .clamp(low + half, (high - half).max(low + half));
+    // Before crossing, the head keeps its own glass's width and only leaves the rows
+    // outside its lane.
+    let own = Quad {
+        y0: start.y0.max(low),
+        y1: start.y1.min(high),
+        ..start
+    };
+    // Its final glass's near edge, which is stored as `f32`, places it.
+    let (x0, x1) = if k == 0 {
+        (end.x0, (end.x0 + size.x).min(end.x1))
+    } else {
+        ((end.x1 - size.x).max(end.x0), end.x1)
+    };
+    let other = Quad {
+        x0,
+        y0: y - half,
+        x1,
+        y1: y + half,
+    };
+    // A head too wide for its crossed size keeps that size as far into the other cell as
+    // its far side allows, then shrinks uniformly without backing up.
+    let wide = own.height() * widest;
+    if own.width() < wide || wide <= size.x + EPSILON {
+        return [own, own, other];
+    }
+    let centre = if k == 0 {
+        other.centre().x.min(far - wide * 0.5)
+    } else {
+        other.centre().x.max(far + wide * 0.5)
+    };
+    let mid = Quad {
+        x0: centre - wide * 0.5,
+        x1: centre + wide * 0.5,
+        ..own
+    };
+    [own, mid, other]
+}
+
+/// The head a share `t` of the way along `path` by edge travel, and the path's length.
+fn crossing(path: &[Quad; 3], t: f64) -> (Quad, f64) {
+    let legs = [path[0].travel(path[1]), path[1].travel(path[2])];
+    let length = legs[0] + legs[1];
+    let along = t * length;
+    let head = if along <= legs[0] && legs[0] > EPSILON {
+        path[0].lerp(path[1], along / legs[0])
+    } else if legs[1] > EPSILON {
+        path[1].lerp(path[2], ((along - legs[0]) / legs[1]).clamp(0.0, 1.0))
+    } else {
+        path[2]
+    };
+    (head, length)
 }
 
 fn progress(elapsed: usize, span: usize) -> f64 {
@@ -770,7 +825,7 @@ mod tests {
     }
 
     /// Asserts that head `k` steps within the cap towards the other cell, and once it has
-    /// crossed grows at one aspect and never shrinks.
+    /// crossed never shrinks while its aspect moves only towards its final glass's.
     fn check_head_step(liquid: &Liquid, k: usize, tick: usize, step: f64) {
         let (old, new) = (liquid.head(tick - 1, k), liquid.head(tick, k));
         assert!(old.travel(new) <= step + 1e-3, "head step {k} at {tick}");
@@ -783,8 +838,9 @@ mod tests {
         }
         assert!(growth.cmpge(DVec2::splat(-1e-6)).all(), "head {k} shrinks");
         let aspect = |quad: Quad| quad.width() / quad.height();
+        let end = aspect(liquid.head(liquid.duration(), k));
         assert!(
-            (aspect(new) - aspect(old)).abs() < 1e-6,
+            (aspect(new) - end).abs() <= (aspect(old) - end).abs() + 1e-6,
             "head {k} distorts"
         );
     }
@@ -827,9 +883,11 @@ mod tests {
             let first_tick = |done: &dyn Fn(Quad) -> bool| {
                 (crossed..=liquid.duration()).find(|&tick| done(liquid.head(tick, k)))
             };
-            if liquid.head(crossed, k).width() < last.width() - 1e-6 {
+            let size = |head: Quad| DVec2::new(head.width(), head.height());
+            let full = size(last);
+            if size(liquid.head(crossed, k)).cmplt(full - 1e-6).any() {
                 assert_eq!(
-                    first_tick(&|head| (head.width() - last.width()).abs() < 1e-6),
+                    first_tick(&|head| size(head).distance(full) < 1e-6),
                     first_tick(&|head| head.centre().distance(last.centre()) < 1e-6),
                     "head {k} stops translating and scaling apart"
                 );
