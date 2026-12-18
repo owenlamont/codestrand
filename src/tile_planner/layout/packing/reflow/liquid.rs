@@ -13,10 +13,11 @@
 //! Each tile stays one connected piece of at most three rectangles: an L of two when
 //! its cells span exactly the shared edge.
 //!
-//! After crossing, each head slides along its lane until it is level across the seam
-//! with its final glass, then grows into that glass while moving to it. It advances as
-//! far as its own colour and the edge-speed cap allow, so it never shrinks and finishes
-//! translating and scaling on the same tick.
+//! A head narrowing into the other cell keeps its start aspect at the lane's height,
+//! straddling the seam until the retreating colour forces it to narrow; any other head
+//! crosses at its final aspect straight to its final glass's centre. Each then grows into
+//! its glass as far as its own colour and the edge-speed cap allow, never shrinking once
+//! grown, and finishes translating and scaling on the same tick.
 
 use glam::DVec2;
 
@@ -27,6 +28,8 @@ const EPSILON: f64 = 1e-6;
 const TOLERANCE: f64 = 1e-3;
 /// Candidate head advances tried per tick; each must stay on colour.
 const HEAD_PROBES: u32 = 8;
+/// Bisection steps that place a narrowing head against its colour's retreating edge.
+const SQUEEZE_STEPS: u32 = 40;
 /// The heads keep the last 1/`ARRIVAL_SHARE` of the move, after the regions settle,
 /// to land on their glass.
 const ARRIVAL_SHARE: usize = 8;
@@ -233,8 +236,9 @@ pub(super) fn eroded(quads: &[Quad], by: f64) -> Vec<Quad> {
     runs
 }
 
-/// A crossed head's way to its final glass: along its lane until level with the glass,
-/// then growing into it. Lengths are edge travel in pixels.
+/// A crossed head's way to its final glass: to `level`, then growing into the glass.
+/// A narrowing head only narrows to `level` as its colour forces it. Lengths are edge
+/// travel in pixels.
 struct Path {
     crossed: Quad,
     level: Quad,
@@ -243,19 +247,18 @@ struct Path {
 }
 
 impl Path {
-    fn new(crossed: Quad, end: Quad) -> Self {
-        let shift = end.centre().x - crossed.centre().x;
-        let level = Quad {
-            x0: crossed.x0 + shift,
-            x1: crossed.x1 + shift,
-            ..crossed
-        };
+    fn new(crossed: Quad, level: Quad, end: Quad) -> Self {
         Self {
             crossed,
             level,
             end,
             length: crossed.travel(level) + level.travel(end),
         }
+    }
+
+    /// Edge travel to `level`, which a head covers only as its colour forces.
+    fn squeeze(&self) -> f64 {
+        self.crossed.travel(self.level)
     }
 
     /// The head `along` pixels of edge travel from the crossing.
@@ -342,11 +345,6 @@ impl Liquid {
         let starts = [glass(pair[0])?, glass(pair[1])?];
         let ends = [starts[1], starts[0]];
         let aspects = ends.map(|end| end.width() / end.height());
-        // A head narrowing into the other cell keeps its start aspect's width while it can,
-        // so its content holds the largest scale its lane allows until it switches aspect.
-        let widest: [f64; 2] = std::array::from_fn(|k| {
-            (starts[k].width() / starts[k].height()).max(aspects[k])
-        });
         let floors = pair.map(|id| from.minimum_head(id).as_dvec2());
         let (seam, first, last) = (p.x1, q.y0, p.y1);
         // Each head crosses into the other cell, whose glass bounds it, at least as wide as
@@ -379,8 +377,7 @@ impl Liquid {
             } else {
                 p.x0 + padding
             };
-            let size = DVec2::new((heights[k] * widest[k]).min(rooms[k]), heights[k]);
-            lane_path(k, starts[k], ends[k], bands[k], size, widest[k], far)
+            lane_path(k, starts[k], ends[k], bands[k], heights[k], far)
         });
         let mut liquid = Self {
             pair,
@@ -400,7 +397,9 @@ impl Liquid {
                 .max(lane - first)
                 .max(starts[0].travel(lanes[0][0]))
                 .max(starts[1].travel(lanes[1][0])),
-            crossing(&lanes[0], 1.0).1.max(crossing(&lanes[1], 1.0).1),
+            lanes[0][0]
+                .travel(lanes[0][1])
+                .max(lanes[1][0].travel(lanes[1][1])),
             (seam - p.x0).max(q.x1 - seam),
         ];
         let regions = ticks - ticks / ARRIVAL_SHARE;
@@ -413,11 +412,13 @@ impl Liquid {
                 if tick <= fill {
                     starts[k].lerp(lanes[k][0], progress(tick, fill))
                 } else {
-                    crossing(&lanes[k], progress(tick - fill, cross)).0
+                    lanes[k][0].lerp(lanes[k][1], progress(tick - fill, cross))
                 }
             }));
         }
-        liquid.arrive([lanes[0][2], lanes[1][2]], ends, ticks)?;
+        let paths =
+            std::array::from_fn(|k| Path::new(lanes[k][1], lanes[k][2], ends[k]));
+        liquid.arrive(&paths, ticks)?;
         Some(liquid)
     }
 
@@ -425,15 +426,10 @@ impl Liquid {
     /// and the edge cap allow, one tick at a time, and never slower than spreading what
     /// is left of each path evenly over the ticks left before tick `ticks`. Both ends of each path clear the head's floor and
     /// its size moves monotonically between them.
-    fn arrive(
-        &mut self,
-        crossed: [Quad; 2],
-        ends: [Quad; 2],
-        ticks: usize,
-    ) -> Option<()> {
-        let paths: [Path; 2] = std::array::from_fn(|k| Path::new(crossed[k], ends[k]));
+    fn arrive(&mut self, paths: &[Path; 2], ticks: usize) -> Option<()> {
         let mut progress = [0.0_f64; 2];
         let mut tick = self.heads.len();
+        let settled = self.spans.iter().sum::<usize>();
         while (0..2).any(|k| progress[k] < paths[k].length) {
             if tick > ticks {
                 return None;
@@ -441,15 +437,44 @@ impl Liquid {
             let left = f64::from(u32::try_from(ticks + 1 - tick).ok()?);
             let regions = self.regions(tick);
             for k in 0..2 {
-                let stride = ((paths[k].length - progress[k]) / left).max(self.cap);
-                progress[k] =
-                    self.advance(&paths[k], progress[k], stride, &regions[k])?;
+                // Once the regions settle nothing forces a squeeze any further.
+                progress[k] = if progress[k] < paths[k].squeeze() && tick < settled {
+                    self.squeeze(&paths[k], progress[k], &regions[k])?
+                } else {
+                    let stride = ((paths[k].length - progress[k]) / left).max(self.cap);
+                    self.advance(&paths[k], progress[k], stride, &regions[k])?
+                };
             }
             self.heads
                 .push(std::array::from_fn(|k| paths[k].at(progress[k])));
             tick += 1;
         }
         Some(())
+    }
+
+    /// The nearest point along `path`'s squeeze, at most the cap past `at`, whose head
+    /// stays on `colour`; `None` when even the cap's reach is off it.
+    fn squeeze(&self, path: &Path, at: f64, colour: &[Quad]) -> Option<f64> {
+        let on_colour = |at: f64| fills(path.at(at).grown(self.padding), colour);
+        let mut high = (at + self.cap).min(path.squeeze());
+        if !on_colour(high) {
+            return None;
+        }
+        let mut low = at;
+        if on_colour(low) {
+            return Some(low);
+        }
+        // Each narrower head lies inside the wider one, so the colour bounds one cut.
+        for _ in 0..SQUEEZE_STEPS {
+            let mid = f64::midpoint(low, high);
+            if on_colour(mid) {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        // A narrower head stays on colour, so a margin keeps the cut clear of rounding.
+        Some((high + TOLERANCE).min(path.squeeze()))
     }
 
     /// The furthest point along `path`, at most `step` past `at`, whose head stays on
@@ -568,74 +593,63 @@ impl Liquid {
     }
 }
 
-/// Head `k`'s way through its lane: from `start` clipped to the lane, to the crossed head
-/// of `size` against `end`'s near edge, by way of the widest box at aspect `widest` the
-/// lane holds short of the other cell's `far` side.
+/// Head `k`'s way through its lane at `height`: where it ends the fill, where it ends the
+/// crossing, and where a narrowing head ends its squeeze before growing into `end`.
+///
+/// A head narrowing into the other cell keeps its start aspect at the lane's height and
+/// slides until its leading edge meets the other cell's `far` side, so its content keeps
+/// the largest scale the lane allows. Any other head keeps its own glass's width and
+/// crosses at its final aspect to its final glass's centre.
 fn lane_path(
     k: usize,
     start: Quad,
     end: Quad,
     (low, high): (f64, f64),
-    size: DVec2,
-    widest: f64,
+    height: f64,
     far: f64,
 ) -> [Quad; 3] {
-    let half = size.y * 0.5;
-    let y = start
-        .centre()
-        .y
-        .clamp(low + half, (high - half).max(low + half));
-    // Before crossing, the head keeps its own glass's width and only leaves the rows
-    // outside its lane.
+    let box_at = |centre: f64, size: DVec2| {
+        let half = size * 0.5;
+        let y = start
+            .centre()
+            .y
+            .clamp(low + half.y, (high - half.y).max(low + half.y));
+        Quad {
+            x0: centre - half.x,
+            y0: y - half.y,
+            x1: centre + half.x,
+            y1: y + half.y,
+        }
+    };
+    // Clipped to its final glass, whose edges are stored as `f32`.
+    let within = |head: Quad| Quad {
+        x0: head.x0.max(end.x0),
+        x1: head.x1.min(end.x1),
+        ..head
+    };
+    let aspect = |quad: Quad| quad.width() / quad.height();
+    if aspect(start) > aspect(end) + EPSILON {
+        let lane = (high - low).min(start.height());
+        let size = DVec2::new(lane * aspect(start), lane);
+        let own = box_at(start.centre().x, size);
+        let centre = if k == 0 {
+            end.centre().x.min(far - size.x * 0.5)
+        } else {
+            end.centre().x.max(far + size.x * 0.5)
+        };
+        let crossed = box_at(centre, size);
+        return [own, crossed, within(crossed)];
+    }
     let own = Quad {
         y0: start.y0.max(low),
         y1: start.y1.min(high),
         ..start
     };
-    // Its final glass's near edge, which is stored as `f32`, places it.
-    let (x0, x1) = if k == 0 {
-        (end.x0, (end.x0 + size.x).min(end.x1))
-    } else {
-        ((end.x1 - size.x).max(end.x0), end.x1)
-    };
-    let other = Quad {
-        x0,
-        y0: y - half,
-        x1,
-        y1: y + half,
-    };
-    // A head too wide for its crossed size keeps that size as far into the other cell as
-    // its far side allows, then shrinks uniformly without backing up.
-    let wide = own.height() * widest;
-    if own.width() < wide || wide <= size.x + EPSILON {
-        return [own, own, other];
-    }
-    let centre = if k == 0 {
-        other.centre().x.min(far - wide * 0.5)
-    } else {
-        other.centre().x.max(far + wide * 0.5)
-    };
-    let mid = Quad {
-        x0: centre - wide * 0.5,
-        x1: centre + wide * 0.5,
-        ..own
-    };
-    [own, mid, other]
-}
-
-/// The head a share `t` of the way along `path` by edge travel, and the path's length.
-fn crossing(path: &[Quad; 3], t: f64) -> (Quad, f64) {
-    let legs = [path[0].travel(path[1]), path[1].travel(path[2])];
-    let length = legs[0] + legs[1];
-    let along = t * length;
-    let head = if along <= legs[0] && legs[0] > EPSILON {
-        path[0].lerp(path[1], along / legs[0])
-    } else if legs[1] > EPSILON {
-        path[1].lerp(path[2], ((along - legs[0]) / legs[1]).clamp(0.0, 1.0))
-    } else {
-        path[2]
-    };
-    (head, length)
+    let crossed = within(box_at(
+        end.centre().x,
+        DVec2::new(height * aspect(end), height),
+    ));
+    [own, crossed, crossed]
 }
 
 fn progress(elapsed: usize, span: usize) -> f64 {
@@ -824,19 +838,27 @@ mod tests {
         }
     }
 
-    /// Asserts that head `k` steps within the cap towards the other cell, and once it has
-    /// crossed never shrinks while its aspect moves only towards its final glass's.
+    /// Asserts that head `k` steps within the cap towards the other cell, never shrinks
+    /// once it has grown, and after crossing changes aspect only towards its final glass's.
     fn check_head_step(liquid: &Liquid, k: usize, tick: usize, step: f64) {
         let (old, new) = (liquid.head(tick - 1, k), liquid.head(tick, k));
         assert!(old.travel(new) <= step + 1e-3, "head step {k} at {tick}");
         let toward = if k == 0 { 1.0 } else { -1.0 };
         let advance = (new.centre().x - old.centre().x) * toward;
         assert!(advance >= -1e-6, "head {k} backtracks at {tick}");
-        let growth = DVec2::new(new.width() - old.width(), new.height() - old.height());
+        let growth = |tick: usize| {
+            let (old, new) = (liquid.head(tick - 1, k), liquid.head(tick, k));
+            DVec2::new(new.width() - old.width(), new.height() - old.height())
+        };
+        if (1..tick).any(|earlier| growth(earlier).max_element() > 1e-6) {
+            assert!(
+                growth(tick).min_element() >= -1e-6,
+                "head {k} shrinks at {tick}"
+            );
+        }
         if tick <= liquid.spans[0] + liquid.spans[1] {
             return;
         }
-        assert!(growth.cmpge(DVec2::splat(-1e-6)).all(), "head {k} shrinks");
         let aspect = |quad: Quad| quad.width() / quad.height();
         let end = aspect(liquid.head(liquid.duration(), k));
         assert!(
