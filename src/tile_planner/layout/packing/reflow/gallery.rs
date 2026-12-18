@@ -141,6 +141,7 @@ fn scenarios() -> Vec<Scenario> {
     scenarios.extend(swap_scenarios());
     scenarios.extend(reorder_scenarios());
     scenarios.extend(admission_scenarios());
+    scenarios.extend(goal_scenarios());
     scenarios
 }
 
@@ -350,7 +351,11 @@ fn reorder_scenarios() -> Vec<Scenario> {
              columns.",
             &[ColumnClose],
         ),
-        Scenario::jump(&[20.0, 19.0, 18.0, 17.0], &[20.0, 1.0, 18.0, 17.0]).named(
+        Scenario::jump(
+            &[12.0, 11.0, 10.0, 9.0, 8.0, 7.0],
+            &[12.0, 11.0, 13.0, 9.0, 8.0, 7.0],
+        )
+        .named(
             "same-column-insert",
             "Same-column insert",
             "The bottom tile of a column moves past both stack neighbours to the top.",
@@ -370,6 +375,44 @@ fn reorder_scenarios() -> Vec<Scenario> {
 }
 
 /// Discretionary reorders at unlimited lag while one repository keeps receiving commits.
+fn goal_scenarios() -> Vec<Scenario> {
+    use Transition::{CrossColumnInsert, WithinColumnSwap};
+    vec![
+        Scenario::jump(&[6.0, 20.0, 15.0, 12.0], &[30.0, 20.0, 15.0, 12.0]).named(
+            "largest-tile-leads-the-snake",
+            "Largest tile leads the snake",
+            "A grows from smallest to largest, though still smaller than B, C and D \
+             together. It rises to the top left and B follows it, so the columns narrow \
+             and the areas shrink along the snake: A, B, then C and D.",
+            &[CrossColumnInsert],
+        ),
+        Scenario::jump(&[6.0, 20.0, 15.0, 12.0, 10.0], &[30.0, 20.0, 15.0, 12.0, 10.0])
+            .named(
+                "largest-tile-leads-five",
+                "Largest tile leads five",
+                "With five tiles, A rising to the top left takes the wide column with B; C \
+                 joins D and E in the narrow column, still in descending area.",
+                &[CrossColumnInsert],
+            ),
+        Scenario {
+            heads: vec![
+                glam::Vec2::splat(16.0),
+                glam::Vec2::splat(16.0),
+                glam::Vec2::new(1000.0, 16.0),
+            ],
+            ..Scenario::jump(&[20.0, 30.0, 50.0], &[50.0, 30.0, 20.0])
+        }
+        .named(
+            "wide-title-breaks-snake-order",
+            "Wide title breaks snake order",
+            "C has the fewest files but a 1000 px title. No column order that narrows to \
+             the right fits it within the aspect caps, so C takes the wide column alone \
+             and the planner logs snake_order_fallback.",
+            &[WithinColumnSwap],
+        ),
+    ]
+}
+
 fn admission_scenarios() -> Vec<Scenario> {
     use Transition::{
         CrossColumnInsert, ParallelSwaps, ShareResize, Transfer, WithinColumnSwap,

@@ -8,6 +8,35 @@ const FLOOR_STEPS: u32 = 64;
 const WATER_FILL_STEPS: usize = 64;
 pub(super) const WIDE_CAP: f64 = 5.0;
 pub(super) const TALL_CAP: f64 = 2.0;
+/// Rank 4's share tolerance, within which column widths may be evened into order.
+const SHARE_TOLERANCE: f64 = 0.2;
+
+fn count_f64(count: usize) -> f64 {
+    f64::from(u32::try_from(count).expect("bounded columns"))
+}
+
+/// The largest relative gap between a tile's share of the area in `bands` and its share
+/// of `weights`.
+fn deviation(weights: &[f64], bands: &[Band]) -> f64 {
+    let total: f64 = weights.iter().sum();
+    let areas: Vec<_> = bands
+        .iter()
+        .flat_map(|band| band.heights.iter().map(move |height| band.width * height))
+        .collect();
+    let area: f64 = areas.iter().sum();
+    weights
+        .iter()
+        .zip(&areas)
+        .map(|(weight, tile)| ((tile / area) / (weight / total) - 1.0).abs())
+        .fold(0.0, f64::max)
+}
+
+/// Whether `bands` never widen from one column to the next.
+fn descending(bands: &[Band]) -> bool {
+    bands
+        .windows(2)
+        .all(|pair| pair[0].width + 1e-6 >= pair[1].width)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Band {
@@ -45,6 +74,9 @@ struct Field {
     gap: f64,
     minimum_heads: Vec<glam::DVec2>,
     fit_titles: bool,
+    /// Keeps each column no wider than the one before it in count order, so the columns
+    /// descend in width and the tiles in area along the snake without reordering.
+    ordered: bool,
 }
 
 impl Field {
@@ -279,7 +311,9 @@ impl Field {
     }
 
     fn extensions(
+        &self,
         band: &Band,
+        bands: &[Band],
         states: &[State],
         previous: &[usize],
         cuts: &[usize],
@@ -288,6 +322,9 @@ impl Field {
         let mut best = vec![None::<(usize, Score)>; band.start + 2];
         for &index in previous {
             let previous = &states[index];
+            if self.ordered && bands[previous.band].width + 1e-9 < band.width {
+                continue;
+            }
             let columns = previous.columns + 1;
             let displacement = cuts.get(columns - 1).map_or_else(
                 || if cuts.is_empty() { 0 } else { members },
@@ -345,18 +382,21 @@ impl Field {
                     bands.push(band);
                     continue;
                 }
-                for (columns, (previous, score)) in Self::extensions(
-                    &band,
-                    &states,
-                    &ending[start],
-                    cuts,
-                    weights.len(),
-                )
-                .into_iter()
-                .enumerate()
-                .filter_map(|(columns, candidate)| {
-                    candidate.map(|candidate| (columns, candidate))
-                }) {
+                for (columns, (previous, score)) in self
+                    .extensions(
+                        &band,
+                        &bands,
+                        &states,
+                        &ending[start],
+                        cuts,
+                        weights.len(),
+                    )
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(columns, candidate)| {
+                        candidate.map(|candidate| (columns, candidate))
+                    })
+                {
                     ending[stop].push(states.len());
                     states.push(State {
                         band: band_index,
@@ -392,9 +432,99 @@ impl Field {
                     result = self.fit_columns(weights, &result)?;
                     best_score.cost = result.iter().map(|band| band.cost).sum();
                 }
+                if self.ordered && !descending(&result) {
+                    return None;
+                }
                 Some((best_score, result))
             })
             .min_by(|(a, _), (b, _)| a.compare(*b))
+    }
+
+    /// The columns for `weights` in count order, keeping `previous`'s cuts where it holds
+    /// every tile, with the weights the chosen partition floors.
+    fn select_bands(
+        &self,
+        weights: &[f64],
+        previous: &Layout,
+        order: &[usize],
+    ) -> Option<(Vec<f64>, Vec<Band>)> {
+        let maximum = weights[0];
+        let pair = self.pair(weights, previous.columns.len());
+        let (weights, bands, blend) = pair
+            .map(|bands| (weights.to_vec(), bands, 0.0))
+            .or_else(|| {
+                (0..=FLOOR_STEPS).find_map(|step| {
+                    let blend = f64::from(step) / f64::from(FLOOR_STEPS);
+                    let floor = maximum * blend;
+                    let adjusted: Vec<_> =
+                        weights.iter().map(|weight| weight.max(floor)).collect();
+                    self.choose(&adjusted, &[], blend)
+                        .map(|bands| (adjusted, bands, blend))
+                })
+            })?;
+        let bands = if weights.len() != 2
+            && previous.tiles.iter().flatten().count() == order.len()
+        {
+            // Columns stand widest first on screen; the cuts follow them in count order.
+            let rank = |id: usize| order.iter().position(|&other| other == id);
+            let mut previous_columns: Vec<_> = previous.columns.iter().collect();
+            previous_columns
+                .sort_by_key(|column| column.members().filter_map(rank).min());
+            let mut cut = 0;
+            let cuts: Vec<_> = previous_columns
+                .into_iter()
+                .map(|column| {
+                    cut += column.members().count();
+                    cut
+                })
+                .collect();
+            // Keeping the cuts must not cost a tile its share beyond rank 4.
+            self.choose(&weights, &cuts, blend)
+                .filter(|kept| {
+                    deviation(&weights, kept)
+                        <= SHARE_TOLERANCE.max(deviation(&weights, &bands))
+                })
+                .unwrap_or(bands)
+        } else {
+            bands
+        };
+        Some((weights, bands))
+    }
+
+    /// `bands` with widths evened where a later column is wider than an earlier one, when
+    /// every column stays within the rank 4 tolerance of its share and still fits.
+    fn rebalanced(&self, weights: &[f64], bands: &[Band]) -> Option<Vec<Band>> {
+        let mut pools: Vec<(f64, usize)> = Vec::new();
+        for band in bands {
+            pools.push((band.width, 1));
+            while let [.., (left, left_count), (right, right_count)] = pools[..] {
+                if left + 1e-9 >= right {
+                    break;
+                }
+                pools.pop();
+                let count = left_count + right_count;
+                let total =
+                    left * count_f64(left_count) + right * count_f64(right_count);
+                *pools.last_mut()? = (total / count_f64(count), count);
+            }
+        }
+        let widths = pools
+            .iter()
+            .flat_map(|&(width, count)| std::iter::repeat_n(width, count));
+        let total = weights.iter().sum();
+        bands
+            .iter()
+            .zip(widths)
+            .map(|(band, width)| {
+                let ratio = width / band.width;
+                ((1.0 - SHARE_TOLERANCE)..=(1.0 + SHARE_TOLERANCE))
+                    .contains(&ratio)
+                    .then(|| {
+                        self.fitted_band(weights, band.start, band.stop, total, width)
+                    })
+                    .flatten()
+            })
+            .collect()
     }
 
     fn choose(&self, weights: &[f64], cuts: &[usize], blend: f64) -> Option<Vec<Band>> {
@@ -510,45 +640,29 @@ fn select_order(
             .map(|&id| previous.requested_head(id).as_dvec2())
             .collect(),
         fit_titles,
+        ordered: true,
     };
     let weights: Vec<_> = order
         .iter()
         .map(|&id| f64::from(counts[id].max(1.0)))
         .collect();
-    let maximum = weights[0];
-    let pair = geometry.pair(&weights, previous.columns.len());
-    let (weights, bands, blend) = pair
-        .map(|bands| (weights.clone(), bands, 0.0))
-        .or_else(|| {
-            (0..=FLOOR_STEPS).find_map(|step| {
-                let blend = f64::from(step) / f64::from(FLOOR_STEPS);
-                let floor = maximum * blend;
-                let adjusted: Vec<_> =
-                    weights.iter().map(|weight| weight.max(floor)).collect();
-                geometry
-                    .choose(&adjusted, &[], blend)
-                    .map(|bands| (adjusted, bands, blend))
+    let bands =
+        if let Some((_, bands)) = geometry.select_bands(&weights, previous, order) {
+            bands
+        } else {
+            let unordered = Field {
+                ordered: false,
+                ..geometry
+            };
+            let (weights, bands) = unordered.select_bands(&weights, previous, order)?;
+            unordered.rebalanced(&weights, &bands).unwrap_or_else(|| {
+                eprintln!(
+                    "tile planning snake_order_fallback repositories={}",
+                    order.len()
+                );
+                bands
             })
-        })?;
-    let bands = if weights.len() != 2
-        && previous.tiles.iter().flatten().count() == order.len()
-    {
-        // Columns stand widest first on screen; the cuts follow them in count order.
-        let rank = |id: usize| order.iter().position(|&other| other == id);
-        let mut previous_columns: Vec<_> = previous.columns.iter().collect();
-        previous_columns.sort_by_key(|column| column.members().filter_map(rank).min());
-        let mut cut = 0;
-        let cuts: Vec<_> = previous_columns
-            .into_iter()
-            .map(|column| {
-                cut += column.members().count();
-                cut
-            })
-            .collect();
-        geometry.choose(&weights, &cuts, blend).unwrap_or(bands)
-    } else {
-        bands
-    };
+        };
     let (order, bands) = widest_first(order, bands);
     let layout = place(space, &order, bands, geometry.height, result);
     layout.heads_fit().then_some(layout)
@@ -790,6 +904,7 @@ mod tests {
                 gap: 4.0,
                 minimum_heads: Vec::new(),
                 fit_titles: false,
+                ordered: false,
             };
             let bands = field.pair(&[75.0, 25.0], 0).unwrap();
             let areas: Vec<_> = bands
@@ -821,6 +936,7 @@ mod tests {
             gap: 4.0,
             minimum_heads: Vec::new(),
             fit_titles: false,
+            ordered: false,
         };
         for count in [1, 2, 4, 8, 16, 32, 64, 128, 256] {
             let weights: Vec<_> = (1..=count).rev().map(f64::from).collect();
