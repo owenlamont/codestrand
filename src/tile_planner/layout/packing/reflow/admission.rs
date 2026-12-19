@@ -413,7 +413,7 @@ impl Attempt<'_, '_> {
                 let after = present.apply(action).disorder(&goal);
                 let (outside, within, snake) = after;
                 let priority = if unlimited {
-                    (snake, outside, within)
+                    (outside, snake, within)
                 } else {
                     after
                 };

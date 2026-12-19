@@ -584,7 +584,8 @@ pub(in super::super) fn held_route(
             reach(start, &held, space, limit, &over).map(|plan| (held, plan))
         })
         .ok_or_else(|| over.get().map_or(Stuck::Field, Stuck::Memory))?;
-    if birth_ranks.is_some()
+    if space.motion.max_reorder_lag == u32::MAX
+        && before != &held
         && let Some(counts) = weights
     {
         super::hold::report_shortfall(&held, counts);

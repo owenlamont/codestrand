@@ -61,35 +61,92 @@ fn capped_lane(builder: &Builder, members: &[usize], gap: f64) -> Option<(f64, f
     (remaining >= 0.0).then_some((minimum, widest))
 }
 
-fn arrange(
+fn column_weight(members: &[usize], weights: &[f64]) -> f64 {
+    members.iter().map(|&id| weights[id]).sum()
+}
+
+/// Try to preserve the tallest row's proportional height and the shortest row's
+/// area at the aspect limits.
+fn proportional_lane(
+    builder: &Builder,
+    members: &[usize],
+    weights: &[f64],
+    width: f64,
+    limits: (f64, f64),
+) -> (f64, f64) {
+    let gap = f64::from(builder.space.gap);
+    let rows = f64::from(u32::try_from(members.len()).expect("bounded rows"));
+    let available = builder.height() - gap * rows;
+    let total = column_weight(members, weights);
+    let heights = members.iter().map(|&id| available * weights[id] / total);
+    let tallest = heights.clone().fold(0.0, f64::max);
+    let smallest_area = heights.fold(f64::INFINITY, f64::min) * (width - gap);
+    let low = limits.0.max(tallest / TALL_CAP + gap);
+    let high = limits.1.min((smallest_area * WIDE_CAP).sqrt() + gap);
+    if low <= high { (low, high) } else { limits }
+}
+
+fn arrangements(
     builder: &Builder,
     columns: &[Vec<usize>],
     weights: &[f64],
-) -> Option<Layout> {
+) -> Vec<Layout> {
     let gap = f64::from(builder.space.gap);
     let occupied = columns.iter().filter(|members| !members.is_empty());
-    let lanes: Vec<_> = occupied
+    let Some(lanes) = occupied
         .clone()
         .map(|members| capped_lane(builder, members, gap))
-        .collect::<Option<_>>()?;
-    let masses: Vec<f64> = occupied
-        .map(|members| members.iter().map(|&id| weights[id]).sum())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Vec::new();
+    };
+    let masses: Vec<_> = occupied
+        .clone()
+        .map(|members| column_weight(members, weights))
         .collect();
-    let widths = fill(builder.width(), &masses, &lanes)?;
+    let Some(widths) = fill(builder.width(), &masses, &lanes) else {
+        return Vec::new();
+    };
+    let pooled = |widths: &[f64]| {
+        let even = endpoint::pooled_widths(widths.iter().copied());
+        for (width, &(low, high)) in even.iter().zip(&lanes) {
+            if !(low..=high).contains(width) {
+                return None;
+            }
+        }
+        place(builder, columns, weights, &even)
+    };
+    let unlimited = builder.space.motion.max_reorder_lag == u32::MAX;
+    let mut layouts = Vec::new();
     // An unlimited hold may never get an exchange to correct an inverted width.
-    if builder.space.motion.max_reorder_lag == u32::MAX
-        && widths.windows(2).any(|pair| pair[0] < pair[1])
-        && let Some(balanced) = endpoint::rebalanced_widths(widths.iter().copied())
-        && balanced
-            .iter()
-            .zip(&lanes)
-            .all(|(width, &(low, high))| (low..=high).contains(width))
-        && let Some(layout) = place(builder, columns, weights, &balanced)
-        && share_error(&layout, weights) <= SHARE_TOLERANCE
-    {
-        return Some(layout);
+    if unlimited && widths.windows(2).any(|pair| pair[0] + 1.0 < pair[1]) {
+        layouts.extend(pooled(&widths));
     }
-    place(builder, columns, weights, &widths)
+    layouts.extend(place(builder, columns, weights, &widths));
+    if unlimited
+        && widths.len() > 1
+        && columns
+            .iter()
+            .flatten()
+            .any(|&id| builder.current.tiles[id].is_none())
+    {
+        let bounds: Vec<_> = occupied
+            .zip(&widths)
+            .zip(&lanes)
+            .map(|((members, &width), &limits)| {
+                proportional_lane(builder, members, weights, width, limits)
+            })
+            .collect();
+        if bounds != lanes
+            && let Some(preferred) = fill(builder.width(), &masses, &bounds)
+            && preferred != widths
+            && let Some(layout) = pooled(&preferred)
+            && !layouts.contains(&layout)
+        {
+            layouts.push(layout);
+        }
+    }
+    layouts
 }
 
 fn place(
@@ -237,6 +294,14 @@ fn forecast_births(
     columns
 }
 
+fn insert_by_rank(members: &mut Vec<usize>, id: usize, rank: &[f32]) {
+    let row = members
+        .iter()
+        .position(|&other| rank[id] > rank[other])
+        .unwrap_or(members.len());
+    members.insert(row, id);
+}
+
 /// Try the birth's goal column, or the lightest column if that one is already
 /// as deep as the deepest goal column. Keep the survivors in their columns.
 fn spread_births(
@@ -262,18 +327,97 @@ fn spread_births(
         } else {
             columns
                 .iter_mut()
-                .min_by_key(|members| {
-                    members.iter().map(|&k| weights[k]).sum::<f64>().to_bits()
-                })
+                .min_by_key(|members| column_weight(members, weights).to_bits())
                 .expect("occupied field")
         };
-        let row = members
-            .iter()
-            .position(|&other| rank[id] > rank[other])
-            .unwrap_or(members.len());
-        members.insert(row, id);
+        insert_by_rank(members, id, rank);
     }
     columns
+}
+
+/// When equal counts span columns, also try the lightest one with a spare row.
+fn tied_births(
+    mut columns: Vec<Vec<usize>>,
+    arriving: &[usize],
+    rank: &[f32],
+    limit: usize,
+    weights: &[f64],
+) -> Option<Vec<Vec<usize>>> {
+    for &id in arriving {
+        let members = columns
+            .iter_mut()
+            .filter(|members| {
+                members.len() < limit
+                    && members
+                        .iter()
+                        .any(|&k| rank[k].total_cmp(&rank[id]).is_eq())
+            })
+            .min_by_key(|members| column_weight(members, weights).to_bits())?;
+        insert_by_rank(members, id, rank);
+    }
+    Some(columns)
+}
+
+fn birth_columns(
+    present: &[Vec<usize>],
+    arriving: &[usize],
+    rank: &[f32],
+    goal: &Layout,
+    weights: &[f64],
+) -> Vec<Slots> {
+    let ranked = forecast_births(present.to_vec(), arriving, rank);
+    let spread = spread_births(present.to_vec(), arriving, rank, goal, weights);
+    let tied = tied_births(
+        present.to_vec(),
+        arriving,
+        rank,
+        goal.column_depth(),
+        weights,
+    );
+    let mut tail = present.to_vec();
+    let last = tail.last_mut().expect("occupied field");
+    for &id in arriving {
+        insert_by_rank(last, id, rank);
+    }
+
+    let mut choices = Vec::new();
+    for columns in [Some(ranked), Some(spread), tied, Some(tail)]
+        .into_iter()
+        .flatten()
+    {
+        let slots = Slots(columns);
+        if !choices.contains(&slots) {
+            choices.push(slots);
+        }
+    }
+    choices
+}
+
+/// While waiting to open a column, avoid growing the deepest stack past a
+/// majority unless a spare row remains and the ordered layout fits its shares.
+fn keeps_room(
+    survivors: &Layout,
+    goal: &Layout,
+    layout: &Layout,
+    weights: &[f64],
+) -> bool {
+    let rows = layout.column_depth();
+    let limit = goal.column_depth();
+    if survivors.columns.len() >= goal.columns.len()
+        || rows <= limit.max(survivors.column_depth())
+    {
+        return true;
+    }
+    if survivors
+        .columns
+        .iter()
+        .all(|column| column.members().count() >= limit)
+    {
+        return false;
+    }
+    rows * 2 <= layout.order().count()
+        || (endpoint::width_inversions(layout) == 0
+            && share_error(layout, weights) <= SHARE_TOLERANCE)
 }
 
 fn rank_births(
@@ -283,18 +427,12 @@ fn rank_births(
     weights: &[f64],
 ) {
     let wanted = Slots::from_layout(goal);
-    let limit = goal.column_depth();
     let priority = |layout: &Layout| {
         let error = share_error(layout, weights);
         let misses = error > SHARE_TOLERANCE;
-        let inversions = endpoint::width_inversions(layout);
-        // Repeated share misses can stack births in one column without a depth limit.
-        let excess = layout.column_depth().saturating_sub(limit);
         (
-            misses,
-            inversions != 0,
-            if misses { excess } else { 0 },
-            inversions,
+            endpoint::width_inversions(layout),
+            if misses { error.to_bits() } else { 0 },
             area_inversions(layout),
             Slots::from_layout(layout).disorder(&wanted),
             error.to_bits(),
@@ -327,11 +465,10 @@ pub(super) fn layouts(
         live_weights,
     );
     let present = Slots::from_layout(survivors).0;
-    // The forecast can avoid a later exchange while current counts size the tile.
+    // The forecast chooses the position while current counts size the tile.
     let forecast = birth_ranks.filter(|_| !arriving.is_empty() && !present.is_empty());
-    let ranked = forecast.map(|rank| forecast_births(present.clone(), arriving, rank));
-    let spread = forecast
-        .map(|rank| spread_births(present.clone(), arriving, rank, goal, &weights));
+    let placements =
+        forecast.map(|rank| birth_columns(&present, arriving, rank, goal, &weights));
     let mut joined = present.clone();
     match joined.last_mut() {
         Some(last) => last.extend(arriving),
@@ -367,21 +504,26 @@ pub(super) fn layouts(
     if counts.is_none() && arriving.is_empty() && survivors.settled_geometry_fits() {
         layouts.push(survivors.clone());
     }
-    let fit = |columns: Vec<Vec<usize>>| arrange(&builder, &columns, &weights);
-    let mut direct: Vec<_> = [ranked, spread, Some(joined)]
-        .into_iter()
-        .flatten()
-        .filter_map(fit)
-        .collect();
+    let fit = |columns: Vec<Vec<usize>>| arrangements(&builder, &columns, &weights);
+    // A plain append can strand a growing tile behind the whole snake.
+    let mut fallback = fit(joined);
+    let mut direct = Vec::new();
     let mut opened = fit(opened);
     let mut cuts: Vec<_> = [tail_cut, Some(cut)]
         .into_iter()
         .flatten()
-        .filter_map(fit)
+        .flat_map(fit)
         .collect();
-    if forecast.is_some() {
+    if let Some(placements) = placements {
+        for layout in placements.into_iter().flat_map(|slots| fit(slots.0)) {
+            if keeps_room(survivors, goal, &layout, &weights) {
+                direct.push(layout);
+            } else {
+                fallback.push(layout);
+            }
+        }
         // Try a new column before a recut because a transfer can stall a commit.
-        direct.extend(opened.take());
+        direct.append(&mut opened);
         rank_births(&mut direct, &mut cuts, goal, &weights);
     } else if !arriving.is_empty() {
         cuts.sort_by_cached_key(|layout| {
@@ -391,7 +533,7 @@ pub(super) fn layouts(
             )
         });
     }
-    for layout in direct.into_iter().chain(cuts).chain(opened) {
+    for layout in direct.into_iter().chain(fallback).chain(cuts).chain(opened) {
         if !layouts.contains(&layout) {
             layouts.push(layout);
         }
@@ -417,36 +559,40 @@ mod tests {
     }
 
     #[test]
-    fn a_heavier_right_column_can_share_width_only_within_tolerance() {
+    fn a_heavier_right_column_keeps_the_unpooled_alternative() {
         let builder = two_pairs(1.0);
-        for (right, inversions) in [(1.25, 0), (2.0, 1), (5.0, 1)] {
+        for right in [1.25, 2.0, 5.0] {
             let weights = [1.0, 1.0, right, right];
-            let held = arrange(&builder, &[vec![0, 1], vec![2, 3]], &weights).unwrap();
-            let error = share_error(&held, &weights);
-            assert!(
-                error <= SHARE_TOLERANCE,
-                "right={right} share error {error}"
+            let layouts = arrangements(&builder, &[vec![0, 1], vec![2, 3]], &weights);
+            let [ordered, original] = layouts.as_slice() else {
+                panic!("expected both width choices for {right}");
+            };
+            assert_eq!(endpoint::width_inversions(ordered), 0);
+            assert_eq!(
+                share_error(ordered, &weights) <= SHARE_TOLERANCE,
+                right < 2.0
             );
-            assert_eq!(endpoint::width_inversions(&held), inversions);
+            assert_eq!(endpoint::width_inversions(original), 1);
+            assert!(share_error(original, &weights) <= SHARE_TOLERANCE);
         }
     }
 
     #[test]
     fn a_column_within_tolerance_can_still_oversize_its_smallest_row() {
         let weights = [1.0, 5.0, 4.0, 3.0];
-        let held =
-            arrange(&two_pairs(1.0), &[vec![0, 1], vec![2, 3]], &weights).unwrap();
-        let error = share_error(&held, &weights);
-        assert!(error <= SHARE_TOLERANCE, "share error {error}");
-        assert_eq!(endpoint::width_inversions(&held), 1);
+        let layouts =
+            arrangements(&two_pairs(1.0), &[vec![0, 1], vec![2, 3]], &weights);
+        assert!(share_error(&layouts[0], &weights) > SHARE_TOLERANCE);
+        assert!(share_error(&layouts[1], &weights) <= SHARE_TOLERANCE);
     }
 
     #[test]
     fn a_twentyfold_weight_difference_keeps_the_narrow_column_at_its_aspect_limit() {
         let weights = [1.0, 1.0, 20.0, 20.0];
-        let held =
-            arrange(&two_pairs(1.0), &[vec![0, 1], vec![2, 3]], &weights).unwrap();
-        let size = held.tiles[0].unwrap().pixels();
+        let layouts =
+            arrangements(&two_pairs(1.0), &[vec![0, 1], vec![2, 3]], &weights);
+        assert!((share_error(&layouts[0], &weights) - 9.5).abs() < 0.001);
+        let size = layouts[1].tiles[0].unwrap().pixels();
         assert!((f64::from(size.y) - TALL_CAP * f64::from(size.x)).abs() < 0.001);
     }
 
@@ -457,11 +603,19 @@ mod tests {
         let weights = [1.0, 4.0, 5.0, 1.0];
         let pooled = [builder.width() * 0.5; 2];
         assert!(place(&builder, &columns, &weights, &pooled).is_none());
-        let held = arrange(&builder, &columns, &weights).unwrap();
-        assert_eq!(endpoint::width_inversions(&held), 1);
+        let layouts = arrangements(&builder, &columns, &weights);
+        assert_eq!(layouts.len(), 1);
+        assert_eq!(endpoint::width_inversions(&layouts[0]), 1);
     }
 
     fn first_birth_layout<const N: usize>(counts: [f32; N]) -> Layout {
+        forecast_birth_layout(counts, counts)
+    }
+
+    fn forecast_birth_layout<const N: usize>(
+        counts: [f32; N],
+        forecast: [f32; N],
+    ) -> Layout {
         let mut space = Space::new(4.0, 1.0);
         space.motion.max_reorder_lag = u32::MAX;
         let mut present = [true; N];
@@ -474,23 +628,72 @@ mod tests {
             &[N - 1],
             space,
             Some(&counts),
-            Some(&counts),
+            Some(&forecast),
         )
         .remove(0)
     }
 
     #[test]
-    fn a_birth_prefers_shares_within_tolerance_to_ordered_widths() {
+    fn a_birth_prefers_ordered_widths_even_when_only_an_inversion_meets_tolerance() {
         let counts = [2.0, 1.0, 2.0];
         let held = first_birth_layout(counts);
         let error = share_error(&held, &counts.map(f64::from));
-        assert!(error <= SHARE_TOLERANCE, "share error {error}");
-        assert_eq!(endpoint::width_inversions(&held), 1);
+        assert!(error > SHARE_TOLERANCE, "share error {error}");
+        assert_eq!(endpoint::width_inversions(&held), 0);
+    }
+
+    #[test]
+    fn a_twentyfold_birth_takes_the_least_error_ordered_placement() {
+        let builder = two_pairs(1.0);
+        let counts = [1.0, 1.0, 20.0, 20.0];
+        let weights = counts.map(f64::from);
+        let widths = [builder.width() * 0.5; 2];
+        let before =
+            place(&builder, &[vec![0, 1], vec![2]], &weights, &widths).unwrap();
+        let goal = endpoint::select(builder.space, &counts, &[true; 4], &before);
+        let (held, _) = super::super::constructive::held_route(
+            &before,
+            &goal,
+            builder.space,
+            u128::MAX,
+            Some(&counts),
+            Some(&counts),
+        )
+        .unwrap();
+        // Equal columns minimise the width of the small rows on the left.
+        let best =
+            place(&builder, &[vec![3, 0, 1], vec![2]], &weights, &widths).unwrap();
+        assert!(held.settled_geometry_fits());
+        assert_eq!(endpoint::width_inversions(&held), 0);
+        assert_eq!(held, best);
+        let pairs =
+            place(&builder, &[vec![0, 1], vec![2, 3]], &weights, &widths).unwrap();
+        let error = share_error(&held, &weights);
+        assert!(error > SHARE_TOLERANCE);
+        assert!(error < share_error(&pairs, &weights));
+        assert!(area_inversions(&held) > area_inversions(&pairs));
+    }
+
+    #[test]
+    fn a_forecast_leader_can_fit_the_tail_within_tolerance() {
+        let counts = [5.0, 3.0, 1.0, 1.0];
+        let held = forecast_birth_layout(counts, [5.0, 3.0, 1.0, 6.0]);
+        assert_eq!(endpoint::width_inversions(&held), 0);
+        assert!(share_error(&held, &counts.map(f64::from)) <= SHARE_TOLERANCE);
+    }
+
+    #[test]
+    fn a_share_miss_does_not_stack_three_of_four_tiles_in_one_column() {
+        let held = first_birth_layout([4.0, 3.0, 2.0, 1.0]);
+        assert_eq!(held.column_depth(), 2);
+        assert_eq!(endpoint::width_inversions(&held), 0);
     }
 
     #[test]
     fn a_birth_within_tolerance_prefers_ordered_widths_to_matching_goal_columns() {
-        let held = first_birth_layout([5.0, 3.0, 4.0]);
+        let counts = [5.0, 3.0, 4.0];
+        let held = first_birth_layout(counts);
+        assert!(share_error(&held, &counts.map(f64::from)) <= SHARE_TOLERANCE);
         assert_eq!(endpoint::width_inversions(&held), 0);
     }
 
@@ -521,11 +724,10 @@ mod tests {
             space,
         );
         let weights = counts.map(f64::from);
-        let survivors =
-            arrange(&builder, &[vec![0, 1]], &weights).expect("survivors fit");
-        let goal = arrange(&builder, &[vec![0], vec![1], vec![2]], &weights)
-            .expect("the goal fits");
-        assert!(arrange(&builder, &[vec![0, 1, 2]], &weights).is_none());
+        let survivors = arrangements(&builder, &[vec![0, 1]], &weights).remove(0);
+        let goal =
+            arrangements(&builder, &[vec![0], vec![1], vec![2]], &weights).remove(0);
+        assert_eq!(arrangements(&builder, &[vec![0, 1, 2]], &weights), []);
         let layouts = layouts(&survivors, &goal, &[2], space, Some(&counts), None);
         assert_eq!(Slots::from_layout(&layouts[0]), Slots::from_layout(&goal));
     }

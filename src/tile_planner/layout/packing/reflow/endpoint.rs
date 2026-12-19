@@ -20,12 +20,10 @@ fn count_f64(count: usize) -> f64 {
     f64::from(u32::try_from(count).expect("bounded columns"))
 }
 
-/// Even out inverted widths only when each column stays within its share tolerance.
-pub(super) fn rebalanced_widths(
-    widths: impl Iterator<Item = f64> + Clone,
-) -> Option<Vec<f64>> {
+/// Share the combined width equally wherever a later column is wider.
+pub(super) fn pooled_widths(widths: impl Iterator<Item = f64>) -> Vec<f64> {
     let mut pools = Vec::new();
-    for width in widths.clone() {
+    for width in widths {
         pools.push((width, 1));
         while let [.., (left, left_count), (right, right_count)] = pools[..] {
             if left + 1e-9 >= right {
@@ -40,12 +38,6 @@ pub(super) fn rebalanced_widths(
     pools
         .into_iter()
         .flat_map(|(width, count)| std::iter::repeat_n(width, count))
-        .zip(widths)
-        .map(|(width, original)| {
-            ((1.0 - SHARE_TOLERANCE)..=(1.0 + SHARE_TOLERANCE))
-                .contains(&(width / original))
-                .then_some(width)
-        })
         .collect()
 }
 
@@ -452,12 +444,17 @@ impl Field {
     /// `bands` with widths evened where a later column is wider than an earlier one, when
     /// every column stays within the rank 4 tolerance of its share and still fits.
     fn rebalanced(&self, weights: &[f64], bands: &[Band]) -> Option<Vec<Band>> {
-        let widths = rebalanced_widths(bands.iter().map(|band| band.width))?;
+        let widths = pooled_widths(bands.iter().map(|band| band.width));
         let total = weights.iter().sum();
         bands
             .iter()
             .zip(widths)
             .map(|(band, width)| {
+                if !((1.0 - SHARE_TOLERANCE)..=(1.0 + SHARE_TOLERANCE))
+                    .contains(&(width / band.width))
+                {
+                    return None;
+                }
                 self.fitted_band(weights, band.start, band.stop, total, width)
             })
             .collect()

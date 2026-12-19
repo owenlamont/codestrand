@@ -1587,11 +1587,11 @@ pub(crate) mod tests {
     const TWO_INVERSIONS: [[f32; 4]; 2] =
         [[13.0, 12.0, 11.0, 10.0], [12.0, 13.0, 10.0, 11.0]];
 
-    fn independent_order_during_casts(
+    fn independent_layout_during_casts(
         [opening, next]: [[f32; 4]; 2],
         flight: usize,
         commits: &[Service],
-    ) -> Vec<usize> {
+    ) -> Layout {
         let mut rows = vec![next.to_vec(); 201];
         rows[0] = opening.to_vec();
         let mut space = Space::new(4.0, 1.0);
@@ -1618,20 +1618,20 @@ pub(crate) mod tests {
                 service.tick
             );
         }
-        plan.sample(190).order().collect()
+        plan.sample(190)
     }
 
     #[test]
-    fn unlimited_lag_prefers_a_sorted_snake_to_more_tiles_in_their_goal_columns() {
+    fn unlimited_lag_prefers_goal_columns_then_snake_order() {
         let counts = [[4.0, 3.0, 2.0, 1.0], [12.0, 13.0, 11.0, 10.0]];
         let commits = [Service {
             tick: 71,
             repository: 3,
         }];
-        assert_eq!(
-            independent_order_during_casts(counts, 12, &commits),
-            [1, 0, 2, 3]
-        );
+        let held = independent_layout_during_casts(counts, 12, &commits);
+        // Moving 1 beside 0 fixes its column and keeps 2 and 3 at their ranks.
+        assert_eq!(held.columns[0].members().collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(held.order().collect::<Vec<_>>(), [0, 1, 2, 3]);
     }
 
     /// The pair away from the served tile sorts while its rays land, whether the casts
@@ -1647,7 +1647,9 @@ pub(crate) mod tests {
             .collect();
         for flight in [1, 12] {
             assert_eq!(
-                independent_order_during_casts(TWO_INVERSIONS, flight, &commits),
+                independent_layout_during_casts(TWO_INVERSIONS, flight, &commits)
+                    .order()
+                    .collect::<Vec<_>>(),
                 [0, 1, 3, 2]
             );
         }
@@ -1660,7 +1662,9 @@ pub(crate) mod tests {
         let commits =
             [(51, 0), (131, 2)].map(|(tick, repository)| Service { tick, repository });
         assert_eq!(
-            independent_order_during_casts(TWO_INVERSIONS, 12, &commits),
+            independent_layout_during_casts(TWO_INVERSIONS, 12, &commits)
+                .order()
+                .collect::<Vec<_>>(),
             [0, 1, 3, 2]
         );
     }
