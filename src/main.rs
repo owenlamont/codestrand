@@ -270,10 +270,10 @@ struct Source {
     gutter: f32,
 
     /// Maximum displayed commits to defer a tile reorder (0–4294967295, both inclusive).
-    /// Zero reorders eagerly. At 4294967295 there is no forced deadline. At a finite deadline, commits to moving tiles wait while in-flight rays
+    /// Zero reorders eagerly. At 4294967295, the default, there is no forced deadline. At a finite deadline, commits to moving tiles wait while in-flight rays
     /// land and the tiles move. Other tiles can still serve commits in order.
     /// The deadline is best effort when the planning limit prevents a ranked route.
-    #[arg(long, default_value_t = 100, value_name = "COMMITS")]
+    #[arg(long, default_value_t = u32::MAX, value_name = "COMMITS")]
     max_reorder_lag: u32,
     /// Maximum contributor pause per overdue tile move, in seconds (0–86400 inclusive). Below 1/60 s no pause is allowed.
     #[arg(long, default_value_t = 0.0, value_parser = reorder_pause, value_name = "SECONDS")]

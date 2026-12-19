@@ -72,7 +72,6 @@ impl Key {
             .collect();
         let count = rectangles.len() / 2;
         Layout {
-            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: rectangles[..count].to_vec(),
             gutters: rectangles[count..].to_vec(),
@@ -176,6 +175,7 @@ pub(super) fn compact_edges(
         let (done, rest) = edges.split_at_mut(next);
         super::pivot::hoist_alignment(&mut done[index].1, &mut rest[0].1, space);
     }
+    super::construct::fold_share_resizes(&mut edges);
     for (mut group, moves) in edges {
         motions.extend(moves.into_iter().filter_map(Compact::new));
         group.end = motions.len();
@@ -213,6 +213,10 @@ thread_local! {
     /// Skips the constructive baseline and searches with this much work.
     pub(super) static BACKSTOP_WORK: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    /// Counts route searches on this thread, each of which may spend the event's
+    /// planning time.
+    pub(super) static ROUTE_SEARCHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// The constructive route, or the work allowed to search for one without it.
@@ -237,6 +241,8 @@ pub(super) fn plan_with_budget(
     source_tick: usize,
     budget: Budget,
 ) -> Result<Option<Plan>, Error> {
+    #[cfg(test)]
+    ROUTE_SEARCHES.set(ROUTE_SEARCHES.get() + 1);
     let mut plan = match baseline(before, goal, space, limit) {
         Ok(plan) => plan,
         Err(work) => {
@@ -264,6 +270,17 @@ pub(super) fn plan_with_budget(
         return Ok(Some(plan));
     }
     depth::improve(before, goal, space, limit, source_tick, plan, budget).map(Some)
+}
+
+/// The constructive route alone, for a quick try that must not spend the event's
+/// planning time on improving it.
+pub(super) fn constructive_route(
+    before: &Layout,
+    goal: &Layout,
+    space: Space,
+    limit: u128,
+) -> Option<Plan> {
+    baseline(before, goal, space, limit).ok()
 }
 
 fn compact_bytes(motions: &Vec<Compact>) -> u128 {
@@ -451,7 +468,6 @@ mod tests {
                 .collect();
             align_drawn_layout(
                 &Layout {
-                    allow_title_gap: false,
                     minimum_heads: std::sync::Arc::default(),
                     tiles,
                     gutters,
@@ -548,7 +564,7 @@ mod tests {
         let space = Space::new(4.0, 1.0);
         for (sizes, actions) in [
             (
-                vec![3],
+                vec![3, 1],
                 vec![Action::SettledSwap(0, 1), Action::SettledSwap(0, 2)],
             ),
             (vec![2, 2], vec![Action::Swap(1, 2), Action::Swap(0, 2)]),
@@ -584,7 +600,7 @@ mod tests {
             let mut sequence = super::super::sequence::Sequence::grouped(
                 before, current, motions, groups,
             );
-            sequence.finish_started(1);
+            assert!(sequence.finish_started(1));
             assert!(Key::new(&sequence.after) == Key::new(&first_end.unwrap()));
             sequence.audit(space);
             let target = columns(&sizes);
@@ -603,15 +619,12 @@ mod tests {
             .audit(space);
         }
     }
+
     #[test]
     fn bounded_improvement_returns_the_same_audited_route_on_every_thread_count() {
         let space = Space::new(4.0, 1.0);
         let before = columns(&[3, 3]);
-        let mut goal = before.clone();
-        for ids in [&mut goal.tiles, &mut goal.gutters] {
-            ids.reverse();
-        }
-        Builder::columns(&mut goal, &[vec![5, 4, 3], vec![2, 1, 0]]);
+        let goal = before.swapped(0, 1).swapped(0, 4);
         let run = |threads| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -770,7 +783,6 @@ mod tests {
     fn columns(counts: &[usize]) -> Layout {
         let count = counts.iter().sum();
         let mut layout = Layout {
-            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; count],
             gutters: vec![None; count],
@@ -808,6 +820,22 @@ mod tests {
         assert_eq!(plan.primitives, order_bound::estimate(&before, &goal));
         super::super::sequence::Sequence::from_compact(before, goal, plan.motions)
             .audit(space);
+    }
+
+    #[test]
+    fn the_baseline_swaps_crossed_rows_in_one_batch() {
+        let space = Space::new(4.0, 1.0);
+        let before = columns(&[3, 3]);
+        let goal = before.swapped(2, 3).swapped(1, 4).swapped(0, 5);
+        let baseline =
+            constructive::plan(&before, &goal, space, 128 * 1024 * 1024).unwrap();
+        assert_eq!(
+            baseline.actions,
+            [Action::SeamSwap {
+                seam: 1,
+                rows: 0b111
+            }]
+        );
     }
 
     #[test]
@@ -1175,7 +1203,6 @@ mod tests {
     fn nine_place_walk_is_one_planned_insert() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 10],
             gutters: vec![None; 10],

@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "linux")]
 use codestrand_tile_planner_tests::{
-    MotionOptions, RepositoryExit, Services, Timeline, plan_with_head_sizes,
+    MotionOptions, RepositoryExit, Services, Timeline, plan_with_options,
 };
 #[cfg(target_os = "linux")]
 use gungraun::{library_benchmark, library_benchmark_group, main};
@@ -33,15 +33,7 @@ fn plan(
         .build()
         .unwrap()
         .install(|| {
-            plan_with_head_sizes(
-                timeline,
-                4.0,
-                128 << 20,
-                None,
-                Services::default(),
-                &[],
-                motion,
-            )
+            plan_with_options(timeline, 4.0, 128 << 20, None, Services::default(), motion)
             .unwrap()
             .plan
             .last_tick()

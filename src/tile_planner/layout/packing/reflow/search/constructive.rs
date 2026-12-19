@@ -319,6 +319,24 @@ impl Route<'_> {
         }
     }
 
+    /// Swaps every batch of rows that cross a seam towards their goal columns in one
+    /// move each, as the search would, before the guests are inserted one by one.
+    fn seam_batches(&mut self) -> Option<()> {
+        let wanted = Slots::from_layout(self.goal);
+        loop {
+            let slots = Slots::from_layout(&self.current);
+            let Some((action, edge)) = slots
+                .actions(&wanted)
+                .into_iter()
+                .filter(|action| matches!(action, Action::SeamSwap { .. }))
+                .find_map(|action| self.candidate(action))
+            else {
+                return Some(());
+            };
+            self.append(action, edge)?;
+        }
+    }
+
     /// Moves the guest one column towards a neighbour that only empty columns
     /// separate it from, leaving the tile order unchanged.
     fn step_into_empty_column(&mut self, source: usize, towards: usize) -> Option<()> {
@@ -446,24 +464,8 @@ fn reach(
     {
         return membership_plan(before, goal, space, limit, over);
     }
-    let present: Vec<_> = before
-        .columns
-        .iter()
-        .flat_map(super::super::columns::Column::members)
-        .collect();
     let wanted = Slots::from_layout(goal);
     let order: Vec<_> = wanted.0.iter().flatten().copied().collect();
-    if present.len() != order.len() || present.iter().any(|id| !order.contains(id)) {
-        return None;
-    }
-    let kept = kept_members(&present, &order);
-    let crosses_columns = present.iter().filter(|id| !kept.contains(id)).any(|&id| {
-        before
-            .columns
-            .iter()
-            .position(|column| column.members().any(|member| member == id))
-            != wanted.0.iter().position(|members| members.contains(&id))
-    });
     for across in [true, false] {
         let mut route = Route {
             goal,
@@ -478,6 +480,29 @@ fn reach(
             peak: 0,
             over,
         };
+        if route.seam_batches().is_none() {
+            continue;
+        }
+        let present: Vec<_> = route
+            .current
+            .columns
+            .iter()
+            .flat_map(super::super::columns::Column::members)
+            .collect();
+        if present.len() != order.len() || present.iter().any(|id| !order.contains(id))
+        {
+            return None;
+        }
+        let kept = kept_members(&present, &order);
+        let crosses_columns =
+            present.iter().filter(|id| !kept.contains(id)).any(|&id| {
+                route
+                    .current
+                    .columns
+                    .iter()
+                    .position(|column| column.members().any(|member| member == id))
+                    != wanted.0.iter().position(|members| members.contains(&id))
+            });
         if crosses_columns && route.make_room().is_none() {
             continue;
         }
@@ -507,9 +532,7 @@ pub(in super::super) enum Stuck {
 }
 
 /// A deferred reorder's route: the event's archives and births only, ending at
-/// the first layout from `hold::layouts` that the approved motions reach. It
-/// tries layouts inside the aspect caps first, with titles and then without,
-/// and logs a title or aspect shortfall it settles for.
+/// the first layout from `hold::layouts` that the approved motions reach.
 pub(in super::super) fn membership_only(
     before: &Layout,
     goal: &Layout,
@@ -528,12 +551,8 @@ pub(in super::super) fn held_route(
     birth_ranks: Option<&[f32]>,
 ) -> Result<(Layout, Plan), Stuck> {
     let over = Cell::new(None);
-    let untitled = Layout {
-        allow_title_gap: true,
-        ..before.clone()
-    };
-    let [(titled, titled_loose), (bare, bare_loose)] =
-        [before, &untitled].map(|start| {
+    let (held, plan) = std::iter::once(before)
+        .flat_map(|start| {
             let mut survivors = Route {
                 goal,
                 space,
@@ -547,7 +566,7 @@ pub(in super::super) fn held_route(
                 peak: 0,
                 over: &over,
             };
-            survivors
+            let layouts = survivors
                 .archive_departing(start, &Slots::from_layout(goal))
                 .map_or_else(Default::default, |arriving| {
                     super::hold::layouts(
@@ -558,29 +577,17 @@ pub(in super::super) fn held_route(
                         weights,
                         birth_ranks,
                     )
-                })
-        });
-    let (held, plan) = [
-        (before, titled),
-        (&untitled, bare),
-        (before, titled_loose),
-        (&untitled, bare_loose),
-    ]
-    .into_iter()
-    .flat_map(|(start, layouts)| layouts.into_iter().map(move |held| (start, held)))
-    .find_map(|(start, held)| {
-        reach(start, &held, space, limit, &over).map(|plan| (held, plan))
-    })
-    .ok_or_else(|| over.get().map_or(Stuck::Field, Stuck::Memory))?;
-    if held.allow_title_gap && !before.allow_title_gap {
-        eprintln!(
-            "tile planning deferred_title_gap repositories={}",
-            held.tiles.iter().flatten().count()
-        );
-    }
-    let excess = super::hold::excess(&held);
-    if excess > 1.0 + 1e-6 {
-        eprintln!("tile planning deferred_aspect_excess={excess:.3}");
+                });
+            layouts.into_iter().map(move |held| (start, held))
+        })
+        .find_map(|(start, held)| {
+            reach(start, &held, space, limit, &over).map(|plan| (held, plan))
+        })
+        .ok_or_else(|| over.get().map_or(Stuck::Field, Stuck::Memory))?;
+    if birth_ranks.is_some()
+        && let Some(counts) = weights
+    {
+        super::hold::report_shortfall(&held, counts);
     }
     Ok((held, plan))
 }

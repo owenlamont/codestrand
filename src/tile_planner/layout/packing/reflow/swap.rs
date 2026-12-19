@@ -33,6 +33,28 @@ pub(super) fn moving_glass(
     }
 }
 
+/// `a` with each edge moved up to `reach` towards its place in `b`, as a resize
+/// moves edges: at one speed, each stopping where it lands.
+pub(super) fn eased(a: Tile, b: Tile, reach: Vec2) -> Tile {
+    Tile {
+        low: a.low + (b.low - a.low).clamp(-reach, reach),
+        high: a.high + (b.high - a.high).clamp(-reach, reach),
+    }
+}
+
+/// `fraction` eased in and out, so a carried resize starts and ends at rest and never
+/// jolts against the motion before or after it.
+pub(super) fn smoothstep(fraction: Vec2) -> Vec2 {
+    fraction * fraction * (Vec2::splat(3.0) - 2.0 * fraction)
+}
+
+/// The farthest any edge moves from `from` to `to`, in pixels, as a distance on each
+/// axis: edges move at one pixel speed whichever way they run, as in a resize.
+fn farthest(from: &Layout, to: &Layout) -> Vec2 {
+    let pixels = framing::VIEWPORT * 0.5;
+    Vec2::splat(edge_travel(from, to)) / pixels
+}
+
 pub(super) fn edge_travel(from: &Layout, to: &Layout) -> f32 {
     let pixels = framing::VIEWPORT * 0.5;
     from.tiles
@@ -78,6 +100,8 @@ pub(super) struct Swap {
     paths: Vec<Path>,
     liquids: Vec<super::liquid::Liquid>,
     lone: Option<Lone>,
+    /// The farthest a carried share resize moves an edge on each axis.
+    reach: Vec2,
 }
 
 /// A move of one guest tile and its neighbours rather than of swapped pairs.
@@ -190,6 +214,20 @@ struct Path {
     flip_cross: bool,
     spans: [usize; 4],
     minimum_heads: [Vec2; 2],
+    /// Where the pair lands when the swap also carries the share resize after it.
+    retarget: Option<Retarget>,
+}
+
+/// The pair's final rectangle and the swap's cuts as fractions of the rectangle, for a
+/// swap that grows into resized cells while it runs.
+#[derive(Clone, Copy, Debug)]
+struct Retarget {
+    end: Tile,
+    /// The farthest the resize moves an edge on each axis.
+    reach: Vec2,
+    cut: f32,
+    middle: f32,
+    finish: f32,
 }
 
 impl Swap {
@@ -298,6 +336,7 @@ impl Swap {
             lone: Some(Lone::Transfer(super::transfer::Transfer::plan(
                 from, target, guest, space,
             )?)),
+            reach: Vec2::ZERO,
         })
     }
 
@@ -323,6 +362,7 @@ impl Swap {
             lone: Some(Lone::Pivot(super::pivot::Pivot::plan(
                 stacked, opened, guest, space, closing,
             )?)),
+            reach: Vec2::ZERO,
         })
     }
 
@@ -341,6 +381,7 @@ impl Swap {
             lone: Some(Lone::Slide(super::slide::Slide::plan(
                 from, target, guest, space,
             )?)),
+            reach: Vec2::ZERO,
         })
     }
     pub(super) fn exchange(
@@ -472,6 +513,7 @@ impl Swap {
             paths,
             liquids,
             lone: None,
+            reach: Vec2::ZERO,
         })
     }
 
@@ -540,6 +582,7 @@ impl Swap {
             paths,
             liquids: Vec::new(),
             lone: None,
+            reach: Vec2::ZERO,
         })
     }
 
@@ -578,6 +621,13 @@ impl Swap {
         if tick == 0 {
             return frame;
         }
+        self.resize_bystanders(
+            &self.from,
+            &self.target,
+            &mut frame,
+            tick,
+            &self.participants(),
+        );
         for path in &self.paths {
             let cells = path.frame(tick);
             for (index, &repository) in path.pair.iter().enumerate() {
@@ -592,6 +642,102 @@ impl Swap {
             lone.apply(&mut frame, tick);
         }
         frame
+    }
+
+    /// How far a swap that carries the share resize after it has resized every other
+    /// tile on `tick`; `None` for a swap that lands in its pair's own cells.
+    fn drift_at(&self, tick: usize) -> Option<Vec2> {
+        match &self.lone {
+            Some(Lone::Slide(slide)) => slide.drift_at(tick),
+            _ => self
+                .paths
+                .iter()
+                .find(|path| path.retarget.is_some())
+                .map(|path| path.drift_at(tick))
+                .or_else(|| {
+                    self.liquids.iter().find_map(|liquid| liquid.drift_at(tick))
+                }),
+        }
+    }
+
+    /// Resizes every tile of `frame` but `movers` from `from` towards `to` as far
+    /// as a retargeted swap has carried its resize on `tick`.
+    pub(super) fn resize_bystanders(
+        &self,
+        from: &Layout,
+        to: &Layout,
+        frame: &mut Layout,
+        tick: usize,
+        movers: &[usize],
+    ) {
+        let Some(s) = self.drift_at(tick) else {
+            return;
+        };
+        let ease = |from: Option<Tile>, to: Option<Tile>| {
+            Some(eased(from?, to?, s * self.reach))
+        };
+        for id in (0..frame.gutters.len()).filter(|id| !movers.contains(id)) {
+            if let Some(cell) = ease(from.gutters[id], to.gutters[id]) {
+                frame.gutters[id] = Some(cell);
+            }
+            if let Some(tile) = ease(from.tiles[id], to.tiles[id]) {
+                frame.tiles[id] = Some(tile);
+            }
+        }
+    }
+
+    /// How far a retargeted swap has carried its resize along `axis` on `tick`.
+    pub(super) fn carried(&self, tick: usize, axis: usize) -> f32 {
+        self.drift_at(tick).map_or(0.0, |drift| drift[axis])
+    }
+
+    /// This swap carrying on into `target`, a share resize of its own end, so the
+    /// pair lands straight in its resized cells while every other tile resizes
+    /// alongside; `None` when this swap cannot.
+    pub(super) fn retargeted(&self, target: &Layout) -> Option<Self> {
+        self.retargeted_within(target, farthest(&self.target, target))
+    }
+
+    /// The farthest any edge moves on each axis between two layouts, for a move that
+    /// carries a resize of more tiles than its own.
+    pub(super) fn reach(from: &Layout, to: &Layout) -> Vec2 {
+        farthest(from, to)
+    }
+
+    /// [`Self::retargeted`] with edges moving at most `reach` on each axis, shared
+    /// with tiles outside this swap.
+    pub(super) fn retargeted_within(
+        &self,
+        target: &Layout,
+        reach: Vec2,
+    ) -> Option<Self> {
+        let (paths, liquids, lone) =
+            match (self.paths.as_slice(), self.liquids.as_slice(), &self.lone) {
+                ([path], [], None) => (
+                    vec![path.retargeted(&self.target, target, reach)?],
+                    Vec::new(),
+                    None,
+                ),
+                ([], [liquid], None) => (
+                    Vec::new(),
+                    vec![liquid.retargeted(&self.from, target, reach)?],
+                    None,
+                ),
+                ([], [], Some(Lone::Slide(slide))) => (
+                    Vec::new(),
+                    Vec::new(),
+                    Some(Lone::Slide(slide.retargeted(target, reach)?)),
+                ),
+                _ => return None,
+            };
+        Some(Self {
+            from: self.from.clone(),
+            target: target.clone(),
+            paths,
+            liquids,
+            lone,
+            reach,
+        })
     }
 
     pub(super) fn trails(&self, tick: usize) -> Vec<(usize, Tile)> {
@@ -731,6 +877,7 @@ impl Path {
             flip_cross: upper_rotation,
             spans: [0; 4],
             minimum_heads: [from.minimum_head(a), from.minimum_head(b)],
+            retarget: None,
         };
         let phases = if rotation { 2 } else { 4 };
         if !(0..phases).all(|phase| swap.heads_fit(phase)) {
@@ -780,12 +927,14 @@ impl Path {
         self.spans.iter().sum()
     }
 
-    fn quads(&self, phase: usize, t: f32) -> [Tile; 4] {
-        let along = self.union.high[self.axis] - self.union.low[self.axis];
-        let cross = self.union.high[1 - self.axis] - self.union.low[1 - self.axis];
-        let cut = self.cut;
-        let middle = self.cross_cut;
-        let end = self.end_cut;
+    /// The phase's four rectangles in pair-local coordinates: the first tile's head and
+    /// tail, then the second's.
+    fn local(
+        phase: usize,
+        t: f32,
+        [along, cross]: [f32; 2],
+        [cut, middle, end]: [f32; 3],
+    ) -> [[f32; 4]; 4] {
         let length = match phase {
             0 | 3 => middle.max(cross - middle),
             1 => cut.max(along - cut),
@@ -793,7 +942,7 @@ impl Path {
         };
         let advance =
             |from: f32, to: f32| from + (to - from).clamp(-length * t, length * t);
-        let rectangles = match phase {
+        match phase {
             0 => [
                 [0.0, 0.0, cut, advance(cross, middle)],
                 [0.0, advance(cross, middle), cut, cross],
@@ -826,6 +975,39 @@ impl Path {
                 [0.0, advance(middle, 0.0), end, cross],
                 [end, advance(middle, cross), along, cross],
             ],
+        }
+    }
+
+    fn quads(&self, phase: usize, t: f32) -> [Tile; 4] {
+        let (origin, scale, rectangles) = if let Some(retarget) = self.retarget {
+            let room = eased(
+                self.union,
+                retarget.end,
+                self.drift(phase, t) * retarget.reach,
+            );
+            let unit = Self::local(
+                phase,
+                t,
+                [1.0, 1.0],
+                [retarget.cut, retarget.middle, retarget.finish],
+            );
+            (room.low, room.high - room.low, unit)
+        } else {
+            let size = self.union.high - self.union.low;
+            let along = size[self.axis];
+            let cross = size[1 - self.axis];
+            let local = Self::local(
+                phase,
+                t,
+                [along, cross],
+                [self.cut, self.cross_cut, self.end_cut],
+            );
+            (self.union.low, Vec2::ONE, local)
+        };
+        let cross = if self.retarget.is_some() {
+            1.0
+        } else {
+            (self.union.high - self.union.low)[1 - self.axis]
         };
         rectangles.map(|r| {
             let r = if self.flip_cross {
@@ -839,10 +1021,141 @@ impl Path {
                 [r[1], r[0], r[3], r[2]]
             };
             Tile {
-                low: self.union.low + Vec2::new(local[0], local[1]),
-                high: self.union.low + Vec2::new(local[2], local[3]),
+                low: origin + Vec2::new(local[0], local[1]) * scale,
+                high: origin + Vec2::new(local[2], local[3]) * scale,
             }
         })
+    }
+
+    /// How far a retargeted pair has grown towards its final rectangle at `t` through
+    /// `phase`, on each world axis. Each axis moves only in the phases whose heads
+    /// move along it, so no edge turns back where one phase hands over to the next.
+    fn drift(&self, phase: usize, t: f32) -> Vec2 {
+        let (along, cross) = match (self.rotation, phase) {
+            (true, 0) => (0.0, t),
+            (true, 1) => (t, 1.0),
+            (false, 0) => (0.0, 0.5 * t),
+            (false, 1) => (0.5 * t, 0.5),
+            (false, 2) => (0.5 + 0.5 * t, 0.5),
+            (false, 3) => (1.0, 0.5 + 0.5 * t),
+            _ => (1.0, 1.0),
+        };
+        let mut drift = Vec2::splat(cross);
+        drift[self.axis] = along;
+        smoothstep(drift)
+    }
+
+    fn drift_at(&self, mut tick: usize) -> Vec2 {
+        for (phase, &span) in self.spans.iter().enumerate() {
+            if tick < span {
+                return self.drift(phase, super::super::timing::progress(tick, span));
+            }
+            tick -= span;
+        }
+        Vec2::ONE
+    }
+
+    /// Lands the pair in its cells of `target`, which resizes this swap's own end, and
+    /// shares the swap's ticks among its phases again; `None` when the pair's final
+    /// cells are not this swap's arrangement or a head would cross its floor.
+    fn retargeted(
+        &self,
+        landing: &Layout,
+        target: &Layout,
+        reach: Vec2,
+    ) -> Option<Self> {
+        let [a, b] = self.pair;
+        let pick = |layout: &Layout| Some([layout.gutters[a]?, layout.gutters[b]?]);
+        let [land_a, land_b] = pick(landing)?;
+        let [end_a, end_b] = pick(target)?;
+        let envelope = |x: Tile, y: Tile| Tile {
+            low: x.low.min(y.low),
+            high: x.high.max(y.high),
+        };
+        let start = envelope(land_a, land_b);
+        let end = envelope(end_a, end_b);
+        let axis = self.axis;
+        let cross_axis = 1 - axis;
+        let start_size = start.high - start.low;
+        let end_size = end.high - end.low;
+        if (start.low - self.union.low).abs().max_element() > 1e-6
+            || (start.high - self.union.high).abs().max_element() > 1e-6
+            || !end_size.cmpgt(Vec2::ZERO).all()
+        {
+            return None;
+        }
+        let middle = if self.rotation {
+            let along_end = if self.flip_cross {
+                end.high[cross_axis] - end_a.low[cross_axis]
+            } else {
+                end_a.high[cross_axis] - end.low[cross_axis]
+            };
+            along_end / end_size[cross_axis]
+        } else {
+            0.5
+        };
+        let mut path = Self {
+            retarget: Some(Retarget {
+                end,
+                reach,
+                cut: self.cut / start_size[axis],
+                middle,
+                finish: (end_a.low[axis] - end.low[axis]) / end_size[axis],
+            }),
+            pair: self.pair,
+            union: self.union,
+            field: self.field,
+            glass: self.glass,
+            padding: self.padding,
+            axis,
+            cut: self.cut,
+            end_cut: self.end_cut,
+            cross_cut: self.cross_cut,
+            rotation: self.rotation,
+            flip_cross: self.flip_cross,
+            spans: self.spans,
+            minimum_heads: self.minimum_heads,
+        };
+        let phases = if self.rotation { 2 } else { 4 };
+        let landed = path.quads(phases - 1, 1.0);
+        let close = |x: Tile, y: Tile| {
+            (x.low - y.low)
+                .abs()
+                .max(x.high - y.high)
+                .abs()
+                .max_element()
+                < 1e-5
+        };
+        if !close(landed[0], end_a) || !close(landed[2], end_b) {
+            return None;
+        }
+        let fits = (0..phases).all(|phase| {
+            (0..=8_u8).all(|step| {
+                let rectangles = path.quads(phase, f32::from(step) / 8.0);
+                [0, 2].into_iter().all(|index| {
+                    !path
+                        .inset(rectangles[index])
+                        .pixels()
+                        .cmplt(path.minimum_heads[index / 2])
+                        .any()
+                })
+            })
+        });
+        if !fits {
+            return None;
+        }
+        let travels: [f32; 4] = std::array::from_fn(|phase| {
+            if phase < phases {
+                // Every other tile resizes too; an eased drift peaks at 1.5 times its mean.
+                let drift = (path.drift(phase, 1.0) - path.drift(phase, 0.0)).abs();
+                let pixels = drift * reach * framing::VIEWPORT * 0.5;
+                path.phase_travel(phase).max(1.5 * pixels.max_element())
+            } else {
+                0.0
+            }
+        });
+        path.spans = super::super::timing::split(self.duration(), travels);
+        Some(path)
     }
 
     fn frame(&self, mut tick: usize) -> [Tile; 4] {
@@ -908,7 +1221,6 @@ mod tests {
 
     fn from_cells(cells: &[[f64; 4]]) -> Layout {
         Layout {
-            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             columns: Vec::new(),
             gutters: cells
@@ -1127,7 +1439,6 @@ mod tests {
             high: DVec2::new(x + 240.0, 240.0),
         });
         Layout {
-            allow_title_gap: false,
             columns: Vec::new(),
             tiles: cells
                 .iter()
@@ -1210,7 +1521,6 @@ mod tests {
         }
         .tile();
         let from = Layout {
-            allow_title_gap: false,
             columns: Vec::new(),
             minimum_heads: std::sync::Arc::default(),
             tiles: cells

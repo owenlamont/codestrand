@@ -111,20 +111,10 @@ pub(crate) fn plan(
     memory_limit: u128,
     planning_time: Option<std::time::Duration>,
     services: crate::tile_planner::Services<'_>,
-    minimum_heads: &[Vec2],
     motion: crate::tile_planner::MotionOptions,
 ) -> Result<crate::tile_planner::Planned, crate::tile_planner::Error> {
     use crate::tile_planner::{Error, Planned};
     let repositories = timeline.births.len();
-    if (!minimum_heads.is_empty() && minimum_heads.len() != repositories)
-        || minimum_heads
-            .iter()
-            .any(|size| !size.is_finite() || size.min_element() < 0.0)
-    {
-        return Err(Error::InvalidTimeline(
-            "minimum head sizes must match repositories and be finite and nonnegative",
-        ));
-    }
     if services
         .commits
         .windows(2)
@@ -176,7 +166,7 @@ pub(crate) fn plan(
         .sqrt()
         .max(1.0);
     Ok(Planned {
-        plan: crate::tile_planner::MotionPlan::compile_with_head_sizes(
+        plan: crate::tile_planner::MotionPlan::compile_with_services(
             timeline,
             Space {
                 motion,
@@ -185,10 +175,6 @@ pub(crate) fn plan(
             memory_limit,
             planning_time,
             services,
-            &minimum_heads
-                .iter()
-                .map(|size| *size * growth)
-                .collect::<Vec<_>>(),
         )?,
         growth,
     })

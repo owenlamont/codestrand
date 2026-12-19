@@ -12,6 +12,8 @@ pub(in super::super) struct Cross {
     cells: Vec<Tile>,
     heads: [Vec<Tile>; 6],
     end_cells: Vec<Tile>,
+    /// Each head inside its shifted cell, before the receiving column restacks.
+    end_heads: Vec<Tile>,
     field: Tile,
     gap: Vec2,
     /// Reference pixels each phase's edges move a tick.
@@ -233,6 +235,9 @@ impl Cross {
         }) {
             return None;
         }
+        let end_heads = Self::approach_restack(&mut heads, |index, head| {
+            source.head_fits(slots[index], head)
+        });
         let mut motion = Self {
             source: source.clone(),
             target,
@@ -240,6 +245,7 @@ impl Cross {
             cells,
             heads,
             end_cells,
+            end_heads,
             field,
             gap: padding,
             steps: [0.0; 5],
@@ -249,6 +255,40 @@ impl Cross {
         };
         motion.time(space.motion.speed.ticks(Move::CrossColumnInsert))?;
         Some(motion)
+    }
+
+    /// Moves each head's end of the crossing towards where the restack takes it, as far
+    /// as its shifted cell allows, so no edge turns back when the restack starts.
+    /// Returns the heads that fill their shifted cells.
+    fn approach_restack(
+        heads: &mut [Vec<Tile>; 6],
+        fits: impl Fn(usize, Tile) -> bool,
+    ) -> Vec<Tile> {
+        let filling = heads[4].clone();
+        for (index, cell) in filling.iter().enumerate() {
+            let restacked = heads[5][index];
+            let head = Tile {
+                low: restacked.low.clamp(cell.low, cell.high),
+                high: restacked.high.clamp(cell.low, cell.high),
+            };
+            if head.high.cmpgt(head.low).all() && fits(index, head) {
+                heads[4][index] = head;
+            }
+        }
+        filling
+    }
+
+    /// Ends the motion where the passed rows shifted into each other's cells, dropping
+    /// the last phase that restacks the receiving column, and retimes the rest.
+    pub fn skip_restack(&mut self) -> Option<()> {
+        for (local, &id) in self.slots.iter().enumerate() {
+            self.target.gutters[id] = Some(self.end_cells[local]);
+            self.target.tiles[id] = Some(self.end_heads[local]);
+        }
+        self.heads[4].clone_from(&self.end_heads);
+        self.heads[5].clone_from(&self.end_heads);
+        let ticks = self.spans.iter().sum();
+        self.time(ticks)
     }
 
     /// Splits `ticks` over the phases by travel and sets each phase's edge speed.

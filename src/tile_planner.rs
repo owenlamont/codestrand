@@ -16,6 +16,8 @@ pub(crate) mod diagnostics;
 
 pub use layout::packing::reflow::Layout;
 #[cfg(test)]
+pub(crate) use layout::packing::reflow::motion_checks::PlaybackAudit;
+#[cfg(test)]
 pub(crate) use layout::packing::reflow::motion_checks::verify as verify_cover;
 pub use layout::packing::reflow::paced::Program as MotionPlan;
 #[cfg(test)]
@@ -118,7 +120,6 @@ impl MotionSpeed {
 
     /// Reference pixels no edge moves in one tick unless it jumps: twice the viewport's
     /// width over the shortest move in the duration table.
-    #[cfg(test)]
     pub(crate) fn jump_px(self) -> f32 {
         2.0 * model::framing::VIEWPORT.x
             / model::count(self.ticks(timing::Move::Resize))
@@ -195,24 +196,22 @@ pub fn plan_with_services(
     planning_time: Option<std::time::Duration>,
     services: Services<'_>,
 ) -> Result<Planned, Error> {
-    plan_with_head_sizes(
+    plan_with_options(
         timeline,
         gutter,
         memory_limit,
         planning_time,
         services,
-        &[],
         MotionOptions::default(),
     )
 }
 
-pub fn plan_with_head_sizes(
+pub fn plan_with_options(
     timeline: Timeline<'_>,
     gutter: f32,
     memory_limit: u128,
     planning_time: Option<std::time::Duration>,
     services: Services<'_>,
-    minimum_heads: &[glam::Vec2],
     motion: MotionOptions,
 ) -> Result<Planned, Error> {
     #[cfg(test)]
@@ -225,7 +224,6 @@ pub fn plan_with_head_sizes(
         memory_limit,
         planning_time,
         services,
-        minimum_heads,
         motion,
     )
 }

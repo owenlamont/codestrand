@@ -368,8 +368,7 @@ impl Packing {
                 }
             })
             .collect();
-        let minimum_heads = crate::scene::minimum_title_sizes(&labels);
-        let planned = tile_planner::plan_with_head_sizes(
+        let planned = tile_planner::plan_with_options(
             tile_planner::Timeline {
                 live_items: &items,
                 births: &windows,
@@ -379,7 +378,6 @@ impl Packing {
             memory_limit,
             planning_time,
             services,
-            &minimum_heads,
             motion,
         )?;
         let growth = planned.growth;
@@ -654,6 +652,24 @@ impl Packing {
             0,
             plan.last_tick(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn audit_tick(
+        &self,
+        audit: &mut tile_planner::PlaybackAudit,
+        tick: u64,
+    ) -> anyhow::Result<()> {
+        if let Some(plan) = &self.lifecycle {
+            audit.tick(
+                plan,
+                plan.field(),
+                self.gutter_scale,
+                usize::try_from(tick)?,
+            )
+        } else {
+            Ok(())
+        }
     }
 
     #[cfg(test)]
@@ -1467,9 +1483,10 @@ mod tests {
                 .flatten()
                 .map(|tile| f64::from(tile.area()))
                 .sum::<f64>();
+            // Gutter cells hold heads only; tails take the rest while a tile moves.
             let swap = (0..30)
                 .any(|repo| packing.exchanging(u64::try_from(tick).unwrap(), repo));
-            if !swap {
+            if !swap && packing.trails(u64::try_from(tick).unwrap()).is_empty() {
                 assert!((area - f64::from(field.area())).abs() < 2e-6, "{tick}");
             }
             assert!(
@@ -1501,6 +1518,7 @@ mod tests {
             }
             previous = placement;
         }
+        packing.verify_tile_cover().unwrap();
         let replay = Packing::before_service(&rows);
         for tick in [0, 60, 700, 1599] {
             let (_, origins, scales) = packing.sample(tick).unwrap();

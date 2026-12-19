@@ -43,6 +43,14 @@ pub(super) enum Action {
 }
 
 impl Action {
+    /// Whether the action only rearranges live tiles, which admission may start at will.
+    pub fn is_discretionary(self) -> bool {
+        !matches!(
+            self,
+            Self::Open | Self::Close | Self::Birth { .. } | Self::Archive { .. }
+        )
+    }
+
     /// The primitives the action stands for: one per flat-adjacent swap it could replace.
     /// A seam-end pair is flat-adjacent; any other pair can cut the order bound by two,
     /// so it counts twice and the bound stays admissible.
@@ -65,6 +73,55 @@ fn batched(rows: u64, row: usize) -> bool {
 }
 
 impl Slots {
+    /// How far the slots are from `goal`: tiles outside their goal column, then pairs that
+    /// share a column in both but stand in the other order, then pairs in the other order
+    /// along the snake.
+    pub fn disorder(&self, goal: &Self) -> (usize, usize, usize) {
+        let column = |slots: &Self, id: usize| {
+            slots.0.iter().position(|members| members.contains(&id))
+        };
+        let misplaced = self
+            .0
+            .iter()
+            .enumerate()
+            .flat_map(|(index, members)| members.iter().map(move |&id| (index, id)))
+            .filter(|&(index, id)| {
+                column(goal, id).is_some_and(|wanted| wanted != index)
+            })
+            .count();
+        let inverted = goal
+            .0
+            .iter()
+            .flat_map(|members| {
+                members.iter().enumerate().flat_map(move |(rank, &first)| {
+                    members[rank + 1..]
+                        .iter()
+                        .map(move |&second| (first, second))
+                })
+            })
+            .filter(|&(first, second)| {
+                self.0.iter().any(|members| {
+                    let at = |id| members.iter().position(|&other| other == id);
+                    at(first).zip(at(second)).is_some_and(|(a, b)| a > b)
+                })
+            })
+            .count();
+        let snake: Vec<_> = self.0.iter().flatten().copied().collect();
+        let wanted: Vec<_> = goal.0.iter().flatten().copied().collect();
+        let rank = |id| wanted.iter().position(|&other| other == id);
+        let crossed = snake
+            .iter()
+            .enumerate()
+            .flat_map(|(at, &first)| {
+                snake[at + 1..].iter().map(move |&second| (first, second))
+            })
+            .filter(|&(first, second)| {
+                rank(first).zip(rank(second)).is_some_and(|(a, b)| a > b)
+            })
+            .count();
+        (misplaced, inverted, crossed)
+    }
+
     pub fn from_layout(layout: &Layout) -> Self {
         Self(
             layout

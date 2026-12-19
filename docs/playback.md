@@ -319,13 +319,13 @@ contributors, show their start and end around an ellipsis, in labels and the cap
 logs and errors keep the full name.
 
 The opening shows every repository still active from before the selected range.
-Tiles aim for descending size in columns, with the largest at the top left.
+Columns aim to descend in width from the left, and tiles in size within each column.
 If none are active, the first repository has a lead-in tile.
 New tiles use a nominal 1.5 seconds of lead-in and settle before their first commit.
 Growth can overlap for nearby arrivals. Commits retain their order.
 
 Shared boundaries move to balance area against tile weights. When weights change
-the size order, tiles swap places, transfer between columns or insert into a new
+that order, tiles swap places, transfer between columns or insert into a new
 position. A moving tile keeps its files and title in a rectangular head, and a tail in
 the tile's background colour covers the ground it is leaving. Each kind of move takes
 a fixed time at the default speed, from about a quarter of a second for a resize to
@@ -333,9 +333,9 @@ a fixed time at the default speed, from about a quarter of a second for a resize
 Apart from an ending tile's
 fade and closure, only gutters show the background. Tiles stay disjoint during every move.
 
-`--max-reorder-lag` sets how many displayed commits a tile can wait to regain its
-rank (0 through 4294967295 inclusive, default 100). Set it to 0 for eager reordering
-or to 4294967295 to disable forced deadlines. With positive lag, a local reorder can
+`--max-reorder-lag` sets how many displayed commits a tile can wait to reach its place
+(0 through 4294967295 inclusive). The default, 4294967295, never forces a reorder.
+Set it to 0 for eager reordering. With positive lag, a local reorder can
 fit in a gap between commits or during a run of commits to an unaffected repository.
 If a reorder would delay a commit, tiles can keep their order while their areas follow
 the tile weights. At a finite deadline, a reorder reserves the tiles it moves.
@@ -345,8 +345,8 @@ The deadline is best effort when the planner cannot find a ranked route within i
 At maximum lag, existing tiles can serve commits while they resize in place.
 Once an archive starts fading, its closure keeps its place in the schedule.
 Distant tiles can serve commits during that closure. With a zero pause budget,
-a discretionary reorder must fit within an uninterrupted sequence of casts at another
-repository.
+a discretionary reorder never makes a commit wait: it fits within an uninterrupted
+sequence of casts at another repository.
 Births and share changes can use the three-second hold between reorders. A new tile
 can join near its expected rank without changing the order of existing tiles.
 
