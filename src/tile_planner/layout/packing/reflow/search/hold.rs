@@ -3,7 +3,7 @@
 use glam::DVec2;
 
 use super::super::{
-    endpoint::{TALL_CAP, WIDE_CAP},
+    endpoint::{self, SHARE_TOLERANCE, TALL_CAP, WIDE_CAP},
     swap::Rect,
 };
 use super::{Builder, Layout, Slots, Space};
@@ -81,7 +81,21 @@ fn arrange(
         .iter()
         .map(|(_, members)| members.iter().map(|&id| weights[id]).sum())
         .collect();
-    let widths = fill(width, &masses, &lanes)?;
+    let mut widths = fill(width, &masses, &lanes)?;
+    // An unlimited hold may never get an exchange to correct an inverted width.
+    if builder.space.motion.max_reorder_lag == u32::MAX
+        && widths.windows(2).any(|pair| pair[0] < pair[1])
+    {
+        let balanced: Vec<_> =
+            endpoint::descending_widths(widths.iter().copied()).collect();
+        if balanced
+            .iter()
+            .zip(&lanes)
+            .all(|(&w, &(lo, hi))| (lo..=hi).contains(&w))
+        {
+            widths = balanced;
+        }
+    }
     let mut layout = builder.current.clone();
     let mut left = builder.field.low.x;
     for (position, (&(index, members), lane)) in occupied.iter().zip(widths).enumerate()
@@ -134,9 +148,6 @@ fn arrange(
     layout.settled_geometry_fits().then_some(layout)
 }
 
-/// Rank 4's tolerance on a tile's area against its share of the live counts.
-const SHARE_TOLERANCE: f64 = 0.2;
-
 fn share_error(layout: &Layout, weights: &[f64]) -> f64 {
     let members: Vec<_> = layout.order().collect();
     let areas: Vec<_> = members
@@ -183,6 +194,54 @@ fn forecast_births(
     columns
 }
 
+fn depth(layout: &Layout) -> usize {
+    layout
+        .columns
+        .iter()
+        .map(|column| column.members().count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Try the birth's goal column, or the lightest column if that one is already
+/// as deep as the deepest goal column. Keep the survivors in their columns.
+fn spread_births(
+    mut columns: Vec<Vec<usize>>,
+    arriving: &[usize],
+    rank: &[f32],
+    goal: &Layout,
+    weights: &[f64],
+) -> Vec<Vec<usize>> {
+    let limit = depth(goal);
+    for &id in arriving {
+        let index = goal
+            .columns
+            .iter()
+            .position(|column| column.members().any(|member| member == id))
+            .expect("arrivals belong to the goal")
+            .min(columns.len());
+        if index == columns.len() {
+            columns.push(Vec::new());
+        }
+        let members = if columns[index].len() < limit {
+            &mut columns[index]
+        } else {
+            columns
+                .iter_mut()
+                .min_by_key(|members| {
+                    members.iter().map(|&k| weights[k]).sum::<f64>().to_bits()
+                })
+                .expect("occupied field")
+        };
+        let row = members
+            .iter()
+            .position(|&other| rank[id] > rank[other])
+            .unwrap_or(members.len());
+        members.insert(row, id);
+    }
+    columns
+}
+
 pub(super) fn layouts(
     survivors: &Layout,
     goal: &Layout,
@@ -212,9 +271,10 @@ pub(super) fn layouts(
     );
     let present = Slots::from_layout(survivors).0;
     // The forecast can avoid a later exchange while current counts size the tile.
-    let ranked = birth_ranks
-        .filter(|_| !arriving.is_empty() && !present.is_empty())
-        .map(|rank| forecast_births(present.clone(), arriving, rank));
+    let forecast = birth_ranks.filter(|_| !arriving.is_empty() && !present.is_empty());
+    let ranked = forecast.map(|rank| forecast_births(present.clone(), arriving, rank));
+    let spread = forecast
+        .map(|rank| spread_births(present.clone(), arriving, rank, goal, &weights));
     let mut joined = present.clone();
     match joined.last_mut() {
         Some(last) => last.extend(arriving),
@@ -250,26 +310,43 @@ pub(super) fn layouts(
     if counts.is_none() && arriving.is_empty() && survivors.settled_geometry_fits() {
         layouts.push(survivors.clone());
     }
-    let mut candidates: Vec<_> =
-        [ranked, Some(joined), tail_cut, Some(cut), Some(opened)]
-            .into_iter()
-            .flatten()
-            .filter_map(|columns| arrange(&builder, &columns, &weights))
-            .collect();
-    // Joining every birth to the existing columns would grow one column without bound.
-    if !arriving.is_empty() {
+    let fit = |columns: Vec<Vec<usize>>| arrange(&builder, &columns, &weights);
+    let mut direct: Vec<_> = [ranked, spread, Some(joined)]
+        .into_iter()
+        .flatten()
+        .filter_map(fit)
+        .collect();
+    let mut opened = fit(opened);
+    if forecast.is_some() {
+        // Try a new column before a recut because a transfer can stall a commit.
+        direct.extend(opened.take());
         let wanted = Slots::from_layout(goal);
-        candidates.sort_by_cached_key(|layout| {
+        let limit = depth(goal);
+        direct.sort_by_cached_key(|layout| {
             let error = share_error(layout, &weights);
             (
-                super::super::endpoint::width_inversions(layout),
+                depth(layout).saturating_sub(limit),
+                endpoint::width_inversions(layout),
                 error > SHARE_TOLERANCE,
                 Slots::from_layout(layout).disorder(&wanted),
                 error.to_bits(),
             )
         });
     }
-    for layout in candidates {
+    let mut cuts: Vec<_> = [tail_cut, Some(cut)]
+        .into_iter()
+        .flatten()
+        .filter_map(fit)
+        .collect();
+    if !arriving.is_empty() {
+        cuts.sort_by_cached_key(|layout| {
+            (
+                endpoint::width_inversions(layout),
+                share_error(layout, &weights).to_bits(),
+            )
+        });
+    }
+    for layout in direct.into_iter().chain(cuts).chain(opened) {
         if !layouts.contains(&layout) {
             layouts.push(layout);
         }
@@ -280,6 +357,24 @@ pub(super) fn layouts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heavier_right_column_can_resize_into_width_order_without_an_exchange() {
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let builder = Builder::new(
+            Layout {
+                tiles: vec![None; 4],
+                gutters: vec![None; 4],
+                ..Layout::default()
+            },
+            space,
+        );
+        let columns = vec![vec![0, 1], vec![2, 3]];
+        let held = arrange(&builder, &columns, &[1.0, 1.0, 2.0, 2.0]).unwrap();
+        assert_eq!(Slots::from_layout(&held).0, columns);
+        assert_eq!(endpoint::width_inversions(&held), 0);
+    }
 
     #[test]
     fn a_birth_too_many_for_one_column_holds_the_goal_cut_before_a_new_column() {

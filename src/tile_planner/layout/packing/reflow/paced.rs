@@ -1583,18 +1583,12 @@ pub(crate) mod tests {
         assert_eq!(plan.pacing().service_tick(7, 8), 8);
     }
 
-    fn independent_order_during_casts(flight: usize) -> Vec<usize> {
-        use crate::tile_planner::{Service, Services};
-
+    fn independent_order_during_casts(
+        flight: usize,
+        commits: &[crate::tile_planner::Service],
+    ) -> Vec<usize> {
         let mut rows = vec![vec![12.0, 13.0, 10.0, 11.0]; 201];
         rows[0] = vec![13.0, 12.0, 11.0, 10.0];
-        let commits: Vec<_> = (1..200)
-            .step_by(10)
-            .map(|tick| Service {
-                tick,
-                repository: 0,
-            })
-            .collect();
         let mut space = Space::new(4.0, 1.0);
         space.motion.max_reorder_lag = u32::MAX;
         let plan = Program::compile_with_services(
@@ -1606,8 +1600,8 @@ pub(crate) mod tests {
             space,
             128 << 20,
             None,
-            Services {
-                commits: &commits,
+            crate::tile_planner::Services {
+                commits,
                 lifetime: 12,
                 flight,
             },
@@ -1632,9 +1626,130 @@ pub(crate) mod tests {
     /// form one visit or separate ones, since the move delays no commit.
     #[test]
     fn a_busy_inversion_leaves_an_independent_pair_free_to_sort() {
+        let commits: Vec<_> = (1..200)
+            .step_by(10)
+            .map(|tick| crate::tile_planner::Service {
+                tick,
+                repository: 0,
+            })
+            .collect();
         for flight in [1, 12] {
-            assert_eq!(independent_order_during_casts(flight), [0, 1, 3, 2]);
+            assert_eq!(
+                independent_order_during_casts(flight, &commits),
+                [0, 1, 3, 2]
+            );
         }
+    }
+
+    /// At tick 61 the first pair must wait for a ray until tick 63, but the
+    /// second pair can swap before its next commit at tick 131.
+    #[test]
+    fn an_immediate_swap_beats_a_later_slot_for_the_whole_route() {
+        let commits = [(51, 0), (131, 2)].map(|(tick, repository)| {
+            crate::tile_planner::Service { tick, repository }
+        });
+        assert_eq!(independent_order_during_casts(12, &commits), [0, 1, 3, 2]);
+    }
+
+    #[test]
+    fn a_tail_birth_does_not_make_a_commit_wait_for_a_transfer() {
+        use crate::tile_planner::{Service, Services};
+
+        let mut rows = vec![vec![3.0, 2.0, 1.0]; 101];
+        rows[0][2] = 0.0;
+        let commits =
+            [(2, 0), (91, 2)].map(|(tick, repository)| Service { tick, repository });
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_items: &rows,
+                births: &[(0, 0), (0, 0), (1, 1)],
+                archives: &[None; 3],
+            },
+            space,
+            128 << 20,
+            None,
+            Services {
+                commits: &commits,
+                lifetime: 12,
+                flight: 12,
+            },
+        )
+        .unwrap();
+        assert!(plan.events[0].sequence.resizes_in_place());
+        for (index, commit) in commits.iter().enumerate() {
+            assert_eq!(plan.pacing.service_tick(index, commit.tick), commit.tick);
+        }
+    }
+
+    #[test]
+    fn steady_births_at_unlimited_lag_spread_tiles_across_columns() {
+        const TILES: usize = 64;
+        let mut counts = [80.0; TILES];
+        counts[0] = 120.0;
+        counts[1] = 40.0;
+        let mut rows = Vec::new();
+        let mut live = vec![0.0; TILES];
+        let births = std::array::from_fn::<_, TILES, _>(|id| {
+            let tick = rows.len();
+            live[id] = counts[id];
+            rows.extend(std::iter::repeat_n(live.clone(), 60));
+            (tick, tick)
+        });
+        let timeline = Timeline {
+            live_items: &rows,
+            births: &births,
+            archives: &[None; TILES],
+        };
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let plan = admission::lifecycle_only(|| Program::compile(timeline, space));
+
+        let mut last_stack = None;
+        let mut spreads = Vec::new();
+        for event in &plan.events {
+            let held = &event.sequence.after;
+            let tiles = held.order().count();
+            let deepest = |layout: &Layout| {
+                layout
+                    .columns
+                    .iter()
+                    .map(|column| column.members().count())
+                    .max()
+                    .unwrap()
+            };
+            let depth = deepest(held);
+            if depth * 2 > tiles {
+                let goal = endpoint::select(
+                    space,
+                    &counts,
+                    &active(timeline, event.source),
+                    &event.sequence.before,
+                );
+                if deepest(&goal) * 2 <= tiles {
+                    last_stack = Some((depth, tiles));
+                }
+            }
+
+            let mut smallest = f32::INFINITY;
+            let mut largest = 0.0_f32;
+            for id in held.order() {
+                let per_item = held.tiles[id].unwrap().area() / counts[id];
+                smallest = smallest.min(per_item);
+                largest = largest.max(per_item);
+            }
+            spreads.push(largest / smallest);
+        }
+        assert_eq!(spreads.len(), TILES - 1);
+        spreads.sort_unstable_by(f32::total_cmp);
+        let median = spreads[spreads.len() / 2];
+        if let Some((depth, tiles)) = last_stack {
+            panic!(
+                "{depth} of {tiles} tiles in one column, median area per item spread {median}"
+            );
+        }
+        assert!(median <= 1.2 / 0.8, "median area per item spread {median}");
     }
 
     /// With eighty tiles, as in real histories, a discretionary move tried while rays

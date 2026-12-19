@@ -1,9 +1,8 @@
 use super::super::{
     columns::Column,
-    construct::Builder,
     search::{Budget, Plan, builder_bytes, constructive::held_route},
     successors,
-    topology::{Action, Slots},
+    topology::Slots,
 };
 use super::{
     CastPolicy, Event, Layout, Sequence, Space, after_archive_fade, clock::Clock,
@@ -43,6 +42,12 @@ pub(super) struct Window {
     pub source_end: usize,
     pub next_layout: Option<usize>,
     pub next_change: Option<usize>,
+}
+
+struct Opportunity {
+    /// A move to schedule now, or just a retry tick if only a later slot fits.
+    step: Option<Event>,
+    retry: usize,
 }
 
 pub(super) struct Debt {
@@ -302,16 +307,16 @@ impl Attempt<'_, '_> {
             return Ok((self.ranked(debt, birth, memory, budget)?, None));
         }
         let current_counts = counts(window.counts_at);
+        let arriving = lag == u32::MAX
+            && self
+                .target
+                .tiles
+                .iter()
+                .zip(&self.current.tiles)
+                .any(|(after, before)| after.is_some() && before.is_none());
+        let ranks = arriving.then(|| counts(window.forecast_at));
         #[cfg(test)]
         if LIFECYCLE_ONLY.get() {
-            let arriving = lag == u32::MAX
-                && self
-                    .target
-                    .tiles
-                    .iter()
-                    .zip(&self.current.tiles)
-                    .any(|(after, before)| after.is_some() && before.is_none());
-            let ranks = arriving.then(|| counts(window.forecast_at));
             let cached = debt.ranked.as_ref().map_or(0, |event| event.cache_bytes());
             if let Some(held) =
                 self.mandatory(&current_counts, cached, ranks.as_deref())
@@ -321,19 +326,13 @@ impl Attempt<'_, '_> {
             }
         }
         let deadline = since.and_then(|since| self.clock.deadline(since, lag as usize));
-        if since.is_some()
+        // A new cut can move survivors even when their snake order already matches.
+        if (since.is_some()
+            || (lag == u32::MAX && !self.current.same_membership(self.target)))
             && deadline.is_none_or(|tick| self.ready < tick)
             && self.ready < window.source_end
             && self.clock.next_service(self.arrived).is_some()
         {
-            let arriving = lag == u32::MAX
-                && self
-                    .target
-                    .tiles
-                    .iter()
-                    .zip(&self.current.tiles)
-                    .any(|(after, before)| after.is_some() && before.is_none());
-            let ranks = arriving.then(|| counts(window.forecast_at));
             let latest = window
                 .next_layout
                 .into_iter()
@@ -368,28 +367,34 @@ impl Attempt<'_, '_> {
         Ok((ranked, retry))
     }
 
-    /// The first discretionary move that brings the layout closer to the target and can
-    /// start without delaying any commit: the whole route first, which batches disjoint
-    /// moves, then single actions, best first.
+    /// Try the whole route first so disjoint moves can run together. At unlimited lag
+    /// an available move outranks a better one that needs a later service window.
     fn independent_move(
         &self,
         latest: usize,
         budget: Budget,
         remaining: u128,
         debt: &Debt,
-    ) -> Option<(Event, bool)> {
+    ) -> Option<Opportunity> {
+        let unlimited = self.space.motion.max_reorder_lag == u32::MAX;
+        let mut deferred = None;
+        let mut consider = |event| {
+            let choice = self.admit(event, latest, remaining, debt)?;
+            if unlimited && choice.step.is_none() {
+                deferred.get_or_insert(choice);
+                return None;
+            }
+            Some(choice)
+        };
         // Improving the route would spend the whole planning budget on each attempt.
         if let Some(plan) = super::super::search::constructive_route(
             self.current,
             self.target,
             self.space,
             remaining,
-        ) && let Some(admitted) = self.admit(
-            self.schedule(plan, self.target.clone(), None),
-            latest,
-            remaining,
-            debt,
-        ) {
+        ) && let Some(admitted) =
+            consider(self.schedule(plan, self.target.clone(), None))
+        {
             return Some(admitted);
         }
         let goal = Slots::from_layout(self.target);
@@ -401,27 +406,17 @@ impl Attempt<'_, '_> {
             .filter(|action| action.is_discretionary())
             .filter_map(|action| {
                 let after = present.apply(action).disorder(&goal);
-                (after < disorder).then_some((after, vec![action]))
+                let (outside, within, snake) = after;
+                let priority = if unlimited {
+                    (snake, outside, within)
+                } else {
+                    after
+                };
+                (after < disorder).then_some((priority, action))
             })
             .collect();
-        // A column opens only by a tile moving into it, so the opening rides with that move.
-        if goal.0.len() > present.0.len() {
-            let opened = present.apply(Action::Open);
-            let last = present.0.len();
-            candidates.extend(opened.actions(&goal).into_iter().filter_map(|action| {
-                let into_last = matches!(
-                    action,
-                    Action::Transfer { destination, .. }
-                        | Action::AlignedTransfer { destination, .. }
-                        if destination == last
-                );
-                let after = opened.apply(action).disorder(&goal);
-                (into_last && after < disorder)
-                    .then_some((after, vec![Action::Open, action]))
-            }));
-        }
         candidates.sort_unstable();
-        for (_, actions) in candidates {
+        for (_, action) in candidates {
             if budget
                 .deadline
                 .is_some_and(|limit| std::time::Instant::now() >= limit)
@@ -432,18 +427,8 @@ impl Attempt<'_, '_> {
                 );
                 break;
             }
-            let Some(step) = actions
-                .iter()
-                .try_fold(None, |step: Option<Builder>, &action| {
-                    let from = step.as_ref().map_or(self.current, |step| &step.current);
-                    let mut next =
-                        successors::construct(from, self.target, self.space, action)?;
-                    if let Some(step) = step {
-                        next.moves.splice(0..0, step.moves);
-                    }
-                    Some(Some(next))
-                })
-                .flatten()
+            let Some(step) =
+                successors::construct(self.current, self.target, self.space, action)
             else {
                 continue;
             };
@@ -453,11 +438,11 @@ impl Attempt<'_, '_> {
             let sequence =
                 Sequence::new(self.current.clone(), step.current, step.moves);
             let event = self.schedule_sequence(sequence, None, 1);
-            if let Some(admitted) = self.admit(event, latest, remaining, debt) {
+            if let Some(admitted) = consider(event) {
                 return Some(admitted);
             }
         }
-        None
+        deferred
     }
 
     /// `event` moved to start when it delays no commit, at once or else behind an
@@ -468,7 +453,7 @@ impl Attempt<'_, '_> {
         latest: usize,
         remaining: u128,
         debt: &Debt,
-    ) -> Option<(Event, bool)> {
+    ) -> Option<Opportunity> {
         let can_pause = self.can_pause(&event, debt);
         let delays = |event: &Event| self.clock.cost(event).0 > 0;
         if !can_pause
@@ -488,11 +473,20 @@ impl Attempt<'_, '_> {
         if event.cache_bytes() > remaining {
             return None;
         }
+        if event.start != self.arrived && !can_pause {
+            return Some(Opportunity {
+                step: None,
+                retry: event.start,
+            });
+        }
         #[cfg(test)]
         {
             event.independent = true;
         }
-        Some((event, can_pause))
+        Some(Opportunity {
+            retry: event.end,
+            step: Some(event),
+        })
     }
 
     fn can_pause(&self, event: &Event, debt: &Debt) -> bool {
@@ -526,26 +520,22 @@ impl Attempt<'_, '_> {
             (held, retry)
         } else {
             let remaining = self.remaining.saturating_sub(cached + held.cache_bytes());
-            match self.independent_move(latest, budget, remaining, debt) {
-                Some((step, can_pause)) if step.start == self.arrived || can_pause => {
-                    let end = step.end;
-                    (step, end)
-                }
-                Some((step, _)) => (held, step.start),
-                None => {
-                    // A move a busy tile blocks can start once that tile's casts land.
-                    let released = self
-                        .clock
-                        .visit_released(self.arrived)
-                        .map(|tick| self.ready + tick.saturating_sub(self.arrived));
-                    let retry = debt
-                        .forecast
-                        .next_overdue(self.current, self.clock, self.space.motion)
-                        .into_iter()
-                        .chain(released)
-                        .fold(latest, usize::min);
-                    (held, self.arrived + retry.saturating_sub(self.ready).max(1))
-                }
+            if let Some(choice) = self.independent_move(latest, budget, remaining, debt)
+            {
+                (choice.step.unwrap_or(held), choice.retry)
+            } else {
+                // A move a busy tile blocks can start once that tile's casts land.
+                let released = self
+                    .clock
+                    .visit_released(self.arrived)
+                    .map(|tick| self.ready + tick.saturating_sub(self.arrived));
+                let retry = debt
+                    .forecast
+                    .next_overdue(self.current, self.clock, self.space.motion)
+                    .into_iter()
+                    .chain(released)
+                    .fold(latest, usize::min);
+                (held, self.arrived + retry.saturating_sub(self.ready).max(1))
             }
         };
         let changed = event.sequence.before != event.sequence.after;

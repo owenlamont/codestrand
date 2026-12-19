@@ -8,8 +8,8 @@ const FLOOR_STEPS: u32 = 64;
 const WATER_FILL_STEPS: usize = 64;
 pub(super) const WIDE_CAP: f64 = 5.0;
 pub(super) const TALL_CAP: f64 = 2.0;
-/// Rank 4's share tolerance, within which column widths may be evened into order.
-const SHARE_TOLERANCE: f64 = 0.2;
+/// Rank 4's tolerance on a tile's share of the field.
+pub(super) const SHARE_TOLERANCE: f64 = 0.2;
 
 /// The smallest head every tile keeps.
 fn minimum() -> glam::DVec2 {
@@ -18,6 +18,28 @@ fn minimum() -> glam::DVec2 {
 
 fn count_f64(count: usize) -> f64 {
     f64::from(u32::try_from(count).expect("bounded columns"))
+}
+
+/// Even out adjacent columns that grow wider to the right, keeping their total width.
+pub(super) fn descending_widths(
+    widths: impl Iterator<Item = f64>,
+) -> impl Iterator<Item = f64> {
+    let mut pools = Vec::new();
+    for width in widths {
+        pools.push((width, 1));
+        while let [.., (left, left_count), (right, right_count)] = pools[..] {
+            if left + 1e-9 >= right {
+                break;
+            }
+            let count = left_count + right_count;
+            let total = left * count_f64(left_count) + right * count_f64(right_count);
+            pools.truncate(pools.len() - 2);
+            pools.push((total / count_f64(count), count));
+        }
+    }
+    pools
+        .into_iter()
+        .flat_map(|(width, count)| std::iter::repeat_n(width, count))
 }
 
 /// The largest relative gap between a tile's share of the area in `bands` and its share
@@ -423,23 +445,7 @@ impl Field {
     /// `bands` with widths evened where a later column is wider than an earlier one, when
     /// every column stays within the rank 4 tolerance of its share and still fits.
     fn rebalanced(&self, weights: &[f64], bands: &[Band]) -> Option<Vec<Band>> {
-        let mut pools: Vec<(f64, usize)> = Vec::new();
-        for band in bands {
-            pools.push((band.width, 1));
-            while let [.., (left, left_count), (right, right_count)] = pools[..] {
-                if left + 1e-9 >= right {
-                    break;
-                }
-                pools.pop();
-                let count = left_count + right_count;
-                let total =
-                    left * count_f64(left_count) + right * count_f64(right_count);
-                *pools.last_mut()? = (total / count_f64(count), count);
-            }
-        }
-        let widths = pools
-            .iter()
-            .flat_map(|&(width, count)| std::iter::repeat_n(width, count));
+        let widths = descending_widths(bands.iter().map(|band| band.width));
         let total = weights.iter().sum();
         bands
             .iter()
