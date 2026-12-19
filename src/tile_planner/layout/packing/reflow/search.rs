@@ -213,6 +213,10 @@ thread_local! {
     /// Skips the constructive baseline and searches with this much work.
     pub(super) static BACKSTOP_WORK: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    /// Counts route searches on this thread, each of which may spend the event's
+    /// planning time.
+    pub(super) static ROUTE_SEARCHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// The constructive route, or the work allowed to search for one without it.
@@ -237,6 +241,8 @@ pub(super) fn plan_with_budget(
     source_tick: usize,
     budget: Budget,
 ) -> Result<Option<Plan>, Error> {
+    #[cfg(test)]
+    ROUTE_SEARCHES.set(ROUTE_SEARCHES.get() + 1);
     let mut plan = match baseline(before, goal, space, limit) {
         Ok(plan) => plan,
         Err(work) => {
@@ -264,6 +270,17 @@ pub(super) fn plan_with_budget(
         return Ok(Some(plan));
     }
     depth::improve(before, goal, space, limit, source_tick, plan, budget).map(Some)
+}
+
+/// The constructive route alone, for a quick try that must not spend the event's
+/// planning time on improving it.
+pub(super) fn constructive_route(
+    before: &Layout,
+    goal: &Layout,
+    space: Space,
+    limit: u128,
+) -> Option<Plan> {
+    baseline(before, goal, space, limit).ok()
 }
 
 fn compact_bytes(motions: &Vec<Compact>) -> u128 {

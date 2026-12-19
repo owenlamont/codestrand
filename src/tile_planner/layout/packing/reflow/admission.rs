@@ -377,13 +377,12 @@ impl Attempt<'_, '_> {
         remaining: u128,
         debt: &Debt,
     ) -> Option<(Event, bool)> {
-        if let Ok(Some(plan)) = super::super::search::plan_with_budget(
+        // Improving the route would spend the whole planning budget on each attempt.
+        if let Some(plan) = super::super::search::constructive_route(
             self.current,
             self.target,
             self.space,
             remaining,
-            self.ready,
-            budget,
         ) && let Some(admitted) = self.admit(
             self.schedule(plan, self.target.clone(), None),
             latest,

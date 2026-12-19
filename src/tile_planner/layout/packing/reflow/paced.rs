@@ -1637,6 +1637,51 @@ pub(crate) mod tests {
         }
     }
 
+    /// With eighty tiles, as in real histories, a discretionary move tried while rays
+    /// land must not search for an improved route: each try would spend the event's
+    /// whole planning time, and the tries repeat on every retry tick.
+    #[test]
+    fn discretionary_tries_among_eighty_tiles_search_only_for_ranked_events() {
+        use crate::tile_planner::{Service, Services};
+
+        let sorted: Vec<f32> =
+            (0..80u8).map(|tile| f32::from(200 - 2 * tile)).collect();
+        let mut inverted = sorted.clone();
+        inverted.swap(78, 79);
+        let mut rows = vec![inverted; 201];
+        rows[0] = sorted;
+        let commits: Vec<_> = (1..200)
+            .step_by(10)
+            .map(|tick| Service {
+                tick,
+                repository: 0,
+            })
+            .collect();
+        let mut space = Space::new(16.0, 9.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        super::super::search::ROUTE_SEARCHES.set(0);
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_items: &rows,
+                births: &[(0, 0); 80],
+                archives: &[None; 80],
+            },
+            space,
+            1 << 30,
+            Some(Duration::from_millis(50)),
+            Services {
+                commits: &commits,
+                lifetime: 12,
+                flight: 12,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::search::ROUTE_SEARCHES.get(),
+            plan.search_cost.searches
+        );
+    }
+
     pub(crate) fn inversion_with_services(
         lag: u32,
         rows: &[Vec<f32>],
