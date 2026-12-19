@@ -1037,3 +1037,59 @@ mod insert_fold_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod liquid_fold_tests {
+    use super::tests::{folds_cleanly, restacked};
+    use super::*;
+
+    proptest::proptest! {
+        #![proptest_config(crate::tile_planner::property_config(32))]
+        /// Any liquid swap across a column seam carries the share resize after it.
+        #[test]
+        fn a_liquid_swap_folds_its_share_resize(
+            weights in proptest::array::uniform5(1.0_f64..8.0),
+            ends in proptest::array::uniform5(1.0_f64..8.0),
+            seam in 0.35_f64..0.65,
+            end_seam in 0.35_f64..0.65,
+            a in 0_usize..3,
+            b in 3_usize..5,
+        ) {
+            let space = Space::new(4.0, 1.0);
+            let columns = [vec![0, 1, 2], vec![3, 4]];
+            let base = super::super::endpoint::select(space, &[1.0; 5], &[true; 5], &Layout::default());
+            let from = restacked(&base, space, &columns, seam, &weights);
+            proptest::prop_assume!(from.heads_fit());
+            let swap = Swap::landing(&from, &[[a, b]], space)
+                .filter(|swap| !swap.liquids().is_empty());
+            let Some(swap) = swap else {
+                return Err(proptest::test_runner::TestCaseError::reject("no liquid"));
+            };
+            let swapped: Vec<Vec<usize>> = columns
+                .iter()
+                .map(|column| {
+                    column
+                        .iter()
+                        .map(|&id| if id == a { b } else if id == b { a } else { id })
+                        .collect()
+                })
+                .collect();
+            let target = restacked(swap.target(), space, &swapped, end_seam, &ends);
+            proptest::prop_assume!(target.heads_fit());
+            let landing = swap.target().clone();
+            let resize = Motion::Resize {
+                before: landing.clone(),
+                after: target.clone(),
+                ticks: 16,
+                step: swap::edge_travel(&landing, &target) / 16.0,
+            };
+            // About half fold: the rest end in cells that no longer meet as the start cells
+            // did, would squeeze a head below its floor, or would jolt one.
+            proptest::prop_assume!(folds_cleanly(
+                &from,
+                vec![Motion::Exchange(Box::new(swap)), resize],
+                space
+            ));
+        }
+    }
+}

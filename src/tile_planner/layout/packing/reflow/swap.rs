@@ -653,7 +653,10 @@ impl Swap {
                 .paths
                 .iter()
                 .find(|path| path.retarget.is_some())
-                .map(|path| path.drift_at(tick)),
+                .map(|path| path.drift_at(tick))
+                .or_else(|| {
+                    self.liquids.iter().find_map(|liquid| liquid.drift_at(tick))
+                }),
         }
     }
 
@@ -708,21 +711,30 @@ impl Swap {
         target: &Layout,
         reach: Vec2,
     ) -> Option<Self> {
-        let (paths, lone) = match (self.paths.as_slice(), &self.lone) {
-            ([path], None) if self.liquids.is_empty() => {
-                (vec![path.retargeted(&self.target, target, reach)?], None)
-            }
-            ([], Some(Lone::Slide(slide))) if self.liquids.is_empty() => (
-                Vec::new(),
-                Some(Lone::Slide(slide.retargeted(target, reach)?)),
-            ),
-            _ => return None,
-        };
+        let (paths, liquids, lone) =
+            match (self.paths.as_slice(), self.liquids.as_slice(), &self.lone) {
+                ([path], [], None) => (
+                    vec![path.retargeted(&self.target, target, reach)?],
+                    Vec::new(),
+                    None,
+                ),
+                ([], [liquid], None) => (
+                    Vec::new(),
+                    vec![liquid.retargeted(&self.from, target, reach)?],
+                    None,
+                ),
+                ([], [], Some(Lone::Slide(slide))) => (
+                    Vec::new(),
+                    Vec::new(),
+                    Some(Lone::Slide(slide.retargeted(target, reach)?)),
+                ),
+                _ => return None,
+            };
         Some(Self {
             from: self.from.clone(),
             target: target.clone(),
             paths,
-            liquids: Vec::new(),
+            liquids,
             lone,
             reach,
         })

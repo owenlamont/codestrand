@@ -278,7 +278,53 @@ impl Path {
     }
 }
 
-#[derive(Debug)]
+/// Where a liquid that also carries the share resize after it lands: each seam-local
+/// line it is drawn against eases from its start to its end at the shared resize speed,
+/// and the whole drawing is stretched along with them.
+#[derive(Clone, Debug)]
+struct Carry {
+    /// A's and B's start cells, in world units.
+    from: [Tile; 2],
+    /// The final cells on the same sides: B's, then A's.
+    to: [Tile; 2],
+    /// The farthest any edge moves on each axis over the whole move, in world units.
+    reach: glam::Vec2,
+}
+
+/// A piecewise-linear stretch of seam-local `x` and `y`, as start and stretched lines.
+struct Warp {
+    x: [(f64, f64); 3],
+    y: [(f64, f64); 5],
+}
+
+impl Warp {
+    fn line(value: f64, lines: &[(f64, f64)]) -> f64 {
+        let segment = lines
+            .windows(2)
+            .find(|pair| value <= pair[1].0 && pair[1].0 - pair[0].0 > EPSILON)
+            .or_else(|| {
+                lines
+                    .windows(2)
+                    .rev()
+                    .find(|pair| pair[1].0 - pair[0].0 > EPSILON)
+            });
+        let Some([(a, a1), (b, b1)]) = segment.map(|pair| [pair[0], pair[1]]) else {
+            return value;
+        };
+        a1 + (value - a) * (b1 - a1) / (b - a)
+    }
+
+    fn quad(&self, quad: Quad) -> Quad {
+        Quad {
+            x0: Self::line(quad.x0, &self.x),
+            y0: Self::line(quad.y0, &self.y),
+            x1: Self::line(quad.x1, &self.x),
+            y1: Self::line(quad.y1, &self.y),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Liquid {
     /// A in the left cell, then B in the right.
     pub(super) pair: [usize; 2],
@@ -297,6 +343,8 @@ pub(super) struct Liquid {
     ticks: usize,
     /// Both heads on every tick, until both arrive.
     heads: Vec<[Quad; 2]>,
+    space: Space,
+    carry: Option<Carry>,
 }
 
 impl Liquid {
@@ -327,7 +375,7 @@ impl Liquid {
             let staggered =
                 (q.y0 - start).abs() < EPSILON && (p.y1 - end).abs() < EPSILON;
             (staggered && end - start > EPSILON)
-                .then(|| Self::build(from, [a, b], flip, [p, q], space, ticks))
+                .then(|| Self::build(from, [a, b], flip, [p, q], space, ticks, None))
                 .flatten()
         })
     }
@@ -339,6 +387,7 @@ impl Liquid {
         [p, q]: [Quad; 2],
         space: Space,
         ticks: usize,
+        cap: Option<f64>,
     ) -> Option<Self> {
         let padding = f64::from(space.gap) * 0.5;
         let glass = |id: usize| Some(to_local(Rect::from_tile(from.tiles[id]?), flip));
@@ -384,13 +433,15 @@ impl Liquid {
             flip,
             padding,
             // Glass is stored as `f32`, so a step at the cap could round past it.
-            cap: f64::from(space.motion.speed.jump_px()) - TOLERANCE,
+            cap: cap.unwrap_or(f64::from(space.motion.speed.jump_px()) - TOLERANCE),
+            space,
             left: p,
             right: q,
             lane,
             spans: [0; 3],
             ticks,
             heads: Vec::new(),
+            carry: None,
         };
         let travels = [
             (last - lane)
@@ -501,6 +552,142 @@ impl Liquid {
         self.ticks
     }
 
+    /// How far this liquid has carried the share resize after it on `tick`, on each axis;
+    /// `None` when it lands in its own cells.
+    pub(super) fn drift_at(&self, tick: usize) -> Option<glam::Vec2> {
+        self.carry.as_ref()?;
+        #[expect(clippy::cast_precision_loss, reason = "tick counts are small")]
+        let fraction = (tick.min(self.ticks) as f32) / (self.ticks.max(1) as f32);
+        Some(super::swap::smoothstep(glam::Vec2::splat(fraction)))
+    }
+
+    fn warp(&self, tick: usize) -> Option<Warp> {
+        let carry = self.carry.as_ref()?;
+        let drift = self.drift_at(tick)? * carry.reach;
+        let [p, q] = std::array::from_fn(|k| {
+            let cell = super::swap::eased(carry.from[k], carry.to[k], drift);
+            to_local(Rect::from_tile(cell), self.flip)
+        });
+        let (left, right) = (self.left, self.right);
+        let share = (self.lane - right.y0) / (left.y1 - right.y0);
+        Some(Warp {
+            x: [(left.x0, p.x0), (left.x1, p.x1), (right.x1, q.x1)],
+            y: [
+                (left.y0, p.y0),
+                (right.y0, q.y0),
+                (self.lane, q.y0 + share * (p.y1 - q.y0)),
+                (left.y1, p.y1),
+                (right.y1, q.y1),
+            ],
+        })
+    }
+
+    /// This liquid, planned from `from`, carrying on into `target`, a share resize of
+    /// its own end, with every edge moving at most `reach` on each axis; `None` when the
+    /// cells in `target` no longer meet as this liquid's do, or a head would drop below
+    /// its floor or jump.
+    pub(super) fn retargeted(
+        &self,
+        from: &Layout,
+        target: &Layout,
+        reach: glam::Vec2,
+    ) -> Option<Self> {
+        let [a, b] = self.pair;
+        let cells =
+            [self.left, self.right].map(|quad| from_local(quad, self.flip).tile());
+        let to = [target.gutters[b]?, target.gutters[a]?];
+        let [p, q] = to.map(|cell| to_local(Rect::from_tile(cell), self.flip));
+        let (left, right) = (self.left, self.right);
+        let starts = [left.y0, right.y0, left.y1, right.y1];
+        let ends = [p.y0, q.y0, p.y1, q.y1];
+        let ordered = starts.windows(2).zip(ends.windows(2)).all(|(start, end)| {
+            let tied = start[1] - start[0] < EPSILON;
+            end[1] - end[0] > -TOLERANCE && (!tied || end[1] - end[0] < TOLERANCE)
+        });
+        if !ordered || (p.x1 - q.x0).abs() > TOLERANCE || q.y0 >= p.y1 {
+            return None;
+        }
+        let carry = Carry {
+            from: cells,
+            to,
+            reach,
+        };
+        // The stretch magnifies each head step and the carried resize adds to it, so the
+        // heads are replanned under a cap that leaves room for both.
+        let mut probe = self.clone();
+        probe.carry = Some(carry.clone());
+        let warp = probe.warp(self.ticks)?;
+        let stretch = warp
+            .x
+            .windows(2)
+            .chain(warp.y.windows(2))
+            .filter(|pair| pair[1].0 - pair[0].0 > EPSILON)
+            .map(|pair| (pair[1].1 - pair[0].1) / (pair[1].0 - pair[0].0))
+            .fold(1.0_f64, f64::max);
+        let pixels =
+            (reach * crate::tile_planner::model::framing::VIEWPORT * 0.5).max_element();
+        #[expect(clippy::cast_precision_loss, reason = "tick counts are small")]
+        let drift = 1.5 * f64::from(pixels) / self.ticks as f64;
+        let cap = (self.cap - drift) / stretch;
+        if cap <= EPSILON {
+            return None;
+        }
+        let mut carried = Self::build(
+            from,
+            self.pair,
+            self.flip,
+            [left, right],
+            self.space,
+            self.ticks,
+            Some(cap),
+        )?;
+        carried.cap = self.cap;
+        carried.carry = Some(carry);
+        let floors = self.pair.map(|id| target.minimum_head(id).as_dvec2());
+        let heads: Vec<[Quad; 2]> = (0..=self.ticks)
+            .map(|tick| {
+                std::array::from_fn(|k| {
+                    if tick == 0 {
+                        self.heads[0][k]
+                    } else {
+                        carried.head(tick, k)
+                    }
+                })
+            })
+            .collect();
+        let squeezed = heads[1..self.ticks].iter().any(|pair| {
+            pair.iter().zip(&floors).any(|(head, floor)| {
+                head.width() < floor.x - TOLERANCE
+                    || head.height() < floor.y - TOLERANCE
+            })
+        });
+        let jumps = heads.windows(2).any(|ticks| {
+            ticks[0].iter().zip(&ticks[1]).any(|(before, after)| {
+                [
+                    after.x0 - before.x0,
+                    after.y0 - before.y0,
+                    after.x1 - before.x1,
+                    after.y1 - before.y1,
+                ]
+                .iter()
+                .any(|delta| delta.abs() > self.cap)
+            })
+        });
+        if squeezed || jumps {
+            return None;
+        }
+        for (k, id) in [(0, a), (1, b)] {
+            let tile = carried.world(carried.head(self.ticks, k));
+            let want = target.tiles[id]?;
+            if (tile.low - want.low).abs().max_element() > 1e-5
+                || (tile.high - want.high).abs().max_element() > 1e-5
+            {
+                return None;
+            }
+        }
+        Some(carried)
+    }
+
     pub(super) fn heap_bytes(&self) -> u128 {
         super::buffer_bytes(&self.heads)
     }
@@ -535,11 +722,22 @@ impl Liquid {
                 ],
             )
         };
-        [a, b].map(|quads| quads.into_iter().filter(|quad| quad.present()).collect())
+        let warp = self.warp(tick);
+        [a, b].map(|quads| {
+            quads
+                .into_iter()
+                .filter(|quad| quad.present())
+                .map(|quad| warp.as_ref().map_or(quad, |warp| warp.quad(quad)))
+                .collect()
+        })
     }
 
     fn head(&self, tick: usize, k: usize) -> Quad {
-        self.heads[tick.min(self.heads.len() - 1)][k]
+        let head = self.heads[tick.min(self.heads.len() - 1)][k];
+        match self.warp(tick) {
+            Some(warp) => warp.quad(head.grown(self.padding)).grown(-self.padding),
+            None => head,
+        }
     }
 
     fn world(&self, quad: Quad) -> Tile {
