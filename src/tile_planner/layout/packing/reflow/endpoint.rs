@@ -20,12 +20,12 @@ fn count_f64(count: usize) -> f64 {
     f64::from(u32::try_from(count).expect("bounded columns"))
 }
 
-/// Even out adjacent columns that grow wider to the right, keeping their total width.
-pub(super) fn descending_widths(
-    widths: impl Iterator<Item = f64>,
-) -> impl Iterator<Item = f64> {
+/// Even out inverted widths only when each column stays within its share tolerance.
+pub(super) fn rebalanced_widths(
+    widths: impl Iterator<Item = f64> + Clone,
+) -> Option<Vec<f64>> {
     let mut pools = Vec::new();
-    for width in widths {
+    for width in widths.clone() {
         pools.push((width, 1));
         while let [.., (left, left_count), (right, right_count)] = pools[..] {
             if left + 1e-9 >= right {
@@ -40,6 +40,13 @@ pub(super) fn descending_widths(
     pools
         .into_iter()
         .flat_map(|(width, count)| std::iter::repeat_n(width, count))
+        .zip(widths)
+        .map(|(width, original)| {
+            ((1.0 - SHARE_TOLERANCE)..=(1.0 + SHARE_TOLERANCE))
+                .contains(&(width / original))
+                .then_some(width)
+        })
+        .collect()
 }
 
 /// The largest relative gap between a tile's share of the area in `bands` and its share
@@ -445,19 +452,13 @@ impl Field {
     /// `bands` with widths evened where a later column is wider than an earlier one, when
     /// every column stays within the rank 4 tolerance of its share and still fits.
     fn rebalanced(&self, weights: &[f64], bands: &[Band]) -> Option<Vec<Band>> {
-        let widths = descending_widths(bands.iter().map(|band| band.width));
+        let widths = rebalanced_widths(bands.iter().map(|band| band.width))?;
         let total = weights.iter().sum();
         bands
             .iter()
             .zip(widths)
             .map(|(band, width)| {
-                let ratio = width / band.width;
-                ((1.0 - SHARE_TOLERANCE)..=(1.0 + SHARE_TOLERANCE))
-                    .contains(&ratio)
-                    .then(|| {
-                        self.fitted_band(weights, band.start, band.stop, total, width)
-                    })
-                    .flatten()
+                self.fitted_band(weights, band.start, band.stop, total, width)
             })
             .collect()
     }

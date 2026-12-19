@@ -69,6 +69,14 @@ impl Layout {
         self.columns.iter().flat_map(columns::Column::members)
     }
 
+    fn column_depth(&self) -> usize {
+        self.columns
+            .iter()
+            .map(|column| column.members().count())
+            .max()
+            .unwrap_or(0)
+    }
+
     fn same_membership(&self, other: &Self) -> bool {
         self.tiles
             .iter()

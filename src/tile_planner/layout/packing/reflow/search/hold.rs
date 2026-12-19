@@ -67,40 +67,47 @@ fn arrange(
     weights: &[f64],
 ) -> Option<Layout> {
     let gap = f64::from(builder.space.gap);
-    let (width, height) = (builder.width(), builder.height());
-    let occupied: Vec<_> = columns
-        .iter()
-        .enumerate()
-        .filter(|(_, members)| !members.is_empty())
-        .collect();
+    let occupied = columns.iter().filter(|members| !members.is_empty());
     let lanes: Vec<_> = occupied
-        .iter()
-        .map(|(_, members)| capped_lane(builder, members, gap))
+        .clone()
+        .map(|members| capped_lane(builder, members, gap))
         .collect::<Option<_>>()?;
     let masses: Vec<f64> = occupied
-        .iter()
-        .map(|(_, members)| members.iter().map(|&id| weights[id]).sum())
+        .map(|members| members.iter().map(|&id| weights[id]).sum())
         .collect();
-    let mut widths = fill(width, &masses, &lanes)?;
+    let widths = fill(builder.width(), &masses, &lanes)?;
     // An unlimited hold may never get an exchange to correct an inverted width.
     if builder.space.motion.max_reorder_lag == u32::MAX
         && widths.windows(2).any(|pair| pair[0] < pair[1])
-    {
-        let balanced: Vec<_> =
-            endpoint::descending_widths(widths.iter().copied()).collect();
-        if balanced
+        && let Some(balanced) = endpoint::rebalanced_widths(widths.iter().copied())
+        && balanced
             .iter()
             .zip(&lanes)
-            .all(|(&w, &(lo, hi))| (lo..=hi).contains(&w))
-        {
-            widths = balanced;
-        }
+            .all(|(width, &(low, high))| (low..=high).contains(width))
+        && let Some(layout) = place(builder, columns, weights, &balanced)
+        && share_error(&layout, weights) <= SHARE_TOLERANCE
+    {
+        return Some(layout);
     }
+    place(builder, columns, weights, &widths)
+}
+
+fn place(
+    builder: &Builder,
+    columns: &[Vec<usize>],
+    weights: &[f64],
+    widths: &[f64],
+) -> Option<Layout> {
+    let gap = f64::from(builder.space.gap);
+    let height = builder.height();
     let mut layout = builder.current.clone();
     let mut left = builder.field.low.x;
-    for (position, (&(index, members), lane)) in occupied.iter().zip(widths).enumerate()
-    {
-        let right = if position + 1 == occupied.len() {
+    let occupied = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, members)| !members.is_empty());
+    for (position, ((index, members), &lane)) in occupied.zip(widths).enumerate() {
+        let right = if position + 1 == widths.len() {
             builder.field.high.x
         } else {
             left + lane
@@ -173,6 +180,42 @@ fn share_error(layout: &Layout, weights: &[f64]) -> f64 {
     })
 }
 
+fn area_inversions(layout: &Layout) -> usize {
+    let areas: Vec<_> = layout
+        .order()
+        .map(|id| layout.tiles[id].unwrap().pixels().element_product())
+        .collect();
+    areas
+        .iter()
+        .enumerate()
+        .map(|(index, area)| {
+            areas[index + 1..]
+                .iter()
+                .filter(|&&later| later > area + 1.0)
+                .count()
+        })
+        .sum()
+}
+
+fn live_weights(counts: &[f32]) -> Vec<f64> {
+    counts
+        .iter()
+        .map(|&count| f64::from(count.max(1.0)))
+        .collect()
+}
+
+pub(super) fn report_shortfall(held: &Layout, counts: &[f32]) {
+    let error = share_error(held, &live_weights(counts));
+    if error > SHARE_TOLERANCE {
+        eprintln!(
+            "tile planning held_share_fallback repositories={} share_error={error:.6} width_inversions={} area_inversions={}",
+            held.order().count(),
+            endpoint::width_inversions(held),
+            area_inversions(held),
+        );
+    }
+}
+
 fn forecast_births(
     mut columns: Vec<Vec<usize>>,
     arriving: &[usize],
@@ -194,15 +237,6 @@ fn forecast_births(
     columns
 }
 
-fn depth(layout: &Layout) -> usize {
-    layout
-        .columns
-        .iter()
-        .map(|column| column.members().count())
-        .max()
-        .unwrap_or(0)
-}
-
 /// Try the birth's goal column, or the lightest column if that one is already
 /// as deep as the deepest goal column. Keep the survivors in their columns.
 fn spread_births(
@@ -212,7 +246,7 @@ fn spread_births(
     goal: &Layout,
     weights: &[f64],
 ) -> Vec<Vec<usize>> {
-    let limit = depth(goal);
+    let limit = goal.column_depth();
     for &id in arriving {
         let index = goal
             .columns
@@ -242,6 +276,34 @@ fn spread_births(
     columns
 }
 
+fn rank_births(
+    direct: &mut [Layout],
+    cuts: &mut [Layout],
+    goal: &Layout,
+    weights: &[f64],
+) {
+    let wanted = Slots::from_layout(goal);
+    let limit = goal.column_depth();
+    let priority = |layout: &Layout| {
+        let error = share_error(layout, weights);
+        let misses = error > SHARE_TOLERANCE;
+        let inversions = endpoint::width_inversions(layout);
+        // Repeated share misses can stack births in one column without a depth limit.
+        let excess = layout.column_depth().saturating_sub(limit);
+        (
+            misses,
+            inversions != 0,
+            if misses { excess } else { 0 },
+            inversions,
+            area_inversions(layout),
+            Slots::from_layout(layout).disorder(&wanted),
+            error.to_bits(),
+        )
+    };
+    direct.sort_by_cached_key(priority);
+    cuts.sort_by_cached_key(priority);
+}
+
 pub(super) fn layouts(
     survivors: &Layout,
     goal: &Layout,
@@ -262,12 +324,7 @@ pub(super) fn layouts(
                 })
                 .collect()
         },
-        |counts| {
-            counts
-                .iter()
-                .map(|&count| f64::from(count.max(1.0)))
-                .collect()
-        },
+        live_weights,
     );
     let present = Slots::from_layout(survivors).0;
     // The forecast can avoid a later exchange while current counts size the tile.
@@ -317,28 +374,16 @@ pub(super) fn layouts(
         .filter_map(fit)
         .collect();
     let mut opened = fit(opened);
-    if forecast.is_some() {
-        // Try a new column before a recut because a transfer can stall a commit.
-        direct.extend(opened.take());
-        let wanted = Slots::from_layout(goal);
-        let limit = depth(goal);
-        direct.sort_by_cached_key(|layout| {
-            let error = share_error(layout, &weights);
-            (
-                depth(layout).saturating_sub(limit),
-                endpoint::width_inversions(layout),
-                error > SHARE_TOLERANCE,
-                Slots::from_layout(layout).disorder(&wanted),
-                error.to_bits(),
-            )
-        });
-    }
     let mut cuts: Vec<_> = [tail_cut, Some(cut)]
         .into_iter()
         .flatten()
         .filter_map(fit)
         .collect();
-    if !arriving.is_empty() {
+    if forecast.is_some() {
+        // Try a new column before a recut because a transfer can stall a commit.
+        direct.extend(opened.take());
+        rank_births(&mut direct, &mut cuts, goal, &weights);
+    } else if !arriving.is_empty() {
         cuts.sort_by_cached_key(|layout| {
             (
                 endpoint::width_inversions(layout),
@@ -358,21 +403,108 @@ pub(super) fn layouts(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_heavier_right_column_can_resize_into_width_order_without_an_exchange() {
-        let mut space = Space::new(4.0, 1.0);
+    fn two_pairs(growth: f32) -> Builder {
+        let mut space = Space::new(4.0, growth);
         space.motion.max_reorder_lag = u32::MAX;
-        let builder = Builder::new(
+        Builder::new(
             Layout {
                 tiles: vec![None; 4],
                 gutters: vec![None; 4],
                 ..Layout::default()
             },
             space,
-        );
-        let columns = vec![vec![0, 1], vec![2, 3]];
-        let held = arrange(&builder, &columns, &[1.0, 1.0, 2.0, 2.0]).unwrap();
-        assert_eq!(Slots::from_layout(&held).0, columns);
+        )
+    }
+
+    #[test]
+    fn a_heavier_right_column_can_share_width_only_within_tolerance() {
+        let builder = two_pairs(1.0);
+        for (right, inversions) in [(1.25, 0), (2.0, 1), (5.0, 1)] {
+            let weights = [1.0, 1.0, right, right];
+            let held = arrange(&builder, &[vec![0, 1], vec![2, 3]], &weights).unwrap();
+            let error = share_error(&held, &weights);
+            assert!(
+                error <= SHARE_TOLERANCE,
+                "right={right} share error {error}"
+            );
+            assert_eq!(endpoint::width_inversions(&held), inversions);
+        }
+    }
+
+    #[test]
+    fn a_column_within_tolerance_can_still_oversize_its_smallest_row() {
+        let weights = [1.0, 5.0, 4.0, 3.0];
+        let held =
+            arrange(&two_pairs(1.0), &[vec![0, 1], vec![2, 3]], &weights).unwrap();
+        let error = share_error(&held, &weights);
+        assert!(error <= SHARE_TOLERANCE, "share error {error}");
+        assert_eq!(endpoint::width_inversions(&held), 1);
+    }
+
+    #[test]
+    fn a_twentyfold_weight_difference_keeps_the_narrow_column_at_its_aspect_limit() {
+        let weights = [1.0, 1.0, 20.0, 20.0];
+        let held =
+            arrange(&two_pairs(1.0), &[vec![0, 1], vec![2, 3]], &weights).unwrap();
+        let size = held.tiles[0].unwrap().pixels();
+        assert!((f64::from(size.y) - TALL_CAP * f64::from(size.x)).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_pooled_row_rounding_past_the_aspect_cap_keeps_the_original_widths() {
+        let builder = two_pairs(23.0);
+        let columns = [vec![0, 1], vec![2, 3]];
+        let weights = [1.0, 4.0, 5.0, 1.0];
+        let pooled = [builder.width() * 0.5; 2];
+        assert!(place(&builder, &columns, &weights, &pooled).is_none());
+        let held = arrange(&builder, &columns, &weights).unwrap();
+        assert_eq!(endpoint::width_inversions(&held), 1);
+    }
+
+    fn first_birth_layout<const N: usize>(counts: [f32; N]) -> Layout {
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let mut present = [true; N];
+        present[N - 1] = false;
+        let before = endpoint::select(space, &counts, &present, &Layout::default());
+        let goal = endpoint::select(space, &counts, &[true; N], &before);
+        layouts(
+            &before,
+            &goal,
+            &[N - 1],
+            space,
+            Some(&counts),
+            Some(&counts),
+        )
+        .remove(0)
+    }
+
+    #[test]
+    fn a_birth_prefers_shares_within_tolerance_to_ordered_widths() {
+        let counts = [2.0, 1.0, 2.0];
+        let held = first_birth_layout(counts);
+        let error = share_error(&held, &counts.map(f64::from));
+        assert!(error <= SHARE_TOLERANCE, "share error {error}");
+        assert_eq!(endpoint::width_inversions(&held), 1);
+    }
+
+    #[test]
+    fn a_birth_within_tolerance_prefers_ordered_widths_to_matching_goal_columns() {
+        let held = first_birth_layout([5.0, 3.0, 4.0]);
+        assert_eq!(endpoint::width_inversions(&held), 0);
+    }
+
+    #[test]
+    fn a_birth_with_ordered_widths_prefers_fewer_area_inversions() {
+        let held = first_birth_layout([4.0, 3.0, 3.0, 1.0]);
+        assert_eq!(held.order().collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_birth_outside_tolerance_prefers_ordered_widths_to_a_shallower_column() {
+        let counts = [5.0, 5.0, 3.0, 1.0, 1.0, 3.0];
+        let held = first_birth_layout(counts);
+        assert!(share_error(&held, &counts.map(f64::from)) > SHARE_TOLERANCE);
         assert_eq!(endpoint::width_inversions(&held), 0);
     }
 

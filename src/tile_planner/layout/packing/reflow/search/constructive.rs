@@ -532,8 +532,7 @@ pub(in super::super) enum Stuck {
 }
 
 /// A deferred reorder's route: the event's archives and births only, ending at
-/// the first layout from `hold::layouts` that the approved motions reach. It
-/// tries aspect-capped layouts with titles and then with the minimum sides.
+/// the first layout from `hold::layouts` that the approved motions reach.
 pub(in super::super) fn membership_only(
     before: &Layout,
     goal: &Layout,
@@ -585,6 +584,11 @@ pub(in super::super) fn held_route(
             reach(start, &held, space, limit, &over).map(|plan| (held, plan))
         })
         .ok_or_else(|| over.get().map_or(Stuck::Field, Stuck::Memory))?;
+    if birth_ranks.is_some()
+        && let Some(counts) = weights
+    {
+        super::hold::report_shortfall(&held, counts);
+    }
     Ok((held, plan))
 }
 
