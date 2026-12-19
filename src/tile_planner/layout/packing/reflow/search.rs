@@ -175,6 +175,7 @@ pub(super) fn compact_edges(
         let (done, rest) = edges.split_at_mut(next);
         super::pivot::hoist_alignment(&mut done[index].1, &mut rest[0].1, space);
     }
+    super::construct::fold_share_resizes(&mut edges);
     for (mut group, moves) in edges {
         motions.extend(moves.into_iter().filter_map(Compact::new));
         group.end = motions.len();
