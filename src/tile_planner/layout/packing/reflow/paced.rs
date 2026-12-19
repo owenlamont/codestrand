@@ -1735,7 +1735,18 @@ pub(crate) mod tests {
             let held = &event.sequence.after;
             let tiles = held.order().count();
             let depth = held.column_depth();
-            if depth * 2 > tiles {
+            if tiles == 7 {
+                // A 3/4 split fits the shares a full-height seventh tile would miss.
+                assert!(depth <= 4);
+                assert_eq!(endpoint::width_inversions(held), 0);
+                let area = |id: usize| held.tiles[id].unwrap().area();
+                let mean = held.order().map(area).sum::<f32>()
+                    / held.order().map(|id| counts[id]).sum::<f32>();
+                for id in held.order() {
+                    let error = (area(id) / counts[id] / mean - 1.0).abs();
+                    assert!(f64::from(error) <= endpoint::SHARE_TOLERANCE);
+                }
+            } else if depth * 2 > tiles {
                 let goal = endpoint::select(
                     space,
                     counts,

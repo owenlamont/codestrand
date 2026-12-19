@@ -586,9 +586,9 @@ pub(in super::super) fn held_route(
         .ok_or_else(|| over.get().map_or(Stuck::Field, Stuck::Memory))?;
     if space.motion.max_reorder_lag == u32::MAX
         && before != &held
-        && let Some(counts) = weights
+        && let Some(message) = super::hold::shortfall(&held, weights)
     {
-        super::hold::report_shortfall(&held, counts);
+        eprintln!("{message}");
     }
     Ok((held, plan))
 }

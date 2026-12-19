@@ -24,6 +24,7 @@ pub(super) struct Attempt<'a, 'services> {
 #[cfg(test)]
 thread_local! {
     static LIFECYCLE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EXTRA_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Plans on this thread with births, archives and share changes only, never a
@@ -50,7 +51,7 @@ struct Opportunity {
     retry: usize,
 }
 
-// BeeWare needed up to eleven more attempts after finding a later slot.
+// Bound the work spent looking for an immediate move once a safe retry exists.
 const EXTRA_MOVE_ATTEMPTS: usize = 12;
 
 pub(super) struct Debt {
@@ -372,7 +373,7 @@ impl Attempt<'_, '_> {
     }
 
     /// Try the whole route first so disjoint moves can run together. At unlimited lag
-    /// an available move outranks a better one that needs a later service window.
+    /// prefer an immediate move among column corrections, then among position changes.
     fn independent_move(
         &self,
         latest: usize,
@@ -404,25 +405,35 @@ impl Attempt<'_, '_> {
         }
         let goal = Slots::from_layout(self.target);
         let present = Slots::from_layout(self.current);
-        let disorder = present.disorder(&goal);
+        let priority = |slots: &Slots| {
+            let (outside, within, snake) = slots.disorder(&goal);
+            if unlimited {
+                (outside, snake, within)
+            } else {
+                (outside, within, snake)
+            }
+        };
+        let disorder = priority(&present);
         let mut candidates: Vec<_> = present
             .actions(&goal)
             .into_iter()
             .filter(|action| action.is_discretionary())
             .filter_map(|action| {
-                let after = present.apply(action).disorder(&goal);
-                let (outside, within, snake) = after;
-                let priority = if unlimited {
-                    (outside, snake, within)
-                } else {
-                    after
-                };
-                (after < disorder).then_some((priority, action))
+                let after = priority(&present.apply(action));
+                (after < disorder).then_some((after, action))
             })
             .collect();
         candidates.sort_unstable();
         let mut extra = 0;
-        for (_, action) in candidates {
+        let mut fixing_columns = disorder.0 > 0;
+        for (after, action) in candidates {
+            if fixing_columns && after.0 == disorder.0 {
+                // Keep the retry window for a column correction if one fits.
+                if deferred.is_some() {
+                    break;
+                }
+                fixing_columns = false;
+            }
             if deferred.is_some() {
                 if extra == EXTRA_MOVE_ATTEMPTS {
                     eprintln!(
@@ -432,6 +443,8 @@ impl Attempt<'_, '_> {
                     break;
                 }
                 extra += 1;
+                #[cfg(test)]
+                EXTRA_PROBES.set(EXTRA_PROBES.get() + 1);
             }
             if budget
                 .deadline
@@ -682,7 +695,106 @@ impl Decision {
 
 #[cfg(test)]
 mod tests {
-    use super::Decision;
+    use super::super::endpoint;
+    use super::{
+        Attempt, Budget, Clock, Debt, Decision, EXTRA_PROBES, Layout, Opportunity,
+        Space,
+    };
+    use crate::tile_planner::{Service, Services, Timeline};
+
+    fn during_casts<const N: usize>(
+        opening: [f32; N],
+        next: [f32; N],
+        busy: &[usize],
+        latest: usize,
+    ) -> Option<Opportunity> {
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let current = endpoint::select(space, &opening, &[true; N], &Layout::default());
+        let target = endpoint::select(space, &next, &[true; N], &current);
+        let commits: Vec<_> = busy
+            .iter()
+            .map(|&repository| Service {
+                tick: repository + 1,
+                repository,
+            })
+            .collect();
+        let mut clock = Clock::new(
+            Timeline {
+                live_items: &[],
+                births: &[(0, 0); N],
+                archives: &[None; N],
+            },
+            Services {
+                commits: &commits,
+                lifetime: 100,
+                flight: 100,
+            },
+        );
+        let arrived = clock.advance(20, &[]);
+        let attempt = Attempt {
+            current: &current,
+            target: &target,
+            space,
+            clock: &clock,
+            events: &[],
+            ready: 20,
+            arrived,
+            layout: 20,
+            remaining: 128 << 20,
+        };
+        attempt.independent_move(
+            latest,
+            Budget::default(),
+            attempt.remaining,
+            &Debt::new(N),
+        )
+    }
+
+    #[test]
+    fn six_busy_tiles_bound_the_search_after_a_safe_retry_to_twelve_probes() {
+        let opening = [30.0, 29.0, 28.0, 27.0, 26.0, 25.0, 24.0, 23.0];
+        let mut next = opening;
+        next.reverse();
+        EXTRA_PROBES.set(0);
+        let choice = during_casts(opening, next, &[0, 1, 2, 5, 6, 7], 1000).unwrap();
+        assert_eq!(EXTRA_PROBES.get(), 12);
+        assert!(choice.step.is_none());
+        assert_eq!(choice.retry, 108);
+    }
+
+    const TWO_PAIRS: [f32; 4] = [13.0, 12.0, 11.0, 10.0];
+    const SHIFT_RIGHT: [f32; 4] = [20.0, 1.0, 8.0, 2.0];
+
+    #[test]
+    fn snake_progress_outweighs_one_more_inversion_within_a_column() {
+        // Before the ray lands at tick 101, swapping 1 and 2 cuts snake
+        // inversions from two to one with one tile still in the wrong column.
+        let choice = during_casts(TWO_PAIRS, SHIFT_RIGHT, &[0], 100).unwrap();
+        let after = choice.step.unwrap().sequence.after;
+        assert_eq!(after.order().collect::<Vec<_>>(), [0, 2, 1, 3]);
+    }
+
+    #[test]
+    fn fixing_a_pair_within_a_column_cannot_make_the_snake_worse() {
+        let next = [20.0, 8.0, 1.0, 2.0];
+        assert!(during_casts(TWO_PAIRS, next, &[3], 100).is_none());
+    }
+
+    #[test]
+    fn a_safe_column_correction_beats_an_immediate_change_of_position() {
+        let choice = during_casts(TWO_PAIRS, SHIFT_RIGHT, &[0], 1000).unwrap();
+        assert!(choice.step.is_none());
+        assert_eq!(choice.retry, 101);
+    }
+
+    #[test]
+    fn an_immediate_row_swap_wins_when_no_column_can_be_fixed() {
+        let next = [2.0, 4.0, 3.0, 5.0];
+        let choice = during_casts(TWO_PAIRS, next, &[0, 1], 230).unwrap();
+        let after = choice.step.unwrap().sequence.after;
+        assert_eq!(after.order().collect::<Vec<_>>(), [0, 1, 3, 2]);
+    }
 
     #[test]
     fn only_forced_and_bounded_search_decisions_have_diagnostics() {
