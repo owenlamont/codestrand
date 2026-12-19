@@ -282,3 +282,30 @@ pub(super) fn layouts(
     }
     layouts
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_birth_too_many_for_one_column_holds_the_goal_cut_before_a_new_column() {
+        let space = Space::new(4.0, 1.0);
+        let counts = [13.0, 12.0, 11.0];
+        let builder = Builder::new(
+            Layout {
+                tiles: vec![None; 3],
+                gutters: vec![None; 3],
+                ..Layout::default()
+            },
+            space,
+        );
+        let weights = counts.map(f64::from);
+        let survivors =
+            arrange(&builder, &[vec![0, 1]], &weights).expect("survivors fit");
+        let goal = arrange(&builder, &[vec![0], vec![1], vec![2]], &weights)
+            .expect("the goal fits");
+        assert!(arrange(&builder, &[vec![0, 1, 2]], &weights).is_none());
+        let layouts = layouts(&survivors, &goal, &[2], space, Some(&counts), None);
+        assert_eq!(Slots::from_layout(&layouts[0]), Slots::from_layout(&goal));
+    }
+}
