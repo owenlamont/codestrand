@@ -50,6 +50,9 @@ struct Opportunity {
     retry: usize,
 }
 
+// BeeWare needed up to eleven more attempts after finding a later slot.
+const EXTRA_MOVE_ATTEMPTS: usize = 12;
+
 pub(super) struct Debt {
     pub forecast: super::overdue::Forecast,
     first_commit: Vec<Option<usize>>,
@@ -307,6 +310,7 @@ impl Attempt<'_, '_> {
             return Ok((self.ranked(debt, birth, memory, budget)?, None));
         }
         let current_counts = counts(window.counts_at);
+        // Only u32::MAX uses forecast birth placement since finite lag forces a reorder.
         let arriving = lag == u32::MAX
             && self
                 .target
@@ -378,7 +382,7 @@ impl Attempt<'_, '_> {
     ) -> Option<Opportunity> {
         let unlimited = self.space.motion.max_reorder_lag == u32::MAX;
         let mut deferred = None;
-        let mut consider = |event| {
+        let consider = |event, deferred: &mut Option<Opportunity>| {
             let choice = self.admit(event, latest, remaining, debt)?;
             if unlimited && choice.step.is_none() {
                 deferred.get_or_insert(choice);
@@ -392,9 +396,10 @@ impl Attempt<'_, '_> {
             self.target,
             self.space,
             remaining,
-        ) && let Some(admitted) =
-            consider(self.schedule(plan, self.target.clone(), None))
-        {
+        ) && let Some(admitted) = consider(
+            self.schedule(plan, self.target.clone(), None),
+            &mut deferred,
+        ) {
             return Some(admitted);
         }
         let goal = Slots::from_layout(self.target);
@@ -416,7 +421,18 @@ impl Attempt<'_, '_> {
             })
             .collect();
         candidates.sort_unstable();
+        let mut extra = 0;
         for (_, action) in candidates {
+            if deferred.is_some() {
+                if extra == EXTRA_MOVE_ATTEMPTS {
+                    eprintln!(
+                        "tile pacing event={} decision=retry-independent-move limit=extra-moves attempts={extra}",
+                        self.ready
+                    );
+                    break;
+                }
+                extra += 1;
+            }
             if budget
                 .deadline
                 .is_some_and(|limit| std::time::Instant::now() >= limit)
@@ -438,7 +454,7 @@ impl Attempt<'_, '_> {
             let sequence =
                 Sequence::new(self.current.clone(), step.current, step.moves);
             let event = self.schedule_sequence(sequence, None, 1);
-            if let Some(admitted) = consider(event) {
+            if let Some(admitted) = consider(event, &mut deferred) {
                 return Some(admitted);
             }
         }

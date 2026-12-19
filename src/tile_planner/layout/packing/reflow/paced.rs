@@ -1286,6 +1286,10 @@ impl Program {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::*;
+    use crate::tile_planner::{Service, Services};
+    use proptest::prelude::*;
+
     #[test]
     fn an_android_template_tile_accepts_subpixel_rounding_at_five_to_one() {
         let height = 32.0;
@@ -1312,8 +1316,7 @@ pub(crate) mod tests {
             archives: &[None; 2],
         };
         let space = Space::new(4.0, 1.0);
-        let clock =
-            clock::Clock::new(timeline, crate::tile_planner::Services::default());
+        let clock = clock::Clock::new(timeline, Services::default());
         for (same_target, fits, expected) in [
             (true, true, true),
             (false, true, false),
@@ -1349,7 +1352,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_reorder_uses_idle_time_or_waits_for_two_busy_commits_then_pauses_the_third() {
-        use crate::tile_planner::{Service, Services};
         let mut rows = vec![vec![11.0, 10.0]; 1200];
         rows[1..].fill(vec![10.0, 11.0]);
         let timeline = Timeline {
@@ -1494,7 +1496,6 @@ pub(crate) mod tests {
         recover: bool,
         targets: &[usize],
     ) -> Program {
-        use crate::tile_planner::{Service, Services};
         let mut rows = vec![vec![12.0, 11.0, 9.0, 10.0]; targets.len() + 1];
         rows[0].swap(2, 3);
         if recover {
@@ -1583,12 +1584,16 @@ pub(crate) mod tests {
         assert_eq!(plan.pacing().service_tick(7, 8), 8);
     }
 
+    const TWO_INVERSIONS: [[f32; 4]; 2] =
+        [[13.0, 12.0, 11.0, 10.0], [12.0, 13.0, 10.0, 11.0]];
+
     fn independent_order_during_casts(
+        [opening, next]: [[f32; 4]; 2],
         flight: usize,
-        commits: &[crate::tile_planner::Service],
+        commits: &[Service],
     ) -> Vec<usize> {
-        let mut rows = vec![vec![12.0, 13.0, 10.0, 11.0]; 201];
-        rows[0] = vec![13.0, 12.0, 11.0, 10.0];
+        let mut rows = vec![next.to_vec(); 201];
+        rows[0] = opening.to_vec();
         let mut space = Space::new(4.0, 1.0);
         space.motion.max_reorder_lag = u32::MAX;
         let plan = Program::compile_with_services(
@@ -1600,26 +1605,33 @@ pub(crate) mod tests {
             space,
             128 << 20,
             None,
-            crate::tile_planner::Services {
+            Services {
                 commits,
                 lifetime: 12,
                 flight,
             },
         )
         .unwrap();
-        let order: Vec<_> = plan
-            .sample(190)
-            .columns
-            .iter()
-            .flat_map(super::super::columns::Column::members)
-            .collect();
         for (index, service) in commits.iter().enumerate() {
             assert_eq!(
                 plan.pacing().service_tick(index, service.tick),
                 service.tick
             );
         }
-        order
+        plan.sample(190).order().collect()
+    }
+
+    #[test]
+    fn unlimited_lag_prefers_a_sorted_snake_to_more_tiles_in_their_goal_columns() {
+        let counts = [[4.0, 3.0, 2.0, 1.0], [12.0, 13.0, 11.0, 10.0]];
+        let commits = [Service {
+            tick: 71,
+            repository: 3,
+        }];
+        assert_eq!(
+            independent_order_during_casts(counts, 12, &commits),
+            [1, 0, 2, 3]
+        );
     }
 
     /// The pair away from the served tile sorts while its rays land, whether the casts
@@ -1628,14 +1640,14 @@ pub(crate) mod tests {
     fn a_busy_inversion_leaves_an_independent_pair_free_to_sort() {
         let commits: Vec<_> = (1..200)
             .step_by(10)
-            .map(|tick| crate::tile_planner::Service {
+            .map(|tick| Service {
                 tick,
                 repository: 0,
             })
             .collect();
         for flight in [1, 12] {
             assert_eq!(
-                independent_order_during_casts(flight, &commits),
+                independent_order_during_casts(TWO_INVERSIONS, flight, &commits),
                 [0, 1, 3, 2]
             );
         }
@@ -1645,16 +1657,16 @@ pub(crate) mod tests {
     /// second pair can swap before its next commit at tick 131.
     #[test]
     fn an_immediate_swap_beats_a_later_slot_for_the_whole_route() {
-        let commits = [(51, 0), (131, 2)].map(|(tick, repository)| {
-            crate::tile_planner::Service { tick, repository }
-        });
-        assert_eq!(independent_order_during_casts(12, &commits), [0, 1, 3, 2]);
+        let commits =
+            [(51, 0), (131, 2)].map(|(tick, repository)| Service { tick, repository });
+        assert_eq!(
+            independent_order_during_casts(TWO_INVERSIONS, 12, &commits),
+            [0, 1, 3, 2]
+        );
     }
 
     #[test]
     fn a_tail_birth_does_not_make_a_commit_wait_for_a_transfer() {
-        use crate::tile_planner::{Service, Services};
-
         let mut rows = vec![vec![3.0, 2.0, 1.0]; 101];
         rows[0][2] = 0.0;
         let commits =
@@ -1683,20 +1695,28 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn steady_births_at_unlimited_lag_spread_tiles_across_columns() {
-        const TILES: usize = 64;
+    fn steady_births<const TILES: usize>(
+        spacing: usize,
+    ) -> (Vec<Vec<f32>>, [(usize, usize); TILES]) {
         let mut counts = [80.0; TILES];
         counts[0] = 120.0;
         counts[1] = 40.0;
         let mut rows = Vec::new();
         let mut live = vec![0.0; TILES];
-        let births = std::array::from_fn::<_, TILES, _>(|id| {
+        let births = std::array::from_fn(|id| {
             let tick = rows.len();
             live[id] = counts[id];
-            rows.extend(std::iter::repeat_n(live.clone(), 60));
+            rows.extend(std::iter::repeat_n(live.clone(), spacing));
             (tick, tick)
         });
+        (rows, births)
+    }
+
+    #[test]
+    fn steady_births_at_unlimited_lag_spread_tiles_across_columns() {
+        const TILES: usize = 64;
+        let (rows, births) = steady_births::<TILES>(60);
+        let counts = rows.last().unwrap();
         let timeline = Timeline {
             live_items: &rows,
             births: &births,
@@ -1706,30 +1726,22 @@ pub(crate) mod tests {
         space.motion.max_reorder_lag = u32::MAX;
         let plan = admission::lifecycle_only(|| Program::compile(timeline, space));
 
-        let mut last_stack = None;
         let mut spreads = Vec::new();
         for event in &plan.events {
             let held = &event.sequence.after;
             let tiles = held.order().count();
-            let deepest = |layout: &Layout| {
-                layout
-                    .columns
-                    .iter()
-                    .map(|column| column.members().count())
-                    .max()
-                    .unwrap()
-            };
-            let depth = deepest(held);
+            let depth = held.column_depth();
             if depth * 2 > tiles {
                 let goal = endpoint::select(
                     space,
-                    &counts,
+                    counts,
                     &active(timeline, event.source),
                     &event.sequence.before,
                 );
-                if deepest(&goal) * 2 <= tiles {
-                    last_stack = Some((depth, tiles));
-                }
+                assert!(
+                    goal.column_depth() * 2 > tiles,
+                    "{depth} of {tiles} tiles in one column"
+                );
             }
 
             let mut smallest = f32::INFINITY;
@@ -1744,12 +1756,49 @@ pub(crate) mod tests {
         assert_eq!(spreads.len(), TILES - 1);
         spreads.sort_unstable_by(f32::total_cmp);
         let median = spreads[spreads.len() / 2];
-        if let Some((depth, tiles)) = last_stack {
-            panic!(
-                "{depth} of {tiles} tiles in one column, median area per item spread {median}"
+        assert!(median <= 1.2 / 0.8, "median area per item spread {median}");
+    }
+
+    #[test]
+    fn reorders_between_steady_births_add_no_commit_wait_at_unlimited_lag() {
+        const TILES: usize = 24;
+        let (rows, births) = steady_births::<TILES>(300);
+        let commits: Vec<_> = births
+            .iter()
+            .enumerate()
+            .flat_map(|(id, &(tick, _))| [(tick + 60, id), (tick + 240, 0)])
+            .map(|(tick, repository)| Service { tick, repository })
+            .collect();
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let compile = || {
+            Program::compile_with_services(
+                Timeline {
+                    live_items: &rows,
+                    births: &births,
+                    archives: &[None; TILES],
+                },
+                space,
+                128 << 20,
+                None,
+                Services {
+                    commits: &commits,
+                    lifetime: 12,
+                    flight: 12,
+                },
+            )
+            .unwrap()
+        };
+        let full = compile();
+        let lifecycle = admission::lifecycle_only(compile);
+        assert!(full.events.iter().any(|event| event.independent));
+        for (index, commit) in commits.iter().enumerate() {
+            assert_eq!(
+                full.pacing().service_tick(index, commit.tick),
+                lifecycle.pacing().service_tick(index, commit.tick),
+                "commit {index}"
             );
         }
-        assert!(median <= 1.2 / 0.8, "median area per item spread {median}");
     }
 
     /// With eighty tiles, as in real histories, a discretionary move tried while rays
@@ -1757,8 +1806,6 @@ pub(crate) mod tests {
     /// whole planning time, and the tries repeat on every retry tick.
     #[test]
     fn discretionary_tries_among_eighty_tiles_search_only_for_ranked_events() {
-        use crate::tile_planner::{Service, Services};
-
         let sorted: Vec<f32> =
             (0..80u8).map(|tile| f32::from(200 - 2 * tile)).collect();
         let mut inverted = sorted.clone();
@@ -1804,7 +1851,7 @@ pub(crate) mod tests {
     ) -> Program {
         let commits: Vec<_> = ticks
             .iter()
-            .map(|&tick| crate::tile_planner::Service {
+            .map(|&tick| Service {
                 tick,
                 repository: 0,
             })
@@ -1820,7 +1867,7 @@ pub(crate) mod tests {
             space,
             128 << 20,
             None,
-            crate::tile_planner::Services {
+            Services {
                 commits: &commits,
                 lifetime: 12,
                 flight: 12,
@@ -1866,7 +1913,7 @@ pub(crate) mod tests {
         let mut rows = vec![vec![11.0, 10.0]; 120];
         rows[1..].fill(vec![10.0, 11.0]);
         let commits: Vec<_> = (62..=80)
-            .map(|tick| crate::tile_planner::Service {
+            .map(|tick| Service {
                 tick,
                 repository: 0,
             })
@@ -1880,7 +1927,7 @@ pub(crate) mod tests {
         space.motion.max_reorder_lag = 5;
         let clock = clock::Clock::new(
             timeline,
-            crate::tile_planner::Services {
+            Services {
                 commits: &commits,
                 lifetime: 12,
                 flight: 12,
@@ -2022,13 +2069,10 @@ pub(crate) mod tests {
             source_tick: 10, retained, limit: reported,
         } if retained > limit && reported == limit));
     }
-    use super::*;
-    use proptest::prelude::*;
 
     /// Count rows and commits for 3 to 8 repositories whose counts change only at
     /// commits, which arrive 1 to 79 ticks apart.
-    fn service_history()
-    -> impl Strategy<Value = (Vec<Vec<f32>>, Vec<crate::tile_planner::Service>)> {
+    fn service_history() -> impl Strategy<Value = (Vec<Vec<f32>>, Vec<Service>)> {
         (3_usize..=8)
             .prop_flat_map(|repositories| {
                 (
@@ -2047,7 +2091,7 @@ pub(crate) mod tests {
                     rows.extend(std::iter::repeat_n(counts.clone(), gap - 1));
                     counts[repository] =
                         (counts[repository] + f32::from(delta)).max(1.0);
-                    commits.push(crate::tile_planner::Service {
+                    commits.push(Service {
                         tick: rows.len(),
                         repository,
                     });
@@ -2090,7 +2134,7 @@ pub(crate) mod tests {
                     space,
                     512 << 20,
                     None,
-                    crate::tile_planner::Services { commits: &commits, lifetime: 158, flight: 55 },
+                    Services { commits: &commits, lifetime: 158, flight: 55 },
                 )
                 .unwrap()
             };
@@ -2576,9 +2620,8 @@ pub(crate) mod tests {
         for row in &mut rows[62..] {
             *row = vec![3.0, 4.0, 1.0, 2.0];
         }
-        let services = [(1, 0), (62, 2)].map(|(tick, repository)| {
-            crate::tile_planner::Service { tick, repository }
-        });
+        let services =
+            [(1, 0), (62, 2)].map(|(tick, repository)| Service { tick, repository });
         let plan = Program::compile_with_services(
             Timeline {
                 live_items: &rows,
@@ -2588,7 +2631,7 @@ pub(crate) mod tests {
             Space::new(4.0, 1.0),
             128 * 1024 * 1024,
             None,
-            crate::tile_planner::Services {
+            Services {
                 commits: &services,
                 lifetime: 0,
                 flight: 0,
@@ -2618,9 +2661,8 @@ pub(crate) mod tests {
         for row in &mut rows[123..] {
             *row = vec![5.0, 6.0, 3.0, 4.0, 1.0, 2.0];
         }
-        let services = [(1, 0), (62, 5), (123, 5), (184, 0), (185, 5)].map(
-            |(tick, repository)| crate::tile_planner::Service { tick, repository },
-        );
+        let services = [(1, 0), (62, 5), (123, 5), (184, 0), (185, 5)]
+            .map(|(tick, repository)| Service { tick, repository });
         let plan = Program::compile_with_services(
             Timeline {
                 live_items: &rows,
@@ -2630,7 +2672,7 @@ pub(crate) mod tests {
             space,
             128 * 1024 * 1024,
             None,
-            crate::tile_planner::Services {
+            Services {
                 commits: &services,
                 lifetime: 0,
                 flight: 0,
@@ -2707,7 +2749,7 @@ pub(crate) mod tests {
                 space,
                 2 * 1024 * 1024 * 1024,
                 Some(std::time::Duration::from_nanos(nanoseconds)),
-                crate::tile_planner::Services::default(),
+                Services::default(),
             )
             .unwrap();
             super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
@@ -2745,7 +2787,7 @@ pub(crate) mod tests {
             Space::new(4.0, 1.0),
             2 * 1024 * 1024 * 1024,
             None,
-            crate::tile_planner::Services::default(),
+            Services::default(),
         );
         super::super::search::BACKSTOP_WORK.set(None);
         let plan = plan.unwrap();
@@ -2955,7 +2997,7 @@ pub(crate) mod tests {
     fn a_tile_replacing_the_only_one_is_born_once_the_field_has_closed() {
         let mut rows = vec![vec![10.0, 0.0]; 400];
         rows[200..].fill(vec![0.0, 10.0]);
-        let commit = crate::tile_planner::Service {
+        let commit = Service {
             tick: 201,
             repository: 1,
         };
@@ -2974,7 +3016,7 @@ pub(crate) mod tests {
             Space::new(4.0, 1.0),
             2 * 1024 * 1024 * 1024,
             None,
-            crate::tile_planner::Services {
+            Services {
                 commits: &[commit],
                 lifetime: 0,
                 flight: 0,
@@ -3006,7 +3048,7 @@ pub(crate) mod tests {
     fn rays_drain_before_motion_and_unchanged_count_services_survive() {
         let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 91];
         rows[90] = vec![1.0, 2.0, 3.0, 4.0];
-        let services = [0, 30, 60, 90].map(|tick| crate::tile_planner::Service {
+        let services = [0, 30, 60, 90].map(|tick| Service {
             tick,
             repository: 0,
         });
@@ -3019,7 +3061,7 @@ pub(crate) mod tests {
             Space::new(4.0, 1.0),
             2 * 1024 * 1024 * 1024,
             None,
-            crate::tile_planner::Services {
+            Services {
                 commits: &services,
                 lifetime: 158,
                 flight: 55,
