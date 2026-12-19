@@ -137,10 +137,11 @@ cover, disjoint finite geometry and the minimum side stay hard. No tile appears 
 its displayed birth begins.
 
 Tiles change place only by swap, transfer or insert; births, archives and share changes
-resize them. Every swap lands both tiles directly in each other's cells. Two tiles
-sharing a column seam swap as a liquid: each head shrinks only to pass, crosses into
-its own lane and grows into the other cell, never shrinking once grown, so neighbours
-never move.
+resize them. Every swap lands both tiles directly in their final cells. A share change
+that follows a swap, slide or insert rides along with it: the moving tiles land in
+their resized cells while the other tiles resize alongside. Two tiles sharing a column
+seam swap as a liquid: each head shrinks only to pass, crosses into its own lane and
+grows into the other cell, never shrinking once grown.
 When the shared edge is shorter than both heads plus gutters, the rows align first.
 Crossed rows at one seam swap together. A transfer slides its tile whole across the
 seam; the neighbour behind fills in and the next column's end tile gives way. A column
