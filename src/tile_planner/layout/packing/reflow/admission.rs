@@ -1,8 +1,9 @@
 use super::super::{
     columns::Column,
+    construct::Builder,
     search::{Budget, Plan, builder_bytes, constructive::held_route},
     successors,
-    topology::Slots,
+    topology::{Action, Slots},
 };
 use super::{
     CastPolicy, Event, Layout, Sequence, Space, after_archive_fade, clock::Clock,
@@ -400,11 +401,27 @@ impl Attempt<'_, '_> {
             .filter(|action| action.is_discretionary())
             .filter_map(|action| {
                 let after = present.apply(action).disorder(&goal);
-                (after < disorder).then_some((after, action))
+                (after < disorder).then_some((after, vec![action]))
             })
             .collect();
+        // A column opens only by a tile moving into it, so the opening rides with that move.
+        if goal.0.len() > present.0.len() {
+            let opened = present.apply(Action::Open);
+            let last = present.0.len();
+            candidates.extend(opened.actions(&goal).into_iter().filter_map(|action| {
+                let into_last = matches!(
+                    action,
+                    Action::Transfer { destination, .. }
+                        | Action::AlignedTransfer { destination, .. }
+                        if destination == last
+                );
+                let after = opened.apply(action).disorder(&goal);
+                (into_last && after < disorder)
+                    .then_some((after, vec![Action::Open, action]))
+            }));
+        }
         candidates.sort_unstable();
-        for (_, action) in candidates {
+        for (_, actions) in candidates {
             if budget
                 .deadline
                 .is_some_and(|limit| std::time::Instant::now() >= limit)
@@ -415,8 +432,18 @@ impl Attempt<'_, '_> {
                 );
                 break;
             }
-            let Some(step) =
-                successors::construct(self.current, self.target, self.space, action)
+            let Some(step) = actions
+                .iter()
+                .try_fold(None, |step: Option<Builder>, &action| {
+                    let from = step.as_ref().map_or(self.current, |step| &step.current);
+                    let mut next =
+                        successors::construct(from, self.target, self.space, action)?;
+                    if let Some(step) = step {
+                        next.moves.splice(0..0, step.moves);
+                    }
+                    Some(Some(next))
+                })
+                .flatten()
             else {
                 continue;
             };

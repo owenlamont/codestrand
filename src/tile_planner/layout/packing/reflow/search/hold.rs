@@ -134,6 +134,9 @@ fn arrange(
     layout.settled_geometry_fits().then_some(layout)
 }
 
+/// Rank 4's tolerance on a tile's area against its share of the live counts.
+const SHARE_TOLERANCE: f64 = 0.2;
+
 fn share_error(layout: &Layout, weights: &[f64]) -> f64 {
     let members: Vec<_> = layout.order().collect();
     let areas: Vec<_> = members
@@ -247,26 +250,22 @@ pub(super) fn layouts(
     if counts.is_none() && arriving.is_empty() && survivors.settled_geometry_fits() {
         layouts.push(survivors.clone());
     }
-    if let Some(ranked) =
-        ranked.and_then(|columns| arrange(&builder, &columns, &weights))
-    {
-        layouts.push(ranked);
-    }
-    if let Some(joined) = arrange(&builder, &joined, &weights)
-        && !layouts.contains(&joined)
-    {
-        layouts.push(joined);
-    }
-    let mut candidates: Vec<_> = [tail_cut, Some(cut)]
-        .into_iter()
-        .flatten()
-        .filter_map(|columns| arrange(&builder, &columns, &weights))
-        .collect();
+    let mut candidates: Vec<_> =
+        [ranked, Some(joined), tail_cut, Some(cut), Some(opened)]
+            .into_iter()
+            .flatten()
+            .filter_map(|columns| arrange(&builder, &columns, &weights))
+            .collect();
+    // Joining every birth to the existing columns would grow one column without bound.
     if !arriving.is_empty() {
+        let wanted = Slots::from_layout(goal);
         candidates.sort_by_cached_key(|layout| {
+            let error = share_error(layout, &weights);
             (
                 super::super::endpoint::width_inversions(layout),
-                share_error(layout, &weights).to_bits(),
+                error > SHARE_TOLERANCE,
+                Slots::from_layout(layout).disorder(&wanted),
+                error.to_bits(),
             )
         });
     }
@@ -274,11 +273,6 @@ pub(super) fn layouts(
         if !layouts.contains(&layout) {
             layouts.push(layout);
         }
-    }
-    if let Some(opened) = arrange(&builder, &opened, &weights)
-        && !layouts.contains(&opened)
-    {
-        layouts.push(opened);
     }
     layouts
 }
