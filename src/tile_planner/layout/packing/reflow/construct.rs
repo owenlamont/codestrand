@@ -117,6 +117,15 @@ impl Motion {
         }
     }
 
+    /// [`Self::sample`] and [`Self::trails`] on `tick`, framing an insert once.
+    fn sampled(&self, tick: usize) -> (Layout, Vec<(usize, Tile)>) {
+        match self {
+            Self::Insert(insert) => insert.frame(tick),
+            Self::Across(insert) => insert.frame(tick),
+            _ => (self.sample(tick), self.trails(tick)),
+        }
+    }
+
     pub(super) fn trails(&self, tick: usize) -> Vec<(usize, Tile)> {
         match self {
             Self::Resize { .. } => Vec::new(),
@@ -147,114 +156,91 @@ fn shares_only(motion: &Motion) -> bool {
         if before.columns == after.columns && resize_kind(before, after) == Move::Resize)
 }
 
-/// Whether a head's centre turns back by more than 2 px a tick between two
-/// consecutive ticks of `motions` played in turn, or where they take over from the
-/// motion before or hand over to the one after: the reversal a viewer sees as a jolt.
-fn jolts(motions: &[&Motion], before: Option<&Motion>, after: Option<&Motion>) -> bool {
-    let centres = |layout: Layout| {
-        layout
-            .tiles
-            .iter()
-            .map(|tile| {
-                tile.map(|tile| (tile.low + tile.high) * framing::VIEWPORT * 0.25)
-            })
-            .collect::<Vec<_>>()
-    };
-    let lead = before.map(|before| before.sample(before.duration().saturating_sub(1)));
-    let tail = after.map(|after| after.sample(1.min(after.duration())));
-    let mut frames = lead
-        .into_iter()
-        .chain(motions.iter().enumerate().flat_map(|(index, motion)| {
-            (usize::from(index > 0)..=motion.duration()).map(|tick| motion.sample(tick))
-        }))
-        .chain(tail)
-        .map(centres);
-    let Some(mut previous) = frames.next() else {
-        return false;
-    };
-    let mut steps = vec![Vec2::ZERO; previous.len()];
-    for next in frames {
-        for ((before, after), last) in previous.iter().zip(&next).zip(&mut steps) {
-            let (Some(before), Some(after)) = (before, after) else {
-                continue;
-            };
-            let step = *after - *before;
-            if (0..2).any(|axis| {
-                step[axis] * last[axis] < 0.0
-                    && step[axis].abs() > 2.0
-                    && last[axis].abs() > 2.0
-            }) {
-                return true;
-            }
-            *last = step;
-        }
-        previous = next;
-    }
-    false
+/// How a run of motions turns tiles back between consecutive ticks.
+#[derive(Clone, Copy)]
+struct Turns {
+    /// Whether a head's centre turns back by more than 2 px a tick: the reversal a
+    /// viewer sees as a jolt.
+    jolts: bool,
+    /// How often an edge of a tile's footprint, its cell and trails together, turns
+    /// back by more than half a pixel.
+    flips: usize,
 }
 
-/// How often an edge of a tile's footprint, its cell and trails together, turns back
-/// by more than half a pixel between two consecutive ticks of `motions` played in turn,
-/// counting the handover from `before` and to `after`.
-fn edge_flips(
+/// The [`Turns`] of `motions` played in turn, counting the handover from `before` and
+/// to `after`, from one sample of each tick.
+fn turns(
     motions: &[&Motion],
     before: Option<&Motion>,
     after: Option<&Motion>,
-) -> usize {
-    let footprint = |motion: &Motion, tick: usize| {
-        let layout = motion.sample(tick);
-        let trails = motion.trails(tick);
+) -> Turns {
+    let pixels = framing::VIEWPORT * 0.5;
+    // Each tile's head centre, then its footprint's two corners, in pixels.
+    let marks = |motion: &Motion, tick: usize| {
+        let (layout, trails) = motion.sampled(tick);
         layout
-            .gutters
+            .tiles
             .iter()
+            .zip(&layout.gutters)
             .enumerate()
-            .map(|(id, cell)| {
-                cell.map(|cell| {
-                    let bounds = trails.iter().filter(|(owner, _)| *owner == id).fold(
-                        cell,
-                        |bounds, (_, trail)| Tile {
-                            low: bounds.low.min(trail.low),
-                            high: bounds.high.max(trail.high),
-                        },
-                    );
-                    let pixels = framing::VIEWPORT * 0.5;
-                    [bounds.low * pixels, bounds.high * pixels]
-                })
+            .map(|(id, (head, cell))| {
+                let head = (*head)?;
+                let bounds = trails.iter().filter(|(owner, _)| *owner == id).fold(
+                    (*cell)?,
+                    |bounds, (_, trail)| Tile {
+                        low: bounds.low.min(trail.low),
+                        high: bounds.high.max(trail.high),
+                    },
+                );
+                Some([
+                    (head.low + head.high) * pixels * 0.5,
+                    bounds.low * pixels,
+                    bounds.high * pixels,
+                ])
             })
             .collect::<Vec<_>>()
     };
-    let lead =
-        before.map(|before| footprint(before, before.duration().saturating_sub(1)));
-    let tail = after.map(|after| footprint(after, 1.min(after.duration())));
+    let lead = before.map(|before| marks(before, before.duration().saturating_sub(1)));
+    let tail = after.map(|after| marks(after, 1.min(after.duration())));
     let played = motions.iter().enumerate().flat_map(|(index, motion)| {
-        (usize::from(index > 0)..=motion.duration()).map(|tick| footprint(motion, tick))
+        (usize::from(index > 0)..=motion.duration()).map(|tick| marks(motion, tick))
     });
     let mut frames = lead.into_iter().chain(played).chain(tail);
-    let Some(mut previous) = frames.next() else {
-        return 0;
+    let mut turns = Turns {
+        jolts: false,
+        flips: 0,
     };
-    let mut steps = vec![[Vec2::ZERO; 2]; previous.len()];
-    let mut flips = 0;
+    let Some(mut previous) = frames.next() else {
+        return turns;
+    };
+    let mut steps = vec![[Vec2::ZERO; 3]; previous.len()];
+    let turned = |step: Vec2, last: Vec2, at: f32| {
+        (0..2)
+            .filter(|&axis| {
+                step[axis] * last[axis] < 0.0
+                    && step[axis].abs() > at
+                    && last[axis].abs() > at
+            })
+            .count()
+    };
     for next in frames {
         for ((before, after), last) in previous.iter().zip(&next).zip(&mut steps) {
             let (Some(before), Some(after)) = (before, after) else {
                 continue;
             };
-            for corner in 0..2 {
-                let step = after[corner] - before[corner];
-                flips += (0..2)
-                    .filter(|&axis| {
-                        step[axis] * last[corner][axis] < 0.0
-                            && step[axis].abs() > 0.5
-                            && last[corner][axis].abs() > 0.5
-                    })
-                    .count();
-                last[corner] = step;
+            for mark in 0..3 {
+                let step = after[mark] - before[mark];
+                if mark == 0 {
+                    turns.jolts |= turned(step, last[mark], 2.0) > 0;
+                } else {
+                    turns.flips += turned(step, last[mark], 0.5);
+                }
+                last[mark] = step;
             }
         }
         previous = next;
     }
-    flips
+    turns
 }
 
 /// Folds the share resizes that follow a move into the move itself, so its tiles land
@@ -297,12 +283,15 @@ pub(super) fn fold_share_resizes(edges: &mut [(super::sequence::Group, Vec<Motio
                 .collect();
             // A fold that adds footprint flips still wins when it removes a jolt.
             carried
-                .filter(|motion| !jolts(&[motion], before, after))
-                .filter(|motion| {
-                    edge_flips(&[motion], before, after)
-                        <= edge_flips(&unfolded, before, after)
-                        || jolts(&unfolded, before, after)
+                .map(|motion| (turns(&[&motion], before, after), motion))
+                .filter(|(folded, _)| !folded.jolts)
+                .filter(|(folded, _)| {
+                    folded.flips == 0 || {
+                        let unfolded = turns(&unfolded, before, after);
+                        folded.flips <= unfolded.flips || unfolded.jolts
+                    }
                 })
+                .map(|(_, motion)| motion)
                 .map(|motion| (count, motion))
         });
         if let Some((count, motion)) = folded {

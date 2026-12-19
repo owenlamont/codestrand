@@ -19,7 +19,33 @@ pub(super) struct Insert {
     /// Where the boundaries land when the insert also carries the share resize after it.
     end_boundaries: Option<Vec<f32>>,
     motion: Swap,
+    /// Each phase of `motion` with its group cell at the phase's start and end, and the
+    /// farthest a part travels in it, in pixels.
+    phases: Vec<(usize, Tile, Tile, f32)>,
     gap: f32,
+}
+
+fn phase_ends(motion: &Swap) -> Vec<(usize, Tile, Tile, f32)> {
+    let mut ends = Vec::new();
+    let mut tick = 0;
+    while let Some((phase, start, end)) = motion.phase_window(tick) {
+        let cell = |tick: usize| motion.sample(tick).gutters[1].expect("group cell");
+        let travel = motion
+            .raw_parts(start)
+            .iter()
+            .zip(motion.raw_parts(end))
+            .step_by(2)
+            .map(|((_, a), (_, b))| {
+                ((a.low - b.low).abs().max((a.high - b.high).abs())
+                    * framing::VIEWPORT
+                    * 0.5)
+                    .max_element()
+            })
+            .fold(0.0_f32, f32::max);
+        ends.push((phase, cell(start), cell(end), travel));
+        tick = end;
+    }
+    ends
 }
 
 impl Insert {
@@ -73,13 +99,8 @@ impl Insert {
         let gutter = group(&source.gutters)?;
         let glass = group(&source.tiles)?;
         let mut ordered = passed.to_vec();
-        ordered.sort_by(|&a, &b| {
-            source.gutters[a]
-                .unwrap()
-                .low
-                .y
-                .total_cmp(&source.gutters[b].unwrap().low.y)
-        });
+        let low = |id: usize| source.gutters[id].map_or(0.0, |cell| cell.low.y);
+        ordered.sort_by(|&a, &b| low(a).total_cmp(&low(b)));
         let mut boundaries = vec![0.0];
         for &id in &ordered {
             let cell = source.gutters[id]?;
@@ -122,6 +143,7 @@ impl Insert {
             passed: ordered,
             boundaries,
             end_boundaries: None,
+            phases: phase_ends(&motion),
             motion,
             gap: space.gap,
         };
@@ -207,6 +229,7 @@ impl Insert {
         combined.gutters = vec![target.gutters[self.guest], Some(gutter)];
         combined.tiles = vec![target.tiles[self.guest], Some(glass)];
         let reach = Swap::reach(&self.target, target);
+        let motion = self.motion.retargeted_within(&combined, reach)?;
         Some(Self {
             source: self.source.clone(),
             target: target.clone(),
@@ -214,7 +237,8 @@ impl Insert {
             passed: self.passed.clone(),
             boundaries: self.boundaries.clone(),
             end_boundaries: Some(boundaries),
-            motion: self.motion.retargeted_within(&combined, reach)?,
+            phases: phase_ends(&motion),
+            motion,
             gap: self.gap,
         })
     }
@@ -264,26 +288,16 @@ impl Insert {
             + self.motion.heap_bytes()
             + super::buffer_bytes(&self.passed)
             + super::buffer_bytes(&self.boundaries)
+            + super::buffer_bytes(&self.phases)
     }
 
     fn cuts(&self, tick: usize, raw_head: Tile) -> Vec<f32> {
         let movement = self.motion.phase_window(tick).map(|(phase, start, end)| {
-            let from = self.motion.sample(start).gutters[1].unwrap();
-            let to = self.motion.sample(end).gutters[1].unwrap();
-            let travel = self
-                .motion
-                .raw_parts(start)
+            let &(_, from, to, travel) = self
+                .phases
                 .iter()
-                .zip(self.motion.raw_parts(end))
-                .enumerate()
-                .filter(|(index, _)| index % 2 == 0)
-                .map(|(_, ((_, a), (_, b)))| {
-                    ((a.low - b.low).abs().max((a.high - b.high).abs())
-                        * framing::VIEWPORT
-                        * 0.5)
-                        .max_element()
-                })
-                .fold(0.0_f32, f32::max);
+                .find(|(index, ..)| *index == phase)
+                .expect("phase ends");
             let elapsed = crate::tile_planner::model::count(tick - start)
                 / crate::tile_planner::model::count(end - start);
             let distance = travel * elapsed / (framing::VIEWPORT.y * 0.5);
