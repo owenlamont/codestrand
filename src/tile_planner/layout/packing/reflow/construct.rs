@@ -148,9 +148,9 @@ fn shares_only(motion: &Motion) -> bool {
 }
 
 /// Whether a head's centre turns back by more than 2 px a tick between two
-/// consecutive ticks of `motion`, or where it takes over from the motion before it or
-/// hands over to the one after: the reversal a viewer sees as a jolt.
-fn jolts(motion: &Motion, before: Option<&Motion>, after: Option<&Motion>) -> bool {
+/// consecutive ticks of `motions` played in turn, or where they take over from the
+/// motion before or hand over to the one after: the reversal a viewer sees as a jolt.
+fn jolts(motions: &[&Motion], before: Option<&Motion>, after: Option<&Motion>) -> bool {
     let centres = |layout: Layout| {
         layout
             .tiles
@@ -164,7 +164,9 @@ fn jolts(motion: &Motion, before: Option<&Motion>, after: Option<&Motion>) -> bo
     let tail = after.map(|after| after.sample(1.min(after.duration())));
     let mut frames = lead
         .into_iter()
-        .chain((0..=motion.duration()).map(|tick| motion.sample(tick)))
+        .chain(motions.iter().enumerate().flat_map(|(index, motion)| {
+            (usize::from(index > 0)..=motion.duration()).map(|tick| motion.sample(tick))
+        }))
         .chain(tail)
         .map(centres);
     let Some(mut previous) = frames.next() else {
@@ -189,6 +191,70 @@ fn jolts(motion: &Motion, before: Option<&Motion>, after: Option<&Motion>) -> bo
         previous = next;
     }
     false
+}
+
+/// How often an edge of a tile's footprint, its cell and trails together, turns back
+/// by more than half a pixel between two consecutive ticks of `motions` played in turn,
+/// counting the handover from `before` and to `after`.
+fn edge_flips(
+    motions: &[&Motion],
+    before: Option<&Motion>,
+    after: Option<&Motion>,
+) -> usize {
+    let footprint = |motion: &Motion, tick: usize| {
+        let layout = motion.sample(tick);
+        let trails = motion.trails(tick);
+        layout
+            .gutters
+            .iter()
+            .enumerate()
+            .map(|(id, cell)| {
+                cell.map(|cell| {
+                    let bounds = trails.iter().filter(|(owner, _)| *owner == id).fold(
+                        cell,
+                        |bounds, (_, trail)| Tile {
+                            low: bounds.low.min(trail.low),
+                            high: bounds.high.max(trail.high),
+                        },
+                    );
+                    let pixels = framing::VIEWPORT * 0.5;
+                    [bounds.low * pixels, bounds.high * pixels]
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let lead =
+        before.map(|before| footprint(before, before.duration().saturating_sub(1)));
+    let tail = after.map(|after| footprint(after, 1.min(after.duration())));
+    let played = motions.iter().enumerate().flat_map(|(index, motion)| {
+        (usize::from(index > 0)..=motion.duration()).map(|tick| footprint(motion, tick))
+    });
+    let mut frames = lead.into_iter().chain(played).chain(tail);
+    let Some(mut previous) = frames.next() else {
+        return 0;
+    };
+    let mut steps = vec![[Vec2::ZERO; 2]; previous.len()];
+    let mut flips = 0;
+    for next in frames {
+        for ((before, after), last) in previous.iter().zip(&next).zip(&mut steps) {
+            let (Some(before), Some(after)) = (before, after) else {
+                continue;
+            };
+            for corner in 0..2 {
+                let step = after[corner] - before[corner];
+                flips += (0..2)
+                    .filter(|&axis| {
+                        step[axis] * last[corner][axis] < 0.0
+                            && step[axis].abs() > 0.5
+                            && last[corner][axis].abs() > 0.5
+                    })
+                    .count();
+                last[corner] = step;
+            }
+        }
+        previous = next;
+    }
+    flips
 }
 
 /// Folds the share resizes that follow a move into the move itself, so its tiles land
@@ -225,8 +291,18 @@ pub(super) fn fold_share_resizes(edges: &mut [(super::sequence::Group, Vec<Motio
             };
             let before = index.checked_sub(1).map(|previous| &flat[previous].1);
             let after = flat.get(index + count + 1).map(|(_, after)| after);
+            let unfolded: Vec<&Motion> = flat[index..=index + count]
+                .iter()
+                .map(|(_, motion)| motion)
+                .collect();
+            // A fold that adds footprint flips still wins when it removes a jolt.
             carried
-                .filter(|motion| !jolts(motion, before, after))
+                .filter(|motion| !jolts(&[motion], before, after))
+                .filter(|motion| {
+                    edge_flips(&[motion], before, after)
+                        <= edge_flips(&unfolded, before, after)
+                        || jolts(&unfolded, before, after)
+                })
                 .map(|motion| (count, motion))
         });
         if let Some((count, motion)) = folded {
@@ -1043,53 +1119,75 @@ mod liquid_fold_tests {
     use super::tests::{folds_cleanly, restacked};
     use super::*;
 
+    /// Whether the liquid swap of `pair` folds the share resize after it, checked clean
+    /// when it does; `None` when the pair has no liquid swap or a layout has no room.
+    fn folds(
+        weights: [f64; 5],
+        ends: [f64; 5],
+        seams: [f64; 2],
+        [a, b]: [usize; 2],
+    ) -> Option<bool> {
+        let space = Space::new(4.0, 1.0);
+        let columns = [vec![0, 1, 2], vec![3, 4]];
+        let base = super::super::endpoint::select(
+            space,
+            &[1.0; 5],
+            &[true; 5],
+            &Layout::default(),
+        );
+        let from = restacked(&base, space, &columns, seams[0], &weights);
+        let swap = Swap::landing(&from, &[[a, b]], space)
+            .filter(|swap| from.heads_fit() && !swap.liquids().is_empty())?;
+        let swapped: Vec<Vec<usize>> = columns
+            .iter()
+            .map(|column| {
+                column
+                    .iter()
+                    .map(|&id| {
+                        if id == a {
+                            b
+                        } else if id == b {
+                            a
+                        } else {
+                            id
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let target = restacked(swap.target(), space, &swapped, seams[1], &ends);
+        let landing = swap.target().clone();
+        let resize = Motion::Resize {
+            before: landing.clone(),
+            after: target.clone(),
+            ticks: 16,
+            step: swap::edge_travel(&landing, &target) / 16.0,
+        };
+        target.heads_fit().then(|| {
+            folds_cleanly(&from, vec![Motion::Exchange(Box::new(swap)), resize], space)
+        })
+    }
+
     proptest::proptest! {
         #![proptest_config(crate::tile_planner::property_config(32))]
-        /// Any liquid swap across a column seam carries the share resize after it.
+        /// Any liquid swap across a column seam that carries the share resize after it
+        /// lands cleanly in the resized cells.
         #[test]
-        fn a_liquid_swap_folds_its_share_resize(
+        fn a_liquid_swap_folds_its_share_resize_cleanly(
             weights in proptest::array::uniform5(1.0_f64..8.0),
             ends in proptest::array::uniform5(1.0_f64..8.0),
-            seam in 0.35_f64..0.65,
-            end_seam in 0.35_f64..0.65,
+            seams in proptest::array::uniform2(0.35_f64..0.65),
             a in 0_usize..3,
             b in 3_usize..5,
         ) {
-            let space = Space::new(4.0, 1.0);
-            let columns = [vec![0, 1, 2], vec![3, 4]];
-            let base = super::super::endpoint::select(space, &[1.0; 5], &[true; 5], &Layout::default());
-            let from = restacked(&base, space, &columns, seam, &weights);
-            proptest::prop_assume!(from.heads_fit());
-            let swap = Swap::landing(&from, &[[a, b]], space)
-                .filter(|swap| !swap.liquids().is_empty());
-            let Some(swap) = swap else {
-                return Err(proptest::test_runner::TestCaseError::reject("no liquid"));
-            };
-            let swapped: Vec<Vec<usize>> = columns
-                .iter()
-                .map(|column| {
-                    column
-                        .iter()
-                        .map(|&id| if id == a { b } else if id == b { a } else { id })
-                        .collect()
-                })
-                .collect();
-            let target = restacked(swap.target(), space, &swapped, end_seam, &ends);
-            proptest::prop_assume!(target.heads_fit());
-            let landing = swap.target().clone();
-            let resize = Motion::Resize {
-                before: landing.clone(),
-                after: target.clone(),
-                ticks: 16,
-                step: swap::edge_travel(&landing, &target) / 16.0,
-            };
-            // About half fold: the rest end in cells that no longer meet as the start cells
-            // did, would squeeze a head below its floor, or would jolt one.
-            proptest::prop_assume!(folds_cleanly(
-                &from,
-                vec![Motion::Exchange(Box::new(swap)), resize],
-                space
-            ));
+            proptest::prop_assume!(folds(weights, ends, seams, [a, b]).is_some());
         }
+    }
+
+    #[test]
+    fn a_liquid_swap_and_a_small_resize_fold_into_one_move() {
+        let weights = [3.0, 2.0, 4.0, 3.0, 5.0];
+        let ends = [3.0, 2.0, 4.6, 3.0, 5.0];
+        assert_eq!(folds(weights, ends, [0.5, 0.5], [2, 4]), Some(true));
     }
 }

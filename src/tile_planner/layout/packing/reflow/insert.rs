@@ -284,10 +284,10 @@ impl Insert {
                         .max_element()
                 })
                 .fold(0.0_f32, f32::max);
-            let distance = travel * crate::tile_planner::model::count(tick - start)
-                / crate::tile_planner::model::count(end - start)
-                / (framing::VIEWPORT.y * 0.5);
-            (phase, from, to, distance)
+            let elapsed = crate::tile_planner::model::count(tick - start)
+                / crate::tile_planner::model::count(end - start);
+            let distance = travel * elapsed / (framing::VIEWPORT.y * 0.5);
+            (phase, from, to, distance, elapsed)
         });
         let window = self.motion.phase_window(tick);
         let (first, last) = window.map_or_else(
@@ -298,22 +298,26 @@ impl Insert {
             .into_iter()
             .zip(first.into_iter().zip(last))
             .map(|(fraction, (first, last))| {
-                let Some((phase, from, to, mut distance)) = movement.filter(|_| {
-                    fraction > 0.0 && fraction < 1.0 && self.end_boundaries.is_none()
-                }) else {
+                let Some((phase, from, to, mut distance, elapsed)) =
+                    movement.filter(|_| fraction > 0.0 && fraction < 1.0)
+                else {
                     return raw_head.low.y
                         + fraction * (raw_head.high.y - raw_head.low.y);
                 };
                 let begin = from.low.y + first * (from.high.y - from.low.y);
                 let end = to.low.y + last * (to.high.y - to.low.y);
-                if phase == 1 {
-                    let clearance = if to.low.y < from.low.y {
-                        begin - from.low.y
-                    } else {
-                        from.high.y - begin
-                    };
-                    distance = (distance - clearance).max(0.0);
+                let clearance = match phase {
+                    1 if to.low.y < from.low.y => begin - from.low.y,
+                    1 => from.high.y - begin,
+                    _ => 0.0,
+                };
+                // A carried resize can move a boundary farther than the guest travels, so
+                // it keeps the pace that still lands it by the phase end.
+                if self.end_boundaries.is_some() {
+                    distance =
+                        distance.max(((end - begin).abs() + clearance) * elapsed);
                 }
+                distance = (distance - clearance).max(0.0);
                 begin + (end - begin).clamp(-distance, distance)
             })
             .collect()
