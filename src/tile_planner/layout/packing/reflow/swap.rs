@@ -621,23 +621,13 @@ impl Swap {
         if tick == 0 {
             return frame;
         }
-        if let Some(s) = self.drift_at(tick) {
-            let participants = self.participants();
-            let bystanders =
-                (0..frame.gutters.len()).filter(|id| !participants.contains(id));
-            for id in bystanders {
-                let ease = |from: Option<Tile>, to: Option<Tile>| {
-                    Some(eased(from?, to?, s * self.reach))
-                };
-                if let Some(cell) = ease(self.from.gutters[id], self.target.gutters[id])
-                {
-                    frame.gutters[id] = Some(cell);
-                }
-                if let Some(tile) = ease(self.from.tiles[id], self.target.tiles[id]) {
-                    frame.tiles[id] = Some(tile);
-                }
-            }
-        }
+        self.resize_bystanders(
+            &self.from,
+            &self.target,
+            &mut frame,
+            tick,
+            &self.participants(),
+        );
         for path in &self.paths {
             let cells = path.frame(tick);
             for (index, &repository) in path.pair.iter().enumerate() {
@@ -667,11 +657,57 @@ impl Swap {
         }
     }
 
+    /// Resizes every tile of `frame` but `movers` from `from` towards `to` as far
+    /// as a retargeted swap has carried its resize on `tick`.
+    pub(super) fn resize_bystanders(
+        &self,
+        from: &Layout,
+        to: &Layout,
+        frame: &mut Layout,
+        tick: usize,
+        movers: &[usize],
+    ) {
+        let Some(s) = self.drift_at(tick) else {
+            return;
+        };
+        let ease = |from: Option<Tile>, to: Option<Tile>| {
+            Some(eased(from?, to?, s * self.reach))
+        };
+        for id in (0..frame.gutters.len()).filter(|id| !movers.contains(id)) {
+            if let Some(cell) = ease(from.gutters[id], to.gutters[id]) {
+                frame.gutters[id] = Some(cell);
+            }
+            if let Some(tile) = ease(from.tiles[id], to.tiles[id]) {
+                frame.tiles[id] = Some(tile);
+            }
+        }
+    }
+
+    /// How far a retargeted swap has carried its resize along `axis` on `tick`.
+    pub(super) fn carried(&self, tick: usize, axis: usize) -> f32 {
+        self.drift_at(tick).map_or(0.0, |drift| drift[axis])
+    }
+
     /// This swap carrying on into `target`, a share resize of its own end, so the
     /// pair lands straight in its resized cells while every other tile resizes
     /// alongside; `None` when this swap cannot.
     pub(super) fn retargeted(&self, target: &Layout) -> Option<Self> {
-        let reach = farthest(&self.target, target);
+        self.retargeted_within(target, farthest(&self.target, target))
+    }
+
+    /// The farthest any edge moves on each axis between two layouts, for a move that
+    /// carries a resize of more tiles than its own.
+    pub(super) fn reach(from: &Layout, to: &Layout) -> Vec2 {
+        farthest(from, to)
+    }
+
+    /// [`Self::retargeted`] with edges moving at most `reach` on each axis, shared
+    /// with tiles outside this swap.
+    pub(super) fn retargeted_within(
+        &self,
+        target: &Layout,
+        reach: Vec2,
+    ) -> Option<Self> {
         let (paths, lone) = match (self.paths.as_slice(), &self.lone) {
             ([path], None) if self.liquids.is_empty() => {
                 (vec![path.retargeted(&self.target, target, reach)?], None)

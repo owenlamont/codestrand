@@ -213,17 +213,21 @@ pub(super) fn fold_share_resizes(edges: &mut [(super::sequence::Group, Vec<Motio
                 .windows(2)
                 .all(|pair| pair[0].1.target() == pair[1].1.source());
             let target = flat[index + count].1.target();
-            match &flat[index].1 {
-                Motion::Exchange(swap) if chained => {
-                    let before = index.checked_sub(1).map(|previous| &flat[previous].1);
-                    let after = flat.get(index + count + 1).map(|(_, after)| after);
-                    swap.retargeted(target)
-                        .map(|swap| Motion::Exchange(Box::new(swap)))
-                        .filter(|motion| !jolts(motion, before, after))
-                        .map(|motion| (count, motion))
-                }
+            let carried = match &flat[index].1 {
+                _ if !chained => None,
+                Motion::Exchange(swap) => swap
+                    .retargeted(target)
+                    .map(|swap| Motion::Exchange(Box::new(swap))),
+                Motion::Insert(insert) => insert
+                    .retargeted(target)
+                    .map(|insert| Motion::Insert(Box::new(insert))),
                 _ => None,
-            }
+            };
+            let before = index.checked_sub(1).map(|previous| &flat[previous].1);
+            let after = flat.get(index + count + 1).map(|(_, after)| after);
+            carried
+                .filter(|motion| !jolts(motion, before, after))
+                .map(|motion| (count, motion))
         });
         if let Some((count, motion)) = folded {
             flat[index].1 = motion;
@@ -979,6 +983,57 @@ mod slide_fold_tests {
             });
             // About one in twenty-five folds would jolt a head and keeps the resize.
             proptest::prop_assume!(folds_cleanly(&start, moves, space));
+        }
+    }
+}
+
+#[cfg(test)]
+mod insert_fold_tests {
+    use super::tests::{folds_cleanly, restacked};
+    use super::*;
+
+    proptest::proptest! {
+        #![proptest_config(crate::tile_planner::property_config(32))]
+        /// Any insert of a tile past two others in its column carries the share resize
+        /// after it.
+        #[test]
+        fn an_insert_folds_its_share_resize(
+            weights in proptest::array::uniform5(1.0_f64..8.0),
+            ends in proptest::array::uniform5(1.0_f64..8.0),
+            seam in 0.35_f64..0.65,
+            end_seam in 0.35_f64..0.65,
+            downward in proptest::bool::ANY,
+        ) {
+            let space = Space::new(4.0, 1.0);
+            let columns = [vec![0, 1, 2], vec![3, 4]];
+            let base = super::super::endpoint::select(space, &[1.0; 5], &[true; 5], &Layout::default());
+            let from = restacked(&base, space, &columns, seam, &weights);
+            proptest::prop_assume!(from.heads_fit());
+            let (guest, passed) = if downward { (0, [1, 2]) } else { (2, [0, 1]) };
+            let Some(insert) = super::super::insert::Insert::plan(&from, guest, &passed, space) else {
+                return Err(proptest::test_runner::TestCaseError::reject("no insert"));
+            };
+            let moved: Vec<Vec<usize>> = insert
+                .target
+                .columns
+                .iter()
+                .map(|column| column.members().collect())
+                .collect();
+            let target = restacked(&insert.target, space, &moved, end_seam, &ends);
+            proptest::prop_assume!(target.heads_fit());
+            let landing = insert.target.clone();
+            let resize = Motion::Resize {
+                before: landing.clone(),
+                after: target.clone(),
+                ticks: 16,
+                step: swap::edge_travel(&landing, &target) / 16.0,
+            };
+            // About one in four folds would jolt a head and keeps the resize after it.
+            proptest::prop_assume!(folds_cleanly(
+                &from,
+                vec![Motion::Insert(Box::new(insert)), resize],
+                space
+            ));
         }
     }
 }
