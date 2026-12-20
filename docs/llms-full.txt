@@ -658,7 +658,9 @@ codestrand export frames --repositories-file repositories.toml \
   --min-tile-order-hold 0 --frames 60
 ```
 
-With positive lag, births and share changes can use the hold between reorders.
+With positive lag, a repository can appear or close during the hold if the tiles
+only need to resize. Tile shares can change too. A departing tile stays still for
+its 2.5-second fade. The hold can overlap the fade, and other tiles can still move.
 With a zero pause budget, a discretionary reorder never makes a commit
 wait. It can run during an uninterrupted sequence of casts at another repository.
 At finite lag the planner checks whether the hold would push a resize past the

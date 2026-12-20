@@ -412,7 +412,7 @@ impl Sequence {
         departing && self.only_resizes()
     }
 
-    fn only_resizes(&self) -> bool {
+    pub(super) fn only_resizes(&self) -> bool {
         self.motions
             .iter()
             .all(|motion| matches!(motion.motion, Motion::Resize { .. }))

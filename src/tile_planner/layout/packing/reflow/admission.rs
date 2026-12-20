@@ -16,6 +16,7 @@ pub(super) struct Attempt<'a, 'services> {
     pub space: Space,
     pub clock: &'a Clock<'services>,
     pub events: &'a [Event],
+    pub next_membership: Option<(usize, &'a [bool])>,
     pub ready: usize,
     pub arrived: usize,
     pub layout: usize,
@@ -214,13 +215,13 @@ impl Attempt<'_, '_> {
         let previous = self.events.last();
         // A held order can resize while its next exchange is still barred.
         let earliest = previous
-            .filter(|event| lag > 0 && resize && self.layout == event.end)
-            .map_or(self.layout, |event| {
-                self.arrived.max(event.start + event.sequence.ticks)
-            });
+            .filter(|event| {
+                lag > 0 && self.layout == event.end && sequence.only_resizes()
+            })
+            .map_or(self.layout, |event| self.arrived.max(event.motion_end()));
         let start = after_archive_fade(
             &sequence,
-            previous,
+            self.events,
             self.clock
                 .drain(&sequence, earliest, casts == CastPolicy::ArchiveInPlace),
         );
@@ -514,6 +515,24 @@ impl Attempt<'_, '_> {
         deferred.or(route)
     }
 
+    fn blocks_archive(&self, event: &Event) -> bool {
+        let Some((tick, active)) = self.next_membership else {
+            return false;
+        };
+        let closure = tick + (self.arrived - self.ready);
+        if event.motion_end() + super::archive_fade_ticks() <= closure {
+            return false;
+        }
+        let tiles = &event.sequence.after.tiles;
+        tiles
+            .iter()
+            .zip(active)
+            .enumerate()
+            .any(|(id, (tile, &live))| {
+                tile.is_some() && !live && event.sequence.touches(id)
+            })
+    }
+
     /// `event` moved to start when it delays no commit, at once or else behind an
     /// unrelated cast; `None` when no such start fits or its cache would not.
     fn admit(
@@ -526,8 +545,7 @@ impl Attempt<'_, '_> {
         let can_pause = self.can_pause(&event, debt);
         let delays = |event: &Event| self.clock.cost(event).0 > 0;
         let limit = latest + (self.arrived - self.ready);
-        if !can_pause && (delays(&event) || event.start + event.sequence.ticks > limit)
-        {
+        if !can_pause && (delays(&event) || event.motion_end() > limit) {
             let start =
                 self.clock
                     .service_window(event.start, &event.sequence, latest)?;
@@ -537,7 +555,9 @@ impl Attempt<'_, '_> {
                 return None;
             }
         }
-        if !can_pause && self.blocks_resize(&event, limit) {
+        if self.blocks_archive(&event)
+            || (!can_pause && self.blocks_resize(&event, limit))
+        {
             return None;
         }
         if event.cache_bytes() > remaining {
@@ -676,22 +696,27 @@ impl Attempt<'_, '_> {
             Some(ranked) if ranked.sequence.after.columns == self.target.columns => {
                 if deadline.is_some_and(|tick| self.ready >= tick) {
                     Decision::Forced
-                } else if self.can_pause(ranked, debt) {
+                } else if self.can_pause(ranked, debt) && !self.blocks_archive(ranked) {
                     Decision::Routine
                 } else if let Some(mandatory) =
                     self.mandatory(counts, ranked.sequence.heap_bytes(), None)
                 {
-                    retry = self.clock.retry_after_conflict(
-                        self.events,
-                        ranked,
-                        &mandatory,
-                        next,
-                        if self.space.motion.max_reorder_lag == u32::MAX {
-                            ranked.start + ranked.sequence.ticks
-                        } else {
-                            ranked.end
-                        },
-                    );
+                    let blocking_end = if self.space.motion.max_reorder_lag == u32::MAX
+                    {
+                        ranked.motion_end()
+                    } else {
+                        ranked.end
+                    };
+                    retry = self
+                        .clock
+                        .retry_after_conflict(
+                            self.events,
+                            ranked,
+                            &mandatory,
+                            next,
+                            blocking_end,
+                        )
+                        .or_else(|| next.filter(|_| self.blocks_archive(ranked)));
                     if retry.is_some() {
                         self.defer(event, debt, mandatory);
                     }
@@ -792,6 +817,7 @@ mod tests {
             space,
             clock: &clock,
             events: &[],
+            next_membership: None,
             ready: 20,
             arrived,
             layout: 20,

@@ -65,6 +65,10 @@ impl Event {
         }
     }
 
+    fn motion_end(&self) -> usize {
+        self.start + self.sequence.ticks
+    }
+
     fn retain(
         self,
         events: &mut Vec<Self>,
@@ -110,10 +114,8 @@ impl Event {
     }
 
     fn fade_started(&self, arrived: usize) -> bool {
-        let fade = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
-            .expect("bounded fade");
         self.casts == CastPolicy::ArchiveInPlace
-            && arrived >= self.start.saturating_sub(fade)
+            && arrived >= self.start.saturating_sub(archive_fade_ticks())
     }
 
     #[cfg(test)]
@@ -341,10 +343,18 @@ fn next_event(
         .expect("pending event")
 }
 
-fn membership_ticks(states: &[(usize, Vec<bool>)]) -> impl Iterator<Item = usize> + '_ {
+fn archive_fade_ticks() -> usize {
+    usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS).expect("bounded fade")
+}
+
+fn membership_changes(
+    states: &[(usize, Vec<bool>)],
+) -> impl Iterator<Item = (usize, &[bool])> {
     states
-        .windows(2)
-        .filter_map(|pair| (pair[0].1 != pair[1].1).then_some(pair[1].0))
+        .array_windows()
+        .filter_map(|[(_, before), (tick, after)]| {
+            (before != after).then_some((*tick, after.as_slice()))
+        })
 }
 
 fn changed_states(timeline: Timeline<'_>) -> Vec<(usize, Vec<bool>)> {
@@ -613,27 +623,29 @@ fn opening_layout(space: Space, counts: &[f32], active: &[bool]) -> Layout {
     endpoint::select(space, counts, active, &Layout::default())
 }
 
-fn after_archive_fade(
-    sequence: &Sequence,
-    previous: Option<&Event>,
-    earliest: usize,
-) -> usize {
-    if sequence
+fn after_archive_fade(sequence: &Sequence, events: &[Event], earliest: usize) -> usize {
+    let fade = archive_fade_ticks();
+    sequence
         .before
         .tiles
         .iter()
         .zip(&sequence.after.tiles)
-        .any(|(before, after)| before.is_some() && after.is_none())
-    {
-        let stationary = previous.map_or(0, |event| event.start + event.sequence.ticks);
-        earliest.max(
-            stationary
-                + usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
-                    .expect("bounded fade"),
-        )
-    } else {
-        earliest
-    }
+        .enumerate()
+        .filter(|(_, (before, after))| before.is_some() && after.is_none())
+        .map(|(id, _)| {
+            // An unrelated reorder can overlap the fade without changing the
+            // spacing between lifecycle resizes.
+            let stationary = events
+                .iter()
+                .rev()
+                .take_while(|event| event.motion_end() + fade > earliest)
+                .find(|event| {
+                    event.sequence.only_resizes() || event.sequence.touches(id)
+                })
+                .map_or(0, Event::motion_end);
+            stationary + fade
+        })
+        .fold(earliest, usize::max)
 }
 
 impl Program {
@@ -694,12 +706,10 @@ impl Program {
 
     #[cfg(test)]
     pub(crate) fn archive_cells(&self, tick: usize) -> Vec<super::Tile> {
-        let fade = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
-            .expect("bounded fade");
         self.events
             .iter()
             .filter(|event| {
-                event.start.saturating_sub(fade) <= tick
+                event.start.saturating_sub(archive_fade_ticks()) <= tick
                     && tick < event.start + event.sequence.ticks
             })
             .flat_map(|event| event.archive_cells(tick))
@@ -928,7 +938,7 @@ impl Program {
         retained +=
             debt.prepare_forecast(timeline, &clock, space, retained, memory_limit);
         let mut wake: Option<usize> = None;
-        let mut membership_changes = membership_ticks(states).peekable();
+        let mut memberships = membership_changes(states).peekable();
         while cursor < states.len() || wake.is_some() {
             let ready =
                 next_event(states, cursor, source_end, wake.take(), &clock, lag);
@@ -972,20 +982,21 @@ impl Program {
                 retained + super::buffer_bytes(events) + clock.retained_bytes();
             let memory = (baseline, memory_limit);
             let budget = super::search::Budget::event(planning_time, began);
+            while memberships.next_if(|(tick, _)| *tick <= ready).is_some() {}
             let attempt = admission::Attempt {
                 current: &current,
                 target: &target,
                 space,
                 clock: &clock,
                 events,
+                next_membership: memberships.peek().copied(),
                 ready,
                 arrived,
                 layout: clock.layout_ready(layout, ready, source_end),
                 remaining: memory_limit.saturating_sub(baseline),
             };
             let next_layout = if lag == u32::MAX as usize {
-                while membership_changes.next_if(|tick| *tick <= ready).is_some() {}
-                membership_changes.peek().copied()
+                attempt.next_membership.map(|(tick, _)| tick)
             } else {
                 (cursor < states.len())
                     .then(|| next_event(states, cursor, source_end, None, &clock, lag))
@@ -1125,7 +1136,7 @@ impl Program {
                 self.archive_fades[repository].map(|(start, end)| [repository, start, end])
             }).collect::<Vec<_>>(),
             "archive_regions": self.events.iter().filter(|event| {
-                event.start.saturating_sub(usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS).expect("bounded fade")) <= tick
+                event.start.saturating_sub(archive_fade_ticks()) <= tick
                     && tick < event.start + event.sequence.ticks
             }).flat_map(|event| event.sequence.before.tiles.iter().enumerate().filter_map(|(id, tile)| {
                 tile.filter(|_| event.sequence.after.tiles[id].is_none()).map(|tile| {
@@ -1253,10 +1264,8 @@ impl Program {
             event.sequence.before.tiles[repository].is_some()
                 && event.sequence.after.tiles[repository].is_none()
         })?;
-        let duration = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
-            .expect("bounded fade");
         let end = event.start;
-        let start = end.saturating_sub(duration);
+        let start = end.saturating_sub(archive_fade_ticks());
         Some((start, end))
     }
 
@@ -1392,6 +1401,7 @@ pub(crate) mod tests {
                 space,
                 clock: &clock,
                 events: &[],
+                next_membership: None,
                 ready: 80,
                 arrived: 110,
                 layout: 120,
@@ -2114,6 +2124,7 @@ pub(crate) mod tests {
             space,
             clock: &clock,
             events: &[],
+            next_membership: None,
             ready: 61,
             arrived: 61,
             layout: 61,
@@ -2251,9 +2262,134 @@ pub(crate) mod tests {
         } if retained > limit && reported == limit));
     }
 
+    fn check_service_history(
+        space: Space,
+        timeline: Timeline<'_>,
+        commits: &[Service],
+    ) -> Program {
+        let compile = || {
+            Program::compile_with_services(
+                timeline,
+                space,
+                512 << 20,
+                None,
+                Services {
+                    commits,
+                    lifetime: 158,
+                    flight: 55,
+                },
+            )
+            .unwrap()
+        };
+        let full = compile();
+        let lifecycle = admission::lifecycle_only(compile);
+        for event in &full.events {
+            event.sequence.audit(space);
+        }
+        for (index, commit) in commits.iter().enumerate() {
+            let actual = full.pacing.service_tick(index, commit.tick);
+            let expected = lifecycle.pacing.service_tick(index, commit.tick);
+            assert!(
+                actual <= expected,
+                "lag {} commit {index} at {} started at {actual} vs {expected}",
+                space.motion.max_reorder_lag,
+                commit.tick
+            );
+        }
+        full
+    }
+
+    fn exit_at(archive: usize) -> crate::tile_planner::RepositoryExit {
+        let start = u64::try_from(archive).unwrap();
+        crate::tile_planner::RepositoryExit {
+            start,
+            end: start + 240,
+        }
+    }
+
+    #[test]
+    fn a_swap_leaves_time_for_the_archive_before_the_next_birth() {
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        for hold in [space.motion.order_hold_ticks, 3600] {
+            space.motion.order_hold_ticks = hold;
+            // Landing at 121 leaves exactly 150 stationary ticks before closure at 271.
+            for (archive, gap, fits) in
+                [(270, 20, false), (271, 20, true), (271, 0, true)]
+            {
+                let birth = archive + gap;
+                let mut rows = vec![vec![10.0, 11.0, 0.0]; 500];
+                rows[0] = vec![11.0, 10.0, 0.0];
+                rows[archive..birth].fill(vec![0.0, 11.0, 0.0]);
+                rows[birth..].fill(vec![0.0, 11.0, 2.0]);
+                let timeline = Timeline {
+                    live_items: &rows,
+                    births: &[(0, 0), (0, 0), (birth, birth)],
+                    archives: &[Some(exit_at(archive)), None, None],
+                };
+                let commits = [Service {
+                    tick: birth,
+                    repository: 2,
+                }];
+                let plan = check_service_history(space, timeline, &commits);
+                assert_eq!(plan.independent_move_at(61), fits);
+                assert_eq!(plan.archive_fades[0].unwrap().1, archive);
+            }
+        }
+    }
+
+    fn archive_third_tile(
+        opening: [f32; 3],
+        next: [f32; 3],
+        commit: Service,
+    ) -> Program {
+        let mut rows = vec![next.to_vec(); 230];
+        rows[0] = opening.to_vec();
+        rows.resize(600, vec![next[0], next[1], 0.0]);
+        let timeline = Timeline {
+            live_items: &rows,
+            births: &[(0, 0); 3],
+            archives: &[None, None, Some(exit_at(230))],
+        };
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        check_service_history(space, timeline, &[commit])
+    }
+
+    #[test]
+    fn changing_columns_without_changing_rank_still_leaves_time_to_fade() {
+        let plan = archive_third_tile(
+            [97.0, 95.0, 14.0],
+            [63.0, 57.0, 49.0],
+            Service {
+                tick: 230,
+                repository: 0,
+            },
+        );
+        assert_eq!(plan.archive_fades[2], Some((80, 230)));
+    }
+
+    #[test]
+    fn other_tiles_can_swap_while_a_stationary_tile_fades() {
+        let plan = archive_third_tile(
+            [3.0, 2.0, 1.0],
+            [2.0, 3.0, 1.0],
+            Service {
+                tick: 290,
+                repository: 1,
+            },
+        );
+        assert!(plan.independent_move_at(80));
+        assert_eq!(plan.archive_fades[2], Some((80, 230)));
+        let frozen = plan.sample(80).tiles[2].unwrap();
+        for tick in 81..230 {
+            assert_eq!(plan.sample(tick).tiles[2], Some(frozen));
+        }
+    }
+
     /// Count rows and commits for 3 to 8 repositories whose counts change only at
     /// commits, which arrive 1 to 79 ticks apart.
-    fn service_history() -> impl Strategy<Value = (Vec<Vec<f32>>, Vec<Service>)> {
+    fn count_history() -> impl Strategy<Value = (Vec<Vec<f32>>, Vec<Service>)> {
         (3_usize..=8)
             .prop_flat_map(|repositories| {
                 (
@@ -2300,42 +2436,58 @@ pub(crate) mod tests {
     proptest! {
         #![proptest_config(crate::tile_planner::property_config(4))]
 
-        /// Discretionary reorders never serve a commit later than the schedule with
-        /// lifecycle moves only, and every tick keeps the hard geometry.
         #[test]
-        fn discretionary_moves_add_no_wait((rows, commits) in service_history()) {
+        fn count_changes_add_no_wait((rows, commits) in count_history()) {
             let repositories = rows[0].len();
-            let births = vec![(0, 0); repositories];
-            let archives = vec![None; repositories];
+            let timeline = Timeline {
+                live_items: &rows,
+                births: &vec![(0, 0); repositories],
+                archives: &vec![None; repositories],
+            };
             let mut space = Space::new(4.0, 1.0);
             space.motion.max_reorder_lag = u32::MAX;
-            let compile = || {
-                Program::compile_with_services(
-                    Timeline { live_items: &rows, births: &births, archives: &archives },
-                    space,
-                    512 << 20,
-                    None,
-                    Services { commits: &commits, lifetime: 158, flight: 55 },
-                )
-                .unwrap()
-            };
-            let full = compile();
-            let lifecycle = admission::lifecycle_only(compile);
-            for event in &full.events {
-                event.sequence.audit(space);
-            }
-            for (index, commit) in commits.iter().enumerate() {
-                prop_assert!(
-                    full.pacing().service_tick(index, commit.tick)
-                        <= lifecycle.pacing().service_tick(index, commit.tick),
-                    "commit {index} at tick {}", commit.tick
-                );
-            }
+            let full = check_service_history(space, timeline, &commits);
             let width = longest_run(&full, |layout| endpoint::width_inversions(layout) > 0);
             let area = longest_run(&full, |layout| {
                 super::super::motion_checks::width_then_area_order(layout).is_err()
             });
             eprintln!("longest width inversion {width} ticks, width or area {area} ticks");
+        }
+
+        #[test]
+        fn discretionary_moves_add_no_wait(
+            archive in 556_usize..=630,
+            gap in 20_usize..=120,
+            offset in 0_usize..20,
+            size in 1_u8..100,
+        ) {
+            let birth = archive + gap;
+            let mut rows = vec![vec![11.0, 10.0, 0.0]; archive];
+            // A 150-tick fade allows closure at 556 after the resize ends at 406
+            // or at 600 after the return swap ends at 450.
+            rows[1..330].fill(vec![10.0, 11.0, 0.0]);
+            rows.resize(birth, vec![0.0, 10.0, 0.0]);
+            rows.resize(birth + 92, vec![0.0, 10.0, f32::from(size)]);
+            let commits = [
+                Service { tick: 150, repository: 1 },
+                Service { tick: archive + offset, repository: 1 },
+                Service { tick: birth, repository: 1 },
+                Service { tick: birth + 91, repository: 2 },
+            ];
+            let timeline = Timeline {
+                live_items: &rows,
+                births: &[(0, 0), (0, 0), (birth, birth + 90)],
+                archives: &[Some(exit_at(archive)), None, None],
+            };
+            for lag in [u32::MAX, 100] {
+                let mut space = Space::new(4.0, 1.0);
+                space.motion.max_reorder_lag = lag;
+                let full = check_service_history(space, timeline, &commits);
+                let moved = full.events.iter()
+                    .any(|event| event.independent && event.start < archive);
+                prop_assert!(moved, "no independent move before the archive at lag {}", lag);
+                prop_assert_eq!(full.archive_fades[0].unwrap().1, archive, "lag {}", lag);
+            }
         }
     }
 
