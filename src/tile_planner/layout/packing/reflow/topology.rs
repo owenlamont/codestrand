@@ -123,48 +123,33 @@ impl Slots {
     /// share a column in both but stand in the other order, then pairs in the other order
     /// along the snake.
     pub fn disorder(&self, goal: &Self) -> (usize, usize, usize) {
-        let column = |slots: &Self, id: usize| {
-            slots.0.iter().position(|members| members.contains(&id))
+        let position = |id: usize| {
+            goal.0.iter().enumerate().find_map(|(column, members)| {
+                let row = members.iter().position(|&member| member == id)?;
+                Some((column, row))
+            })
         };
-        let misplaced = self
+        // Scanning the goal for every pair would make this cubic.
+        let destinations: Vec<_> = self
             .0
             .iter()
             .enumerate()
-            .flat_map(|(index, members)| members.iter().map(move |&id| (index, id)))
-            .filter(|&(index, id)| {
-                column(goal, id).is_some_and(|wanted| wanted != index)
+            .flat_map(|(column, members)| {
+                members
+                    .iter()
+                    .filter_map(move |&id| Some((column, position(id)?)))
             })
-            .count();
-        let inverted = goal
-            .0
-            .iter()
-            .flat_map(|members| {
-                members.iter().enumerate().flat_map(move |(rank, &first)| {
-                    members[rank + 1..]
-                        .iter()
-                        .map(move |&second| (first, second))
-                })
-            })
-            .filter(|&(first, second)| {
-                self.0.iter().any(|members| {
-                    let at = |id| members.iter().position(|&other| other == id);
-                    at(first).zip(at(second)).is_some_and(|(a, b)| a > b)
-                })
-            })
-            .count();
-        let snake: Vec<_> = self.0.iter().flatten().copied().collect();
-        let wanted: Vec<_> = goal.0.iter().flatten().copied().collect();
-        let rank = |id| wanted.iter().position(|&other| other == id);
-        let crossed = snake
-            .iter()
-            .enumerate()
-            .flat_map(|(at, &first)| {
-                snake[at + 1..].iter().map(move |&second| (first, second))
-            })
-            .filter(|&(first, second)| {
-                rank(first).zip(rank(second)).is_some_and(|(a, b)| a > b)
-            })
-            .count();
+            .collect();
+        let (mut misplaced, mut inverted, mut crossed) = (0, 0, 0);
+        for (index, &(column, first)) in destinations.iter().enumerate() {
+            misplaced += usize::from(column != first.0);
+            for &(other, second) in &destinations[index + 1..] {
+                if first > second {
+                    crossed += 1;
+                    inverted += usize::from(column == other && first.0 == second.0);
+                }
+            }
+        }
         (misplaced, inverted, crossed)
     }
 

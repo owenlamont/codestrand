@@ -190,6 +190,16 @@ impl<'a> Clock<'a> {
             .partition_point(|service| service.tick <= tick)
     }
 
+    pub fn busy_during(&self, repository: usize, start: usize, end: usize) -> bool {
+        let first = self
+            .services
+            .partition_point(|s| s.tick.saturating_add(self.lifetime) < start);
+        self.services[first..]
+            .iter()
+            .take_while(|s| s.tick < end)
+            .any(|s| s.repository == repository)
+    }
+
     pub fn deadline(&self, since: usize, lag: usize) -> Option<usize> {
         self.services
             .get(since.saturating_add(lag))

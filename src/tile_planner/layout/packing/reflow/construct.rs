@@ -1025,26 +1025,31 @@ mod slide_fold_tests {
 
     proptest::proptest! {
         #![proptest_config(crate::tile_planner::property_config(32))]
-        /// Any slide across a column seam carries the share resize after it.
+        /// Slide a band into a taller neighbour and move the seam as it lands.
         #[test]
         fn a_slide_folds_its_share_resize(
-            weights in proptest::array::uniform5(1.0_f64..8.0),
-            ends in proptest::array::uniform5(1.0_f64..8.0),
-            seam in 0.35_f64..0.65,
-            end_seam in 0.35_f64..0.65,
+            [top, middle, opposite, bottom] in proptest::array::uniform4(2.0_f64..4.0),
+            seam in 0.40_f64..0.60,
+            shift in 0.01_f64..0.04,
             rightward in proptest::bool::ANY,
         ) {
             let space = Space::new(4.0, 1.0);
             let columns = [vec![0, 1, 2], vec![3, 4]];
             let base = super::super::endpoint::select(space, &[1.0; 5], &[true; 5], &Layout::default());
+            let (weights, source, destination, end_seam) = if rightward {
+                ([top, middle, 0.5, opposite, bottom], 0, 1, seam - shift)
+            } else {
+                ([top, middle, opposite, 0.5, bottom], 1, 0, seam + shift)
+            };
             let from = restacked(&base, space, &columns, seam, &weights);
-            proptest::prop_assume!(from.heads_fit());
             let mut builder = Builder::new(from.clone(), space);
-            let (source, destination) = if rightward { (0, 1) } else { (1, 0) };
-            proptest::prop_assume!(builder.slide_member(source, destination).is_some());
+            builder.slide_member(source, destination).unwrap();
             let moved = builder.members();
+            let ends: [f64; 5] = std::array::from_fn(|id| {
+                let cell = builder.cell(id);
+                cell.high.y - cell.low.y
+            });
             let target = restacked(&builder.current, space, &moved, end_seam, &ends);
-            proptest::prop_assume!(target.heads_fit());
             let mut moves = std::mem::take(&mut builder.moves);
             moves.retain(|motion| matches!(motion, Motion::Exchange(_)));
             let start = moves[0].source().clone();
@@ -1055,8 +1060,7 @@ mod slide_fold_tests {
                 ticks: 16,
                 step: swap::edge_travel(&landing, &target) / 16.0,
             });
-            // About one in twenty-five folds would jolt a head and keeps the resize.
-            proptest::prop_assume!(folds_cleanly(&start, moves, space));
+            proptest::prop_assert!(folds_cleanly(&start, moves, space));
         }
     }
 }
@@ -1085,19 +1089,20 @@ mod insert_fold_tests {
         folds_cleanly(&from, builder.moves, space)
     }
 
+    fn insert_past_a_shrinking_tile(neighbour: f64) -> bool {
+        check_insert_fold(
+            4,
+            Action::Insert { from: 3, to: 1 },
+            [0.25; 2],
+            [1.0, 1.0, 4.0, 1.0, 1.0],
+            [neighbour, 1.0, 1.0, 3.0, 1.0],
+        )
+    }
+
     #[test]
     fn an_insert_defers_a_resize_that_squeezes_a_passed_tile() {
-        let folds = |neighbour| {
-            check_insert_fold(
-                4,
-                Action::Insert { from: 3, to: 1 },
-                [0.25; 2],
-                [1.0, 1.0, 4.0, 1.0, 1.0],
-                [neighbour, 1.0, 1.0, 3.0, 1.0],
-            )
-        };
-        assert!(folds(3.0));
-        assert!(!folds(4.0));
+        assert!(insert_past_a_shrinking_tile(3.0));
+        assert!(!insert_past_a_shrinking_tile(4.0));
     }
 
     proptest::proptest! {
@@ -1116,6 +1121,8 @@ mod insert_fold_tests {
                 Action::Insert { from: rows - 1, to: rows - 3 }
             };
             check_insert_fold(rows, action, seams, weights, ends);
+            // Exercise the narrow gap where the passed head can shrink below 16 px.
+            insert_past_a_shrinking_tile(ends[0]);
         }
     }
 }

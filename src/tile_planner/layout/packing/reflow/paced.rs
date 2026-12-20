@@ -306,6 +306,13 @@ pub struct Program {
     space: Space,
 }
 
+struct PlanningWindow<'a> {
+    states: &'a [(usize, Vec<bool>)],
+    look_ahead: usize,
+    hold_through: usize,
+    stop_after: usize,
+}
+
 fn ready_event(
     states: &[(usize, Vec<bool>)],
     cursor: usize,
@@ -432,9 +439,13 @@ fn current_target(
                 previous.end = previous.end.max(prior.end);
             }
             *retained = *retained - bytes + previous.sequence.heap_bytes();
+            // Both endpoint selection and birth preparation depend on the cuts,
+            // so a truncated resize with the same columns can reuse the target.
+            if current.columns != previous.sequence.after.columns {
+                (target, pending_birth) = target_for(&previous.sequence.after);
+            }
             current = previous.sequence.after.clone();
             layout = arrived.max(previous.end);
-            (target, pending_birth) = target_for(&current);
         }
     }
     (current, layout, target, pending_birth)
@@ -533,6 +544,7 @@ fn prepare_birth(
 thread_local! {
     /// Events whose reorder was deferred, counted beside the log line.
     static DEFERRED_REORDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SERVICE_REPLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The event's plan and the layout it reaches, or `None` when a deferred
@@ -633,14 +645,14 @@ fn after_archive_fade(sequence: &Sequence, events: &[Event], earliest: usize) ->
         .enumerate()
         .filter(|(_, (before, after))| before.is_some() && after.is_none())
         .map(|(id, _)| {
-            // An unrelated reorder can overlap the fade without changing the
-            // spacing between lifecycle resizes.
+            // A closure cut back to zero motion cannot restart the fade.
             let stationary = events
                 .iter()
                 .rev()
                 .take_while(|event| event.motion_end() + fade > earliest)
                 .find(|event| {
-                    event.sequence.only_resizes() || event.sequence.touches(id)
+                    event.sequence.ticks > 0
+                        && (event.sequence.only_resizes() || event.sequence.touches(id))
                 })
                 .map_or(0, Event::motion_end);
             stationary + fade
@@ -894,39 +906,120 @@ impl Program {
     ) -> Result<Self, crate::tile_planner::Error> {
         let counts = landed_counts(timeline);
         let opening = opening_layout(space, &counts(0), &active(timeline, 0));
-        let mut program = Self {
-            opening,
-            events: Events::default(),
-            archive_fades: Vec::new(),
-            reach: Vec::new(),
-            source_end: timeline.live_items.len() - 1,
-            worst_planning: Duration::ZERO,
-            search_cost: super::search::SearchCost::default(),
-            pacing: crate::tile_planner::Pacing::default(),
-            #[cfg(test)]
-            space,
+        let states = changed_states(timeline);
+        let build = |hold_through, stop_after, limit| {
+            let mut program = Self {
+                opening: opening.clone(),
+                events: Events::default(),
+                archive_fades: Vec::new(),
+                reach: Vec::new(),
+                source_end: timeline.live_items.len() - 1,
+                worst_planning: Duration::ZERO,
+                search_cost: super::search::SearchCost::default(),
+                pacing: crate::tile_planner::Pacing::default(),
+                #[cfg(test)]
+                space,
+            };
+            let check_starts = program.plan_events(
+                timeline,
+                space,
+                &PlanningWindow {
+                    states: &states,
+                    look_ahead,
+                    hold_through,
+                    stop_after,
+                },
+                (limit, planning_time),
+                clock::Clock::new(timeline, services),
+                &counts,
+            )?;
+            Ok::<_, crate::tile_planner::Error>((program, check_starts))
         };
-        program.plan_events(
-            timeline,
-            space,
-            look_ahead,
-            (memory_limit, planning_time),
-            clock::Clock::new(timeline, services),
-            counts,
-        )?;
-        Ok(program)
+        let finish =
+            |through| build(through, usize::MAX, memory_limit).map(|run| run.0);
+        #[cfg(test)]
+        if admission::LIFECYCLE_ONLY.get() {
+            return finish(usize::MAX);
+        }
+        let (plan, check_starts) = build(0, usize::MAX, memory_limit)?;
+        // An explicit overdue pause authorises a wait for a lasting rank.
+        if !check_starts || space.motion.pause_ticks != 0 {
+            return Ok(plan);
+        }
+        let commits = services.commits;
+        let Some(last) = commits.last() else {
+            return Ok(plan);
+        };
+        // A move can change who closes a gap several births later, so compare
+        // actual starts through the last added wait with the same deadlines.
+        let conflict = |candidate: &Self| {
+            let until = candidate.last_wait(commits, None)?;
+            let available = memory_limit.saturating_sub(candidate.retained_bytes());
+            let Ok((held, _)) = build(usize::MAX, until, available) else {
+                return Some(last.tick);
+            };
+            candidate.last_wait(commits, Some(&held))
+        };
+        let Some(late) = conflict(&plan) else {
+            return Ok(plan);
+        };
+        #[cfg(test)]
+        SERVICE_REPLANS.set(SERVICE_REPLANS.get() + 1);
+        drop(plan);
+        // Retry once to allow reordering after the last birth or closure.
+        let through = timeline
+            .archives
+            .iter()
+            .flatten()
+            .filter_map(|exit| usize::try_from(exit.start).ok())
+            .chain(timeline.births.iter().map(|&(tick, _)| tick))
+            .filter(|&tick| tick <= last.tick)
+            .fold(late, usize::max);
+        if through < last.tick
+            && let Ok(retry) = finish(through)
+            && conflict(&retry).is_none()
+        {
+            return Ok(retry);
+        }
+        finish(last.tick)
+    }
+
+    /// Only an increase in cumulative wait can put a previously on-time plan behind.
+    fn last_wait(
+        &self,
+        commits: &[crate::tile_planner::Service],
+        held: Option<&Self>,
+    ) -> Option<usize> {
+        let wait = |i: usize| {
+            let tick = commits[i].tick;
+            self.pacing.service_tick(i, tick) - tick
+        };
+        commits
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, commit)| {
+                let previous = index.checked_sub(1).map_or(0, wait);
+                let tick = commit.tick;
+                (wait(index) > previous
+                    && held.is_none_or(|held| {
+                        self.pacing.service_tick(index, tick)
+                            > held.pacing.service_tick(index, tick)
+                    }))
+                .then_some(tick)
+            })
     }
 
     fn plan_events(
         &mut self,
         timeline: Timeline<'_>,
         space: Space,
-        look_ahead: usize,
+        window: &PlanningWindow<'_>,
         (memory_limit, planning_time): (u128, Option<Duration>),
         mut clock: clock::Clock<'_>,
         landed_counts: impl Fn(usize) -> Vec<f32>,
-    ) -> Result<(), crate::tile_planner::Error> {
-        let states = &*changed_states(timeline);
+    ) -> Result<bool, crate::tile_planner::Error> {
+        let states = window.states;
         let opening = &self.opening;
         let mut retained = std::mem::size_of::<Self>() as u128 + opening.heap_bytes();
         check_memory(0, retained, memory_limit)?;
@@ -942,20 +1035,18 @@ impl Program {
         while cursor < states.len() || wake.is_some() {
             let ready =
                 next_event(states, cursor, source_end, wake.take(), &clock, lag);
+            if ready > window.stop_after {
+                break;
+            }
             let first = cursor;
             cursor += states[cursor..].partition_point(|(tick, _)| *tick <= ready);
             let selected = cursor - 1;
             let arrived = debt.advance_clock(&mut clock, ready, events, opening);
+            let retrying = debt.retrying(ready, arrived, events);
             let began = Instant::now();
-            let target_for = |current: &Layout| {
-                event_target(
-                    current,
-                    states,
-                    selected,
-                    space,
-                    ready.saturating_add(look_ahead),
-                    &landed_counts,
-                )
+            let horizon = ready.saturating_add(window.look_ahead);
+            let target_for = |layout: &Layout| {
+                event_target(layout, states, selected, space, horizon, &landed_counts)
             };
             let (current, layout, target, pending_birth) =
                 current_target(opening, events, arrived, &mut retained, target_for);
@@ -989,21 +1080,24 @@ impl Program {
                 space,
                 clock: &clock,
                 events,
-                next_membership: memberships.peek().copied(),
+                archives: timeline.archives,
+                horizon,
                 ready,
                 arrived,
                 layout: clock.layout_ready(layout, ready, source_end),
                 remaining: memory_limit.saturating_sub(baseline),
             };
             let next_layout = if lag == u32::MAX as usize {
-                attempt.next_membership.map(|(tick, _)| tick)
+                memberships.peek().map(|(tick, _)| *tick)
             } else {
                 (cursor < states.len())
                     .then(|| next_event(states, cursor, source_end, None, &clock, lag))
             };
             let window = admission::Window {
+                fresh: cursor > first,
+                hold: ready <= window.hold_through,
                 counts_at: states[selected].0,
-                forecast_at: ready.saturating_add(look_ahead).min(source_end),
+                forecast_at: horizon.min(source_end),
                 source_end,
                 next_layout,
                 next_change: states.get(cursor).map(|state| state.0),
@@ -1019,21 +1113,24 @@ impl Program {
             wake = retry;
             self.worst_planning = self.worst_planning.max(began.elapsed());
             if let Some(event) = event {
+                debt.check_starts |= retrying;
                 event.retain(events, &mut retained, memory_limit, ready)?;
             }
         }
-        self.search_cost = debt.search;
-        retained -= debt.forecast.bytes();
-        drop(debt);
-        self.finish_pacing(clock, retained, memory_limit)
+        self.finish_pacing(clock, debt, retained, memory_limit)
     }
 
     fn finish_pacing(
         &mut self,
         clock: clock::Clock<'_>,
+        debt: admission::Debt,
         retained: u128,
         memory_limit: u128,
-    ) -> Result<(), crate::tile_planner::Error> {
+    ) -> Result<bool, crate::tile_planner::Error> {
+        self.search_cost = debt.search;
+        let check_starts = debt.check_starts;
+        let retained = retained - debt.forecast.bytes();
+        drop(debt);
         let pacing = clock.finish(self.source_end, &self.events);
         self.archive_fades = (0..self.opening.tiles.len())
             .map(|repository| self.archive_fade_interval(repository))
@@ -1058,7 +1155,7 @@ impl Program {
             memory_limit,
         )?;
         self.pacing = pacing;
-        Ok(())
+        Ok(check_starts)
     }
 
     pub fn layout_tick(&self, source: usize) -> usize {
@@ -1401,7 +1498,8 @@ pub(crate) mod tests {
                 space,
                 clock: &clock,
                 events: &[],
-                next_membership: None,
+                archives: timeline.archives,
+                horizon: 0,
                 ready: 80,
                 arrived: 110,
                 layout: 120,
@@ -2124,7 +2222,8 @@ pub(crate) mod tests {
             space,
             clock: &clock,
             events: &[],
-            next_membership: None,
+            archives: timeline.archives,
+            horizon: 0,
             ready: 61,
             arrived: 61,
             layout: 61,
@@ -2338,22 +2437,33 @@ pub(crate) mod tests {
         }
     }
 
-    fn archive_third_tile(
-        opening: [f32; 3],
-        next: [f32; 3],
+    fn archive_third_tile<const N: usize>(
+        opening: [f32; N],
+        mut next: [f32; N],
+        archive: usize,
         commit: Service,
     ) -> Program {
-        let mut rows = vec![next.to_vec(); 230];
+        let mut rows = vec![next.to_vec(); archive];
         rows[0] = opening.to_vec();
-        rows.resize(600, vec![next[0], next[1], 0.0]);
+        next[2] = 0.0;
+        rows.resize(archive + 400, next.to_vec());
+        let mut archives = [None; N];
+        archives[2] = Some(exit_at(archive));
         let timeline = Timeline {
             live_items: &rows,
-            births: &[(0, 0); 3],
-            archives: &[None, None, Some(exit_at(230))],
+            births: &[(0, 0); N],
+            archives: &archives,
         };
         let mut space = Space::new(4.0, 1.0);
         space.motion.max_reorder_lag = u32::MAX;
-        check_service_history(space, timeline, &[commit])
+        let replans = SERVICE_REPLANS.get();
+        let plan = check_service_history(space, timeline, &[commit]);
+        assert_eq!(
+            SERVICE_REPLANS.get(),
+            replans,
+            "refuse the swap at admission"
+        );
+        plan
     }
 
     #[test]
@@ -2361,6 +2471,7 @@ pub(crate) mod tests {
         let plan = archive_third_tile(
             [97.0, 95.0, 14.0],
             [63.0, 57.0, 49.0],
+            230,
             Service {
                 tick: 230,
                 repository: 0,
@@ -2374,6 +2485,7 @@ pub(crate) mod tests {
         let plan = archive_third_tile(
             [3.0, 2.0, 1.0],
             [2.0, 3.0, 1.0],
+            230,
             Service {
                 tick: 290,
                 repository: 1,
@@ -2387,36 +2499,174 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_seam_swap_cannot_make_a_busy_tile_close_the_gap() {
+        archive_third_tile(
+            [3.0, 2.0, 1.0],
+            [2.0, 3.0, 1.0],
+            230,
+            Service {
+                tick: 230,
+                repository: 0,
+            },
+        );
+    }
+
+    #[test]
+    fn a_swap_before_the_fade_cannot_change_the_busy_neighbour_in_a_column() {
+        archive_third_tile(
+            [20.0, 19.0, 18.0, 17.0, 16.0],
+            [19.0, 20.0, 18.0, 17.0, 16.0],
+            450,
+            Service {
+                tick: 450,
+                repository: 0,
+            },
+        );
+    }
+
+    #[test]
+    fn replanning_a_pending_closure_does_not_restart_the_fade() {
+        let mut rows = vec![vec![20.0, 19.0, 18.0]; 150];
+        rows.resize(230, vec![20.0, 19.0, 28.0]);
+        rows.resize(250, vec![20.0, 0.0, 28.0]);
+        rows.resize(260, vec![0.0, 0.0, 28.0]);
+        rows.resize(700, vec![0.0, 0.0, 31.0]);
+        let timeline = Timeline {
+            live_items: &rows,
+            births: &[(0, 0); 3],
+            archives: &[Some(exit_at(250)), Some(exit_at(230)), None],
+        };
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let commits = [150, 620].map(|tick| Service {
+            tick,
+            repository: 2,
+        });
+        let plan = check_service_history(space, timeline, &commits);
+        let first = plan
+            .events
+            .iter()
+            .find(|event| event.sequence.closes_in_place())
+            .unwrap();
+        assert_eq!(plan.archive_fades[0].unwrap().0, first.motion_end());
+    }
+
+    type CountChanges = (Vec<u8>, Vec<(usize, usize, i16)>);
+
+    fn count_changes() -> impl Strategy<Value = CountChanges> {
+        (3_usize..=8).prop_flat_map(|repositories| {
+            (
+                prop::collection::vec(1_u8..100, repositories),
+                prop::collection::vec(
+                    (1_usize..80, 0..repositories, -30_i16..50),
+                    1..40,
+                ),
+            )
+        })
+    }
+
     /// Count rows and commits for 3 to 8 repositories whose counts change only at
     /// commits, which arrive 1 to 79 ticks apart.
     fn count_history() -> impl Strategy<Value = (Vec<Vec<f32>>, Vec<Service>)> {
-        (3_usize..=8)
-            .prop_flat_map(|repositories| {
-                (
-                    prop::collection::vec(1_u8..100, repositories),
-                    prop::collection::vec(
-                        (1_usize..80, 0..repositories, -30_i16..50),
-                        1..40,
-                    ),
-                )
-            })
-            .prop_map(|(initial, changes)| {
-                let mut counts: Vec<f32> = initial.into_iter().map(f32::from).collect();
-                let mut rows = vec![counts.clone()];
-                let mut commits = Vec::new();
-                for (gap, repository, delta) in changes {
-                    rows.extend(std::iter::repeat_n(counts.clone(), gap - 1));
-                    counts[repository] =
-                        (counts[repository] + f32::from(delta)).max(1.0);
-                    commits.push(Service {
-                        tick: rows.len(),
-                        repository,
-                    });
-                    rows.push(counts.clone());
-                }
-                rows.extend(std::iter::repeat_n(counts, 600));
-                (rows, commits)
-            })
+        count_changes().prop_map(|(initial, changes)| {
+            let mut counts: Vec<f32> = initial.into_iter().map(f32::from).collect();
+            let mut rows = vec![counts.clone()];
+            let mut commits = Vec::new();
+            for (gap, repository, delta) in changes {
+                rows.extend(std::iter::repeat_n(counts.clone(), gap - 1));
+                counts[repository] = (counts[repository] + f32::from(delta)).max(1.0);
+                commits.push(Service {
+                    tick: rows.len(),
+                    repository,
+                });
+                rows.push(counts.clone());
+            }
+            rows.extend(std::iter::repeat_n(counts, 600));
+            (rows, commits)
+        })
+    }
+
+    fn mixed_history() -> impl Strategy<Value = (CountChanges, Vec<(usize, usize)>)> {
+        count_changes().prop_flat_map(|changes| {
+            let temporary = changes.0.len() - 2;
+            (
+                Just(changes),
+                prop::collection::vec((1_usize..1200, 160_usize..1500), temporary),
+            )
+        })
+    }
+
+    fn check_mixed_history((initial, changes): CountChanges, lives: &[(usize, usize)]) {
+        let mut births = vec![(0, 0); initial.len()];
+        let mut archives = vec![None; initial.len()];
+        let mut marks = Vec::new();
+        let mut end = 0;
+        for (id, &(birth, life)) in (2..).zip(lives) {
+            births[id] = (birth, birth);
+            archives[id] = Some(exit_at(birth + life));
+            marks.push((birth, id, 0));
+            end = end.max(birth + life);
+        }
+        let mut tick = 0;
+        for (gap, id, delta) in changes {
+            tick += gap;
+            if tick >= births[id].0
+                && archives[id].is_none_or(|exit| {
+                    u64::try_from(tick + archive_fade_ticks()).unwrap() <= exit.start
+                })
+            {
+                marks.push((tick, id, delta));
+            }
+        }
+        marks.sort_by_key(|&(tick, ..)| tick);
+        let mut counts: Vec<_> = initial.into_iter().map(f32::from).collect();
+        let mut rows = Vec::new();
+        let mut commits = Vec::new();
+        for (tick, repository, delta) in marks {
+            rows.resize(tick, counts.clone());
+            counts[repository] = (counts[repository] + f32::from(delta)).max(1.0);
+            commits.push(Service { tick, repository });
+        }
+        // Three states exercise both orders even if the first counts already match.
+        let quiet = rows.len().max(end) + 600;
+        rows.resize(quiet, counts.clone());
+        for (tick, size) in [(quiet, 1.0), (quiet + 600, 3.0), (quiet + 1200, 1.0)] {
+            counts[..2].copy_from_slice(&[size, 2.0]);
+            commits.push(Service {
+                tick,
+                repository: 0,
+            });
+            rows.resize(tick + 600, counts.clone());
+        }
+        commits.push(Service {
+            tick: rows.len() - 1,
+            repository: 1,
+        });
+        for (id, &(birth, life)) in (2..).zip(lives) {
+            for row in &mut rows[..birth] {
+                row[id] = 0.0;
+            }
+            for row in &mut rows[birth + life..] {
+                row[id] = 0.0;
+            }
+        }
+        let timeline = Timeline {
+            live_items: &rows,
+            births: &births,
+            archives: &archives,
+        };
+        for lag in [u32::MAX, 100] {
+            let mut space = Space::new(4.0, 1.0);
+            space.motion.max_reorder_lag = lag;
+            let full = check_service_history(space, timeline, &commits);
+            assert!(
+                full.events
+                    .iter()
+                    .any(|event| event.independent && event.sequence.ticks > 0),
+                "no discretionary move at lag {lag}"
+            );
+        }
     }
 
     /// The longest run of ticks over which `disordered` holds for the sampled layout.
@@ -2455,7 +2705,12 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn discretionary_moves_add_no_wait(
+        fn discretionary_moves_add_no_wait((changes, lives) in mixed_history()) {
+            check_mixed_history(changes, &lives);
+        }
+
+        #[test]
+        fn a_return_swap_leaves_room_for_the_fade(
             archive in 556_usize..=630,
             gap in 20_usize..=120,
             offset in 0_usize..20,

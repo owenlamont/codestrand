@@ -16,7 +16,8 @@ pub(super) struct Attempt<'a, 'services> {
     pub space: Space,
     pub clock: &'a Clock<'services>,
     pub events: &'a [Event],
-    pub next_membership: Option<(usize, &'a [bool])>,
+    pub archives: &'a [Option<crate::tile_planner::RepositoryExit>],
+    pub horizon: usize,
     pub ready: usize,
     pub arrived: usize,
     pub layout: usize,
@@ -25,7 +26,7 @@ pub(super) struct Attempt<'a, 'services> {
 
 #[cfg(test)]
 thread_local! {
-    static LIFECYCLE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static LIFECYCLE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EXTRA_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -40,6 +41,8 @@ pub(crate) fn lifecycle_only<T>(run: impl FnOnce() -> T) -> T {
 }
 
 pub(super) struct Window {
+    pub fresh: bool,
+    pub hold: bool,
     pub counts_at: usize,
     pub forecast_at: usize,
     pub source_end: usize,
@@ -63,6 +66,9 @@ pub(super) struct Debt {
     /// One rejected route for this program, whose space, speed and limits are fixed.
     ranked: Option<Box<Event>>,
     pub search: super::super::search::SearchCost,
+    /// An optional route or retry could have changed a later service time.
+    pub check_starts: bool,
+    optional_retry: Option<usize>,
 }
 
 impl Debt {
@@ -73,6 +79,8 @@ impl Debt {
             settled_at: None,
             ranked: None,
             search: super::super::search::SearchCost::default(),
+            check_starts: false,
+            optional_retry: None,
         }
     }
 
@@ -119,6 +127,15 @@ impl Debt {
             self.settled_at = None;
         }
     }
+
+    /// A retry can truncate a queued event even when it adds no move.
+    pub fn retrying(&mut self, ready: usize, arrived: usize, events: &[Event]) -> bool {
+        let retry = self.optional_retry.take() == Some(ready);
+        self.check_starts |=
+            retry && events.last().is_some_and(|e| e.motion_end() > arrived);
+        retry
+    }
+
     pub(super) fn first_inversion(
         &mut self,
         states: &[(usize, Vec<bool>)],
@@ -133,6 +150,10 @@ impl Debt {
         }
         let ((tick, _), earlier) =
             states.split_last().expect("at least the selected state");
+        // Without a possible deadline only the current inversion matters.
+        if space.motion.max_reorder_lag as usize >= clock.services().len() {
+            return self.observe(current, target, clock.through(*tick));
+        }
         for (tick, active) in earlier {
             let previous_target =
                 super::endpoint::select(space, &counts(*tick), active, current);
@@ -318,18 +339,26 @@ impl Attempt<'_, '_> {
                 .zip(&self.current.tiles)
                 .any(|(after, before)| after.is_some() && before.is_none());
         let ranks = arriving.then(|| counts(window.forecast_at));
+        let mut deadline =
+            since.and_then(|since| self.clock.deadline(since, lag as usize));
         #[cfg(test)]
         if LIFECYCLE_ONLY.get() {
+            deadline = None;
+        }
+        let forced = deadline.is_some_and(|due| self.ready >= due);
+        let resize = since.is_none()
+            && lag != u32::MAX
+            && self.clock.next_service(self.arrived).is_some();
+        if resize || (window.hold && !forced) {
             let cached = debt.ranked.as_ref().map_or(0, |event| event.cache_bytes());
             if let Some(held) =
                 self.mandatory(&current_counts, cached, ranks.as_deref())
             {
                 let changed = held.sequence.before != held.sequence.after;
-                return Ok((changed.then_some(held), None));
+                // Holding a discretionary move cannot postpone a required one.
+                return Ok((changed.then_some(held), deadline));
             }
         }
-        let mut deadline =
-            since.and_then(|since| self.clock.deadline(since, lag as usize));
         // Retrying inside a batch of count changes can force an extra resize.
         let coalesce_retry = |retry: Option<usize>, deadline: Option<usize>| {
             let tick = retry?;
@@ -360,11 +389,20 @@ impl Attempt<'_, '_> {
                 budget,
                 debt,
             ) {
+                // Retrying the same counts during a hold can add a needless resize.
+                let event = event.filter(|step| {
+                    lag != u32::MAX
+                        || (window.fresh && self.layout <= self.arrived)
+                        || step.holds_order
+                        || !step.sequence.before.same_membership(&step.sequence.after)
+                        || !step.sequence.only_resizes()
+                });
                 if deadline.is_some()
                     && let Some(step) = &event
                     && step.sequence.after.order().eq(self.target.order())
                 {
                     debt.settled_at = Some(step.start + step.sequence.ticks);
+                    debt.check_starts = true;
                     deadline = None;
                 }
                 let retry = (retry > self.ready)
@@ -372,9 +410,13 @@ impl Attempt<'_, '_> {
                     .into_iter()
                     .chain(deadline)
                     .min();
-                return Ok((event, coalesce_retry(retry, deadline)));
+                let retry = coalesce_retry(retry, deadline);
+                debt.check_starts |= lag == u32::MAX;
+                debt.optional_retry = retry.filter(|&tick| Some(tick) != deadline);
+                return Ok((event, retry));
             }
         }
+        debt.check_starts |= !forced && self.clock.next_service(self.arrived).is_some();
         let mut ranked = self.ranked(debt, birth, memory, budget)?;
         let retry = self.choose(
             &mut ranked,
@@ -516,21 +558,48 @@ impl Attempt<'_, '_> {
     }
 
     fn blocks_archive(&self, event: &Event) -> bool {
-        let Some((tick, active)) = self.next_membership else {
-            return false;
+        let fade = super::archive_fade_ticks();
+        let sequence = &event.sequence;
+        let closes = self.space.motion.speed.ticks(Move::ArchiveClose);
+        let exit = |id: usize| {
+            self.archives[id].and_then(|exit| usize::try_from(exit.start).ok())
         };
-        let closure = tick + (self.arrived - self.ready);
-        if event.motion_end() + super::archive_fade_ticks() <= closure {
-            return false;
-        }
-        let tiles = &event.sequence.after.tiles;
-        tiles
-            .iter()
-            .zip(active)
-            .enumerate()
-            .any(|(id, (tile, &live))| {
-                tile.is_some() && !live && event.sequence.touches(id)
+        sequence.after.columns.iter().any(|column| {
+            column.members().any(|id| {
+                let Some(tick) = exit(id).filter(|&tick| tick > self.ready) else {
+                    return false;
+                };
+                if sequence.touches(id)
+                    && event.motion_end() + fade
+                        > tick.saturating_add(self.arrived - self.ready)
+                {
+                    return true;
+                }
+                // Closing one gap can leave a different survivor to fill the next.
+                if self.space.motion.max_reorder_lag != u32::MAX
+                    || (tick > self.horizon
+                        && !column.members().any(|other| {
+                            other != id
+                                && exit(other)
+                                    .is_some_and(|at| at.abs_diff(tick) <= fade)
+                        }))
+                {
+                    return false;
+                }
+                let present = |member| exit(member).is_none_or(|at| at >= tick);
+                let Some(other) = column.archive_neighbour(id, present) else {
+                    return false;
+                };
+                self.clock
+                    .busy_during(other, tick, tick.saturating_add(fade + closes))
+                    && sequence
+                        .before
+                        .columns
+                        .iter()
+                        .find_map(|before| before.archive_neighbour(id, present))
+                        != Some(other)
             })
+        })
     }
 
     /// `event` moved to start when it delays no commit, at once or else behind an
@@ -630,6 +699,7 @@ impl Attempt<'_, '_> {
             if let Some(choice) =
                 self.independent_move(counts, latest, budget, remaining, debt)
             {
+                debt.check_starts |= choice.step.is_some();
                 (choice.step.unwrap_or(held), choice.retry)
             } else {
                 // A move a busy tile blocks can start once that tile's casts land.
@@ -817,7 +887,8 @@ mod tests {
             space,
             clock: &clock,
             events: &[],
-            next_membership: None,
+            archives: &[None; N],
+            horizon: 0,
             ready: 20,
             arrived,
             layout: 20,
