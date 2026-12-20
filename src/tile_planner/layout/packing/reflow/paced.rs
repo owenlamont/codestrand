@@ -304,6 +304,8 @@ pub struct Program {
     pacing: crate::tile_planner::Pacing,
     #[cfg(test)]
     space: Space,
+    #[cfg(test)]
+    hold_through: usize,
 }
 
 struct PlanningWindow<'a> {
@@ -544,7 +546,6 @@ fn prepare_birth(
 thread_local! {
     /// Events whose reorder was deferred, counted beside the log line.
     static DEFERRED_REORDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SERVICE_REPLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The event's plan and the layout it reaches, or `None` when a deferred
@@ -919,6 +920,8 @@ impl Program {
                 pacing: crate::tile_planner::Pacing::default(),
                 #[cfg(test)]
                 space,
+                #[cfg(test)]
+                hold_through,
             };
             let check_starts = program.plan_events(
                 timeline,
@@ -963,8 +966,6 @@ impl Program {
         let Some(late) = conflict(&plan) else {
             return Ok(plan);
         };
-        #[cfg(test)]
-        SERVICE_REPLANS.set(SERVICE_REPLANS.get() + 1);
         drop(plan);
         // Retry once to allow reordering after the last birth or closure.
         let through = timeline
@@ -1605,6 +1606,18 @@ pub(crate) mod tests {
         rows[0] = vec![10.0, 16.0, 13.0];
         let plan = inversion_with_services(100, &rows, &[335]);
         assert_eq!(plan.pacing.service_tick(0, 335), 335);
+    }
+
+    #[test]
+    fn a_pending_return_swap_does_not_resize_during_the_hold() {
+        let mut rows = vec![vec![4.0, 2.0]; 201];
+        rows[1..100].fill(vec![1.0, 2.0]);
+        let plan = inversion_with_services(u32::MAX, &rows, &[200]);
+        let swap = &plan.events[0];
+        assert!(swap.independent && swap.holds_order);
+        for tick in swap.motion_end()..swap.end {
+            assert!(!plan.shifting(tick), "unexpected resize at tick {tick}");
+        }
     }
 
     #[test]
@@ -2398,6 +2411,46 @@ pub(crate) mod tests {
         full
     }
 
+    fn check_third_tile_birth<const N: usize>(
+        rows: &[Vec<f32>],
+        birth: usize,
+        commits: [(usize, usize); N],
+    ) -> Program {
+        let timeline = Timeline {
+            live_items: rows,
+            births: &[(0, 0), (0, 0), (birth, birth)],
+            archives: &[None; 3],
+        };
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let commits = commits.map(|(tick, repository)| Service { tick, repository });
+        check_service_history(space, timeline, &commits)
+    }
+
+    #[test]
+    fn retrying_a_late_birth_releases_moves_before_the_next_commit() {
+        let birth = 175;
+        let next = 225;
+        let mut rows = vec![vec![4.0, 2.0, 0.0]; 70];
+        rows[0][0] = 3.0;
+        rows.resize(110, vec![4.0, 5.0, 0.0]);
+        rows.resize(birth, vec![4.0, 6.0, 0.0]);
+        rows.resize(next + 1, vec![4.0, 6.0, 2.0]);
+        let commits = [(70, 1), (birth, 2), (next, 2)];
+        let plan = check_third_tile_birth(&rows, birth, commits);
+        assert_eq!(plan.hold_through, birth);
+    }
+
+    #[test]
+    fn a_late_final_birth_falls_back_to_holding_discretionary_moves() {
+        let last = 100;
+        let mut rows = vec![vec![6.0, 5.0, 0.0]; last];
+        rows[0][0] = 7.0;
+        rows.push(vec![6.0, 5.0, 7.0]);
+        let plan = check_third_tile_birth(&rows, last, [(last, 2)]);
+        assert_eq!(plan.hold_through, last);
+    }
+
     fn exit_at(archive: usize) -> crate::tile_planner::RepositoryExit {
         let start = u64::try_from(archive).unwrap();
         crate::tile_planner::RepositoryExit {
@@ -2456,13 +2509,8 @@ pub(crate) mod tests {
         };
         let mut space = Space::new(4.0, 1.0);
         space.motion.max_reorder_lag = u32::MAX;
-        let replans = SERVICE_REPLANS.get();
         let plan = check_service_history(space, timeline, &[commit]);
-        assert_eq!(
-            SERVICE_REPLANS.get(),
-            replans,
-            "refuse the swap at admission"
-        );
+        assert_eq!(plan.hold_through, 0, "refuse the swap at admission");
         plan
     }
 
