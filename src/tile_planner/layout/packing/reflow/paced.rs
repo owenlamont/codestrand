@@ -11,7 +11,6 @@ mod clock;
 mod overdue;
 
 const COALESCE_TICKS: usize = 60;
-const ORDER_HOLD_TICKS: usize = 180;
 const MEMBERSHIP_LOOK_AHEAD_TICKS: usize = 600;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +44,7 @@ impl Event {
         start: usize,
         sequence: Sequence,
         pending_birth: Option<usize>,
-        primitives: usize,
+        hold_ticks: usize,
     ) -> Self {
         #[cfg(not(test))]
         let _ = (source, padding_start, pending_birth);
@@ -57,11 +56,9 @@ impl Event {
             casts: CastPolicy::Reserve,
             #[cfg(test)]
             independent: false,
-            holds_order: primitives > 0,
+            holds_order: hold_ticks > 0,
             start,
-            end: start
-                + sequence.ticks
-                + usize::from(primitives > 0) * ORDER_HOLD_TICKS,
+            end: start + sequence.ticks + hold_ticks,
             sequence,
             #[cfg(test)]
             pending_birth,
@@ -147,6 +144,7 @@ impl Event {
 
     fn finish_started(&mut self, arrived: usize) -> bool {
         let target = self.sequence.after.clone();
+        let hold_ticks = self.end - (self.start + self.sequence.ticks);
         if !self
             .sequence
             .finish_started(arrived.saturating_sub(self.start))
@@ -156,7 +154,7 @@ impl Event {
         self.holds_order &= self.sequence.after == target;
         self.end = self.start
             + self.sequence.ticks
-            + usize::from(self.holds_order) * ORDER_HOLD_TICKS;
+            + usize::from(self.holds_order) * hold_ticks;
         true
     }
 
@@ -1635,6 +1633,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_zero_order_hold_releases_the_tiles_on_landing() {
+        let motion = crate::tile_planner::MotionOptions {
+            order_hold_ticks: 0,
+            ..Default::default()
+        };
+        let plan = four_tile_budget(motion, false, &[3; 256]);
+        let event = &plan.events[0];
+        let landing = event.start + event.sequence.ticks;
+        assert!(plan.moving_members(landing - 1).next().is_some());
+        assert_eq!(event.end, landing);
+        assert!(!plan.order_held(landing));
+    }
+
+    #[test]
     fn an_overdue_tile_can_pause_only_for_a_lasting_rank() {
         let run = |pause_ticks, stable_commits| {
             let motion = crate::tile_planner::MotionOptions {
@@ -2118,7 +2130,14 @@ pub(crate) mod tests {
                 .collect(),
             groups,
         );
-        let mut events = [Event::scheduled(1, 1, 1, sequence, None, 1)];
+        let mut events = [Event::scheduled(
+            1,
+            1,
+            1,
+            sequence,
+            None,
+            space.motion.order_hold_ticks,
+        )];
         let (current, _, target, _) =
             current_target(&before, &mut events, 2, &mut 100_000_000, |current| {
                 (endpoint::select(space, &counts, &[true; 3], current), None)
@@ -2741,13 +2760,15 @@ pub(crate) mod tests {
         }
         let services =
             [(1, 0), (62, 2)].map(|(tick, repository)| Service { tick, repository });
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.order_hold_ticks = 45;
         let plan = Program::compile_with_services(
             Timeline {
                 live_items: &rows,
                 births: &[(0, 0); 4],
                 archives: &[None; 4],
             },
-            Space::new(4.0, 1.0),
+            space,
             128 * 1024 * 1024,
             None,
             Services {
@@ -2760,7 +2781,7 @@ pub(crate) mod tests {
         let first = &plan.events[0];
         let moving_end = first.start + first.sequence.ticks;
         assert!(first.start < 122 && 122 < moving_end);
-        assert_eq!(first.end, moving_end + ORDER_HOLD_TICKS);
+        assert_eq!(first.end, moving_end + 45);
         assert!(plan.events[1].start >= first.end);
         assert!(plan.moving_members(moving_end - 1).next().is_some());
         assert!(!plan.order_held(moving_end - 1));

@@ -299,8 +299,8 @@ position or size waits for it to settle; later commits remain in order. Outstand
 rays can keep landing while their repository resizes in place, including when a new
 tile appears by resizing. Rays land before swaps, transfers, inserts and archive fades.
 When the target changes, moves already under
-way finish and unstarted moves are replaced. After a rearrangement settles, its order
-stays for at least three seconds while history continues.
+way finish and unstarted moves are replaced. By default, a new order stays in place
+for at least three seconds after the tiles settle. History continues during the hold.
 
 Each repository keeps file identity,
 local layout and one uniform scale, with a fixed quarter-turn chosen for its history.
@@ -373,8 +373,18 @@ Once an archive starts fading, its closure keeps its place in the schedule.
 Distant tiles can serve commits during that closure. A new tile can join near its
 expected rank without changing the order of existing tiles.
 
-With positive lag, births and share changes can use the three-second hold between
-reorders. With a zero pause budget, a discretionary reorder never makes a commit
+`--min-tile-order-hold` sets the minimum time between one order settling and the
+next reorder starting (0 through 86400 seconds inclusive, default 3). Codestrand
+rounds up to whole ticks of 1/60 second. Set the hold to 0 to allow the next reorder
+to start immediately.
+
+```sh
+codestrand export frames --repositories-file repositories.toml \
+  --min-tile-order-hold 0 --frames 60
+```
+
+With positive lag, births and share changes can use the hold between reorders.
+With a zero pause budget, a discretionary reorder never makes a commit
 wait. It can run during an uninterrupted sequence of casts at another repository.
 At finite lag the planner checks whether the hold would push a resize past the
 next commit.
@@ -394,12 +404,12 @@ precedence over the pause budget.
 
 `--tile-motion-speed` scales tile move speed in preview and export (0.25 through 2,
 inclusive, default 1). At 2, every tile move takes half as long. The
-three-second hold between reorders and the archive fade keep their durations.
+hold between reorders and the archive fade keep their durations.
 
 Settled tiles are at most five times as wide as tall and at most twice as tall as wide,
-inclusive, and every side is at least 16 reference pixels. A title keeps at least four
-pixels of letter height, which sets a wider minimum for tiles with long names. If no
-layout fits every title, playback continues and the title returns when it fits.
+inclusive, and every side is at least 16 reference pixels. Titles never change the
+minimum tile size. A title hides when its letters fall below four pixels in the
+current view and returns when it fits.
 `--gutter` sets spacing in 1280Ã—720 reference pixels. The default is `4` and the
 range is `0`â€“`20`, inclusive. Tiles touch at `0`. The camera fits the whole field.
 Contributor names prefer clear space outside the file and directory layout, with a

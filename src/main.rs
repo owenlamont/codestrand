@@ -292,8 +292,13 @@ struct Source {
     /// The deadline is best effort when the planning limit prevents a ranked route.
     #[arg(long, default_value_t = u32::MAX, value_name = "COMMITS")]
     max_reorder_lag: u32,
+    /// Minimum time to keep a settled tile order (0–86400 seconds inclusive).
+    /// Zero allows another reorder immediately. Fractions round up to the next 1/60 s.
+    #[arg(long, default_value_t = f64::from(tile_planner::DEFAULT_ORDER_HOLD_SECONDS), value_parser = tile_seconds, value_name = "SECONDS")]
+    #[serde(skip_serializing_if = "default_order_hold")]
+    min_tile_order_hold: f64,
     /// Maximum contributor pause per overdue tile move, in seconds (0–86400 inclusive). Below 1/60 s no pause is allowed.
-    #[arg(long, default_value_t = 0.0, value_parser = reorder_pause, value_name = "SECONDS")]
+    #[arg(long, default_value_t = 0.0, value_parser = tile_seconds, value_name = "SECONDS")]
     max_overdue_tile_pause: f64,
     /// A tile becomes overdue after more than this many commits outside one ideal rank range (0–4294967295 inclusive).
     #[arg(long, default_value_t = 1, value_name = "COMMITS", value_parser = clap::value_parser!(u64).range(0..=4_294_967_295))]
@@ -327,18 +332,19 @@ impl Source {
             stable > overdue,
             "--min-stable-rank-commits {stable} must exceed --overdue-tile-commits {overdue}"
         );
+        let rate = f64::from(model::TICK_RATE);
+        let ticks = |whole_ticks| {
+            usize::try_from(std::time::Duration::from_secs_f64(whole_ticks).as_secs())
+                .expect("bounded tile duration")
+        };
         Ok(tile_planner::MotionOptions {
             stable_commits: stable,
             speed: tile_planner::MotionSpeed(self.tile_motion_speed),
             max_reorder_lag: self.max_reorder_lag,
             overdue_commits: usize::try_from(overdue)
                 .expect("bounded commit threshold"),
-            pause_ticks: std::time::Duration::from_secs_f64(
-                (self.max_overdue_tile_pause * 60.0).floor(),
-            )
-            .as_secs()
-            .try_into()
-            .expect("bounded pause"),
+            order_hold_ticks: ticks((self.min_tile_order_hold * rate).ceil()),
+            pause_ticks: ticks((self.max_overdue_tile_pause * rate).floor()),
         })
     }
 
@@ -968,7 +974,15 @@ mod single_source_tests {
     }
 }
 
-fn reorder_pause(value: &str) -> Result<f64, String> {
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference to skip_serializing_if"
+)]
+fn default_order_hold(seconds: &f64) -> bool {
+    seconds.to_bits() == f64::from(tile_planner::DEFAULT_ORDER_HOLD_SECONDS).to_bits()
+}
+
+fn tile_seconds(value: &str) -> Result<f64, String> {
     value
         .parse::<f64>()
         .ok()
@@ -1106,7 +1120,8 @@ fn dispatch(cli: Cli, launched: Instant) -> anyhow::Result<()> {
             )?;
             std::io::Write::write_all(&mut writer, b"\n")?;
             if treemap {
-                model::treemap::run(&mut simulation, &mut writer)?;
+                let hold_ticks = source.tile_motion()?.order_hold_ticks;
+                model::treemap::run(&mut simulation, &mut writer, hold_ticks)?;
             } else {
                 model::quality::run(&mut simulation, &mut writer)?;
             }

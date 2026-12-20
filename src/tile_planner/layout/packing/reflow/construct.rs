@@ -535,7 +535,7 @@ impl Builder {
     }
 
     /// Gives every column one pair of sides and the selected columns at least
-    /// `floor` of width; `None` when the columns' title widths cannot all fit.
+    /// `floor` of width. Returns `None` if the columns' minimum widths cannot all fit.
     pub fn widen(&mut self, selected: &[usize], floor: f64) -> Option<()> {
         let members = self.members();
         let widths: Vec<_> = members

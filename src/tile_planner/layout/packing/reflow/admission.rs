@@ -191,14 +191,14 @@ impl Attempt<'_, '_> {
     pub fn schedule(&self, plan: Plan, target: Layout, birth: Option<usize>) -> Event {
         let sequence =
             Sequence::grouped(self.current.clone(), target, plan.motions, plan.groups);
-        self.schedule_sequence(sequence, birth, plan.primitives)
+        self.schedule_sequence(sequence, birth, plan.primitives > 0)
     }
 
     fn schedule_sequence(
         &self,
         sequence: Sequence,
         birth: Option<usize>,
-        primitives: usize,
+        reorders: bool,
     ) -> Event {
         let lag = self.space.motion.max_reorder_lag;
         let resize = sequence.resizes_in_place();
@@ -230,7 +230,7 @@ impl Attempt<'_, '_> {
             start,
             sequence,
             birth,
-            primitives,
+            usize::from(reorders) * self.space.motion.order_hold_ticks,
         );
         event.casts = casts;
         if let Some(previous) = previous {
@@ -270,11 +270,7 @@ impl Attempt<'_, '_> {
         {
             return None;
         }
-        Some(self.schedule_sequence(
-            event.sequence,
-            birth,
-            usize::from(event.holds_order),
-        ))
+        Some(self.schedule_sequence(event.sequence, birth, event.holds_order))
     }
 
     fn mandatory(
@@ -484,7 +480,7 @@ impl Attempt<'_, '_> {
             }
             let sequence =
                 Sequence::new(self.current.clone(), step.current, step.moves);
-            let event = self.schedule_sequence(sequence, None, 1);
+            let event = self.schedule_sequence(sequence, None, true);
             if let Some(admitted) = consider(event, &mut deferred) {
                 return Some(admitted);
             }

@@ -126,13 +126,29 @@ impl MotionSpeed {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+pub const DEFAULT_ORDER_HOLD_SECONDS: u16 = 3;
+
+#[derive(Clone, Copy, Debug)]
 pub struct MotionOptions {
     pub speed: MotionSpeed,
     pub max_reorder_lag: u32,
+    pub order_hold_ticks: usize,
     pub overdue_commits: usize,
     pub stable_commits: u64,
     pub pause_ticks: usize,
+}
+
+impl Default for MotionOptions {
+    fn default() -> Self {
+        Self {
+            speed: MotionSpeed::default(),
+            max_reorder_lag: 0,
+            order_hold_ticks: usize::from(DEFAULT_ORDER_HOLD_SECONDS) * 60,
+            overdue_commits: 0,
+            stable_commits: 0,
+            pause_ticks: 0,
+        }
+    }
 }
 
 pub struct Planned {

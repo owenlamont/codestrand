@@ -9,7 +9,38 @@ mod density;
 mod gaps;
 
 const EMPTY_RECTANGLE_WORK: usize = 1_000_000;
-const DEFINITIONS: &str = "Tile and content areas use fixed world coordinates expressed in reference-field units. Coverage and empty fractions use the reference viewport. Glass tiles are disjoint world rectangles represented in this field, inside the configured half-gutter field inset, separated by shared gutters. Largest empty rectangle is the exact maximum axis-aligned rectangle outside their union, including the margin, or null when the work budget is reached. Content is the world-XZ AABB of current directory discs and file positions padded by their model footprint size, converted with the fixed affine field scale; not projected ground-plane area, glyph ink or opaque pixel occupancy. Content fill divides content-envelope area by tile area; overall fill is area weighted. The first repository owns the empty lead-in tile. Tile entitlements count live files and directories, with a three-second hold before discretionary changes and constant-speed edge motion; empty active repositories retain a tile until archived. Files and directories count live files not leaving and live directories. Density uses live directories including roots and files not leaving, including queued arrivals. Its reference is total live items per total active world-space tile area. Samples include every canonical 1/60 second. Content AABBs are clipped to their own tiles; actual footprints use convex outlines. Content largest-empty rectangles use fully covered cells on a 160x90 grid inside the usable tile viewport, excluding the caption reservation, with one grid cell of boundary uncertainty.";
+
+fn definitions(hold_ticks: usize) -> String {
+    let hold = match hold_ticks {
+        0 => "no hold".to_owned(),
+        180 => "a three-second hold".to_owned(),
+        ticks => format!("a {ticks}-tick hold"),
+    };
+    format!(
+        "Tile and content areas use fixed world coordinates expressed in \
+         reference-field units. Coverage and empty fractions use the reference \
+         viewport. Glass tiles are disjoint world rectangles represented in this \
+         field, inside the configured half-gutter field inset, separated by shared \
+         gutters. Largest empty rectangle is the exact maximum axis-aligned \
+         rectangle outside their union, including the margin, or null when the work \
+         budget is reached. Content is the world-XZ AABB of current directory discs \
+         and file positions padded by their model footprint size, converted with the \
+         fixed affine field scale; not projected ground-plane area, glyph ink or \
+         opaque pixel occupancy. Content fill divides content-envelope area by tile \
+         area; overall fill is area weighted. The first repository owns the empty \
+         lead-in tile. Tile entitlements count live files and directories, with \
+         {hold} before discretionary changes and constant-speed edge motion; empty \
+         active repositories retain a tile until archived. Files and directories \
+         count live files not leaving and live directories. Density uses live \
+         directories including roots and files not leaving, including queued \
+         arrivals. Its reference is total live items per total active world-space \
+         tile area. Samples include every canonical 1/60 second. Content AABBs are \
+         clipped to their own tiles; actual footprints use convex outlines. Content \
+         largest-empty rectangles use fully covered cells on a 160x90 grid inside \
+         the usable tile viewport, excluding the caption reservation, with one grid \
+         cell of boundary uncertainty."
+    )
+}
 
 fn largest_empty(tiles: &[Tile]) -> Option<f32> {
     let count = tiles.len().max(1);
@@ -226,11 +257,11 @@ fn measure(layout: &Layout, growth: f32) -> Metrics {
 pub(crate) fn run(
     simulation: &mut Simulation,
     writer: &mut impl Write,
+    hold_ticks: usize,
 ) -> anyhow::Result<()> {
     serde_json::to_writer(
         &mut *writer,
-        &serde_json::json!({"definitions":
-        DEFINITIONS}),
+        &serde_json::json!({"definitions": definitions(hold_ticks)}),
     )?;
     writeln!(writer)?;
     let mut frames = simulation.frames(60)?;
@@ -385,7 +416,7 @@ mod tests {
                 high: Vec2::new(f32::from(i + 1) / 100.0 - 1.0, 0.5),
             })
             .collect();
-        assert!(DEFINITIONS.contains("null when the work budget is reached"));
+        assert!(definitions(0).contains("null when the work budget is reached"));
         assert_eq!(
             serde_json::to_value(largest_empty(&tiles)).unwrap(),
             serde_json::Value::Null

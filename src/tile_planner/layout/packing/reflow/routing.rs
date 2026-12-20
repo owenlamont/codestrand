@@ -257,7 +257,7 @@ impl Builder {
     /// the cuts between the pairs' rows don't line up, each row before the last pair's
     /// first takes the mean of its two heights, and the other rows share what is left of
     /// each column; the last pair can then flow past each other from one shared cut.
-    /// `None` when the aligned rows leave a title or the minimum side without room.
+    /// Returns `None` if the aligned rows leave a head below its minimum size.
     pub fn seam_swap(&mut self, seam: usize, pairs: &[[usize; 2]]) -> Option<()> {
         if let Some(motion) = Swap::landing(&self.current, pairs, self.space) {
             self.exchange(motion);
@@ -319,7 +319,7 @@ impl Builder {
     /// end tile gives that band up. When the end tile is too short for that, the
     /// destination's members first take their heights after the slide, in proportion to
     /// their current heights, so the guest never shrinks. `None`, leaving the builder
-    /// untouched, when either column's titles or the shortened end tile would not fit.
+    /// untouched, when either column or the shortened end tile would be too small.
     pub fn slide_member(&mut self, source: usize, destination: usize) -> Option<()> {
         let columns = self.members();
         if columns[source].len() < 2
@@ -448,7 +448,7 @@ impl Builder {
     /// When `yielder` is too short to give up `guest`'s band and keep the minimum side,
     /// stacks column `index` at the heights it will have once the band is gone, with the
     /// band still added to `yielder`, so a slide can take it whole. `None` when a
-    /// member's title would not fit.
+    /// member's head would be too small.
     fn make_room_for_band(
         &self,
         layout: &mut Layout,
