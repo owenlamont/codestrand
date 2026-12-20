@@ -8,6 +8,7 @@ use super::{
     CastPolicy, Event, Layout, Sequence, Space, after_archive_fade, clock::Clock,
     geometry_is_legal,
 };
+use crate::tile_planner::timing::Move;
 
 pub(super) struct Attempt<'a, 'services> {
     pub current: &'a Layout,
@@ -199,9 +200,11 @@ impl Attempt<'_, '_> {
         birth: Option<usize>,
         primitives: usize,
     ) -> Event {
-        let casts = if self.space.motion.max_reorder_lag != u32::MAX {
+        let lag = self.space.motion.max_reorder_lag;
+        let resize = sequence.resizes_in_place();
+        let casts = if lag != u32::MAX {
             CastPolicy::Reserve
-        } else if sequence.resizes_in_place() {
+        } else if resize {
             CastPolicy::ResizeInPlace
         } else if sequence.closes_in_place() {
             CastPolicy::ArchiveInPlace
@@ -211,9 +214,7 @@ impl Attempt<'_, '_> {
         let previous = self.events.last();
         // A held order can resize while its next exchange is still barred.
         let earliest = previous
-            .filter(|event| {
-                casts == CastPolicy::ResizeInPlace && self.layout == event.end
-            })
+            .filter(|event| lag > 0 && resize && self.layout == event.end)
             .map_or(self.layout, |event| {
                 self.arrived.max(event.start + event.sequence.ticks)
             });
@@ -330,7 +331,19 @@ impl Attempt<'_, '_> {
                 return Ok((changed.then_some(held), None));
             }
         }
-        let deadline = since.and_then(|since| self.clock.deadline(since, lag as usize));
+        let mut deadline =
+            since.and_then(|since| self.clock.deadline(since, lag as usize));
+        // Retrying inside a batch of count changes can force an extra resize.
+        let coalesce_retry = |retry: Option<usize>, deadline: Option<usize>| {
+            let tick = retry?;
+            if lag != u32::MAX
+                && window.next_change.is_some_and(|change| change <= tick)
+            {
+                deadline.filter(|&due| due > self.ready)
+            } else {
+                Some(tick)
+            }
+        };
         // A new cut can move survivors even when their snake order already matches.
         if (since.is_some()
             || (lag == u32::MAX && !self.current.same_membership(self.target)))
@@ -350,14 +363,19 @@ impl Attempt<'_, '_> {
                 budget,
                 debt,
             ) {
-                return Ok((
-                    event,
-                    (retry > self.ready)
-                        .then_some(retry.min(window.source_end))
-                        .into_iter()
-                        .chain(deadline)
-                        .min(),
-                ));
+                if deadline.is_some()
+                    && let Some(step) = &event
+                    && step.sequence.after.order().eq(self.target.order())
+                {
+                    debt.settled_at = Some(step.start + step.sequence.ticks);
+                    deadline = None;
+                }
+                let retry = (retry > self.ready)
+                    .then_some(retry.min(window.source_end))
+                    .into_iter()
+                    .chain(deadline)
+                    .min();
+                return Ok((event, coalesce_retry(retry, deadline)));
             }
         }
         let mut ranked = self.ranked(debt, birth, memory, budget)?;
@@ -369,7 +387,7 @@ impl Attempt<'_, '_> {
             since,
             window.next_change,
         );
-        Ok((ranked, retry))
+        Ok((ranked, coalesce_retry(retry, deadline)))
     }
 
     /// Try the whole route first so disjoint moves can run together. At unlimited lag
@@ -485,10 +503,8 @@ impl Attempt<'_, '_> {
     ) -> Option<Opportunity> {
         let can_pause = self.can_pause(&event, debt);
         let delays = |event: &Event| self.clock.cost(event).0 > 0;
-        if !can_pause
-            && (delays(&event)
-                || event.start + event.sequence.ticks
-                    > latest + (self.arrived - self.ready))
+        let limit = latest + (self.arrived - self.ready);
+        if !can_pause && (delays(&event) || event.start + event.sequence.ticks > limit)
         {
             let start =
                 self.clock
@@ -498,6 +514,9 @@ impl Attempt<'_, '_> {
             if delays(&event) {
                 return None;
             }
+        }
+        if !can_pause && self.blocks_resize(&event, limit) {
+            return None;
         }
         if event.cache_bytes() > remaining {
             return None;
@@ -516,6 +535,23 @@ impl Attempt<'_, '_> {
             retry: event.end,
             step: Some(event),
         })
+    }
+
+    fn blocks_resize(&self, event: &Event, limit: usize) -> bool {
+        if self.space.motion.max_reorder_lag == u32::MAX {
+            return false;
+        }
+        if event.end > limit {
+            return true;
+        }
+        // A partial move can leave a share change pending until the retry.
+        let landing = event.start + event.sequence.ticks;
+        let resized = event.end + self.space.motion.speed.ticks(Move::Resize);
+        event.sequence.after != *self.target
+            && self
+                .clock
+                .next_service(landing)
+                .is_some_and(|due| due < resized)
     }
 
     fn can_pause(&self, event: &Event, debt: &Debt) -> bool {
@@ -602,12 +638,7 @@ impl Attempt<'_, '_> {
     ) -> Option<usize> {
         debt.settled_at = None;
         let discretionary = event.as_ref().is_some_and(|event| {
-            event.sequence.motions.iter().any(|motion| {
-                !matches!(
-                    motion.motion,
-                    super::super::construct::Motion::Resize { .. }
-                )
-            })
+            !event.sequence.resizes_in_place() && !event.sequence.closes_in_place()
         });
         if since.is_none() && !discretionary {
             return None;

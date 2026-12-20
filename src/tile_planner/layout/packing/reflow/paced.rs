@@ -1412,9 +1412,56 @@ pub(crate) mod tests {
                         >= reordered.start + reordered.sequence.ticks
                 );
             } else {
+                assert!(reordered.independent);
                 assert_eq!(pacing.service_tick(0, 1000), 1000);
             }
         }
+    }
+
+    #[test]
+    fn a_swap_hold_cannot_push_the_next_resize_past_a_commit() {
+        // The swap would land at 121, hold until 301 and delay a resize until 317.
+        for (lag, change, tick, swap) in [
+            (100, 121, 262, false),
+            (100, 285, 315, true),
+            (1, 285, 320, true),
+        ] {
+            let mut rows = vec![vec![10.0, 11.0]; 500];
+            rows[0] = vec![11.0, 10.0];
+            rows[change..].fill(vec![9.0, 11.0]);
+            let plan = inversion_with_services(lag, &rows, &[change, tick]);
+            assert_eq!(plan.pacing.service_tick(0, change), change);
+            assert_eq!(plan.pacing.service_tick(1, tick), tick);
+            assert_eq!(plan.independent_move_at(61), swap);
+        }
+    }
+
+    #[test]
+    fn a_partial_reorder_must_leave_time_to_resize_the_remaining_tiles() {
+        let mut rows = vec![vec![8.0, 14.0, 13.0]; 800];
+        rows[0] = vec![10.0, 16.0, 13.0];
+        let plan = inversion_with_services(100, &rows, &[335]);
+        assert_eq!(plan.pacing.service_tick(0, 335), 335);
+    }
+
+    #[test]
+    fn a_share_change_can_use_the_hold_after_a_birth() {
+        let mut rows = vec![vec![11.0, 10.0]; 350];
+        rows[0][1] = 0.0;
+        rows[61..].fill(vec![12.0, 10.0]);
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = 100;
+        let plan = Program::compile(
+            Timeline {
+                live_items: &rows,
+                births: &[(0, 0), (1, 1)],
+                archives: &[None; 2],
+            },
+            space,
+        );
+        let (birth, resize) = (&plan.events[0], &plan.events[1]);
+        assert!(resize.start < birth.end);
+        assert_eq!(resize.end, birth.end);
     }
 
     /// Eight repositories whose sizes reverse after the opening, with a two-tick lag.
@@ -1876,8 +1923,8 @@ pub(crate) mod tests {
         Program::compile_with_services(
             Timeline {
                 live_items: rows,
-                births: &[(0, 0); 2],
-                archives: &[None; 2],
+                births: &vec![(0, 0); rows[0].len()],
+                archives: &vec![None; rows[0].len()],
             },
             space,
             128 << 20,

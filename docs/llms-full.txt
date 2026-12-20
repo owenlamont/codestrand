@@ -620,11 +620,14 @@ in order until a commit needs a moving tile. That commit waits for the move to f
 The deadline is best effort when the planner cannot find a ranked route within its limit.
 At maximum lag, existing tiles can serve commits while they resize in place.
 Once an archive starts fading, its closure keeps its place in the schedule.
-Distant tiles can serve commits during that closure. With a zero pause budget,
-a discretionary reorder never makes a commit wait: it fits within an uninterrupted
-sequence of casts at another repository.
-Births and share changes can use the three-second hold between reorders. A new tile
-can join near its expected rank without changing the order of existing tiles.
+Distant tiles can serve commits during that closure. A new tile can join near its
+expected rank without changing the order of existing tiles.
+
+With positive lag, births and share changes can use the three-second hold between
+reorders. With a zero pause budget, a discretionary reorder never makes a commit
+wait. It can run during an uninterrupted sequence of casts at another repository.
+At finite lag the planner checks whether the hold would push a resize past the
+next commit.
 
 Use `--max-overdue-tile-pause` to allow a contributor pause per reorder (0 through
 86400 seconds inclusive, default 0). Budgets below 1/60 second allow no pause.

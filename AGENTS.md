@@ -153,10 +153,11 @@ commit needing a moving tile waits for it. Rays can land while a tile resizes in
 or another tile is born by resizing. Rays land before a swap, transfer or insert. At
 lower lag settings affected rays also land before an archive fades. At maximum lag, an
 archive reserves its swept area and adjacent tiles while distant survivors can serve
-commits. A settled order holds for at least 3 s. At maximum lag, births and share
-changes can use that hold, and existing tiles can start a cast during an in-place
-resize. A discretionary reorder never makes a commit wait: it starts at once or during
-service to unaffected repositories only when it delays no commit.
+commits. A settled order holds for at least 3 s. With positive lag, births and share
+changes can use that hold. At maximum lag, existing tiles can also start a cast during
+an in-place resize. A discretionary reorder starts at once or during service to
+unaffected repositories only when it delays no commit. At finite lag, check the
+hold and any resize it postpones before admitting the move.
 During motion, content and title stay in a head that keeps the minimum side; tails are
 plain tile background.
 Rank 2's aspect caps apply to settled tiles, and its minimum side is waived only while
