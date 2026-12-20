@@ -11,10 +11,15 @@ mod coverage;
 mod endpoint;
 #[path = "reflow/events.rs"]
 mod events;
+#[cfg(test)]
+#[path = "reflow/gallery.rs"]
+mod gallery;
 #[path = "reflow/geometry.rs"]
 mod geometry;
 #[path = "reflow/insert.rs"]
 mod insert;
+#[path = "reflow/liquid.rs"]
+mod liquid;
 #[cfg(test)]
 #[path = "reflow/motion_checks.rs"]
 pub(crate) mod motion_checks;
@@ -25,12 +30,16 @@ mod optimality;
 mod order_bound;
 #[path = "reflow/paced.rs"]
 pub(crate) mod paced;
+#[path = "reflow/pivot.rs"]
+mod pivot;
 #[path = "reflow/routing.rs"]
 mod routing;
 #[path = "reflow/search.rs"]
 mod search;
 #[path = "reflow/sequence.rs"]
 mod sequence;
+#[path = "reflow/slide.rs"]
+mod slide;
 #[path = "reflow/successors.rs"]
 mod successors;
 #[path = "reflow/swap.rs"]

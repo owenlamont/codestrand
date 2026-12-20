@@ -3,9 +3,12 @@ use glam::{DVec2, Vec2};
 
 use super::{Layout, Tile, geometry};
 use crate::tile_planner::model::framing;
+use crate::tile_planner::timing::Move;
 
 #[cfg(test)]
-pub(super) use crate::tile_planner::MAX_EDGE_STEP_PX;
+pub(super) fn jump_px() -> f32 {
+    crate::tile_planner::MotionSpeed::default().jump_px()
+}
 
 pub(super) fn moving_glass(
     cell: Tile,
@@ -73,12 +76,107 @@ pub(super) struct Swap {
     from: Layout,
     target: Layout,
     paths: Vec<Path>,
-    transfer: Option<super::transfer::Transfer>,
+    liquids: Vec<super::liquid::Liquid>,
+    lone: Option<Lone>,
+}
+
+/// A move of one guest tile and its neighbours rather than of swapped pairs.
+#[derive(Debug)]
+enum Lone {
+    Transfer(super::transfer::Transfer),
+    Pivot(super::pivot::Pivot),
+    Slide(super::slide::Slide),
+}
+
+impl Lone {
+    #[cfg(test)]
+    fn guest(&self) -> usize {
+        match self {
+            Self::Transfer(lone) => lone.guest,
+            Self::Pivot(lone) => lone.guest,
+            Self::Slide(lone) => lone.guest,
+        }
+    }
+
+    fn participants(&self) -> &[usize] {
+        match self {
+            Self::Transfer(lone) => lone.participants(),
+            Self::Pivot(lone) => lone.participants(),
+            Self::Slide(lone) => lone.participants(),
+        }
+    }
+
+    fn retain_members(&mut self, members: &[usize]) {
+        match self {
+            Self::Transfer(lone) => lone.retain_members(members),
+            Self::Pivot(lone) => lone.retain_members(members),
+            Self::Slide(lone) => lone.retain_members(members),
+        }
+    }
+
+    fn duration(&self) -> usize {
+        match self {
+            Self::Transfer(lone) => lone.duration(),
+            Self::Pivot(lone) => lone.duration(),
+            Self::Slide(lone) => lone.duration(),
+        }
+    }
+
+    fn heap_bytes(&self) -> u128 {
+        match self {
+            Self::Transfer(lone) => lone.heap_bytes(),
+            Self::Pivot(lone) => lone.heap_bytes(),
+            Self::Slide(_) => 0,
+        }
+    }
+
+    fn apply(&self, layout: &mut Layout, tick: usize) {
+        match self {
+            Self::Transfer(lone) => lone.apply(layout, tick),
+            Self::Pivot(lone) => lone.apply(layout, tick),
+            Self::Slide(lone) => lone.apply(layout, tick),
+        }
+    }
+
+    fn trails(&self, tick: usize) -> Vec<(usize, Tile)> {
+        match self {
+            Self::Transfer(lone) => lone.trails(tick),
+            Self::Pivot(lone) => lone.trails(tick),
+            Self::Slide(lone) => lone.trails(tick),
+        }
+    }
+
+    #[cfg(test)]
+    fn gutter_cells(&self, tick: usize) -> Vec<(Tile, Vec2)> {
+        match self {
+            Self::Transfer(lone) => lone.gutter_cells(tick),
+            Self::Pivot(lone) => lone.gutter_cells(tick),
+            Self::Slide(lone) => lone.gutter_cells(tick),
+        }
+    }
+
+    #[cfg(test)]
+    fn phase_ticks(&self) -> Vec<usize> {
+        match self {
+            Self::Transfer(lone) => lone.phase_ticks().to_vec(),
+            Self::Pivot(lone) => lone.phase_ticks().to_vec(),
+            Self::Slide(lone) => lone.phase_ticks().to_vec(),
+        }
+    }
+
+    #[cfg(test)]
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Transfer(_) => "transfer",
+            Self::Pivot(pivot) if pivot.closing() => "column close",
+            Self::Pivot(_) => "column open",
+            Self::Slide(_) => "slide",
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Path {
-    edge_step: f32,
     pair: [usize; 2],
     union: Tile,
     field: Tile,
@@ -97,11 +195,8 @@ struct Path {
 impl Swap {
     #[cfg(test)]
     pub(super) fn relocates(&self, id: usize) -> bool {
-        self.paths.iter().any(|path| path.pair.contains(&id))
-            || self
-                .transfer
-                .as_ref()
-                .is_some_and(|transfer| transfer.guest == id)
+        self.pairs().any(|pair| pair.contains(&id))
+            || self.lone.as_ref().is_some_and(|lone| lone.guest() == id)
     }
 
     #[cfg(test)]
@@ -115,27 +210,53 @@ impl Swap {
 
     #[cfg(test)]
     pub(super) fn primitive_counts(&self) -> (usize, usize) {
-        (self.paths.len(), usize::from(self.transfer.is_some()))
+        (
+            self.paths.len() + self.liquids.len(),
+            usize::from(self.lone.is_some()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn liquids(&self) -> &[super::liquid::Liquid] {
+        &self.liquids
+    }
+
+    /// Every swapped pair, rolling swaps first.
+    fn pairs(&self) -> impl Iterator<Item = [usize; 2]> + '_ {
+        self.paths
+            .iter()
+            .map(|path| path.pair)
+            .chain(self.liquids.iter().map(|liquid| liquid.pair))
     }
 
     #[cfg(test)]
     pub(super) fn inspect(&self, members: &[usize]) -> serde_json::Value {
         serde_json::json!({
-            "swaps": self.paths.iter().map(|path| path.pair.map(|id| members[id])).collect::<Vec<_>>(),
+            "swaps": self.pairs().map(|pair| pair.map(|id| members[id])).collect::<Vec<_>>(),
+            "liquid": self.paths.iter().map(|_| false).chain(self.liquids.iter().map(|_| true)).collect::<Vec<_>>(),
             "phase_ticks": self.paths.iter().map(|path| path.spans.to_vec())
-                .chain(self.transfer.iter().map(|transfer| transfer.phase_ticks().to_vec())).collect::<Vec<_>>(),
-            "transfer": self.transfer.as_ref().map(|transfer| members[transfer.guest]),
+                .chain(self.liquids.iter().map(|liquid| liquid.spans.to_vec()))
+                .chain(self.lone.iter().map(Lone::phase_ticks)).collect::<Vec<_>>(),
+            "transfer": self.lone.as_ref().map(|lone| members[lone.guest()]),
+            "lone": self.lone.as_ref().map(Lone::kind),
         })
     }
 
+    /// The guest of a column pivot, and whether the pivot closes its column.
+    pub(super) fn pivot_guest(&self) -> Option<(usize, bool)> {
+        match &self.lone {
+            Some(Lone::Pivot(pivot)) => Some((pivot.guest, pivot.closing())),
+            _ => None,
+        }
+    }
+
     pub(super) fn participants(&self) -> Vec<usize> {
-        self.paths
-            .iter()
-            .flat_map(|path| path.pair)
+        self.pairs()
+            .flatten()
             .chain(
-                self.transfer
+                self.lone
                     .iter()
-                    .flat_map(|transfer| transfer.participants().iter().copied()),
+                    .flat_map(|lone| lone.participants().iter().copied()),
             )
             .collect()
     }
@@ -143,15 +264,18 @@ impl Swap {
     pub(super) fn retain_members(&mut self, members: &[usize]) {
         self.from.retain_members(members);
         self.target.retain_members(members);
-        for path in &mut self.paths {
-            for id in &mut path.pair {
-                *id = members
-                    .binary_search(id)
-                    .expect("swap participant retained");
-            }
+        let pairs = self
+            .paths
+            .iter_mut()
+            .map(|path| &mut path.pair)
+            .chain(self.liquids.iter_mut().map(|liquid| &mut liquid.pair));
+        for id in pairs.flatten() {
+            *id = members
+                .binary_search(id)
+                .expect("swap participant retained");
         }
-        if let Some(transfer) = &mut self.transfer {
-            transfer.retain_members(members);
+        if let Some(lone) = &mut self.lone {
+            lone.retain_members(members);
         }
     }
     pub(super) fn target(&self) -> &Layout {
@@ -170,15 +294,60 @@ impl Swap {
             from: from.clone(),
             target: target.clone(),
             paths: Vec::new(),
-            transfer: Some(super::transfer::Transfer::plan(
+            liquids: Vec::new(),
+            lone: Some(Lone::Transfer(super::transfer::Transfer::plan(
                 from, target, guest, space,
-            )?),
+            )?)),
+        })
+    }
+
+    /// The column open from `from` to `target`, or the close when `closing`, of `guest`
+    /// as half a within-column swap.
+    pub(super) fn pivot(
+        from: &Layout,
+        target: &Layout,
+        guest: usize,
+        space: Space,
+        closing: bool,
+    ) -> Option<Self> {
+        let (stacked, opened) = if closing {
+            (target, from)
+        } else {
+            (from, target)
+        };
+        Some(Self {
+            from: from.clone(),
+            target: target.clone(),
+            paths: Vec::new(),
+            liquids: Vec::new(),
+            lone: Some(Lone::Pivot(super::pivot::Pivot::plan(
+                stacked, opened, guest, space, closing,
+            )?)),
+        })
+    }
+
+    /// The slide of `guest` across a column seam from `from` to `target`.
+    pub(super) fn slide(
+        from: &Layout,
+        target: &Layout,
+        guest: usize,
+        space: Space,
+    ) -> Option<Self> {
+        Some(Self {
+            from: from.clone(),
+            target: target.clone(),
+            paths: Vec::new(),
+            liquids: Vec::new(),
+            lone: Some(Lone::Slide(super::slide::Slide::plan(
+                from, target, guest, space,
+            )?)),
         })
     }
     pub(super) fn exchange(
         from: &Layout,
         pairs: &[[usize; 2]],
         space: Space,
+        kind: Move,
     ) -> Option<Self> {
         let gap = space.gap;
         let field = geometry::gutter_bounds(from)?;
@@ -215,17 +384,108 @@ impl Swap {
                     Some(super::geometry::glass_in_cell(cell, field, glass, padding));
             }
         }
-        Self::parallel(from, &target, pairs, space)
+        Self::parallel(from, &target, pairs, space, kind)
+    }
+
+    /// Swaps each pair's tiles straight into each other's cells, so no settle resize
+    /// follows. Tiles stacked in one column roll past each other; tiles beside each other
+    /// across a column seam flow through it as liquids, or roll when their rows align
+    /// but the shared edge is too short for both heads.
+    pub(super) fn landing(
+        from: &Layout,
+        pairs: &[[usize; 2]],
+        space: Space,
+    ) -> Option<Self> {
+        let mut target = from.clone();
+        for &[a, b] in pairs {
+            target = target.swapped(a, b);
+        }
+        let liquid_ticks = space.motion.speed.ticks(Move::LiquidSwap);
+        let liquids: Vec<Option<super::liquid::Liquid>> = pairs
+            .iter()
+            .map(|&pair| {
+                let [first, second] = pair.map(|id| from.gutters[id]);
+                let stacked = first.zip(second).is_some_and(|(a, b)| {
+                    (a.low.x - b.low.x).abs() < 1e-6
+                        && (a.high.x - b.high.x).abs() < 1e-6
+                });
+                (!stacked)
+                    .then(|| {
+                        super::liquid::Liquid::plan(from, pair, space, liquid_ticks)
+                    })
+                    .flatten()
+            })
+            .collect();
+        // One move: every pair takes the liquid swap's time when any pair flows.
+        let ticks = if liquids.iter().any(Option::is_some) {
+            liquid_ticks
+        } else {
+            space.motion.speed.ticks(Move::Swap)
+        };
+        let mut paths: Vec<Path> = Vec::new();
+        for (&pair, liquid) in pairs.iter().zip(&liquids) {
+            if liquid.is_some() {
+                continue;
+            }
+            let path = Path::plan(from, &target, pair, space, ticks)?;
+            if paths.iter().any(|other| {
+                (path.union.high.min(other.union.high)
+                    - path.union.low.max(other.union.low))
+                .min_element()
+                    > 1e-6
+            }) {
+                return None;
+            }
+            paths.push(path);
+        }
+        // Concurrent liquids keep to the cells they start in, so those must not overlap.
+        let territories: Vec<Tile> = liquids
+            .iter()
+            .flatten()
+            .map(|liquid| {
+                let [a, b] = liquid.pair.map(|id| from.gutters[id]);
+                let (a, b) = a.zip(b)?;
+                Some(Tile {
+                    low: a.low.min(b.low),
+                    high: a.high.max(b.high),
+                })
+            })
+            .chain(paths.iter().map(|path| Some(path.union)))
+            .collect::<Option<_>>()?;
+        if territories.iter().enumerate().any(|(index, a)| {
+            territories[index + 1..]
+                .iter()
+                .any(|b| (a.high.min(b.high) - a.low.max(b.low)).min_element() > 1e-6)
+        }) {
+            return None;
+        }
+        let liquids: Vec<_> = liquids.into_iter().flatten().collect();
+        let mut members: Vec<_> = pairs.iter().flatten().collect();
+        members.sort_unstable();
+        members.dedup();
+        if members.len() != pairs.len() * 2 {
+            return None;
+        }
+        Some(Self {
+            from: from.clone(),
+            target,
+            paths,
+            liquids,
+            lone: None,
+        })
     }
 
     pub(super) fn heap_bytes(&self) -> u128 {
         self.from.heap_bytes()
             + self.target.heap_bytes()
             + super::buffer_bytes(&self.paths)
+            + super::buffer_bytes(&self.liquids)
             + self
-                .transfer
-                .as_ref()
-                .map_or(0, super::transfer::Transfer::heap_bytes)
+                .liquids
+                .iter()
+                .map(super::liquid::Liquid::heap_bytes)
+                .sum::<u128>()
+            + self.lone.as_ref().map_or(0, Lone::heap_bytes)
     }
 
     #[cfg(test)]
@@ -240,7 +500,7 @@ impl Swap {
         let [a, b] = *changed.as_slice() else {
             return None;
         };
-        Self::parallel(from, target, &[[a, b]], space)
+        Self::parallel(from, target, &[[a, b]], space, Move::Swap)
     }
 
     pub(super) fn parallel(
@@ -248,10 +508,12 @@ impl Swap {
         target: &Layout,
         pairs: &[[usize; 2]],
         space: Space,
+        kind: Move,
     ) -> Option<Self> {
+        let ticks = space.motion.speed.ticks(kind);
         let mut paths: Vec<Path> = Vec::new();
         for &pair in pairs {
-            let path = Path::plan(from, target, pair, space)?;
+            let path = Path::plan(from, target, pair, space, ticks)?;
             if paths.iter().any(|other| {
                 pair.iter().any(|i| other.pair.contains(i))
                     || (path.union.high.min(other.union.high)
@@ -276,7 +538,8 @@ impl Swap {
             from: from.clone(),
             target: target.clone(),
             paths,
-            transfer: None,
+            liquids: Vec::new(),
+            lone: None,
         })
     }
 
@@ -284,33 +547,27 @@ impl Swap {
         self.paths
             .iter()
             .map(Path::duration)
-            .chain(
-                self.transfer
-                    .iter()
-                    .map(super::transfer::Transfer::duration),
-            )
+            .chain(self.liquids.iter().map(super::liquid::Liquid::duration))
+            .chain(self.lone.iter().map(Lone::duration))
             .max()
             .unwrap_or(0)
     }
 
     #[cfg(test)]
     pub(super) fn repositories(&self) -> Vec<usize> {
-        self.paths
-            .iter()
-            .flat_map(|path| path.pair)
-            .chain(self.transfer.iter().map(|transfer| transfer.guest))
+        self.pairs()
+            .flatten()
+            .chain(self.lone.iter().map(Lone::guest))
             .collect()
     }
 
     #[cfg(test)]
     pub(super) fn contains(&self, repository: usize) -> bool {
-        self.paths
-            .iter()
-            .any(|path| path.pair.contains(&repository))
+        self.pairs().any(|pair| pair.contains(&repository))
             || self
-                .transfer
+                .lone
                 .as_ref()
-                .is_some_and(|transfer| transfer.guest == repository)
+                .is_some_and(|lone| lone.guest() == repository)
     }
 
     pub(super) fn sample(&self, tick: usize) -> Layout {
@@ -328,8 +585,11 @@ impl Swap {
                 frame.tiles[repository] = Some(path.inset(cells[index * 2]));
             }
         }
-        if let Some(transfer) = &self.transfer {
-            transfer.apply(&mut frame, tick);
+        for liquid in &self.liquids {
+            liquid.apply(&mut frame, tick);
+        }
+        if let Some(lone) = &self.lone {
+            lone.apply(&mut frame, tick);
         }
         frame
     }
@@ -338,11 +598,8 @@ impl Swap {
         self.paths
             .iter()
             .flat_map(|path| path.trails(tick))
-            .chain(
-                self.transfer
-                    .iter()
-                    .flat_map(|transfer| transfer.trails(tick)),
-            )
+            .chain(self.liquids.iter().flat_map(|liquid| liquid.trails(tick)))
+            .chain(self.lone.iter().flat_map(|lone| lone.trails(tick)))
             .collect()
     }
 
@@ -366,7 +623,7 @@ impl Swap {
     }
 
     pub(super) fn raw_parts(&self, tick: usize) -> Vec<(usize, Tile)> {
-        assert!(self.transfer.is_none());
+        assert!(self.lone.is_none() && self.liquids.is_empty());
         self.paths
             .iter()
             .flat_map(|path| {
@@ -385,10 +642,11 @@ impl Swap {
             .iter()
             .flat_map(|path| path.frame(tick).map(|cell| (cell, path.padding)))
             .chain(
-                self.transfer
+                self.liquids
                     .iter()
-                    .flat_map(|transfer| transfer.gutter_cells(tick)),
+                    .flat_map(|liquid| liquid.gutter_cells(tick)),
             )
+            .chain(self.lone.iter().flat_map(|lone| lone.gutter_cells(tick)))
             .collect()
     }
 }
@@ -399,6 +657,7 @@ impl Path {
         target: &Layout,
         [mut a, mut b]: [usize; 2],
         space: Space,
+        ticks: usize,
     ) -> Option<Self> {
         let gap = space.gap;
         if from.tiles.len() != target.tiles.len()
@@ -453,7 +712,6 @@ impl Path {
             return None;
         }
         let mut swap = Self {
-            edge_step: space.motion.speed.pixels_per_tick(),
             pair: [a, b],
             union,
             field: geometry::gutter_bounds(from)?,
@@ -474,9 +732,18 @@ impl Path {
             spans: [0; 4],
             minimum_heads: [from.minimum_head(a), from.minimum_head(b)],
         };
-        for phase in 0..if rotation { 2 } else { 4 } {
-            swap.spans[phase] = swap.phase_ticks(phase)?;
+        let phases = if rotation { 2 } else { 4 };
+        if !(0..phases).all(|phase| swap.heads_fit(phase)) {
+            return None;
         }
+        let travels: [f32; 4] = std::array::from_fn(|phase| {
+            if phase < phases {
+                swap.phase_travel(phase)
+            } else {
+                0.0
+            }
+        });
+        swap.spans = super::super::timing::split(ticks, travels);
         Some(swap)
     }
 
@@ -494,49 +761,19 @@ impl Path {
             .fold(0.0_f32, f32::max)
     }
 
-    fn phase_ticks(&self, phase: usize) -> Option<usize> {
-        let begin = self.quads(phase, 0.0);
-        let end = self.quads(phase, 1.0);
-        if [begin, end].into_iter().any(|rectangles| {
-            [0, 2].into_iter().any(|index| {
-                self.inset(rectangles[index])
-                    .pixels()
-                    .cmplt(self.minimum_heads[index / 2])
-                    .any()
+    /// Whether both heads clear their floors at the start and end of `phase`.
+    fn heads_fit(&self, phase: usize) -> bool {
+        [self.quads(phase, 0.0), self.quads(phase, 1.0)]
+            .into_iter()
+            .all(|rectangles| {
+                [0, 2].into_iter().all(|index| {
+                    !self
+                        .inset(rectangles[index])
+                        .pixels()
+                        .cmplt(self.minimum_heads[index / 2])
+                        .any()
+                })
             })
-        }) {
-            return None;
-        }
-        let step = super::super::timing::REFLOW_LINEAR_FRACTION * self.edge_step;
-        let duration = (self.phase_travel(phase) / (step + 1e-3)).ceil();
-        if !duration.is_finite() || f64::from(duration) > f64::from(u32::MAX) {
-            return None;
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "finite nonnegative duration checked against u32 range"
-        )]
-        let duration = duration as usize;
-        let minimum = duration.max(1);
-        let ticks = (minimum..=minimum.saturating_mul(3)).find(|&span| {
-            let mut previous = self.quads(phase, 0.0).map(|cell| self.inset(cell));
-            (1..=span).all(|tick| {
-                let current = self
-                    .quads(phase, super::super::timing::progress(tick, span))
-                    .map(|cell| self.inset(cell));
-                let valid = previous.iter().zip(&current).all(|(a, b)| {
-                    ((a.low - b.low).abs().max((a.high - b.high).abs())
-                        * framing::VIEWPORT
-                        * 0.5)
-                        .max_element()
-                        <= self.edge_step + 1e-3
-                });
-                previous = current;
-                valid
-            })
-        })?;
-        Some(ticks)
     }
 
     pub(super) fn duration(&self) -> usize {
@@ -716,7 +953,7 @@ mod tests {
         let mut previous = swap.sample(0);
         for tick in 0..=swap.duration() {
             let frame = swap.sample(tick);
-            assert!(edge_travel(&previous, &frame) <= MAX_EDGE_STEP_PX + 1e-3);
+            assert!(edge_travel(&previous, &frame) <= jump_px());
             for path in &swap.paths {
                 let cells = path.frame(tick);
                 assert!(
@@ -861,15 +1098,26 @@ mod tests {
             [240.0, 360.0, 480.0, 720.0],
         ]);
         let target = from.swapped(0, 1).swapped(2, 3);
-        let swap =
-            Swap::parallel(&from, &target, &[[0, 1], [2, 3]], Space::new(4.0, 1.0))
-                .unwrap();
+        let swap = Swap::parallel(
+            &from,
+            &target,
+            &[[0, 1], [2, 3]],
+            Space::new(4.0, 1.0),
+            Move::Swap,
+        )
+        .unwrap();
         assert_eq!(swap.duration(), swap.paths[0].duration());
         assert_eq!(swap.repositories().len(), 4);
         certify(&swap);
         assert!(
-            Swap::parallel(&from, &target, &[[0, 1], [1, 2]], Space::new(4.0, 1.0))
-                .is_none()
+            Swap::parallel(
+                &from,
+                &target,
+                &[[0, 1], [1, 2]],
+                Space::new(4.0, 1.0),
+                Move::Swap
+            )
+            .is_none()
         );
     }
 
@@ -899,14 +1147,18 @@ mod tests {
     }
 
     #[test]
-    fn a_two_tick_phase_is_not_stretched_to_three() {
+    fn phases_share_the_swap_duration_by_travel() {
         let from = from_cells(&[[0.0, 0.0, 240.0, 48.0], [240.0, 0.0, 480.0, 48.0]]);
         let swap =
             Swap::plan(&from, &from.swapped(0, 1), Space::new(4.0, 1.0)).unwrap();
         let path = &swap.paths[0];
         let travel: Vec<_> = (0..4).map(|phase| path.phase_travel(phase)).collect();
         assert!((travel[0] - 24.0).abs() < 1e-3, "{travel:?}");
-        assert_eq!(path.spans, [2, 20, 20, 2]);
+        assert_eq!(path.spans, [4, 26, 26, 4]);
+        assert_eq!(
+            swap.duration(),
+            Space::new(4.0, 1.0).motion.speed.ticks(Move::Swap)
+        );
         certify(&swap);
     }
 
@@ -921,7 +1173,7 @@ mod tests {
         for tick in 1..=swap.duration() {
             let frame = swap.sample(tick);
             assert_eq!(frame.tiles[2], from.tiles[2]);
-            assert!(edge_travel(&previous, &frame) <= MAX_EDGE_STEP_PX + 1e-3);
+            assert!(edge_travel(&previous, &frame) <= jump_px());
             assert!(
                 frame
                     .tiles
@@ -981,7 +1233,7 @@ mod tests {
         let mut previous = from.clone();
         for tick in 1..=swap.duration() {
             let frame = swap.sample(tick);
-            assert!(edge_travel(&previous, &frame) <= MAX_EDGE_STEP_PX + 1e-3);
+            assert!(edge_travel(&previous, &frame) <= jump_px());
             let quads: Vec<_> = frame
                 .tiles
                 .iter()

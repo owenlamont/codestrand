@@ -38,6 +38,9 @@ struct Route<'a> {
     payload_bytes: u128,
     actions: Vec<Action>,
     groups: Vec<Group>,
+    /// Edges not yet compacted, so a move's alignment can still be hoisted before a
+    /// column pivot that ends the edge before it.
+    pending: Vec<(Group, Vec<super::Motion>)>,
     limit: u128,
     peak: u128,
     /// The bytes an attempt needed when it stopped at `limit`.
@@ -51,13 +54,16 @@ impl Route<'_> {
         if !align && !super::reaches_goal(&self.current, self.goal) {
             return None;
         }
-        let mut group = Group::new(self.motions.len(), &self.current, self.goal);
-        let mut terminal = Builder::new(self.current, self.space);
+        let group = Group::new(0, &self.current, self.goal);
+        let mut terminal = Builder::new(self.current.clone(), self.space);
         terminal.resize(self.goal.clone());
-        self.motions
-            .extend(terminal.moves.into_iter().filter_map(Compact::new));
-        group.end = self.motions.len();
-        self.groups.push(group);
+        self.payload_bytes += terminal
+            .moves
+            .iter()
+            .map(super::Motion::heap_bytes)
+            .sum::<u128>();
+        self.pending.push((group, terminal.moves));
+        self.flush();
         let peak = self.peak.max(
             compact_bytes(&self.motions)
                 + buffer_bytes(&self.actions)
@@ -68,15 +74,35 @@ impl Route<'_> {
             return None;
         }
         Some(Plan {
-            lower_bound: order_bound::estimate(before, self.goal).0,
+            lower_bound: order_bound::estimate(before, self.goal),
             limit_hit: None,
-            primitives: self.actions.len(),
+            primitives: super::depth::cost(&self.actions),
             motions: self.motions,
             expanded: 0,
             peak_bytes: peak,
             actions: self.actions,
             groups: self.groups,
         })
+    }
+
+    /// Compacts the pending edges, recounting their bytes as compacted.
+    fn flush(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        self.payload_bytes -= pending
+            .iter()
+            .flat_map(|(_, moves)| moves)
+            .map(super::Motion::heap_bytes)
+            .sum::<u128>();
+        let (first, groups) = (self.motions.len(), self.groups.len());
+        super::compact_edges(pending, self.space, &mut self.motions, &mut self.groups);
+        self.payload_bytes += self.motions[first..]
+            .iter()
+            .map(Compact::heap_bytes)
+            .sum::<u128>()
+            + self.groups[groups..]
+                .iter()
+                .map(Group::heap_bytes)
+                .sum::<u128>();
     }
 
     /// Archives every tile absent from `wanted`; returns the tiles still to be
@@ -179,18 +205,14 @@ impl Route<'_> {
             }
             return None;
         }
-        let mut group = Group::new(0, &self.current, &edge.current);
+        self.payload_bytes += edge
+            .moves
+            .iter()
+            .map(super::Motion::heap_bytes)
+            .sum::<u128>();
+        self.pending
+            .push((Group::new(0, &self.current, &edge.current), edge.moves));
         self.current = edge.current;
-        let first = self.motions.len();
-        self.motions
-            .extend(edge.moves.into_iter().filter_map(Compact::new));
-        group.end = self.motions.len();
-        self.payload_bytes += group.heap_bytes()
-            + self.motions[first..]
-                .iter()
-                .map(Compact::heap_bytes)
-                .sum::<u128>();
-        self.groups.push(group);
         self.actions.push(action);
         Some(())
     }
@@ -451,6 +473,7 @@ fn reach(
             payload_bytes: 0,
             actions: Vec::new(),
             groups: Vec::new(),
+            pending: Vec::new(),
             limit,
             peak: 0,
             over,
@@ -519,6 +542,7 @@ pub(in super::super) fn held_route(
                 payload_bytes: 0,
                 actions: Vec::new(),
                 groups: Vec::new(),
+                pending: Vec::new(),
                 limit,
                 peak: 0,
                 over: &over,
@@ -576,6 +600,7 @@ fn membership_plan(
         payload_bytes: 0,
         actions: Vec::new(),
         groups: Vec::new(),
+        pending: Vec::new(),
         limit,
         peak: 0,
         over,
@@ -604,6 +629,7 @@ fn membership_plan(
             row,
         });
     }
+    route.flush();
     let prefix_bytes = compact_bytes(&route.motions)
         + buffer_bytes(&route.actions)
         + buffer_bytes(&births)

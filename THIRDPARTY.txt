@@ -722,10 +722,10 @@ Used by:
 ================================================================================
 Apache License 2.0 (Apache-2.0)
 Used by:
-  moxcms 0.8.1
-  Source: https://crates.io/api/v1/crates/moxcms/0.8.1/download
-  pxfm 0.1.30
-  Source: https://crates.io/api/v1/crates/pxfm/0.1.30/download
+  moxcms 0.8.2
+  Source: https://crates.io/api/v1/crates/moxcms/0.8.2/download
+  pxfm 0.2.1
+  Source: https://crates.io/api/v1/crates/pxfm/0.2.1/download
 
                                  Apache License
                            Version 2.0, January 2004
@@ -1774,16 +1774,16 @@ Apache License
 ================================================================================
 Apache License 2.0 (Apache-2.0)
 Used by:
-  ab_glyph 0.2.32
-  Source: https://crates.io/api/v1/crates/ab_glyph/0.2.32/download
+  ab_glyph 0.2.33
+  Source: https://crates.io/api/v1/crates/ab_glyph/0.2.33/download
   ab_glyph_rasterizer 0.1.10
   Source: https://crates.io/api/v1/crates/ab_glyph_rasterizer/0.1.10/download
   accesskit_winit 0.33.2
   Source: https://crates.io/api/v1/crates/accesskit_winit/0.33.2/download
   blake3 1.8.9
   Source: https://crates.io/api/v1/crates/blake3/1.8.9/download
-  owned_ttf_parser 0.25.1
-  Source: https://crates.io/api/v1/crates/owned_ttf_parser/0.25.1/download
+  owned_ttf_parser 0.25.3
+  Source: https://crates.io/api/v1/crates/owned_ttf_parser/0.25.3/download
   spirv 0.4.0+sdk-1.4.341.0
   Source: https://crates.io/api/v1/crates/spirv/0.4.0+sdk-1.4.341.0/download
 
@@ -3020,14 +3020,14 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  cc 1.13.0
-  Source: https://crates.io/api/v1/crates/cc/1.13.0/download
+  cc 1.14.0
+  Source: https://crates.io/api/v1/crates/cc/1.14.0/download
   cfg-if 1.0.5
   Source: https://crates.io/api/v1/crates/cfg-if/1.0.5/download
   filetime 0.2.30
   Source: https://crates.io/api/v1/crates/filetime/0.2.30/download
-  find-msvc-tools 0.1.17
-  Source: https://crates.io/api/v1/crates/find-msvc-tools/0.1.17/download
+  find-msvc-tools 0.1.18
+  Source: https://crates.io/api/v1/crates/find-msvc-tools/0.1.18/download
   jobserver 0.1.35
   Source: https://crates.io/api/v1/crates/jobserver/0.1.35/download
   js-sys 0.3.107
@@ -3497,8 +3497,8 @@ Used by:
   Source: https://crates.io/api/v1/crates/heck/0.5.0/download
   unicode-normalization 0.1.26
   Source: https://crates.io/api/v1/crates/unicode-normalization/0.1.26/download
-  unicode-segmentation 1.13.3
-  Source: https://crates.io/api/v1/crates/unicode-segmentation/1.13.3/download
+  unicode-segmentation 1.14.0
+  Source: https://crates.io/api/v1/crates/unicode-segmentation/1.14.0/download
   unicode-width 0.2.3
   Source: https://crates.io/api/v1/crates/unicode-width/0.2.3/download
   unicode-xid 0.2.6
@@ -3649,10 +3649,11 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  schannel 0.1.30
-  Source: https://crates.io/api/v1/crates/schannel/0.1.30/download
+  schannel 0.1.31
+  Source: https://crates.io/api/v1/crates/schannel/0.1.31/download
 
 Copyright (c) 2015 steffengy
+Portions of `src/link.rs` copyright (c) Microsoft Corporation.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
@@ -3936,8 +3937,8 @@ MIT License (MIT)
 Used by:
   rustls-native-certs 0.8.5
   Source: https://crates.io/api/v1/crates/rustls-native-certs/0.8.5/download
-  rustls 0.23.48
-  Source: https://crates.io/api/v1/crates/rustls/0.23.48/download
+  rustls 0.23.49
+  Source: https://crates.io/api/v1/crates/rustls/0.23.49/download
 
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -4076,8 +4077,8 @@ SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  indexmap 2.14.2
-  Source: https://crates.io/api/v1/crates/indexmap/2.14.2/download
+  indexmap 2.15.0
+  Source: https://crates.io/api/v1/crates/indexmap/2.15.0/download
 
 Copyright (c) 2016--2017
 
@@ -4876,8 +4877,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  ahash 0.8.16
-  Source: https://crates.io/api/v1/crates/ahash/0.8.16/download
+  ahash 0.8.17
+  Source: https://crates.io/api/v1/crates/ahash/0.8.17/download
 
 Copyright (c) 2018 Tom Kaitchuck
 
@@ -5055,8 +5056,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  block-buffer 0.12.1
-  Source: https://crates.io/api/v1/crates/block-buffer/0.12.1/download
+  block-buffer 0.12.2
+  Source: https://crates.io/api/v1/crates/block-buffer/0.12.2/download
 
 Copyright (c) 2018-2025 The RustCrypto Project Developers
 
@@ -5405,10 +5406,10 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  tracing-attributes 0.1.31
-  Source: https://crates.io/api/v1/crates/tracing-attributes/0.1.31/download
-  tracing-core 0.1.36
-  Source: https://crates.io/api/v1/crates/tracing-core/0.1.36/download
+  tracing-attributes 0.1.32
+  Source: https://crates.io/api/v1/crates/tracing-attributes/0.1.32/download
+  tracing-core 0.1.37
+  Source: https://crates.io/api/v1/crates/tracing-core/0.1.37/download
   tracing-log 0.2.0
   Source: https://crates.io/api/v1/crates/tracing-log/0.2.0/download
   tracing-subscriber 0.3.23
@@ -5815,8 +5816,8 @@ MIT License (MIT)
 Used by:
   const-oid 0.10.3
   Source: https://crates.io/api/v1/crates/const-oid/0.10.3/download
-  cpufeatures 0.3.1
-  Source: https://crates.io/api/v1/crates/cpufeatures/0.3.1/download
+  cpufeatures 0.3.2
+  Source: https://crates.io/api/v1/crates/cpufeatures/0.3.2/download
 
 Copyright (c) 2020-2026 The RustCrypto Project Developers
 
@@ -6015,8 +6016,8 @@ SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  hybrid-array 0.4.15
-  Source: https://crates.io/api/v1/crates/hybrid-array/0.4.15/download
+  hybrid-array 0.4.16
+  Source: https://crates.io/api/v1/crates/hybrid-array/0.4.16/download
 
 Copyright (c) 2022-2026 The RustCrypto Project Developers
 
@@ -6462,8 +6463,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  rand 0.10.4
-  Source: https://crates.io/api/v1/crates/rand/0.10.4/download
+  rand 0.10.5
+  Source: https://crates.io/api/v1/crates/rand/0.10.5/download
   rand_xorshift 0.5.0
   Source: https://crates.io/api/v1/crates/rand_xorshift/0.5.0/download
 
@@ -7707,8 +7708,8 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  tokio 1.54.1
-  Source: https://crates.io/api/v1/crates/tokio/1.54.1/download
+  tokio 1.54.2
+  Source: https://crates.io/api/v1/crates/tokio/1.54.2/download
 
 MIT License
 
@@ -8337,16 +8338,16 @@ Used by:
   Source: https://crates.io/api/v1/crates/semver/1.0.28/download
   send_wrapper 0.6.0
   Source: https://crates.io/api/v1/crates/send_wrapper/0.6.0/download
-  serde 1.0.229
-  Source: https://crates.io/api/v1/crates/serde/1.0.229/download
-  serde_core 1.0.229
-  Source: https://crates.io/api/v1/crates/serde_core/1.0.229/download
-  serde_derive 1.0.229
-  Source: https://crates.io/api/v1/crates/serde_derive/1.0.229/download
+  serde 1.0.230
+  Source: https://crates.io/api/v1/crates/serde/1.0.230/download
+  serde_core 1.0.230
+  Source: https://crates.io/api/v1/crates/serde_core/1.0.230/download
+  serde_derive 1.0.230
+  Source: https://crates.io/api/v1/crates/serde_derive/1.0.230/download
   serde_json 1.0.157
   Source: https://crates.io/api/v1/crates/serde_json/1.0.157/download
-  simd_cesu8 1.2.0
-  Source: https://crates.io/api/v1/crates/simd_cesu8/1.2.0/download
+  simd_cesu8 1.2.1
+  Source: https://crates.io/api/v1/crates/simd_cesu8/1.2.1/download
   smol_str 0.2.2
   Source: https://crates.io/api/v1/crates/smol_str/0.2.2/download
   syn 2.0.119
@@ -8559,8 +8560,8 @@ Used by:
   Source: https://crates.io/api/v1/crates/gix/0.91.0/download
   raw-window-metal 1.1.0
   Source: https://crates.io/api/v1/crates/raw-window-metal/1.1.0/download
-  siphasher 1.0.4
-  Source: https://crates.io/api/v1/crates/siphasher/1.0.4/download
+  siphasher 1.0.5
+  Source: https://crates.io/api/v1/crates/siphasher/1.0.5/download
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -8708,8 +8709,8 @@ SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  tracing-core 0.1.36
-  Source: https://crates.io/api/v1/crates/tracing-core/0.1.36/download
+  tracing-core 0.1.37
+  Source: https://crates.io/api/v1/crates/tracing-core/0.1.37/download
 
 The MIT License (MIT)
 
@@ -8772,14 +8773,14 @@ Used by:
   Source: https://crates.io/api/v1/crates/byteorder-lite/0.1.0/download
   byteorder 1.5.1
   Source: https://crates.io/api/v1/crates/byteorder/1.5.1/download
-  jiff-core 1.1.0
-  Source: https://crates.io/api/v1/crates/jiff-core/1.1.0/download
+  jiff-core 1.1.1
+  Source: https://crates.io/api/v1/crates/jiff-core/1.1.1/download
   jiff-tzdb-platform 1.0.0
   Source: https://crates.io/api/v1/crates/jiff-tzdb-platform/1.0.0/download
   jiff-tzdb 1.0.0
   Source: https://crates.io/api/v1/crates/jiff-tzdb/1.0.0/download
-  jiff 1.1.0
-  Source: https://crates.io/api/v1/crates/jiff/1.1.0/download
+  jiff 1.1.1
+  Source: https://crates.io/api/v1/crates/jiff/1.1.1/download
   memchr 2.8.4
   Source: https://crates.io/api/v1/crates/memchr/2.8.4/download
   walkdir 2.5.1
@@ -8901,8 +8902,8 @@ SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  combine 4.6.9
-  Source: https://crates.io/api/v1/crates/combine/4.6.9/download
+  combine 4.6.10
+  Source: https://crates.io/api/v1/crates/combine/4.6.10/download
 
 The MIT License (MIT)
 
@@ -9198,8 +9199,8 @@ SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  roxmltree 0.21.2
-  Source: https://crates.io/api/v1/crates/roxmltree/0.21.2/download
+  roxmltree 0.21.3
+  Source: https://crates.io/api/v1/crates/roxmltree/0.21.3/download
 
 The MIT License (MIT)
 

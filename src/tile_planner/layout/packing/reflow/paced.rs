@@ -514,7 +514,7 @@ fn search_event(
         eprintln!(
             "tile planning reorder_deferred event={ready} repositories={} gap={}",
             target.tiles.iter().flatten().count(),
-            super::order_bound::estimate(current, target).0,
+            super::order_bound::estimate(current, target),
         );
         #[cfg(test)]
         DEFERRED_REORDERS.set(DEFERRED_REORDERS.get() + 1);
@@ -2003,7 +2003,7 @@ pub(crate) mod tests {
             eprintln!(
                 "CONSTRUCTIVE time={:?} bound={} count={} peak_bytes={} actions={:?}",
                 began.elapsed(),
-                super::super::order_bound::estimate(&opening, &target).0,
+                super::super::order_bound::estimate(&opening, &target),
                 plan.primitives,
                 plan.peak_bytes,
                 plan.actions
@@ -2277,7 +2277,10 @@ pub(crate) mod tests {
     }
     #[test]
     fn an_unaffected_service_advances_and_a_new_target_replans_in_flight() {
-        let space = Space::new(4.0, 1.0);
+        // Half speed keeps the original route's second move unstarted when the target
+        // changes.
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.speed = crate::tile_planner::MotionSpeed(0.5);
         let mut rows = vec![vec![6.0, 5.0, 4.0, 3.0, 2.0, 0.0]; 501];
         for row in &mut rows[1..62] {
             *row = vec![4.0, 5.0, 6.0, 3.0, 2.0, 0.0];
@@ -2542,8 +2545,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Two columns of two whose top tiles a cross-column swap has exchanged,
-    /// leaving the seam between the columns staggered.
+    /// Two columns of two whose top tiles have traded places but kept their own widths,
+    /// leaving each column with two widths.
     fn staggered_columns(space: Space, titles: &[glam::Vec2]) -> Layout {
         let mut aligned = Layout {
             minimum_heads: titles.into(),
@@ -2556,14 +2559,15 @@ pub(crate) mod tests {
         builder.column(&mut aligned, &[0, 1], 0, left, left + 500.0, None);
         builder.column(&mut aligned, &[2, 3], 1, left + 500.0, right, None);
         Builder::columns(&mut aligned, &[vec![0, 1], vec![2, 3]]);
-        let staggered = super::super::successors::construct(
+        let staggered = super::super::swap::Swap::exchange(
             &aligned,
-            &aligned,
+            &[[0, 3]],
             space,
-            super::super::topology::Action::Swap(0, 3),
+            crate::tile_planner::timing::Move::Swap,
         )
         .unwrap()
-        .current;
+        .target()
+        .clone();
         assert!(!staggered.aligned_columns());
         staggered
     }
@@ -2674,14 +2678,9 @@ pub(crate) mod tests {
         assert_eq!(plan.pacing().service_tick(1, 200), closed);
         super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
             .unwrap();
-        // The hold leaves the old tile gone before its exit ends on the source clock.
-        let report = super::super::motion_checks::history_timing(&plan, timeline);
-        assert!(
-            report
-                .unwrap_err()
-                .to_string()
-                .contains("missing live tile")
-        );
+        // The old tile is gone before its exit ends on the source clock, which the
+        // history check allows once the exit has started.
+        super::super::motion_checks::history_timing(&plan, timeline).unwrap();
     }
 
     #[test]

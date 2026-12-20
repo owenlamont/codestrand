@@ -13,7 +13,7 @@ another repository column at the minimum tile side.
 A legal route finishes before budgeted improvement. The application defaults to five
 seconds per event; a baseline can exceed that budget. Search reports the achieved move
 count, lower bound and unproven gap. Swaps, transfers, inserts and lifecycle changes
-preserve cover and move edges at up to 12 reference pixels per tick. Outstanding rays
+preserve cover and take one fixed duration per move kind. Outstanding rays
 drain before their tiles move; unaffected services advance with history.
 
 `plan_with_head_sizes` accepts title-sized head floors. If the candidates cannot fit
@@ -37,3 +37,16 @@ after 16 steps unless `PROPTEST_MAX_SHRINK_ITERS` sets another limit. Keep an ou
 timeout on unattended runs.
 
 Full application tests remain necessary for glyphs, rays and rendering.
+
+## Transition gallery
+
+The gallery plans one tiny timeline per transition with the real planner and draws every
+tick as scrubbable SVG. A scenario fails unless the planner's trace shows its transitions.
+Write the page to `crates/tile-planner-tests/target/transition-gallery/index.html`:
+
+```sh
+cargo test --locked --manifest-path crates/tile-planner-tests/Cargo.toml --lib \
+  write_transition_gallery -- --ignored
+```
+
+Open it from disk or serve the directory locally.

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Codestrand transition gallery</title>
+<style>
+  body { background: #0b0d14; color: #cfd6e6; font: 14px system-ui, sans-serif; margin: 0; display: flex; }
+  nav { width: 260px; padding: 16px; border-right: 1px solid #1d2230; min-height: 100vh; box-sizing: border-box; }
+  nav h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: #7d879c; margin: 18px 0 6px; }
+  nav a { display: block; color: #cfd6e6; text-decoration: none; padding: 4px 6px; border-radius: 4px; }
+  nav a.current { background: #1d2230; color: #3fe3ff; }
+  main { padding: 16px 24px; }
+  h2 { margin: 4px 0 6px; }
+  .note { max-width: 760px; line-height: 1.5; margin: 4px 0; }
+  .chips span { display: inline-block; font: 12px monospace; padding: 1px 6px; margin: 2px 4px 2px 0; border: 1px solid #3a4256; border-radius: 10px; }
+  svg { display: block; margin: 10px 0; }
+  #view { background: #05060a; }
+  .controls { display: flex; gap: 12px; align-items: center; }
+  input[type=range] { width: 520px; }
+  #status { font-family: monospace; white-space: pre; }
+</style>
+<script src="scenarios.js"></script>
+</head>
+<body>
+<nav id="index"></nav>
+<main>
+  <h2 id="title"></h2>
+  <p class="note" id="summary"></p>
+  <p class="note" id="durations"></p>
+  <p class="note" id="source"></p>
+  <div class="chips" id="shows"></div>
+  <svg id="view" width="768" height="432"></svg>
+  <div class="controls">
+    <button id="play">Pause</button>
+    <input id="tick" type="range" min="0" value="0">
+    <label><input id="slow" type="checkbox"> slow</label>
+    <label><input id="cells" type="checkbox"> cells</label>
+  </div>
+  <svg id="timeline" width="768" height="64"></svg>
+  <div id="status"></div>
+</main>
+<script src="gallery.js"></script>
+</body>
+</html>

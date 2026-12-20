@@ -717,7 +717,7 @@ fn check_changing(
     let timeline = history.timeline();
     let motion = super::MotionOptions {
         max_reorder_lag: lag,
-        speed: super::EdgeSpeed(speed),
+        speed: super::MotionSpeed(speed),
         ..Default::default()
     };
     let repository = usize::from(visit) % timeline.births.len();
@@ -756,9 +756,7 @@ fn check_changing(
                 .abs()
                 .max((before.high - after.high).abs());
             let pixels = travel * super::model::framing::VIEWPORT * 0.5;
-            prop_assert!(
-                pixels.max_element() <= motion.speed.pixels_per_tick() + 0.001
-            );
+            prop_assert!(pixels.max_element() <= motion.speed.jump_px());
         }
         previous = frame;
     }
@@ -937,4 +935,16 @@ fn an_archived_tile_collapses_away_from_the_neighbour_above_it() {
     )
     .unwrap();
     checks::hard(&planned.plan, planned.plan.field(), 4.0, counts.len()).unwrap();
+}
+
+/// The search opens the right column's lower tile into an empty column on its left;
+/// the tile must land on that side, or the next resize sweeps the tiles through each
+/// other.
+#[test]
+fn a_tile_opening_into_an_empty_left_column_lands_there() {
+    check_changing(
+        &History::changing(&[75, 4, 75], &[(96, 0, 248), (99, 1, 267)]),
+        (u32::MAX, 0.25, 30, true),
+    )
+    .unwrap();
 }

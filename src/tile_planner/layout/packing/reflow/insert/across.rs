@@ -406,10 +406,9 @@ mod tests {
         }
     }
 
-    /// Whether each head edge holds a speed within 75–100% of the cap inside
-    /// every phase, with a shorter tick only at the phase's start or end.
+    /// Whether each head edge holds a steady speed inside every phase, with a shorter
+    /// tick only at the phase's start or end.
     fn holds_phase_speed(motion: &Across, phase_ticks: &[usize]) -> bool {
-        let cap = crate::tile_planner::MAX_EDGE_STEP_PX;
         let pixels = framing::VIEWPORT * 0.5;
         let edges = |tick| {
             let (frame, _) = motion.frame(tick);
@@ -434,11 +433,12 @@ mod tests {
                 };
                 let run = &steps[first..=steps.iter().rposition(moving).unwrap()];
                 let interior = run.get(1..run.len() - 1).unwrap_or_default();
-                let speed = interior.first().copied().unwrap_or(cap);
-                (0.75 * cap..=cap + 0.001).contains(&speed)
-                    && interior
-                        .iter()
-                        .all(|step| (step - speed).abs() <= 0.01 * speed)
+                let Some(&speed) = interior.first() else {
+                    return true;
+                };
+                interior
+                    .iter()
+                    .all(|step| (step - speed).abs() <= 0.01 * speed)
                     && run.iter().all(|&step| step <= 1.01 * speed)
             })
         })

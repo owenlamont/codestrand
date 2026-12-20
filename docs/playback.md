@@ -327,8 +327,9 @@ Growth can overlap for nearby arrivals. Commits retain their order.
 Shared boundaries move to balance area against tile weights. When weights change
 the size order, tiles swap places, transfer between columns or insert into a new
 position. A moving tile keeps its files and title in a rectangular head, and a tail in
-the tile's background colour covers the ground it is leaving. Tile edges move at up to
-12 reference pixels per tick at the default speed, or 720 per playback second.
+the tile's background colour covers the ground it is leaving. Each kind of move takes
+a fixed time at the default speed, from about a quarter of a second for a resize to
+1.3 seconds for a swap across a column seam.
 Apart from an ending tile's
 fade and closure, only gutters show the background. Tiles stay disjoint during every move.
 
@@ -362,8 +363,8 @@ threshold. It defaults to four times that threshold (normally 4).
 With a zero threshold, supply a positive minimum. The maximum reorder lag takes
 precedence over the pause budget.
 
-`--tile-motion-speed` scales tile edge travel in preview and export (0.25 through 2,
-inclusive, default 1). At 2, edges can travel 24 reference pixels per tick. The
+`--tile-motion-speed` scales tile move speed in preview and export (0.25 through 2,
+inclusive, default 1). At 2, every tile move takes half as long. The
 three-second hold between reorders and the archive fade keep their durations.
 
 Settled tiles are at most five times as wide as tall and at most twice as tall as wide,

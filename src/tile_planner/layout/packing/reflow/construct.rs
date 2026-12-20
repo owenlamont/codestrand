@@ -5,7 +5,8 @@ use super::{
     columns::Column,
     swap::{self, Rect, Swap},
 };
-use crate::tile_planner::model::framing;
+use crate::tile_planner::model::{count, framing};
+use crate::tile_planner::timing::Move;
 
 #[derive(Debug)]
 pub(super) enum Motion {
@@ -126,6 +127,20 @@ impl Motion {
     }
 }
 
+/// Whether a resize grows a new tile, closes an archived one, or only reshapes.
+fn resize_kind(before: &Layout, after: &Layout) -> Move {
+    let present =
+        |cell: &Option<Tile>| cell.is_some_and(|cell| cell.high.cmpgt(cell.low).all());
+    let pairs = || before.gutters.iter().zip(&after.gutters);
+    if pairs().any(|(a, b)| !present(a) && present(b)) {
+        Move::Birth
+    } else if pairs().any(|(a, b)| present(a) && !present(b)) {
+        Move::ArchiveClose
+    } else {
+        Move::Resize
+    }
+}
+
 pub(super) struct Builder {
     pub current: Layout,
     pub moves: Vec<Motion>,
@@ -242,24 +257,19 @@ impl Builder {
             self.current = after;
             return;
         }
-        let duration = (travel
-            / (super::super::timing::REFLOW_LINEAR_FRACTION
-                * self.space.motion.speed.pixels_per_tick()))
-        .ceil()
-        .max(1.0);
-        assert!(duration.is_finite() && f64::from(duration) <= f64::from(u32::MAX));
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "finite nonnegative duration checked against u32 range"
-        )]
-        let ticks = duration as usize;
-        self.moves.push(Motion::Resize {
+        let ticks = self
+            .space
+            .motion
+            .speed
+            .ticks(resize_kind(&self.current, &after));
+        let mut resize = vec![Motion::Resize {
             before: self.current.clone(),
             after: after.clone(),
             ticks,
-            step: self.space.motion.speed.pixels_per_tick(),
-        });
+            step: travel / count(ticks),
+        }];
+        super::pivot::hoist_alignment(&mut self.moves, &mut resize, self.space);
+        self.moves.extend(resize);
         self.current = after;
     }
 
@@ -268,7 +278,7 @@ impl Builder {
             before,
             after: intermediate,
             ticks,
-            ..
+            step,
         }) = self.moves.last_mut()
             && intermediate.columns == after.columns
             && before
@@ -298,19 +308,12 @@ impl Builder {
                     cell.high.x = goal.high.x;
                 }
             }
-            let duration = (swap::edge_travel(before, intermediate)
-                / self.space.motion.speed.pixels_per_tick())
-            .ceil()
-            .max(1.0);
-            assert!(duration.is_finite() && f64::from(duration) <= f64::from(u32::MAX));
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "finite whole duration checked against u32 range"
-            )]
-            {
-                *ticks = duration as usize;
-            }
+            *ticks = self
+                .space
+                .motion
+                .speed
+                .ticks(resize_kind(before, intermediate));
+            *step = swap::edge_travel(before, intermediate) / count(*ticks);
         }
     }
 
@@ -446,6 +449,11 @@ impl Builder {
                 }
                 self.widen(&[a], required)?;
             }
+        } else if let Some(motion) =
+            Swap::landing(&self.current, &[[first, second]], self.space)
+        {
+            self.exchange(motion);
+            return Some(());
         } else if members[a].len() != 1 || members[b].len() != 1 {
             assert_eq!(a.abs_diff(b), 1);
             if members[a].len() == 1 || members[b].len() == 1 {
@@ -490,7 +498,7 @@ impl Builder {
             self.resize(aligned);
         }
         let aligned = self.current.clone();
-        let motion = Swap::exchange(&self.current, &[[first, second]], self.space)?;
+        let motion = Swap::landing(&self.current, &[[first, second]], self.space)?;
         self.exchange(motion);
         self.resize(aligned.swapped(first, second));
         let original = original.swapped(first, second);
@@ -561,7 +569,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partial_seam_alignment_runs_at_the_named_speed() {
+    /// A 30 px shared edge cannot pass two 16 px heads, so the rows align first.
+    fn partial_seam_alignment_takes_one_resize() {
         let space = Space::new(4.0, 1.0);
         let mut source = Layout {
             minimum_heads: std::sync::Arc::default(),
@@ -576,7 +585,7 @@ mod tests {
             0,
             builder.field.low.x,
             200.0,
-            Some((1, 200.0)),
+            Some((1, 30.0)),
         );
         builder.column(
             &mut source,
@@ -601,9 +610,15 @@ mod tests {
         let lane_peak = (1..=swap.lane_ticks())
             .map(|tick| swap::edge_travel(&swap.sample(tick - 1), &swap.sample(tick)))
             .fold(0.0_f32, f32::max);
-        assert!(alignment_peak >= swap::MAX_EDGE_STEP_PX * 0.75);
-        assert!(lane_peak <= swap::MAX_EDGE_STEP_PX + 0.001);
-        assert!(alignment_peak <= swap::MAX_EDGE_STEP_PX + 0.001);
+        assert_eq!(
+            alignment.duration(),
+            space
+                .motion
+                .speed
+                .ticks(crate::tile_planner::timing::Move::Resize)
+        );
+        assert!(lane_peak <= swap::jump_px());
+        assert!(alignment_peak <= swap::jump_px());
         let mut target = builder.current.clone();
         for (id, tile) in target
             .tiles
@@ -618,14 +633,12 @@ mod tests {
                 tile.low.x -= 3.0 / 640.0;
             }
         }
-        builder.resize(target);
-        let Some(Motion::Resize { before, after, .. }) = builder.moves.last() else {
-            unreachable!()
-        };
-        for (a, b) in before.tiles.iter().zip(&after.tiles) {
-            assert_eq!(a.unwrap().low.x, b.unwrap().low.x);
-            assert_eq!(a.unwrap().high.x, b.unwrap().high.x);
-        }
+        builder.resize(target.clone());
+        // The swap lands on the aligned cells; one resize then restores the rows and
+        // shifts the seam together.
+        assert_eq!(builder.moves.len(), 3);
+        assert!(matches!(builder.moves[2], Motion::Resize { .. }));
+        assert_eq!(builder.moves[2].target(), &target);
         super::super::sequence::Sequence::new(source, builder.current, builder.moves)
             .audit(space);
     }
@@ -667,7 +680,7 @@ mod tests {
         for tick in 1..=motion.duration() {
             assert!(
                 swap::edge_travel(&motion.sample(tick - 1), &motion.sample(tick))
-                    <= swap::MAX_EDGE_STEP_PX + 0.001
+                    <= swap::jump_px()
             );
         }
     }

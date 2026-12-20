@@ -25,7 +25,7 @@ pub(super) fn remaining(before: &Layout, target: &Layout) -> usize {
     common - tails.len()
 }
 
-pub(super) fn estimate(before: &Layout, target: &Layout) -> (usize, usize) {
+pub(super) fn estimate(before: &Layout, target: &Layout) -> usize {
     Target::new(target).estimate(&Slots::from_layout(before))
 }
 
@@ -65,7 +65,7 @@ impl Target {
         }
     }
 
-    pub(super) fn estimate(&self, before: &Slots) -> (usize, usize) {
+    pub(super) fn estimate(&self, before: &Slots) -> usize {
         let mut tails = Vec::with_capacity(self.count);
         self.estimate_with(before, &mut tails)
     }
@@ -74,7 +74,7 @@ impl Target {
         &self,
         before: &Slots,
         tails: &mut Vec<usize>,
-    ) -> (usize, usize) {
+    ) -> usize {
         tails.clear();
         let mut common = 0;
         let mut archives = 0;
@@ -112,7 +112,7 @@ impl Target {
         let order = common - tails.len();
         let columns = before.0.len().abs_diff(self.sizes.len());
         let moves = (order + transfers).max((displacement + transfers).div_ceil(2));
-        (moves + columns + births + archives, 5 * moves)
+        moves + columns + births + archives
     }
 }
 
