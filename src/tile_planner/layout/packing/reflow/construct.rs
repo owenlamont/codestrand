@@ -167,17 +167,16 @@ struct Turns {
     flips: usize,
 }
 
-/// The [`Turns`] of `motions` played in turn, counting the handover from `before` and
-/// to `after`, from one sample of each tick.
-fn turns(
+/// Counts turns across both handovers, rejecting a move if any head falls below
+/// its minimum during the move itself.
+fn checked_turns(
     motions: &[&Motion],
     before: Option<&Motion>,
     after: Option<&Motion>,
-) -> Turns {
+) -> Option<Turns> {
     let pixels = framing::VIEWPORT * 0.5;
     // Each tile's head centre, then its footprint's two corners, in pixels.
-    let marks = |motion: &Motion, tick: usize| {
-        let (layout, trails) = motion.sampled(tick);
+    let marks = |(layout, trails): (Layout, Vec<(usize, Tile)>)| {
         layout
             .tiles
             .iter()
@@ -200,19 +199,24 @@ fn turns(
             })
             .collect::<Vec<_>>()
     };
-    let lead = before.map(|before| marks(before, before.duration().saturating_sub(1)));
-    let tail = after.map(|after| marks(after, 1.min(after.duration())));
+    let lead = before.map(|m| m.sampled(m.duration().saturating_sub(1)));
+    let tail = after.map(|m| m.sampled(1.min(m.duration())));
     let played = motions.iter().enumerate().flat_map(|(index, motion)| {
-        (usize::from(index > 0)..=motion.duration()).map(|tick| marks(motion, tick))
+        (usize::from(index > 0)..=motion.duration()).map(|tick| {
+            let frame = motion.sampled(tick);
+            frame.0.heads_fit().then_some(frame)
+        })
     });
-    let mut frames = lead.into_iter().chain(played).chain(tail);
+    let mut frames = lead
+        .map(Some)
+        .into_iter()
+        .chain(played)
+        .chain(tail.map(Some));
     let mut turns = Turns {
         jolts: false,
         flips: 0,
     };
-    let Some(mut previous) = frames.next() else {
-        return turns;
-    };
+    let mut previous = marks(frames.next().flatten()?);
     let mut steps = vec![[Vec2::ZERO; 3]; previous.len()];
     let turned = |step: Vec2, last: Vec2, at: f32| {
         (0..2)
@@ -224,6 +228,7 @@ fn turns(
             .count()
     };
     for next in frames {
+        let next = marks(next?);
         for ((before, after), last) in previous.iter().zip(&next).zip(&mut steps) {
             let (Some(before), Some(after)) = (before, after) else {
                 continue;
@@ -240,7 +245,7 @@ fn turns(
         }
         previous = next;
     }
-    turns
+    Some(turns)
 }
 
 /// Folds the share resizes that follow a move into the move itself, so its tiles land
@@ -277,22 +282,24 @@ pub(super) fn fold_share_resizes(edges: &mut [(super::sequence::Group, Vec<Motio
             };
             let before = index.checked_sub(1).map(|previous| &flat[previous].1);
             let after = flat.get(index + count + 1).map(|(_, after)| after);
-            let unfolded: Vec<&Motion> = flat[index..=index + count]
-                .iter()
-                .map(|(_, motion)| motion)
-                .collect();
+            let motion = carried?;
+            let folded = checked_turns(&[&motion], before, after)?;
+            if folded.jolts {
+                return None;
+            }
             // A fold that adds footprint flips still wins when it removes a jolt.
-            carried
-                .map(|motion| (turns(&[&motion], before, after), motion))
-                .filter(|(folded, _)| !folded.jolts)
-                .filter(|(folded, _)| {
-                    folded.flips == 0 || {
-                        let unfolded = turns(&unfolded, before, after);
-                        folded.flips <= unfolded.flips || unfolded.jolts
-                    }
-                })
-                .map(|(_, motion)| motion)
-                .map(|motion| (count, motion))
+            if folded.flips > 0 {
+                let unfolded: Vec<_> = flat[index..=index + count]
+                    .iter()
+                    .map(|(_, motion)| motion)
+                    .collect();
+                if checked_turns(&unfolded, before, after).is_some_and(|original| {
+                    !original.jolts && folded.flips > original.flips
+                }) {
+                    return None;
+                }
+            }
+            Some((count, motion))
         });
         if let Some((count, motion)) = folded {
             flat[index].1 = motion;
@@ -915,6 +922,8 @@ mod tests {
         fold_share_resizes(&mut edges);
         let folded = edges.pop().unwrap().1;
         if folded.len() == count {
+            super::super::sequence::Sequence::new(from.clone(), target, folded)
+                .audit(space);
             return false;
         }
         assert_eq!(folded.len(), 1, "every resize folds into the move");
@@ -1054,51 +1063,59 @@ mod slide_fold_tests {
 
 #[cfg(test)]
 mod insert_fold_tests {
+    use super::super::{endpoint, successors, topology::Action};
     use super::tests::{folds_cleanly, restacked};
     use super::*;
 
+    fn check_insert_fold(
+        rows: usize,
+        action: Action,
+        [seam, end_seam]: [f64; 2],
+        weights: [f64; 5],
+        ends: [f64; 5],
+    ) -> bool {
+        let space = Space::new(4.0, 1.0);
+        let columns = [(0..rows).collect(), (rows..5).collect()];
+        let base = endpoint::select(space, &[1.0; 5], &[true; 5], &Layout::default());
+        let from = restacked(&base, space, &columns, seam, &weights);
+        let mut builder = successors::construct(&from, &from, space, action).unwrap();
+        let target =
+            restacked(&builder.current, space, &builder.members(), end_seam, &ends);
+        builder.resize(target);
+        folds_cleanly(&from, builder.moves, space)
+    }
+
+    #[test]
+    fn an_insert_defers_a_resize_that_squeezes_a_passed_tile() {
+        let folds = |neighbour| {
+            check_insert_fold(
+                4,
+                Action::Insert { from: 3, to: 1 },
+                [0.25; 2],
+                [1.0, 1.0, 4.0, 1.0, 1.0],
+                [neighbour, 1.0, 1.0, 3.0, 1.0],
+            )
+        };
+        assert!(folds(3.0));
+        assert!(!folds(4.0));
+    }
+
     proptest::proptest! {
         #![proptest_config(crate::tile_planner::property_config(32))]
-        /// Any insert of a tile past two others in its column carries the share resize
-        /// after it.
         #[test]
-        fn an_insert_folds_its_share_resize(
+        fn an_insert_keeps_the_minimum_side_with_or_without_a_fold(
             weights in proptest::array::uniform5(1.0_f64..8.0),
             ends in proptest::array::uniform5(1.0_f64..8.0),
-            seam in 0.35_f64..0.65,
-            end_seam in 0.35_f64..0.65,
+            seams in proptest::array::uniform2(0.25_f64..0.65),
+            rows in 3_usize..=4,
             downward in proptest::bool::ANY,
         ) {
-            let space = Space::new(4.0, 1.0);
-            let columns = [vec![0, 1, 2], vec![3, 4]];
-            let base = super::super::endpoint::select(space, &[1.0; 5], &[true; 5], &Layout::default());
-            let from = restacked(&base, space, &columns, seam, &weights);
-            proptest::prop_assume!(from.heads_fit());
-            let (guest, passed) = if downward { (0, [1, 2]) } else { (2, [0, 1]) };
-            let Some(insert) = super::super::insert::Insert::plan(&from, guest, &passed, space) else {
-                return Err(proptest::test_runner::TestCaseError::reject("no insert"));
+            let action = if downward {
+                Action::Insert { from: 0, to: 2 }
+            } else {
+                Action::Insert { from: rows - 1, to: rows - 3 }
             };
-            let moved: Vec<Vec<usize>> = insert
-                .target
-                .columns
-                .iter()
-                .map(|column| column.members().collect())
-                .collect();
-            let target = restacked(&insert.target, space, &moved, end_seam, &ends);
-            proptest::prop_assume!(target.heads_fit());
-            let landing = insert.target.clone();
-            let resize = Motion::Resize {
-                before: landing.clone(),
-                after: target.clone(),
-                ticks: 16,
-                step: swap::edge_travel(&landing, &target) / 16.0,
-            };
-            // About one in four folds would jolt a head and keeps the resize after it.
-            proptest::prop_assume!(folds_cleanly(
-                &from,
-                vec![Motion::Insert(Box::new(insert)), resize],
-                space
-            ));
+            check_insert_fold(rows, action, seams, weights, ends);
         }
     }
 }
