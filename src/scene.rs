@@ -52,7 +52,7 @@ mod titles;
 
 pub(super) use loading::{Loading, Selection};
 
-#[derive(Resource, Clone, Copy, clap::ValueEnum, serde::Serialize)]
+#[derive(Resource, Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 pub(super) enum TileLabels {
     Off,
     Counts,
@@ -4074,7 +4074,21 @@ mod tests {
             .unwrap();
         world.insert_resource(TileLabels::Counts);
         tile_labels::setup(&mut world, camera, 2);
-        world.resource_mut::<Frame>().index = 120;
+        world.get_mut::<Camera>(camera).unwrap().computed =
+            bevy::camera::ComputedCameraValues {
+                clip_from_view: world
+                    .get::<Projection>(camera)
+                    .unwrap()
+                    .get_clip_from_view(),
+                target_info: Some(bevy::camera::RenderTargetInfo {
+                    physical_size: UVec2::new(WIDTH, HEIGHT),
+                    scale_factor: 1.0,
+                }),
+                ..default()
+            };
+        let mut badges = world
+            .query_filtered::<&Visibility, (With<OverlayText>, With<UiTargetCamera>)>();
+        world.resource_mut::<Frame>().index = 240;
         animate(&mut world);
         assert!(world.resource::<Pools>().files.is_empty());
 
@@ -4084,7 +4098,19 @@ mod tests {
                 .resource_mut::<PreviewCamera>()
                 .update(&input, view, &[], elapsed);
             animate(&mut world);
+            *world.get_mut::<GlobalTransform>(camera).unwrap() =
+                GlobalTransform::from(*world.get::<Transform>(camera).unwrap());
+            labels(&mut world);
             assert_eq!(tile_labels::showing(&world), counts);
+            let expected = if counts {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+            assert_eq!(
+                badges.iter(&world).copied().collect::<Vec<_>>(),
+                [expected; 2]
+            );
             let pools = world.resource::<Pools>();
             let visible = |entity: &Entity| {
                 world.get::<Visibility>(*entity) == Some(&Visibility::Inherited)
@@ -4100,6 +4126,7 @@ mod tests {
             reset: true,
             ..default()
         };
+        check(Input::default(), 0.0, true);
         check(zoom(), 0.1, false);
         check(reset, 0.1, false);
         check(Input::default(), 0.5, true);

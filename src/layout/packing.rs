@@ -1073,6 +1073,28 @@ mod tests {
     }
 
     #[test]
+    fn tile_counts_prioritise_motion_over_casts_and_casts_over_holds() {
+        let mut opening = capacity_fixture();
+        opening.truncate(2);
+        opening[0].items = 2.0;
+        let mut changed = opening.clone();
+        changed[1].items = 3.0;
+        let packing = Packing::before_service(&[opening, changed]);
+        let (_, settled) = packing.rebalances().next().unwrap();
+        let lock = |tick, id| {
+            packing
+                .tile_counts(tick, 1, [0].into_iter())
+                .into_iter()
+                .find(|tile| tile.id == id)
+                .unwrap()
+                .lock
+        };
+        assert_eq!(lock(settled - 1, 0), Some(TileLock::Moving));
+        assert_eq!(lock(settled, 0), Some(TileLock::Contributor));
+        assert_eq!(lock(settled, 1), Some(TileLock::Hold));
+    }
+
+    #[test]
     fn two_tile_areas_minimize_worst_relative_share_error_within_the_caps() {
         let counts = [25.0, 75.0];
         let row: Vec<_> = counts

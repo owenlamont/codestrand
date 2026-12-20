@@ -92,9 +92,7 @@ mod terminal_tests {
     }
 }
 
-#[cfg(test)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, Parser, Subcommand};
 use progress::{Progress, Stage};
@@ -109,6 +107,21 @@ struct Cli {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum TestInput {
     Synthetic,
+}
+
+#[derive(clap::Args)]
+struct LabelOptions {
+    /// Show live item counts, snake ranks and move locks in place of file trees in the default overview.
+    #[arg(long, value_enum, default_value = "off")]
+    tile_labels: scene::TileLabels,
+}
+
+impl LabelOptions {
+    fn insert_for_export(self, app: &mut bevy::app::App, camera_path: Option<&Path>) {
+        if camera_path.is_none() {
+            app.insert_resource(self.tile_labels);
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -137,6 +150,8 @@ enum Command {
         #[arg(long, value_enum, default_value = "neon")]
         theme: theme::ThemeName,
         #[command(flatten)]
+        labels: LabelOptions,
+        #[command(flatten)]
         source: Source,
     },
     /// Write PNG frames or video as planning progresses, with a manifest in a new directory.
@@ -150,6 +165,8 @@ enum Command {
         /// TOML camera keyframes, with semantic targets resolved at every frame.
         #[arg(long)]
         camera_path: Option<PathBuf>,
+        #[command(flatten)]
+        labels: LabelOptions,
         #[command(flatten)]
         source: Source,
         /// Frames to write; defaults to the whole playback.
@@ -203,9 +220,6 @@ struct Source {
     /// Repository caption colour treatment.
     #[arg(long, value_enum, default_value = "bar")]
     caption_style: model::caption::Style,
-    /// Show live item counts, snake ranks and move locks in place of file trees in the default overview.
-    #[arg(long, value_enum, default_value = "off")]
-    tile_labels: scene::TileLabels,
     /// Local repository to play; repeat for a shared timeline; default discovers the current repository.
     #[arg(long)]
     repository: Vec<PathBuf>,
@@ -1032,6 +1046,7 @@ fn termination(result: anyhow::Result<()>) -> std::process::ExitCode {
 fn preview(
     mut source: Source,
     theme: theme::ThemeName,
+    tile_labels: scene::TileLabels,
     launched: Instant,
 ) -> anyhow::Result<()> {
     // Outside a repository, fail before a window opens.
@@ -1039,7 +1054,6 @@ fn preview(
     let (progress, updates) = Progress::channel(std::time::Duration::from_millis(50));
     let (selection, selections) = mpsc::channel();
     source.preview_selection = Some(selection);
-    let tile_labels = source.tile_labels;
     let theme = theme.build();
     let worker = std::thread::spawn(move || {
         let (mut simulation, title) = source.load(&progress)?;
@@ -1110,19 +1124,26 @@ fn dispatch(cli: Cli, launched: Instant) -> anyhow::Result<()> {
             let history = history::import_all(&repo, tip)?;
             serde_json::to_writer_pretty(std::io::stdout().lock(), &history)?;
         }
-        Some(Command::Preview { source, theme }) => preview(source, theme, launched)?,
+        Some(Command::Preview {
+            source,
+            theme,
+            labels,
+        }) => {
+            preview(source, theme, labels.tile_labels, launched)?;
+        }
         Some(Command::Export {
             theme,
             directory,
+            labels,
             source,
             frames,
             fps,
             encoding,
             resolution,
-            camera_path,
+            camera_path: camera_file,
         }) => {
             export::check(&directory)?;
-            let camera_path = camera_path
+            let camera_path = camera_file
                 .as_deref()
                 .map(camera_path::CameraPath::read)
                 .transpose()?;
@@ -1146,9 +1167,7 @@ fn dispatch(cli: Cli, launched: Instant) -> anyhow::Result<()> {
             let encoder = encoding.start(fps, resolution)?;
             export::prepare(&directory)?;
             let (mut app, target) = scene::headless(simulation, title, fps, resolution);
-            if camera_path.is_none() {
-                app.insert_resource(source.tile_labels);
-            }
+            labels.insert_for_export(&mut app, camera_file.as_deref());
             export::render(
                 &directory,
                 (app, target),
@@ -1186,6 +1205,7 @@ mod tests {
         let Some(Command::Export {
             theme,
             directory,
+            labels,
             source,
             frames,
             fps,
@@ -1213,7 +1233,7 @@ mod tests {
         let encoder = encoding.start(fps, resolution)?;
         export::prepare(&directory)?;
         let (mut app, target) = scene::headless(simulation, title, fps, resolution);
-        app.insert_resource(source.tile_labels);
+        labels.insert_for_export(&mut app, camera_path.as_deref());
         export::render(&directory, (app, target), frames, fps, encoder, None)
     }
 
@@ -1271,6 +1291,46 @@ mod tests {
         layout::packing::capture(Path::new(&specification), || {
             dispatch(cli, Instant::now())
         })
+    }
+
+    #[test]
+    fn export_inserts_count_labels_only_without_a_camera_path() {
+        let args = ["codestrand", "export", "frames", "--tile-labels=counts"];
+        for (path, expected) in [
+            (None, Some(scene::TileLabels::Counts)),
+            (Some("--camera-path=camera.toml"), None),
+        ] {
+            let cli = Cli::try_parse_from(args.into_iter().chain(path)).unwrap();
+            let Some(Command::Export {
+                labels,
+                camera_path,
+                ..
+            }) = cli.command
+            else {
+                panic!("export")
+            };
+            let mut app = bevy::app::App::new();
+            labels.insert_for_export(&mut app, camera_path.as_deref());
+            assert_eq!(
+                app.world().get_resource::<scene::TileLabels>(),
+                expected.as_ref()
+            );
+        }
+    }
+
+    #[test]
+    fn layout_quality_rejects_tile_labels() {
+        let error = Cli::try_parse_from([
+            "codestrand",
+            "layout-quality",
+            "quality.jsonl",
+            "--tile-labels",
+            "counts",
+        ])
+        .err()
+        .expect("tile labels require a renderer");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        assert!(error.to_string().contains("--tile-labels"));
     }
 
     #[test]

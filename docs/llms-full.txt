@@ -623,6 +623,7 @@ In `toga 8 ◊ #3→#19`, 8 counts live files and directories, including the roo
 Read ranks from 1 down the first column, up the second and so on. The arrow points
 to the nearest rank in descending count order. Equal counts can share a range of
 ranks. An amber diamond replaces the divider when a tile is outside that range.
+During an archive fade, later tiles show ranks that exclude the fading tile.
 
 A cyan outline and a letter show why a tile has to wait before it can change
 places. If several reasons apply, the first in this list wins.
