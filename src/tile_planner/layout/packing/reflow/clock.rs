@@ -86,6 +86,21 @@ impl<'a> Clock<'a> {
             .map(|service| service.tick + self.padding)
     }
 
+    /// Layout tick by which every cast of the visit under way at `layout`, or else of the
+    /// next visit, has landed.
+    pub fn visit_released(&self, layout: usize) -> Option<usize> {
+        let pending = &self.services[self.cursor..];
+        let first = pending.partition_point(|service| {
+            service.tick + self.padding + self.lifetime < layout
+        });
+        let visit = pending[first..]
+            .chunk_by(|a, b| {
+                a.repository == b.repository && b.tick - a.tick <= self.flight
+            })
+            .next()?;
+        Some(visit.last()?.tick + self.padding + self.lifetime)
+    }
+
     /// Start a move behind an unrelated cast. Staying within a single repository
     /// visit avoids a gap while the contributor departs for a different tile.
     pub fn service_window(
@@ -173,6 +188,16 @@ impl<'a> Clock<'a> {
     pub fn through(&self, tick: usize) -> usize {
         self.services
             .partition_point(|service| service.tick <= tick)
+    }
+
+    pub fn busy_during(&self, repository: usize, start: usize, end: usize) -> bool {
+        let first = self
+            .services
+            .partition_point(|s| s.tick.saturating_add(self.lifetime) < start);
+        self.services[first..]
+            .iter()
+            .take_while(|s| s.tick < end)
+            .any(|s| s.repository == repository)
     }
 
     pub fn deadline(&self, since: usize, lag: usize) -> Option<usize> {

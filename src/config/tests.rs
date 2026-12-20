@@ -50,7 +50,8 @@ fn tile_pacing_defaults_and_stability_horizon() {
     let scratch = tempfile::tempdir().unwrap();
     let file = config(scratch.path(), "");
     let motion = preview(&file, &[]).tile_motion().unwrap();
-    assert_eq!(motion.max_reorder_lag, 100);
+    assert_eq!(motion.max_reorder_lag, u32::MAX);
+    assert_eq!(motion.order_hold_ticks, 180);
     assert_eq!(motion.pause_ticks, 0);
     assert_eq!(motion.overdue_commits, 1);
     assert_eq!(motion.stable_commits, 4);
@@ -72,6 +73,34 @@ fn tile_pacing_defaults_and_stability_horizon() {
     assert_eq!(source.tile_motion().unwrap().pause_ticks, 120);
     let source = preview(&file, &["--max-overdue-tile-pause", "0.016666666666"]);
     assert_eq!(source.tile_motion().unwrap().pause_ticks, 0);
+}
+
+#[test]
+fn tile_order_hold_rounds_up_and_accepts_a_zero_override() {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = config(scratch.path(), "min-tile-order-hold = 0.501\n");
+    for command in [&["preview"][..], &["export", "frames"]] {
+        for (flags, ticks) in [
+            (&[][..], 31),
+            (&["--min-tile-order-hold", "0"], 0),
+            (&["--min-tile-order-hold", "4.15"], 249),
+            (&["--min-tile-order-hold", "4.150000000000001"], 250),
+            (&["--min-tile-order-hold", "8.05"], 483),
+            (&["--min-tile-order-hold", "86400"], 86_400 * 60),
+        ] {
+            let args = arguments(command, &file, flags);
+            let (Command::Preview { source, .. } | Command::Export { source, .. }) =
+                Cli::try_parse_from(args).unwrap().command.unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(source.tile_motion().unwrap().order_hold_ticks, ticks);
+        }
+    }
+    for invalid in ["-0.1", "86400.01", "NaN", "inf"] {
+        let flag = format!("--min-tile-order-hold={invalid}");
+        assert!(Cli::try_parse_from(["codestrand", "preview", &flag]).is_err());
+    }
 }
 
 #[test]

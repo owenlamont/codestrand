@@ -43,6 +43,14 @@ pub(super) enum Action {
 }
 
 impl Action {
+    /// Whether the action only rearranges live tiles, which admission may start at will.
+    pub fn is_discretionary(self) -> bool {
+        !matches!(
+            self,
+            Self::Open | Self::Close | Self::Birth { .. } | Self::Archive { .. }
+        )
+    }
+
     /// The primitives the action stands for: one per flat-adjacent swap it could replace.
     /// A seam-end pair is flat-adjacent; any other pair can cut the order bound by two,
     /// so it counts twice and the bound stays admissible.
@@ -65,6 +73,86 @@ fn batched(rows: u64, row: usize) -> bool {
 }
 
 impl Slots {
+    /// Distances in descending count order, keeping tied tiles in valid slots and
+    /// matching the rest to the vacant ranks in snake order.
+    pub fn rank_distances(&self, counts: &[f32]) -> Vec<usize> {
+        let snake: Vec<_> = self.0.iter().flatten().map(|&id| counts[id]).collect();
+        let mut positions: Vec<_> = (0..snake.len()).collect();
+        positions.sort_by(|&a, &b| snake[b].total_cmp(&snake[a]));
+        let mut distances = vec![0; snake.len()];
+        let mut first = 0;
+        for tied in
+            positions.chunk_by(|&a, &b| snake[a].to_bits() == snake[b].to_bits())
+        {
+            let end = first + tied.len();
+            let vacant = (first..end)
+                .filter(|&rank| snake[rank].to_bits() != snake[tied[0]].to_bits());
+            let displaced =
+                tied.iter().copied().filter(|at| !(first..end).contains(at));
+            for (rank, at) in vacant.zip(displaced) {
+                distances[rank] = at.abs_diff(at.clamp(first, end - 1));
+            }
+            first = end;
+        }
+        distances
+    }
+
+    pub fn discretionary_actions(&self, goal: &Self, current: &Layout) -> Vec<Action> {
+        let mut actions = self.actions(goal);
+        actions.retain(|action| action.is_discretionary());
+        for [left, right] in self.0.array_windows() {
+            let pairs = left
+                .iter()
+                .flat_map(|&a| right.iter().map(move |&b| (a, b)));
+            for (a, b) in pairs {
+                if left.last() == Some(&a) && right.first() == Some(&b) {
+                    continue;
+                }
+                if let Some((l, r)) = current.gutters[a].zip(current.gutters[b])
+                    && (l.high.x - r.low.x).abs() < 1e-6
+                    && l.high.y.min(r.high.y) > l.low.y.max(r.low.y)
+                {
+                    actions.push(Action::Swap(a, b));
+                }
+            }
+        }
+        actions
+    }
+
+    /// How far the slots are from `goal`: tiles outside their goal column, then pairs that
+    /// share a column in both but stand in the other order, then pairs in the other order
+    /// along the snake.
+    pub fn disorder(&self, goal: &Self) -> (usize, usize, usize) {
+        let position = |id: usize| {
+            goal.0.iter().enumerate().find_map(|(column, members)| {
+                let row = members.iter().position(|&member| member == id)?;
+                Some((column, row))
+            })
+        };
+        // Scanning the goal for every pair would make this cubic.
+        let destinations: Vec<_> = self
+            .0
+            .iter()
+            .enumerate()
+            .flat_map(|(column, members)| {
+                members
+                    .iter()
+                    .filter_map(move |&id| Some((column, position(id)?)))
+            })
+            .collect();
+        let (mut misplaced, mut inverted, mut crossed) = (0, 0, 0);
+        for (index, &(column, first)) in destinations.iter().enumerate() {
+            misplaced += usize::from(column != first.0);
+            for &(other, second) in &destinations[index + 1..] {
+                if first > second {
+                    crossed += 1;
+                    inverted += usize::from(column == other && first.0 == second.0);
+                }
+            }
+        }
+        (misplaced, inverted, crossed)
+    }
+
     pub fn from_layout(layout: &Layout) -> Self {
         Self(
             layout
@@ -286,7 +374,40 @@ impl Slots {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Space, endpoint};
     use super::*;
+
+    #[test]
+    fn distinct_counts_measure_displacement_largest_first() {
+        let slots = Slots(vec![vec![2, 0], vec![3, 1]]);
+        assert_eq!(slots.rank_distances(&[1., 4., 2., 3.]), [3, 1, 2, 2]);
+    }
+
+    #[test]
+    fn touching_seam_pairs_extend_the_snake_swaps_without_duplicates() {
+        use Action::Swap;
+
+        let layout = endpoint::select(
+            Space::new(4.0, 1.0),
+            &[1.0; 4],
+            &[true; 4],
+            &Layout::default(),
+        );
+        let slots = Slots::from_layout(&layout);
+        let mut swaps: Vec<_> = slots
+            .discretionary_actions(&slots, &layout)
+            .into_iter()
+            .filter(|action| matches!(action, Swap(..)))
+            .collect();
+        swaps.sort_unstable();
+        assert_eq!(swaps, [Swap(0, 1), Swap(0, 3), Swap(1, 2), Swap(2, 3)]);
+    }
+
+    #[test]
+    fn tied_tiles_keep_their_correct_ranks_and_measure_to_the_nearest_end() {
+        let slots = Slots(vec![vec![0, 1], vec![2, 3, 4]]);
+        assert_eq!(slots.rank_distances(&[2., 3., 2., 1., 2.]), [1, 1, 0, 1, 1]);
+    }
 
     #[test]
     fn candidate_edits_restore_every_slot() {

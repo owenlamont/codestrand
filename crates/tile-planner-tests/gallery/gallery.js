@@ -73,6 +73,14 @@ function draw(scene) {
       graph(group, tile.head, colour, scale);
     }
   }
+  for (const tile of tiles) {
+    if (!tile.casting || !tile.head) continue;
+    box(view, tile.head, 1 * scale, { fill: "none", stroke: "#ffffff", "stroke-width": 3 * scale, "stroke-dasharray": `${6 * scale} ${4 * scale}` });
+    element(view, "text", {
+      x: (tile.head.x0 + tile.head.x1) / 2, y: tile.head.y1 - 8 * scale,
+      "text-anchor": "middle", fill: "#ffffff", "font-size": 12 * scale,
+    }, "rays landing");
+  }
   if (document.getElementById("cells").checked) {
     for (const q of scene.cells) box(view, q, 0, { fill: "none", stroke: "#ffffff", "stroke-opacity": 0.35, "stroke-width": 0.5 * scale });
   }
@@ -87,17 +95,25 @@ function plannedScene(scenario, index) {
   const ids = new Set([...frame.heads.map(([id]) => id), ...tails.keys()]);
   const heads = new Map(frame.heads.map(([id, q]) => [id, rect(q)]));
   const [x0, y0, x1, y1] = scenario.field;
+  const casting = castingAt(scenario, scenario.first_tick + index);
   return {
     viewBox: [x0 - 8, y0 - 8, x1 - x0 + 16, y1 - y0 + 16],
     tiles: [...ids].sort((a, b) => a - b).map((id) => ({
       name: name(id),
       colour: id,
       fade: fades.get(id) ?? 0,
+      casting: casting.has(id),
       head: heads.get(id) ?? null,
       quads: [...(heads.has(id) ? [heads.get(id)] : []), ...(tails.get(id) ?? [])],
     })),
     cells: [...frame.cells.map(([, q]) => rect(q)), ...frame.moving_cells.map(([q]) => rect(q))],
   };
+}
+
+// Repositories whose commit rays are still landing at `tick`.
+function castingAt(scenario, tick) {
+  const span = scenario.commit_ticks ?? 0;
+  return new Set((scenario.commits ?? []).filter(([at]) => at <= tick && tick < at + span).map(([, id]) => id));
 }
 
 function activeMotions(scenario, tick) {
@@ -157,6 +173,9 @@ function drawTimeline(scenario, index) {
     if (x(motion.end) - x(motion.start) < 48) continue;
     element(timeline, "text", { x: x(motion.start) + 3, y: y + 9, fill: "#cfd6e6", "font-size": 9 }, kind(motion));
   }
+  for (const [at] of scenario.commits ?? []) {
+    element(timeline, "line", { x1: x(at), x2: x(at), y1: 56, y2: 64, stroke: "#ffe53d" });
+  }
   element(timeline, "line", { x1: x(scenario.first_tick + index), x2: x(scenario.first_tick + index), y1: 0, y2: 64, stroke: "#ffffff" });
 }
 
@@ -168,6 +187,7 @@ function showPlanned(scenario, index) {
   for (const [id, fade] of scenario.frames[index].fades) {
     if (fade < 1) active.push(`archive fade ${name(id)} ${Math.round(fade * 100)}%`);
   }
+  for (const id of castingAt(scenario, tick)) active.push(`commit rays landing on ${name(id)}`);
   status.textContent = `layout tick ${tick}   ${active.join("; ") || "settled"}`;
 }
 

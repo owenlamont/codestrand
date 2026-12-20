@@ -46,6 +46,20 @@ struct Sample {
     presence: Vec<f32>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TileLock {
+    Moving,
+    Contributor,
+    Hold,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TileCount {
+    pub id: usize,
+    pub items: f32,
+    pub lock: Option<TileLock>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Placement {
     tile: Option<Tile>,
@@ -368,8 +382,7 @@ impl Packing {
                 }
             })
             .collect();
-        let minimum_heads = crate::scene::minimum_title_sizes(&labels);
-        let planned = tile_planner::plan_with_head_sizes(
+        let planned = tile_planner::plan_with_options(
             tile_planner::Timeline {
                 live_items: &items,
                 births: &windows,
@@ -379,7 +392,6 @@ impl Packing {
             memory_limit,
             planning_time,
             services,
-            &minimum_heads,
             motion,
         )?;
         let growth = planned.growth;
@@ -536,6 +548,48 @@ impl Packing {
             .as_ref()
             .is_some_and(|program| program.shifting(tick))
     }
+
+    pub(crate) fn tile_counts(
+        &self,
+        tiles: u64,
+        content: u64,
+        casting: impl Iterator<Item = usize>,
+    ) -> Vec<TileCount> {
+        let Some(plan) = &self.lifecycle else {
+            return Vec::new();
+        };
+        let tick = usize::try_from(tiles).expect("bounded layout tick");
+        let row = usize::try_from(content)
+            .expect("bounded content tick")
+            .min(self.samples.len() - 1);
+        let items = &self.samples[row].items;
+        let mut locks =
+            vec![plan.order_held(tick).then_some(TileLock::Hold); items.len()];
+        for id in casting {
+            locks[id] = Some(TileLock::Contributor);
+        }
+        for id in plan.moving_members(tick) {
+            locks[id] = Some(TileLock::Moving);
+        }
+        plan.displayed_order(tick)
+            .into_iter()
+            .filter(|&id| {
+                self.inputs[row][id].live
+                    && self
+                        .exits
+                        .get(id)
+                        .copied()
+                        .flatten()
+                        .is_none_or(|exit| content < exit.start)
+            })
+            .map(|id| TileCount {
+                id,
+                items: items[id],
+                lock: locks[id],
+            })
+            .collect()
+    }
+
     pub(crate) fn trails(&self, tick: u64) -> Vec<(usize, Tile)> {
         self.lifecycle.as_ref().map_or_else(Vec::new, |program| {
             program.trails(usize::try_from(tick).unwrap_or(usize::MAX))
@@ -654,6 +708,24 @@ impl Packing {
             0,
             plan.last_tick(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn audit_tick(
+        &self,
+        audit: &mut tile_planner::PlaybackAudit,
+        tick: u64,
+    ) -> anyhow::Result<()> {
+        if let Some(plan) = &self.lifecycle {
+            audit.tick(
+                plan,
+                plan.field(),
+                self.gutter_scale,
+                usize::try_from(tick)?,
+            )
+        } else {
+            Ok(())
+        }
     }
 
     #[cfg(test)]
@@ -998,6 +1070,28 @@ mod tests {
                 assert!(overlap.min_element() <= 1e-5, "{tile:?} {other:?}");
             }
         }
+    }
+
+    #[test]
+    fn tile_counts_prioritise_motion_over_casts_and_casts_over_holds() {
+        let mut opening = capacity_fixture();
+        opening.truncate(2);
+        opening[0].items = 2.0;
+        let mut changed = opening.clone();
+        changed[1].items = 3.0;
+        let packing = Packing::before_service(&[opening, changed]);
+        let (_, settled) = packing.rebalances().next().unwrap();
+        let lock = |tick, id| {
+            packing
+                .tile_counts(tick, 1, [0].into_iter())
+                .into_iter()
+                .find(|tile| tile.id == id)
+                .unwrap()
+                .lock
+        };
+        assert_eq!(lock(settled - 1, 0), Some(TileLock::Moving));
+        assert_eq!(lock(settled, 0), Some(TileLock::Contributor));
+        assert_eq!(lock(settled, 1), Some(TileLock::Hold));
     }
 
     #[test]
@@ -1467,9 +1561,10 @@ mod tests {
                 .flatten()
                 .map(|tile| f64::from(tile.area()))
                 .sum::<f64>();
+            // Gutter cells hold heads only; tails take the rest while a tile moves.
             let swap = (0..30)
                 .any(|repo| packing.exchanging(u64::try_from(tick).unwrap(), repo));
-            if !swap {
+            if !swap && packing.trails(u64::try_from(tick).unwrap()).is_empty() {
                 assert!((area - f64::from(field.area())).abs() < 2e-6, "{tick}");
             }
             assert!(
@@ -1501,6 +1596,7 @@ mod tests {
             }
             previous = placement;
         }
+        packing.verify_tile_cover().unwrap();
         let replay = Packing::before_service(&rows);
         for tick in [0, 60, 700, 1599] {
             let (_, origins, scales) = packing.sample(tick).unwrap();

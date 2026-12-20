@@ -307,8 +307,13 @@ jobs:
             rm -rf "$crate"
             cp -r crates/tile-planner-tests "$crate"
           fi
-          CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" cargo bench --locked \
-            --manifest-path "$crate/Cargo.toml" --bench planning -- \
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/base-target"
+          # A pull request that renames the planner API keeps the base's own harness.
+          if ! cargo bench --locked --manifest-path "$crate/Cargo.toml" --bench planning \
+            --no-run && git -C "$base" checkout -- crates/tile-planner-tests/benches; then
+            echo "::warning::The base cannot build this benchmark; using its own harness."
+          fi
+          cargo bench --locked --manifest-path "$crate/Cargo.toml" --bench planning -- \
             --save-baseline=base --home="$RUNNER_TEMP/gungraun"
       - name: Fail on a planner instruction regression
         if: steps.changes.outputs.rust == 'true'

@@ -467,10 +467,10 @@ pub(super) fn apply(world: &mut World, theme: &Theme) {
             .map_or_default(|(_, handle)| handle.clone());
         let fallback = styles.fonts.iter().find(|(kind, _)| *kind == FontStyle::Plex)
             .expect("embedded Plex fallback").1.clone();
-        for (mut text, snippet, caption) in world
-            .query::<(&mut TextFont, Option<&super::DiffSample>, Option<&super::caption::CaptionText>)>().iter_mut(world)
+        for (mut text, snippet, overlay) in world
+            .query::<(&mut TextFont, Option<&super::DiffSample>, Option<&super::OverlayText>)>().iter_mut(world)
         {
-            let primary = if caption.is_some() {
+            let primary = if overlay.is_some() {
                 Handle::default()
             } else if snippet.is_some() {
                 code_font.clone()

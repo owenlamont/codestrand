@@ -16,8 +16,36 @@ pub(super) struct Insert {
     guest: usize,
     passed: Vec<usize>,
     boundaries: Vec<f32>,
+    /// Where the boundaries land when the insert also carries the share resize after it.
+    end_boundaries: Option<Vec<f32>>,
     motion: Swap,
+    /// Each phase of `motion` with its group cell at the phase's start and end, and the
+    /// farthest a part travels in it, in pixels.
+    phases: Vec<(usize, Tile, Tile, f32)>,
     gap: f32,
+}
+
+fn phase_ends(motion: &Swap) -> Vec<(usize, Tile, Tile, f32)> {
+    let mut ends = Vec::new();
+    let mut tick = 0;
+    while let Some((phase, start, end)) = motion.phase_window(tick) {
+        let cell = |tick: usize| motion.sample(tick).gutters[1].expect("group cell");
+        let travel = motion
+            .raw_parts(start)
+            .iter()
+            .zip(motion.raw_parts(end))
+            .step_by(2)
+            .map(|((_, a), (_, b))| {
+                ((a.low - b.low).abs().max((a.high - b.high).abs())
+                    * framing::VIEWPORT
+                    * 0.5)
+                    .max_element()
+            })
+            .fold(0.0_f32, f32::max);
+        ends.push((phase, cell(start), cell(end), travel));
+        tick = end;
+    }
+    ends
 }
 
 impl Insert {
@@ -71,13 +99,8 @@ impl Insert {
         let gutter = group(&source.gutters)?;
         let glass = group(&source.tiles)?;
         let mut ordered = passed.to_vec();
-        ordered.sort_by(|&a, &b| {
-            source.gutters[a]
-                .unwrap()
-                .low
-                .y
-                .total_cmp(&source.gutters[b].unwrap().low.y)
-        });
+        let low = |id: usize| source.gutters[id].map_or(0.0, |cell| cell.low.y);
+        ordered.sort_by(|&a, &b| low(a).total_cmp(&low(b)));
         let mut boundaries = vec![0.0];
         for &id in &ordered {
             let cell = source.gutters[id]?;
@@ -90,7 +113,6 @@ impl Insert {
                 .push((cell.high.y - gutter.low.y) / (gutter.high.y - gutter.low.y));
         }
         let combined = Layout {
-            allow_title_gap: false,
             minimum_heads: if source.minimum_heads.is_empty() {
                 std::sync::Arc::default()
             } else {
@@ -120,6 +142,8 @@ impl Insert {
             guest,
             passed: ordered,
             boundaries,
+            end_boundaries: None,
+            phases: phase_ends(&motion),
             motion,
             gap: space.gap,
         };
@@ -169,6 +193,69 @@ impl Insert {
         self.motion.duration()
     }
 
+    /// This insert carrying on into `target`, a share resize of its own end, so its
+    /// tiles land straight in their resized cells while every other tile resizes
+    /// alongside; `None` when their cells in `target` are not this insert's.
+    pub(super) fn retargeted(&self, target: &Layout) -> Option<Self> {
+        let cells: Vec<Tile> = self
+            .passed
+            .iter()
+            .map(|&id| target.gutters[id])
+            .collect::<Option<_>>()?;
+        let gutter = geometry::rectangle_bounds(
+            &cells.iter().copied().map(Some).collect::<Vec<_>>(),
+        )?;
+        let glass = geometry::rectangle_bounds(
+            &self
+                .passed
+                .iter()
+                .map(|&id| target.tiles[id])
+                .collect::<Vec<_>>(),
+        )?;
+        let mut boundaries = vec![0.0];
+        let mut below = gutter.low.y;
+        for cell in &cells {
+            if (cell.low.x - gutter.low.x).abs() > 1e-6
+                || (cell.high.x - gutter.high.x).abs() > 1e-6
+                || (cell.low.y - below).abs() > 1e-6
+            {
+                return None;
+            }
+            below = cell.high.y;
+            boundaries
+                .push((cell.high.y - gutter.low.y) / (gutter.high.y - gutter.low.y));
+        }
+        let mut combined = self.motion.target().clone();
+        combined.gutters = vec![target.gutters[self.guest], Some(gutter)];
+        combined.tiles = vec![target.tiles[self.guest], Some(glass)];
+        let reach = Swap::reach(&self.target, target);
+        let motion = self.motion.retargeted_within(&combined, reach)?;
+        Some(Self {
+            source: self.source.clone(),
+            target: target.clone(),
+            guest: self.guest,
+            passed: self.passed.clone(),
+            boundaries: self.boundaries.clone(),
+            end_boundaries: Some(boundaries),
+            phases: phase_ends(&motion),
+            motion,
+            gap: self.gap,
+        })
+    }
+
+    /// Each boundary's fraction of the passed group on `tick`.
+    fn fractions(&self, tick: usize) -> Vec<f32> {
+        let Some(end) = &self.end_boundaries else {
+            return self.boundaries.clone();
+        };
+        let carried = self.motion.carried(tick, 1);
+        self.boundaries
+            .iter()
+            .zip(end)
+            .map(|(start, end)| start + (end - start) * carried)
+            .collect()
+    }
+
     #[cfg(test)]
     pub(super) fn inspect(&self, members: &[usize], tick: usize) -> serde_json::Value {
         serde_json::json!({
@@ -201,60 +288,70 @@ impl Insert {
             + self.motion.heap_bytes()
             + super::buffer_bytes(&self.passed)
             + super::buffer_bytes(&self.boundaries)
+            + super::buffer_bytes(&self.phases)
     }
 
     fn cuts(&self, tick: usize, raw_head: Tile) -> Vec<f32> {
         let movement = self.motion.phase_window(tick).map(|(phase, start, end)| {
-            let from = self.motion.sample(start).gutters[1].unwrap();
-            let to = self.motion.sample(end).gutters[1].unwrap();
-            let travel = self
-                .motion
-                .raw_parts(start)
+            let &(_, from, to, travel) = self
+                .phases
                 .iter()
-                .zip(self.motion.raw_parts(end))
-                .enumerate()
-                .filter(|(index, _)| index % 2 == 0)
-                .map(|(_, ((_, a), (_, b)))| {
-                    ((a.low - b.low).abs().max((a.high - b.high).abs())
-                        * framing::VIEWPORT
-                        * 0.5)
-                        .max_element()
-                })
-                .fold(0.0_f32, f32::max);
-            let distance = travel * crate::tile_planner::model::count(tick - start)
-                / crate::tile_planner::model::count(end - start)
-                / (framing::VIEWPORT.y * 0.5);
-            (phase, from, to, distance)
+                .find(|(index, ..)| *index == phase)
+                .expect("phase ends");
+            let elapsed = crate::tile_planner::model::count(tick - start)
+                / crate::tile_planner::model::count(end - start);
+            let distance = travel * elapsed / (framing::VIEWPORT.y * 0.5);
+            (phase, from, to, distance, elapsed)
         });
-        self.boundaries
-            .iter()
-            .map(|&fraction| {
-                let Some((phase, from, to, mut distance)) =
+        let window = self.motion.phase_window(tick);
+        let (first, last) = window.map_or_else(
+            || (self.fractions(tick), self.fractions(tick)),
+            |(_, start, end)| (self.fractions(start), self.fractions(end)),
+        );
+        self.fractions(tick)
+            .into_iter()
+            .zip(first.into_iter().zip(last))
+            .map(|(fraction, (first, last))| {
+                let Some((phase, from, to, mut distance, elapsed)) =
                     movement.filter(|_| fraction > 0.0 && fraction < 1.0)
                 else {
                     return raw_head.low.y
                         + fraction * (raw_head.high.y - raw_head.low.y);
                 };
-                let begin = from.low.y + fraction * (from.high.y - from.low.y);
-                let end = to.low.y + fraction * (to.high.y - to.low.y);
-                if phase == 1 {
-                    let clearance = if to.low.y < from.low.y {
-                        begin - from.low.y
-                    } else {
-                        from.high.y - begin
-                    };
-                    distance = (distance - clearance).max(0.0);
+                let begin = from.low.y + first * (from.high.y - from.low.y);
+                let end = to.low.y + last * (to.high.y - to.low.y);
+                let clearance = match phase {
+                    1 if to.low.y < from.low.y => begin - from.low.y,
+                    1 => from.high.y - begin,
+                    _ => 0.0,
+                };
+                // A carried resize can move a boundary farther than the guest travels, so
+                // it keeps the pace that still lands it by the phase end.
+                if self.end_boundaries.is_some() {
+                    distance =
+                        distance.max(((end - begin).abs() + clearance) * elapsed);
                 }
+                distance = (distance - clearance).max(0.0);
                 begin + (end - begin).clamp(-distance, distance)
             })
             .collect()
     }
 
     pub(super) fn frame(&self, tick: usize) -> (Layout, Vec<(usize, Tile)>) {
+        if self.end_boundaries.is_some() && tick >= self.duration() {
+            return (self.target.clone(), Vec::new());
+        }
         let combined = self.motion.sample(tick);
         let head = combined.tiles[1].unwrap();
         let raw_head = combined.gutters[1].unwrap();
         let mut layout = self.source.clone();
+        self.motion.resize_bystanders(
+            &self.source,
+            &self.target,
+            &mut layout,
+            tick,
+            &self.participants(),
+        );
         layout.tiles[self.guest] = combined.tiles[0];
         layout.gutters[self.guest] = combined.gutters[0];
         let mut trails = Vec::new();

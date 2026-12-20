@@ -16,9 +16,8 @@ count, lower bound and unproven gap. Swaps, transfers, inserts and lifecycle cha
 preserve cover and take one fixed duration per move kind. Outstanding rays
 drain before their tiles move; unaffected services advance with history.
 
-`plan_with_head_sizes` accepts title-sized head floors. If the candidates cannot fit
-them, planning preserves cover and the 16 px geometry floor, logs the title shortfall,
-and retries the requested title floors at later endpoints.
+File and directory counts alone set tile sizes; titles never constrain them. Every head
+keeps the 16 px minimum side.
 
 Run the small property suite from the repository root:
 

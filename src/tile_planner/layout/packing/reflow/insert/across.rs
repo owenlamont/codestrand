@@ -46,15 +46,18 @@ impl Across {
         passed: &[usize],
         space: Space,
     ) -> Option<Self> {
-        Self::forward(source, guest, passed, space)
+        Self::forward(source, guest, passed, space, true)
             .or_else(|| Self::backward(source, guest, passed, space))
     }
 
+    /// The guest inserted forward past `passed`. Without `restack` the passed rows keep
+    /// the cells they shifted into, as a reversed insert starts from them.
     fn forward(
         source: &Layout,
         guest: usize,
         passed: &[usize],
         space: Space,
+        restack: bool,
     ) -> Option<Self> {
         let gap = space.gap;
         let columns: Vec<Vec<_>> = source
@@ -94,7 +97,6 @@ impl Across {
             return None;
         }
         let mut local = Layout {
-            allow_title_gap: false,
             minimum_heads: (0..=dummy).map(|id| source.minimum_head(id)).collect(),
             tiles: vec![None; dummy + 1],
             gutters: vec![None; dummy + 1],
@@ -121,7 +123,10 @@ impl Across {
                 columns[right][..=origin].to_vec(),
             ],
         );
-        let motion = Cross::plan(&local, space)?;
+        let mut motion = Cross::plan(&local, space)?;
+        if !restack {
+            motion.skip_restack()?;
+        }
         let mut target = source.clone();
         for &id in &members {
             target.tiles[id] = motion.target.tiles[id].map(transform);
@@ -203,7 +208,7 @@ impl Across {
         {
             *id = new;
         }
-        let mut result = Self::forward(&candidate, guest, passed, space)?;
+        let mut result = Self::forward(&candidate, guest, passed, space, false)?;
         let mut builder = super::super::construct::Builder::new(source.clone(), space);
         builder.resize(result.target.clone());
         result.preparation = builder.moves;
@@ -352,7 +357,6 @@ mod tests {
     fn layout(counts: &[usize]) -> Layout {
         let count = counts.iter().sum();
         let mut source = Layout {
-            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; count],
             gutters: vec![None; count],

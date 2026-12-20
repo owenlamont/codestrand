@@ -11,7 +11,6 @@ mod clock;
 mod overdue;
 
 const COALESCE_TICKS: usize = 60;
-const ORDER_HOLD_TICKS: usize = 180;
 const MEMBERSHIP_LOOK_AHEAD_TICKS: usize = 600;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +44,7 @@ impl Event {
         start: usize,
         sequence: Sequence,
         pending_birth: Option<usize>,
-        primitives: usize,
+        hold_ticks: usize,
     ) -> Self {
         #[cfg(not(test))]
         let _ = (source, padding_start, pending_birth);
@@ -57,15 +56,17 @@ impl Event {
             casts: CastPolicy::Reserve,
             #[cfg(test)]
             independent: false,
-            holds_order: primitives > 0,
+            holds_order: hold_ticks > 0,
             start,
-            end: start
-                + sequence.ticks
-                + usize::from(primitives > 0) * ORDER_HOLD_TICKS,
+            end: start + sequence.ticks + hold_ticks,
             sequence,
             #[cfg(test)]
             pending_birth,
         }
+    }
+
+    fn motion_end(&self) -> usize {
+        self.start + self.sequence.ticks
     }
 
     fn retain(
@@ -113,20 +114,50 @@ impl Event {
     }
 
     fn fade_started(&self, arrived: usize) -> bool {
-        let fade = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
-            .expect("bounded fade");
         self.casts == CastPolicy::ArchiveInPlace
-            && arrived >= self.start.saturating_sub(fade)
+            && arrived >= self.start.saturating_sub(archive_fade_ticks())
     }
 
-    fn finish_started(&mut self, arrived: usize) {
-        let target = self.sequence.after.clone();
+    #[cfg(test)]
+    fn archive_cells(&self, tick: usize) -> impl Iterator<Item = super::Tile> + '_ {
         self.sequence
-            .finish_started(arrived.saturating_sub(self.start));
+            .motions
+            .iter()
+            .filter(move |motion| tick < self.start + motion.end)
+            .flat_map(move |motion| {
+                motion
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(local, &id)| {
+                        if !motion.lifecycle(local).1
+                            || self.sequence.after.tiles[id].is_some()
+                        {
+                            return None;
+                        }
+                        if tick < self.start + motion.start {
+                            self.sequence.before.gutters[id]
+                        } else {
+                            motion.motion.source().gutters[local]
+                        }
+                    })
+            })
+    }
+
+    fn finish_started(&mut self, arrived: usize) -> bool {
+        let target = self.sequence.after.clone();
+        let hold_ticks = self.end - (self.start + self.sequence.ticks);
+        if !self
+            .sequence
+            .finish_started(arrived.saturating_sub(self.start))
+        {
+            return false;
+        }
         self.holds_order &= self.sequence.after == target;
         self.end = self.start
             + self.sequence.ticks
-            + usize::from(self.holds_order) * ORDER_HOLD_TICKS;
+            + usize::from(self.holds_order) * hold_ticks;
+        true
     }
 
     /// Each repository this event adds, with the ticks its tile starts and
@@ -159,6 +190,34 @@ impl Event {
 }
 
 impl Event {
+    fn displayed_order(
+        &self,
+        tick: usize,
+        mut growing: impl FnMut(usize),
+    ) -> Vec<usize> {
+        let seq = &self.sequence;
+        if tick >= self.start + seq.ticks {
+            return seq.after.order().collect();
+        }
+        let mut order: Vec<_> = seq.before.order().collect();
+        for (id, _, end) in self
+            .birth_intervals()
+            .filter(|&(_, start, _)| start <= tick)
+        {
+            if tick < end {
+                growing(id);
+            }
+            let position = seq
+                .after
+                .order()
+                .skip_while(|&next| next != id)
+                .find_map(|next| order.iter().position(|&present| present == next))
+                .unwrap_or(order.len());
+            order.insert(position, id);
+        }
+        order
+    }
+
     /// Whether this event, started by `tick`, swaps `repository` in an exchange there.
     fn exchanges(&self, tick: usize, repository: usize) -> bool {
         tick < self.end
@@ -245,6 +304,15 @@ pub struct Program {
     pacing: crate::tile_planner::Pacing,
     #[cfg(test)]
     space: Space,
+    #[cfg(test)]
+    hold_through: usize,
+}
+
+struct PlanningWindow<'a> {
+    states: &'a [(usize, Vec<bool>)],
+    look_ahead: usize,
+    hold_through: usize,
+    stop_after: usize,
 }
 
 fn ready_event(
@@ -284,10 +352,18 @@ fn next_event(
         .expect("pending event")
 }
 
-fn membership_ticks(states: &[(usize, Vec<bool>)]) -> impl Iterator<Item = usize> + '_ {
+fn archive_fade_ticks() -> usize {
+    usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS).expect("bounded fade")
+}
+
+fn membership_changes(
+    states: &[(usize, Vec<bool>)],
+) -> impl Iterator<Item = (usize, &[bool])> {
     states
-        .windows(2)
-        .filter_map(|pair| (pair[0].1 != pair[1].1).then_some(pair[1].0))
+        .array_windows()
+        .filter_map(|[(_, before), (tick, after)]| {
+            (before != after).then_some((*tick, after.as_slice()))
+        })
 }
 
 fn changed_states(timeline: Timeline<'_>) -> Vec<(usize, Vec<bool>)> {
@@ -359,15 +435,20 @@ fn current_target(
         && !previous.fade_started(arrived)
         && arrived < previous.start + previous.sequence.ticks
     {
-        *retained -= previous.sequence.heap_bytes();
-        previous.finish_started(arrived);
-        if let Some(prior) = earlier.last() {
-            previous.end = previous.end.max(prior.end);
+        let bytes = previous.sequence.heap_bytes();
+        if previous.finish_started(arrived) {
+            if let Some(prior) = earlier.last() {
+                previous.end = previous.end.max(prior.end);
+            }
+            *retained = *retained - bytes + previous.sequence.heap_bytes();
+            // Both endpoint selection and birth preparation depend on the cuts,
+            // so a truncated resize with the same columns can reuse the target.
+            if current.columns != previous.sequence.after.columns {
+                (target, pending_birth) = target_for(&previous.sequence.after);
+            }
+            current = previous.sequence.after.clone();
+            layout = arrived.max(previous.end);
         }
-        *retained += previous.sequence.heap_bytes();
-        current = previous.sequence.after.clone();
-        layout = arrived.max(previous.end);
-        (target, pending_birth) = target_for(&current);
     }
     (current, layout, target, pending_birth)
 }
@@ -387,15 +468,7 @@ fn active(timeline: Timeline<'_>, tick: usize) -> Vec<bool> {
 }
 
 fn geometry_is_legal(layout: &Layout) -> bool {
-    let tiles: Vec<_> = layout.tiles.iter().flatten().collect();
-    !(tiles.is_empty()
-        || !layout.heads_fit()
-        || tiles.iter().any(|tile| {
-            let size = tile.pixels();
-            size.min_element() < 16.0 - 0.001
-                || size.x > 5.0 * size.y + 0.001
-                || size.x < 0.5 * size.y - 0.001
-        }))
+    layout.tiles.iter().any(Option::is_some) && layout.settled_geometry_fits()
 }
 
 fn settled_layout_is_legal(layout: &Layout, space: Space) -> bool {
@@ -559,44 +632,33 @@ fn check_memory(
     Ok(())
 }
 
-fn opening_layout(
-    space: Space,
-    counts: &[f32],
-    active: &[bool],
-    minimum_heads: &[glam::Vec2],
-) -> Layout {
-    endpoint::select(
-        space,
-        counts,
-        active,
-        &Layout {
-            minimum_heads: minimum_heads.into(),
-            ..Layout::default()
-        },
-    )
+fn opening_layout(space: Space, counts: &[f32], active: &[bool]) -> Layout {
+    endpoint::select(space, counts, active, &Layout::default())
 }
 
-fn after_archive_fade(
-    sequence: &Sequence,
-    previous: Option<&Event>,
-    earliest: usize,
-) -> usize {
-    if sequence
+fn after_archive_fade(sequence: &Sequence, events: &[Event], earliest: usize) -> usize {
+    let fade = archive_fade_ticks();
+    sequence
         .before
         .tiles
         .iter()
         .zip(&sequence.after.tiles)
-        .any(|(before, after)| before.is_some() && after.is_none())
-    {
-        let stationary = previous.map_or(0, |event| event.start + event.sequence.ticks);
-        earliest.max(
-            stationary
-                + usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
-                    .expect("bounded fade"),
-        )
-    } else {
-        earliest
-    }
+        .enumerate()
+        .filter(|(_, (before, after))| before.is_some() && after.is_none())
+        .map(|(id, _)| {
+            // A closure cut back to zero motion cannot restart the fade.
+            let stationary = events
+                .iter()
+                .rev()
+                .take_while(|event| event.motion_end() + fade > earliest)
+                .find(|event| {
+                    event.sequence.ticks > 0
+                        && (event.sequence.only_resizes() || event.sequence.touches(id))
+                })
+                .map_or(0, Event::motion_end);
+            stationary + fade
+        })
+        .fold(earliest, usize::max)
 }
 
 impl Program {
@@ -656,11 +718,21 @@ impl Program {
     }
 
     #[cfg(test)]
-    pub(crate) fn archiving(&self, tick: usize) -> bool {
-        self.events.iter().any(|event| {
-            event.start <= tick
-                && tick < event.end
-                && event.sequence.closing_at(tick - event.start)
+    pub(crate) fn archive_cells(&self, tick: usize) -> Vec<super::Tile> {
+        self.events
+            .iter()
+            .filter(|event| {
+                event.start.saturating_sub(archive_fade_ticks()) <= tick
+                    && tick < event.start + event.sequence.ticks
+            })
+            .flat_map(|event| event.archive_cells(tick))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn moving_tile(&self, tick: usize, id: usize) -> bool {
+        self.reaching(tick).any(|event| {
+            tick < event.start + event.sequence.ticks && event.sequence.touches(id)
         })
     }
 
@@ -677,7 +749,6 @@ impl Program {
     pub(crate) fn occupied_transfer_heads(space: Space) -> Vec<[super::Tile; 3]> {
         let mut builder = Builder::new(Layout::default(), space);
         let mut layout = Layout {
-            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 4],
             gutters: vec![None; 4],
@@ -718,7 +789,6 @@ impl Program {
     ) -> Vec<super::Tile> {
         let mut builder = Builder::new(Layout::default(), space);
         let mut layout = Layout {
-            allow_title_gap: false,
             minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; members + 1],
             gutters: vec![None; members + 1],
@@ -781,7 +851,6 @@ impl Program {
             2 * 1024 * 1024 * 1024,
             None,
             crate::tile_planner::Services::default(),
-            &[],
         )
         .expect("test plan fits RAM budget")
     }
@@ -811,31 +880,12 @@ impl Program {
         )
     }
 
-    #[cfg(test)]
     pub fn compile_with_services(
         timeline: Timeline<'_>,
         space: Space,
         memory_limit: u128,
         planning_time: Option<Duration>,
         services: crate::tile_planner::Services<'_>,
-    ) -> Result<Self, crate::tile_planner::Error> {
-        Self::compile_with_head_sizes(
-            timeline,
-            space,
-            memory_limit,
-            planning_time,
-            services,
-            &[],
-        )
-    }
-
-    pub fn compile_with_head_sizes(
-        timeline: Timeline<'_>,
-        space: Space,
-        memory_limit: u128,
-        planning_time: Option<Duration>,
-        services: crate::tile_planner::Services<'_>,
-        minimum_heads: &[glam::Vec2],
     ) -> Result<Self, crate::tile_planner::Error> {
         Self::compile_bounded(
             timeline,
@@ -844,7 +894,6 @@ impl Program {
             memory_limit,
             planning_time,
             services,
-            minimum_heads,
         )
     }
 
@@ -855,44 +904,123 @@ impl Program {
         memory_limit: u128,
         planning_time: Option<Duration>,
         services: crate::tile_planner::Services<'_>,
-        minimum_heads: &[glam::Vec2],
     ) -> Result<Self, crate::tile_planner::Error> {
         let counts = landed_counts(timeline);
-        let opening =
-            opening_layout(space, &counts(0), &active(timeline, 0), minimum_heads);
-        let mut program = Self {
-            opening,
-            events: Events::default(),
-            archive_fades: Vec::new(),
-            reach: Vec::new(),
-            source_end: timeline.live_items.len() - 1,
-            worst_planning: Duration::ZERO,
-            search_cost: super::search::SearchCost::default(),
-            pacing: crate::tile_planner::Pacing::default(),
-            #[cfg(test)]
-            space,
+        let opening = opening_layout(space, &counts(0), &active(timeline, 0));
+        let states = changed_states(timeline);
+        let build = |hold_through, stop_after, limit| {
+            let mut program = Self {
+                opening: opening.clone(),
+                events: Events::default(),
+                archive_fades: Vec::new(),
+                reach: Vec::new(),
+                source_end: timeline.live_items.len() - 1,
+                worst_planning: Duration::ZERO,
+                search_cost: super::search::SearchCost::default(),
+                pacing: crate::tile_planner::Pacing::default(),
+                #[cfg(test)]
+                space,
+                #[cfg(test)]
+                hold_through,
+            };
+            let check_starts = program.plan_events(
+                timeline,
+                space,
+                &PlanningWindow {
+                    states: &states,
+                    look_ahead,
+                    hold_through,
+                    stop_after,
+                },
+                (limit, planning_time),
+                clock::Clock::new(timeline, services),
+                &counts,
+            )?;
+            Ok::<_, crate::tile_planner::Error>((program, check_starts))
         };
-        program.plan_events(
-            timeline,
-            space,
-            look_ahead,
-            (memory_limit, planning_time),
-            clock::Clock::new(timeline, services),
-            counts,
-        )?;
-        Ok(program)
+        let finish =
+            |through| build(through, usize::MAX, memory_limit).map(|run| run.0);
+        #[cfg(test)]
+        if admission::LIFECYCLE_ONLY.get() {
+            return finish(usize::MAX);
+        }
+        let (plan, check_starts) = build(0, usize::MAX, memory_limit)?;
+        // An explicit overdue pause authorises a wait for a lasting rank.
+        if !check_starts || space.motion.pause_ticks != 0 {
+            return Ok(plan);
+        }
+        let commits = services.commits;
+        let Some(last) = commits.last() else {
+            return Ok(plan);
+        };
+        // A move can change who closes a gap several births later, so compare
+        // actual starts through the last added wait with the same deadlines.
+        let conflict = |candidate: &Self| {
+            let until = candidate.last_wait(commits, None)?;
+            let available = memory_limit.saturating_sub(candidate.retained_bytes());
+            let Ok((held, _)) = build(usize::MAX, until, available) else {
+                return Some(last.tick);
+            };
+            candidate.last_wait(commits, Some(&held))
+        };
+        let Some(late) = conflict(&plan) else {
+            return Ok(plan);
+        };
+        drop(plan);
+        // Retry once to allow reordering after the last birth or closure.
+        let through = timeline
+            .archives
+            .iter()
+            .flatten()
+            .filter_map(|exit| usize::try_from(exit.start).ok())
+            .chain(timeline.births.iter().map(|&(tick, _)| tick))
+            .filter(|&tick| tick <= last.tick)
+            .fold(late, usize::max);
+        if through < last.tick
+            && let Ok(retry) = finish(through)
+            && conflict(&retry).is_none()
+        {
+            return Ok(retry);
+        }
+        finish(last.tick)
+    }
+
+    /// Only an increase in cumulative wait can put a previously on-time plan behind.
+    fn last_wait(
+        &self,
+        commits: &[crate::tile_planner::Service],
+        held: Option<&Self>,
+    ) -> Option<usize> {
+        let wait = |i: usize| {
+            let tick = commits[i].tick;
+            self.pacing.service_tick(i, tick) - tick
+        };
+        commits
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, commit)| {
+                let previous = index.checked_sub(1).map_or(0, wait);
+                let tick = commit.tick;
+                (wait(index) > previous
+                    && held.is_none_or(|held| {
+                        self.pacing.service_tick(index, tick)
+                            > held.pacing.service_tick(index, tick)
+                    }))
+                .then_some(tick)
+            })
     }
 
     fn plan_events(
         &mut self,
         timeline: Timeline<'_>,
         space: Space,
-        look_ahead: usize,
+        window: &PlanningWindow<'_>,
         (memory_limit, planning_time): (u128, Option<Duration>),
         mut clock: clock::Clock<'_>,
         landed_counts: impl Fn(usize) -> Vec<f32>,
-    ) -> Result<(), crate::tile_planner::Error> {
-        let states = &*changed_states(timeline);
+    ) -> Result<bool, crate::tile_planner::Error> {
+        let states = window.states;
         let opening = &self.opening;
         let mut retained = std::mem::size_of::<Self>() as u128 + opening.heap_bytes();
         check_memory(0, retained, memory_limit)?;
@@ -904,26 +1032,24 @@ impl Program {
         retained +=
             debt.prepare_forecast(timeline, &clock, space, retained, memory_limit);
         let mut wake: Option<usize> = None;
-        let mut membership_changes = membership_ticks(states).peekable();
+        let mut memberships = membership_changes(states).peekable();
         while cursor < states.len() || wake.is_some() {
             let ready =
                 next_event(states, cursor, source_end, wake.take(), &clock, lag);
+            if ready > window.stop_after {
+                break;
+            }
             let first = cursor;
             cursor += states[cursor..].partition_point(|(tick, _)| *tick <= ready);
             let selected = cursor - 1;
             let arrived = debt.advance_clock(&mut clock, ready, events, opening);
+            let retrying = debt.retrying(ready, arrived, events);
             let began = Instant::now();
-            let target_for = |current: &Layout| {
-                event_target(
-                    current,
-                    states,
-                    selected,
-                    space,
-                    ready.saturating_add(look_ahead),
-                    &landed_counts,
-                )
+            let horizon = ready.saturating_add(window.look_ahead);
+            let target_for = |layout: &Layout| {
+                event_target(layout, states, selected, space, horizon, &landed_counts)
             };
-            let (mut current, layout, target, pending_birth) =
+            let (current, layout, target, pending_birth) =
                 current_target(opening, events, arrived, &mut retained, target_for);
             let debt_since = debt.first_inversion(
                 &states[first.min(selected)..=selected],
@@ -944,32 +1070,35 @@ impl Program {
             if target == current {
                 continue;
             }
-            current.allow_title_gap |= target.allow_title_gap;
             let baseline =
                 retained + super::buffer_bytes(events) + clock.retained_bytes();
             let memory = (baseline, memory_limit);
             let budget = super::search::Budget::event(planning_time, began);
+            while memberships.next_if(|(tick, _)| *tick <= ready).is_some() {}
             let attempt = admission::Attempt {
                 current: &current,
                 target: &target,
                 space,
                 clock: &clock,
                 events,
+                archives: timeline.archives,
+                horizon,
                 ready,
                 arrived,
                 layout: clock.layout_ready(layout, ready, source_end),
                 remaining: memory_limit.saturating_sub(baseline),
             };
             let next_layout = if lag == u32::MAX as usize {
-                while membership_changes.next_if(|tick| *tick <= ready).is_some() {}
-                membership_changes.peek().copied()
+                memberships.peek().map(|(tick, _)| *tick)
             } else {
                 (cursor < states.len())
                     .then(|| next_event(states, cursor, source_end, None, &clock, lag))
             };
             let window = admission::Window {
+                fresh: cursor > first,
+                hold: ready <= window.hold_through,
                 counts_at: states[selected].0,
-                forecast_at: ready.saturating_add(look_ahead).min(source_end),
+                forecast_at: horizon.min(source_end),
                 source_end,
                 next_layout,
                 next_change: states.get(cursor).map(|state| state.0),
@@ -985,21 +1114,24 @@ impl Program {
             wake = retry;
             self.worst_planning = self.worst_planning.max(began.elapsed());
             if let Some(event) = event {
+                debt.check_starts |= retrying;
                 event.retain(events, &mut retained, memory_limit, ready)?;
             }
         }
-        self.search_cost = debt.search;
-        retained -= debt.forecast.bytes();
-        drop(debt);
-        self.finish_pacing(clock, retained, memory_limit)
+        self.finish_pacing(clock, debt, retained, memory_limit)
     }
 
     fn finish_pacing(
         &mut self,
         clock: clock::Clock<'_>,
+        debt: admission::Debt,
         retained: u128,
         memory_limit: u128,
-    ) -> Result<(), crate::tile_planner::Error> {
+    ) -> Result<bool, crate::tile_planner::Error> {
+        self.search_cost = debt.search;
+        let check_starts = debt.check_starts;
+        let retained = retained - debt.forecast.bytes();
+        drop(debt);
         let pacing = clock.finish(self.source_end, &self.events);
         self.archive_fades = (0..self.opening.tiles.len())
             .map(|repository| self.archive_fade_interval(repository))
@@ -1024,7 +1156,7 @@ impl Program {
             memory_limit,
         )?;
         self.pacing = pacing;
-        Ok(())
+        Ok(check_starts)
     }
 
     pub fn layout_tick(&self, source: usize) -> usize {
@@ -1039,6 +1171,35 @@ impl Program {
     fn latest_started(&self, tick: usize) -> Option<&Event> {
         let index = self.events.partition_point(|event| event.start <= tick);
         index.checked_sub(1).map(|index| &self.events[index])
+    }
+
+    pub(crate) fn displayed_order(&self, tick: usize) -> Vec<usize> {
+        self.latest_started(tick).map_or_else(
+            || self.opening.order().collect(),
+            |event| event.displayed_order(tick, |_| {}),
+        )
+    }
+
+    pub(crate) fn moving_members(&self, tick: usize) -> impl Iterator<Item = usize> {
+        self.latest_started(tick)
+            .into_iter()
+            .flat_map(move |event| {
+                let sequence = &event.sequence;
+                sequence
+                    .active(tick - event.start)
+                    .into_iter()
+                    .flat_map(move |index| {
+                        sequence.motions[index].members.iter().copied()
+                    })
+            })
+    }
+
+    pub(crate) fn order_held(&self, tick: usize) -> bool {
+        self.reaching(tick).any(|event| {
+            event.holds_order
+                && event.start + event.sequence.ticks <= tick
+                && tick < event.end
+        })
     }
 
     pub fn sample(&self, tick: usize) -> Layout {
@@ -1073,7 +1234,7 @@ impl Program {
                 self.archive_fades[repository].map(|(start, end)| [repository, start, end])
             }).collect::<Vec<_>>(),
             "archive_regions": self.events.iter().filter(|event| {
-                event.start.saturating_sub(usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS).expect("bounded fade")) <= tick
+                event.start.saturating_sub(archive_fade_ticks()) <= tick
                     && tick < event.start + event.sequence.ticks
             }).flat_map(|event| event.sequence.before.tiles.iter().enumerate().filter_map(|(id, tile)| {
                 tile.filter(|_| event.sequence.after.tiles[id].is_none()).map(|tile| {
@@ -1201,10 +1362,8 @@ impl Program {
             event.sequence.before.tiles[repository].is_some()
                 && event.sequence.after.tiles[repository].is_none()
         })?;
-        let duration = usize::try_from(crate::tile_planner::REPOSITORY_FADE_TICKS)
-            .expect("bounded fade");
         let end = event.start;
-        let start = end.saturating_sub(duration);
+        let start = end.saturating_sub(archive_fade_ticks());
         Some((start, end))
     }
 
@@ -1289,6 +1448,10 @@ impl Program {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::*;
+    use crate::tile_planner::{Service, Services};
+    use proptest::prelude::*;
+
     #[test]
     fn an_android_template_tile_accepts_subpixel_rounding_at_five_to_one() {
         let height = 32.0;
@@ -1315,8 +1478,7 @@ pub(crate) mod tests {
             archives: &[None; 2],
         };
         let space = Space::new(4.0, 1.0);
-        let clock =
-            clock::Clock::new(timeline, crate::tile_planner::Services::default());
+        let clock = clock::Clock::new(timeline, Services::default());
         for (same_target, fits, expected) in [
             (true, true, true),
             (false, true, false),
@@ -1337,6 +1499,8 @@ pub(crate) mod tests {
                 space,
                 clock: &clock,
                 events: &[],
+                archives: timeline.archives,
+                horizon: 0,
                 ready: 80,
                 arrived: 110,
                 layout: 120,
@@ -1352,7 +1516,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_reorder_uses_idle_time_or_waits_for_two_busy_commits_then_pauses_the_third() {
-        use crate::tile_planner::{Service, Services};
         let mut rows = vec![vec![11.0, 10.0]; 1200];
         rows[1..].fill(vec![10.0, 11.0]);
         let timeline = Timeline {
@@ -1413,9 +1576,68 @@ pub(crate) mod tests {
                         >= reordered.start + reordered.sequence.ticks
                 );
             } else {
+                assert!(reordered.independent);
                 assert_eq!(pacing.service_tick(0, 1000), 1000);
             }
         }
+    }
+
+    #[test]
+    fn a_swap_hold_cannot_push_the_next_resize_past_a_commit() {
+        // The swap would land at 121, hold until 301 and delay a resize until 317.
+        for (lag, change, tick, swap) in [
+            (100, 121, 262, false),
+            (100, 285, 315, true),
+            (1, 285, 320, true),
+        ] {
+            let mut rows = vec![vec![10.0, 11.0]; 500];
+            rows[0] = vec![11.0, 10.0];
+            rows[change..].fill(vec![9.0, 11.0]);
+            let plan = inversion_with_services(lag, &rows, &[change, tick]);
+            assert_eq!(plan.pacing.service_tick(0, change), change);
+            assert_eq!(plan.pacing.service_tick(1, tick), tick);
+            assert_eq!(plan.independent_move_at(61), swap);
+        }
+    }
+
+    #[test]
+    fn a_partial_reorder_must_leave_time_to_resize_the_remaining_tiles() {
+        let mut rows = vec![vec![8.0, 14.0, 13.0]; 800];
+        rows[0] = vec![10.0, 16.0, 13.0];
+        let plan = inversion_with_services(100, &rows, &[335]);
+        assert_eq!(plan.pacing.service_tick(0, 335), 335);
+    }
+
+    #[test]
+    fn a_pending_return_swap_does_not_resize_during_the_hold() {
+        let mut rows = vec![vec![4.0, 2.0]; 201];
+        rows[1..100].fill(vec![1.0, 2.0]);
+        let plan = inversion_with_services(u32::MAX, &rows, &[200]);
+        let swap = &plan.events[0];
+        assert!(swap.independent && swap.holds_order);
+        for tick in swap.motion_end()..swap.end {
+            assert!(!plan.shifting(tick), "unexpected resize at tick {tick}");
+        }
+    }
+
+    #[test]
+    fn a_share_change_can_use_the_hold_after_a_birth() {
+        let mut rows = vec![vec![11.0, 10.0]; 350];
+        rows[0][1] = 0.0;
+        rows[61..].fill(vec![12.0, 10.0]);
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = 100;
+        let plan = Program::compile(
+            Timeline {
+                live_items: &rows,
+                births: &[(0, 0), (1, 1)],
+                archives: &[None; 2],
+            },
+            space,
+        );
+        let (birth, resize) = (&plan.events[0], &plan.events[1]);
+        assert!(resize.start < birth.end);
+        assert_eq!(resize.end, birth.end);
     }
 
     /// Eight repositories whose sizes reverse after the opening, with a two-tick lag.
@@ -1434,6 +1656,33 @@ pub(crate) mod tests {
             },
             space,
         )
+    }
+
+    /// The reversal's inserts alternate direction. A reversed insert starts from the
+    /// cells its passed rows hold, so none needs a resize first and each takes the
+    /// table's one duration; a resize there moved the rows only for the crossing to
+    /// move them straight back.
+    #[test]
+    fn reversed_inserts_take_one_insert_duration() {
+        let plan = reversal();
+        let ticks = Space::new(4.0, 1.0)
+            .motion
+            .speed
+            .ticks(crate::tile_planner::timing::Move::CrossColumnInsert);
+        let durations: Vec<_> = plan
+            .events
+            .iter()
+            .flat_map(|event| &event.sequence.motions)
+            .filter(|motion| {
+                matches!(motion.motion, super::super::construct::Motion::Across(_))
+            })
+            .map(|motion| motion.end - motion.start)
+            .collect();
+        assert!(durations.len() >= 4, "{durations:?}");
+        assert!(
+            durations.iter().all(|&duration| duration == ticks),
+            "{durations:?}"
+        );
     }
 
     #[test]
@@ -1470,7 +1719,6 @@ pub(crate) mod tests {
         recover: bool,
         targets: &[usize],
     ) -> Program {
-        use crate::tile_planner::{Service, Services};
         let mut rows = vec![vec![12.0, 11.0, 9.0, 10.0]; targets.len() + 1];
         rows[0].swap(2, 3);
         if recover {
@@ -1503,6 +1751,20 @@ pub(crate) mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_zero_order_hold_releases_the_tiles_on_landing() {
+        let motion = crate::tile_planner::MotionOptions {
+            order_hold_ticks: 0,
+            ..Default::default()
+        };
+        let plan = four_tile_budget(motion, false, &[3; 256]);
+        let event = &plan.events[0];
+        let landing = event.start + event.sequence.ticks;
+        assert!(plan.moving_members(landing - 1).next().is_some());
+        assert_eq!(event.end, landing);
+        assert!(!plan.order_held(landing));
     }
 
     #[test]
@@ -1559,18 +1821,16 @@ pub(crate) mod tests {
         assert_eq!(plan.pacing().service_tick(7, 8), 8);
     }
 
-    fn independent_order_during_casts(flight: usize) -> Vec<usize> {
-        use crate::tile_planner::{Service, Services};
+    const TWO_INVERSIONS: [[f32; 4]; 2] =
+        [[13.0, 12.0, 11.0, 10.0], [12.0, 13.0, 10.0, 11.0]];
 
-        let mut rows = vec![vec![12.0, 13.0, 10.0, 11.0]; 201];
-        rows[0] = vec![13.0, 12.0, 11.0, 10.0];
-        let commits: Vec<_> = (1..200)
-            .step_by(10)
-            .map(|tick| Service {
-                tick,
-                repository: 0,
-            })
-            .collect();
+    fn independent_layout_during_casts(
+        [opening, next]: [[f32; 4]; 2],
+        flight: usize,
+        commits: &[Service],
+    ) -> Layout {
+        let mut rows = vec![next.to_vec(); 201];
+        rows[0] = opening.to_vec();
         let mut space = Space::new(4.0, 1.0);
         space.motion.max_reorder_lag = u32::MAX;
         let plan = Program::compile_with_services(
@@ -1583,35 +1843,256 @@ pub(crate) mod tests {
             128 << 20,
             None,
             Services {
-                commits: &commits,
+                commits,
                 lifetime: 12,
                 flight,
             },
         )
         .unwrap();
-        let order: Vec<_> = plan
-            .sample(190)
-            .columns
-            .iter()
-            .flat_map(super::super::columns::Column::members)
-            .collect();
         for (index, service) in commits.iter().enumerate() {
             assert_eq!(
                 plan.pacing().service_tick(index, service.tick),
                 service.tick
             );
         }
-        order
+        plan.sample(190)
     }
 
+    #[test]
+    fn unlimited_lag_corrects_first_place_before_the_column_cut() {
+        let counts = [[4.0, 3.0, 2.0, 1.0], [12.0, 13.0, 11.0, 10.0]];
+        let commits = [Service {
+            tick: 71,
+            repository: 3,
+        }];
+        let held = independent_layout_during_casts(counts, 12, &commits);
+        assert_eq!(held.columns[0].members().collect::<Vec<_>>(), [1]);
+        assert_eq!(held.order().collect::<Vec<_>>(), [1, 0, 2, 3]);
+    }
+
+    /// The pair away from the served tile sorts while its rays land, whether the casts
+    /// form one visit or separate ones, since the move delays no commit.
     #[test]
     fn a_busy_inversion_leaves_an_independent_pair_free_to_sort() {
-        assert_eq!(independent_order_during_casts(12), [0, 1, 3, 2]);
+        let commits: Vec<_> = (1..200)
+            .step_by(10)
+            .map(|tick| Service {
+                tick,
+                repository: 0,
+            })
+            .collect();
+        for flight in [1, 12] {
+            assert_eq!(
+                independent_layout_during_casts(TWO_INVERSIONS, flight, &commits)
+                    .order()
+                    .collect::<Vec<_>>(),
+                [0, 1, 3, 2]
+            );
+        }
+    }
+
+    /// At tick 61 the first pair must wait for a ray until tick 63, but the
+    /// second pair can swap before its next commit at tick 131.
+    #[test]
+    fn an_immediate_swap_beats_a_later_slot_for_the_whole_route() {
+        let commits =
+            [(51, 0), (131, 2)].map(|(tick, repository)| Service { tick, repository });
+        assert_eq!(
+            independent_layout_during_casts(TWO_INVERSIONS, 12, &commits)
+                .order()
+                .collect::<Vec<_>>(),
+            [0, 1, 3, 2]
+        );
     }
 
     #[test]
-    fn an_independent_move_waits_when_rays_land_between_casts() {
-        assert_eq!(independent_order_during_casts(1), [0, 1, 2, 3]);
+    fn a_tail_birth_does_not_make_a_commit_wait_for_a_transfer() {
+        let mut rows = vec![vec![3.0, 2.0, 1.0]; 101];
+        rows[0][2] = 0.0;
+        let commits =
+            [(2, 0), (91, 2)].map(|(tick, repository)| Service { tick, repository });
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_items: &rows,
+                births: &[(0, 0), (0, 0), (1, 1)],
+                archives: &[None; 3],
+            },
+            space,
+            128 << 20,
+            None,
+            Services {
+                commits: &commits,
+                lifetime: 12,
+                flight: 12,
+            },
+        )
+        .unwrap();
+        assert!(plan.events[0].sequence.resizes_in_place());
+        for (index, commit) in commits.iter().enumerate() {
+            assert_eq!(plan.pacing.service_tick(index, commit.tick), commit.tick);
+        }
+    }
+
+    fn steady_births<const TILES: usize>(
+        spacing: usize,
+    ) -> (Vec<Vec<f32>>, [(usize, usize); TILES]) {
+        let mut counts = [80.0; TILES];
+        counts[0] = 120.0;
+        counts[1] = 40.0;
+        let mut rows = Vec::new();
+        let mut live = vec![0.0; TILES];
+        let births = std::array::from_fn(|id| {
+            let tick = rows.len();
+            live[id] = counts[id];
+            rows.extend(std::iter::repeat_n(live.clone(), spacing));
+            (tick, tick)
+        });
+        (rows, births)
+    }
+
+    #[test]
+    fn steady_births_at_unlimited_lag_spread_tiles_across_columns() {
+        const TILES: usize = 64;
+        let (rows, births) = steady_births::<TILES>(60);
+        let counts = rows.last().unwrap();
+        let timeline = Timeline {
+            live_items: &rows,
+            births: &births,
+            archives: &[None; TILES],
+        };
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let plan = admission::lifecycle_only(|| Program::compile(timeline, space));
+
+        let mut spreads = Vec::new();
+        for event in &plan.events {
+            let held = &event.sequence.after;
+            let tiles = held.order().count();
+            let depth = held.column_depth();
+            if tiles == 7 {
+                // A 3/4 split fits the shares a full-height seventh tile would miss.
+                assert!(depth <= 4);
+                assert_eq!(endpoint::width_inversions(held), 0);
+                let area = |id: usize| held.tiles[id].unwrap().area();
+                let mean = held.order().map(area).sum::<f32>()
+                    / held.order().map(|id| counts[id]).sum::<f32>();
+                for id in held.order() {
+                    let error = (area(id) / counts[id] / mean - 1.0).abs();
+                    assert!(f64::from(error) <= endpoint::SHARE_TOLERANCE);
+                }
+            } else if depth * 2 > tiles {
+                let goal = endpoint::select(
+                    space,
+                    counts,
+                    &active(timeline, event.source),
+                    &event.sequence.before,
+                );
+                assert!(
+                    goal.column_depth() * 2 > tiles,
+                    "{depth} of {tiles} tiles in one column"
+                );
+            }
+
+            let mut smallest = f32::INFINITY;
+            let mut largest = 0.0_f32;
+            for id in held.order() {
+                let per_item = held.tiles[id].unwrap().area() / counts[id];
+                smallest = smallest.min(per_item);
+                largest = largest.max(per_item);
+            }
+            spreads.push(largest / smallest);
+        }
+        assert_eq!(spreads.len(), TILES - 1);
+        spreads.sort_unstable_by(f32::total_cmp);
+        let median = spreads[spreads.len() / 2];
+        assert!(median <= 1.2 / 0.8, "median area per item spread {median}");
+    }
+
+    #[test]
+    fn reorders_between_steady_births_add_no_commit_wait_at_unlimited_lag() {
+        const TILES: usize = 24;
+        let (rows, births) = steady_births::<TILES>(300);
+        let commits: Vec<_> = births
+            .iter()
+            .enumerate()
+            .flat_map(|(id, &(tick, _))| [(tick + 60, id), (tick + 240, 0)])
+            .map(|(tick, repository)| Service { tick, repository })
+            .collect();
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let compile = || {
+            Program::compile_with_services(
+                Timeline {
+                    live_items: &rows,
+                    births: &births,
+                    archives: &[None; TILES],
+                },
+                space,
+                128 << 20,
+                None,
+                Services {
+                    commits: &commits,
+                    lifetime: 12,
+                    flight: 12,
+                },
+            )
+            .unwrap()
+        };
+        let full = compile();
+        let lifecycle = admission::lifecycle_only(compile);
+        assert!(full.events.iter().any(|event| event.independent));
+        for (index, commit) in commits.iter().enumerate() {
+            assert_eq!(
+                full.pacing().service_tick(index, commit.tick),
+                lifecycle.pacing().service_tick(index, commit.tick),
+                "commit {index}"
+            );
+        }
+    }
+
+    /// With eighty tiles, as in real histories, a discretionary move tried while rays
+    /// land must not search for an improved route: each try would spend the event's
+    /// whole planning time, and the tries repeat on every retry tick.
+    #[test]
+    fn discretionary_tries_among_eighty_tiles_search_only_for_ranked_events() {
+        let sorted: Vec<f32> =
+            (0..80u8).map(|tile| f32::from(200 - 2 * tile)).collect();
+        let mut inverted = sorted.clone();
+        inverted.swap(78, 79);
+        let mut rows = vec![inverted; 201];
+        rows[0] = sorted;
+        let commits: Vec<_> = (1..200)
+            .step_by(10)
+            .map(|tick| Service {
+                tick,
+                repository: 0,
+            })
+            .collect();
+        let mut space = Space::new(16.0, 9.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        super::super::search::ROUTE_SEARCHES.set(0);
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_items: &rows,
+                births: &[(0, 0); 80],
+                archives: &[None; 80],
+            },
+            space,
+            1 << 30,
+            Some(Duration::from_millis(50)),
+            Services {
+                commits: &commits,
+                lifetime: 12,
+                flight: 12,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::search::ROUTE_SEARCHES.get(),
+            plan.search_cost.searches
+        );
     }
 
     pub(crate) fn inversion_with_services(
@@ -1621,7 +2102,7 @@ pub(crate) mod tests {
     ) -> Program {
         let commits: Vec<_> = ticks
             .iter()
-            .map(|&tick| crate::tile_planner::Service {
+            .map(|&tick| Service {
                 tick,
                 repository: 0,
             })
@@ -1631,19 +2112,63 @@ pub(crate) mod tests {
         Program::compile_with_services(
             Timeline {
                 live_items: rows,
-                births: &[(0, 0); 2],
-                archives: &[None; 2],
+                births: &vec![(0, 0); rows[0].len()],
+                archives: &vec![None; rows[0].len()],
             },
             space,
             128 << 20,
             None,
-            crate::tile_planner::Services {
+            Services {
                 commits: &commits,
                 lifetime: 12,
                 flight: 12,
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_rank_gain_does_not_strand_a_width_constrained_route() {
+        use super::super::topology::Slots;
+
+        let counts = [1.0, 2.0, 2.0];
+        let mut rows = vec![counts.to_vec(); 2201];
+        rows[0] = vec![3.0, 2.0, 1.0];
+        rows[901..1801].fill(vec![2.0, 3.0, 3.0]);
+        let ticks = [700, 1400, 2100];
+        for lag in [1, u32::MAX] {
+            let plan = inversion_with_services(lag, &rows, &ticks);
+            let goal = endpoint::select(plan.space, &counts, &[true; 3], &plan.opening);
+            assert_eq!(Slots::from_layout(&goal).rank_distances(&counts), [0, 1, 1]);
+            let gain = Slots::from_layout(&plan.events[0].sequence.after);
+            assert_eq!(gain.rank_distances(&counts), [0; 3]);
+            assert_eq!(plan.sample(ticks[0]).columns, goal.columns);
+            assert!(
+                plan.events[1..]
+                    .iter()
+                    .all(|event| event.sequence.after.columns == goal.columns)
+            );
+            for (index, tick) in ticks.into_iter().enumerate() {
+                assert_eq!(plan.pacing().service_tick(index, tick), tick);
+            }
+        }
+    }
+
+    #[test]
+    fn a_finite_lag_seam_swap_keeps_serving_the_snake_turn() {
+        let mut rows = vec![vec![11.0, 12.0, 10.0, 13.0]; 801];
+        rows[0] = vec![12.0, 13.0, 11.0, 10.0];
+        let ticks = [70, 90, 700];
+        let plan = inversion_with_services(2, &rows, &ticks);
+        let swap = &plan.events[0].sequence;
+        assert_eq!(swap.before.order().collect::<Vec<_>>(), [1, 0, 2, 3]);
+        assert_eq!(swap.after.order().collect::<Vec<_>>(), [3, 0, 2, 1]);
+        for &tick in &ticks[..2] {
+            assert!(plan.independent_move_at(tick));
+        }
+        for (index, tick) in ticks.into_iter().enumerate() {
+            assert_eq!(plan.pacing().service_tick(index, tick), tick);
+        }
     }
 
     #[test]
@@ -1683,7 +2208,7 @@ pub(crate) mod tests {
         let mut rows = vec![vec![11.0, 10.0]; 120];
         rows[1..].fill(vec![10.0, 11.0]);
         let commits: Vec<_> = (62..=80)
-            .map(|tick| crate::tile_planner::Service {
+            .map(|tick| Service {
                 tick,
                 repository: 0,
             })
@@ -1697,7 +2222,7 @@ pub(crate) mod tests {
         space.motion.max_reorder_lag = 5;
         let clock = clock::Clock::new(
             timeline,
-            crate::tile_planner::Services {
+            Services {
                 commits: &commits,
                 lifetime: 12,
                 flight: 12,
@@ -1710,6 +2235,8 @@ pub(crate) mod tests {
             space,
             clock: &clock,
             events: &[],
+            archives: timeline.archives,
+            horizon: 0,
             ready: 61,
             arrived: 61,
             layout: 61,
@@ -1722,6 +2249,68 @@ pub(crate) mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn a_late_birth_does_not_settle_an_out_of_aspect_reorder_stage() {
+        use super::super::{sequence::Group, topology::Slots};
+
+        let space = Space::new(4.0, 1.0);
+        let counts = [10.0, 20.0, 1.0];
+        let empty = Layout {
+            tiles: vec![None; 3],
+            gutters: vec![None; 3],
+            ..Layout::default()
+        };
+        let before = endpoint::select(space, &counts, &[true, true, false], &empty);
+        let mut builder = Builder::new(before.clone(), space);
+        let mut stage = before.clone();
+        let split = builder.field.low.x + 100.0;
+        builder.column(&mut stage, &[1], 0, builder.field.low.x, split, None);
+        builder.column(&mut stage, &[0], 1, split, builder.field.high.x, None);
+        assert!(!geometry_is_legal(&stage));
+        builder.resize(stage.clone());
+        let first = Group::new(builder.moves.len(), &before, &stage);
+        let after =
+            endpoint::select(space, &[20.0, 10.0, 1.0], &[true, true, false], &before);
+        assert_ne!(Slots::from_layout(&after), Slots::from_layout(&stage));
+        let reorder = super::super::successors::construct(
+            &stage,
+            &after,
+            space,
+            super::super::topology::Action::SettledSwap(0, 1),
+        )
+        .unwrap();
+        builder.moves.extend(reorder.moves);
+        let mut end = Builder::new(reorder.current, space);
+        end.resize(after.clone());
+        builder.moves.extend(end.moves);
+        let groups = vec![first, Group::new(builder.moves.len(), &stage, &after)];
+        let sequence = Sequence::grouped(
+            before.clone(),
+            after,
+            builder
+                .moves
+                .into_iter()
+                .filter_map(super::super::sequence::Compact::new)
+                .collect(),
+            groups,
+        );
+        let mut events = [Event::scheduled(
+            1,
+            1,
+            1,
+            sequence,
+            None,
+            space.motion.order_hold_ticks,
+        )];
+        let (current, _, target, _) =
+            current_target(&before, &mut events, 2, &mut 100_000_000, |current| {
+                (endpoint::select(space, &counts, &[true; 3], current), None)
+            });
+        assert!(geometry_is_legal(&current));
+        assert!(current.tiles[2].is_none());
+        assert!(target.tiles[2].is_some());
     }
 
     #[test]
@@ -1784,8 +2373,426 @@ pub(crate) mod tests {
             source_tick: 10, retained, limit: reported,
         } if retained > limit && reported == limit));
     }
-    use super::*;
-    use proptest::prelude::*;
+
+    fn check_service_history(
+        space: Space,
+        timeline: Timeline<'_>,
+        commits: &[Service],
+    ) -> Program {
+        let compile = || {
+            Program::compile_with_services(
+                timeline,
+                space,
+                512 << 20,
+                None,
+                Services {
+                    commits,
+                    lifetime: 158,
+                    flight: 55,
+                },
+            )
+            .unwrap()
+        };
+        let full = compile();
+        let lifecycle = admission::lifecycle_only(compile);
+        for event in &full.events {
+            event.sequence.audit(space);
+        }
+        for (index, commit) in commits.iter().enumerate() {
+            let actual = full.pacing.service_tick(index, commit.tick);
+            let expected = lifecycle.pacing.service_tick(index, commit.tick);
+            assert!(
+                actual <= expected,
+                "lag {} commit {index} at {} started at {actual} vs {expected}",
+                space.motion.max_reorder_lag,
+                commit.tick
+            );
+        }
+        full
+    }
+
+    fn check_third_tile_birth<const N: usize>(
+        rows: &[Vec<f32>],
+        birth: usize,
+        commits: [(usize, usize); N],
+    ) -> Program {
+        let timeline = Timeline {
+            live_items: rows,
+            births: &[(0, 0), (0, 0), (birth, birth)],
+            archives: &[None; 3],
+        };
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let commits = commits.map(|(tick, repository)| Service { tick, repository });
+        check_service_history(space, timeline, &commits)
+    }
+
+    #[test]
+    fn retrying_a_late_birth_releases_moves_before_the_next_commit() {
+        let birth = 175;
+        let next = 225;
+        let mut rows = vec![vec![4.0, 2.0, 0.0]; 70];
+        rows[0][0] = 3.0;
+        rows.resize(110, vec![4.0, 5.0, 0.0]);
+        rows.resize(birth, vec![4.0, 6.0, 0.0]);
+        rows.resize(next + 1, vec![4.0, 6.0, 2.0]);
+        let commits = [(70, 1), (birth, 2), (next, 2)];
+        let plan = check_third_tile_birth(&rows, birth, commits);
+        assert_eq!(plan.hold_through, birth);
+    }
+
+    #[test]
+    fn a_late_final_birth_falls_back_to_holding_discretionary_moves() {
+        let last = 100;
+        let mut rows = vec![vec![6.0, 5.0, 0.0]; last];
+        rows[0][0] = 7.0;
+        rows.push(vec![6.0, 5.0, 7.0]);
+        let plan = check_third_tile_birth(&rows, last, [(last, 2)]);
+        assert_eq!(plan.hold_through, last);
+    }
+
+    fn exit_at(archive: usize) -> crate::tile_planner::RepositoryExit {
+        let start = u64::try_from(archive).unwrap();
+        crate::tile_planner::RepositoryExit {
+            start,
+            end: start + 240,
+        }
+    }
+
+    #[test]
+    fn a_swap_leaves_time_for_the_archive_before_the_next_birth() {
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        for hold in [space.motion.order_hold_ticks, 3600] {
+            space.motion.order_hold_ticks = hold;
+            // Landing at 121 leaves exactly 150 stationary ticks before closure at 271.
+            for (archive, gap, fits) in
+                [(270, 20, false), (271, 20, true), (271, 0, true)]
+            {
+                let birth = archive + gap;
+                let mut rows = vec![vec![10.0, 11.0, 0.0]; 500];
+                rows[0] = vec![11.0, 10.0, 0.0];
+                rows[archive..birth].fill(vec![0.0, 11.0, 0.0]);
+                rows[birth..].fill(vec![0.0, 11.0, 2.0]);
+                let timeline = Timeline {
+                    live_items: &rows,
+                    births: &[(0, 0), (0, 0), (birth, birth)],
+                    archives: &[Some(exit_at(archive)), None, None],
+                };
+                let commits = [Service {
+                    tick: birth,
+                    repository: 2,
+                }];
+                let plan = check_service_history(space, timeline, &commits);
+                assert_eq!(plan.independent_move_at(61), fits);
+                assert_eq!(plan.archive_fades[0].unwrap().1, archive);
+            }
+        }
+    }
+
+    fn archive_third_tile<const N: usize>(
+        opening: [f32; N],
+        mut next: [f32; N],
+        archive: usize,
+        commit: Service,
+    ) -> Program {
+        let mut rows = vec![next.to_vec(); archive];
+        rows[0] = opening.to_vec();
+        next[2] = 0.0;
+        rows.resize(archive + 400, next.to_vec());
+        let mut archives = [None; N];
+        archives[2] = Some(exit_at(archive));
+        let timeline = Timeline {
+            live_items: &rows,
+            births: &[(0, 0); N],
+            archives: &archives,
+        };
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let plan = check_service_history(space, timeline, &[commit]);
+        assert_eq!(plan.hold_through, 0, "refuse the swap at admission");
+        plan
+    }
+
+    #[test]
+    fn changing_columns_without_changing_rank_still_leaves_time_to_fade() {
+        let plan = archive_third_tile(
+            [97.0, 95.0, 14.0],
+            [63.0, 57.0, 49.0],
+            230,
+            Service {
+                tick: 230,
+                repository: 0,
+            },
+        );
+        assert_eq!(plan.archive_fades[2], Some((80, 230)));
+    }
+
+    #[test]
+    fn other_tiles_can_swap_while_a_stationary_tile_fades() {
+        let plan = archive_third_tile(
+            [3.0, 2.0, 1.0],
+            [2.0, 3.0, 1.0],
+            230,
+            Service {
+                tick: 290,
+                repository: 1,
+            },
+        );
+        assert!(plan.independent_move_at(80));
+        assert_eq!(plan.archive_fades[2], Some((80, 230)));
+        let frozen = plan.sample(80).tiles[2].unwrap();
+        for tick in 81..230 {
+            assert_eq!(plan.sample(tick).tiles[2], Some(frozen));
+        }
+    }
+
+    #[test]
+    fn a_seam_swap_cannot_make_a_busy_tile_close_the_gap() {
+        archive_third_tile(
+            [3.0, 2.0, 1.0],
+            [2.0, 3.0, 1.0],
+            230,
+            Service {
+                tick: 230,
+                repository: 0,
+            },
+        );
+    }
+
+    #[test]
+    fn a_swap_before_the_fade_cannot_change_the_busy_neighbour_in_a_column() {
+        archive_third_tile(
+            [20.0, 19.0, 18.0, 17.0, 16.0],
+            [19.0, 20.0, 18.0, 17.0, 16.0],
+            450,
+            Service {
+                tick: 450,
+                repository: 0,
+            },
+        );
+    }
+
+    #[test]
+    fn replanning_a_pending_closure_does_not_restart_the_fade() {
+        let mut rows = vec![vec![20.0, 19.0, 18.0]; 150];
+        rows.resize(230, vec![20.0, 19.0, 28.0]);
+        rows.resize(250, vec![20.0, 0.0, 28.0]);
+        rows.resize(260, vec![0.0, 0.0, 28.0]);
+        rows.resize(700, vec![0.0, 0.0, 31.0]);
+        let timeline = Timeline {
+            live_items: &rows,
+            births: &[(0, 0); 3],
+            archives: &[Some(exit_at(250)), Some(exit_at(230)), None],
+        };
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let commits = [150, 620].map(|tick| Service {
+            tick,
+            repository: 2,
+        });
+        let plan = check_service_history(space, timeline, &commits);
+        let first = plan
+            .events
+            .iter()
+            .find(|event| event.sequence.closes_in_place())
+            .unwrap();
+        assert_eq!(plan.archive_fades[0].unwrap().0, first.motion_end());
+    }
+
+    type CountChanges = (Vec<u8>, Vec<(usize, usize, i16)>);
+
+    fn count_changes() -> impl Strategy<Value = CountChanges> {
+        (3_usize..=8).prop_flat_map(|repositories| {
+            (
+                prop::collection::vec(1_u8..100, repositories),
+                prop::collection::vec(
+                    (1_usize..80, 0..repositories, -30_i16..50),
+                    1..40,
+                ),
+            )
+        })
+    }
+
+    /// Count rows and commits for 3 to 8 repositories whose counts change only at
+    /// commits, which arrive 1 to 79 ticks apart.
+    fn count_history() -> impl Strategy<Value = (Vec<Vec<f32>>, Vec<Service>)> {
+        count_changes().prop_map(|(initial, changes)| {
+            let mut counts: Vec<f32> = initial.into_iter().map(f32::from).collect();
+            let mut rows = vec![counts.clone()];
+            let mut commits = Vec::new();
+            for (gap, repository, delta) in changes {
+                rows.extend(std::iter::repeat_n(counts.clone(), gap - 1));
+                counts[repository] = (counts[repository] + f32::from(delta)).max(1.0);
+                commits.push(Service {
+                    tick: rows.len(),
+                    repository,
+                });
+                rows.push(counts.clone());
+            }
+            rows.extend(std::iter::repeat_n(counts, 600));
+            (rows, commits)
+        })
+    }
+
+    fn mixed_history() -> impl Strategy<Value = (CountChanges, Vec<(usize, usize)>)> {
+        count_changes().prop_flat_map(|changes| {
+            let temporary = changes.0.len() - 2;
+            (
+                Just(changes),
+                prop::collection::vec((1_usize..1200, 160_usize..1500), temporary),
+            )
+        })
+    }
+
+    fn check_mixed_history((initial, changes): CountChanges, lives: &[(usize, usize)]) {
+        let mut births = vec![(0, 0); initial.len()];
+        let mut archives = vec![None; initial.len()];
+        let mut marks = Vec::new();
+        let mut end = 0;
+        for (id, &(birth, life)) in (2..).zip(lives) {
+            births[id] = (birth, birth);
+            archives[id] = Some(exit_at(birth + life));
+            marks.push((birth, id, 0));
+            end = end.max(birth + life);
+        }
+        let mut tick = 0;
+        for (gap, id, delta) in changes {
+            tick += gap;
+            if tick >= births[id].0
+                && archives[id].is_none_or(|exit| {
+                    u64::try_from(tick + archive_fade_ticks()).unwrap() <= exit.start
+                })
+            {
+                marks.push((tick, id, delta));
+            }
+        }
+        marks.sort_by_key(|&(tick, ..)| tick);
+        let mut counts: Vec<_> = initial.into_iter().map(f32::from).collect();
+        let mut rows = Vec::new();
+        let mut commits = Vec::new();
+        for (tick, repository, delta) in marks {
+            rows.resize(tick, counts.clone());
+            counts[repository] = (counts[repository] + f32::from(delta)).max(1.0);
+            commits.push(Service { tick, repository });
+        }
+        // Three states exercise both orders even if the first counts already match.
+        let quiet = rows.len().max(end) + 600;
+        rows.resize(quiet, counts.clone());
+        for (tick, size) in [(quiet, 1.0), (quiet + 600, 3.0), (quiet + 1200, 1.0)] {
+            counts[..2].copy_from_slice(&[size, 2.0]);
+            commits.push(Service {
+                tick,
+                repository: 0,
+            });
+            rows.resize(tick + 600, counts.clone());
+        }
+        commits.push(Service {
+            tick: rows.len() - 1,
+            repository: 1,
+        });
+        for (id, &(birth, life)) in (2..).zip(lives) {
+            for row in &mut rows[..birth] {
+                row[id] = 0.0;
+            }
+            for row in &mut rows[birth + life..] {
+                row[id] = 0.0;
+            }
+        }
+        let timeline = Timeline {
+            live_items: &rows,
+            births: &births,
+            archives: &archives,
+        };
+        for lag in [u32::MAX, 100] {
+            let mut space = Space::new(4.0, 1.0);
+            space.motion.max_reorder_lag = lag;
+            let full = check_service_history(space, timeline, &commits);
+            assert!(
+                full.events
+                    .iter()
+                    .any(|event| event.independent && event.sequence.ticks > 0),
+                "no discretionary move at lag {lag}"
+            );
+        }
+    }
+
+    /// The longest run of ticks over which `disordered` holds for the sampled layout.
+    fn longest_run(plan: &Program, disordered: impl Fn(&Layout) -> bool) -> usize {
+        let (mut run, mut longest) = (0, 0);
+        for tick in 0..=plan.last_tick() {
+            run = if disordered(&plan.sample(tick)) {
+                run + 1
+            } else {
+                0
+            };
+            longest = longest.max(run);
+        }
+        longest
+    }
+
+    proptest! {
+        #![proptest_config(crate::tile_planner::property_config(4))]
+
+        #[test]
+        fn count_changes_add_no_wait((rows, commits) in count_history()) {
+            let repositories = rows[0].len();
+            let timeline = Timeline {
+                live_items: &rows,
+                births: &vec![(0, 0); repositories],
+                archives: &vec![None; repositories],
+            };
+            let mut space = Space::new(4.0, 1.0);
+            space.motion.max_reorder_lag = u32::MAX;
+            let full = check_service_history(space, timeline, &commits);
+            let width = longest_run(&full, |layout| endpoint::width_inversions(layout) > 0);
+            let area = longest_run(&full, |layout| {
+                super::super::motion_checks::width_then_area_order(layout).is_err()
+            });
+            eprintln!("longest width inversion {width} ticks, width or area {area} ticks");
+        }
+
+        #[test]
+        fn discretionary_moves_add_no_wait((changes, lives) in mixed_history()) {
+            check_mixed_history(changes, &lives);
+        }
+
+        #[test]
+        fn a_return_swap_leaves_room_for_the_fade(
+            archive in 556_usize..=630,
+            gap in 20_usize..=120,
+            offset in 0_usize..20,
+            size in 1_u8..100,
+        ) {
+            let birth = archive + gap;
+            let mut rows = vec![vec![11.0, 10.0, 0.0]; archive];
+            // A 150-tick fade allows closure at 556 after the resize ends at 406
+            // or at 600 after the return swap ends at 450.
+            rows[1..330].fill(vec![10.0, 11.0, 0.0]);
+            rows.resize(birth, vec![0.0, 10.0, 0.0]);
+            rows.resize(birth + 92, vec![0.0, 10.0, f32::from(size)]);
+            let commits = [
+                Service { tick: 150, repository: 1 },
+                Service { tick: archive + offset, repository: 1 },
+                Service { tick: birth, repository: 1 },
+                Service { tick: birth + 91, repository: 2 },
+            ];
+            let timeline = Timeline {
+                live_items: &rows,
+                births: &[(0, 0), (0, 0), (birth, birth + 90)],
+                archives: &[Some(exit_at(archive)), None, None],
+            };
+            for lag in [u32::MAX, 100] {
+                let mut space = Space::new(4.0, 1.0);
+                space.motion.max_reorder_lag = lag;
+                let full = check_service_history(space, timeline, &commits);
+                let moved = full.events.iter()
+                    .any(|event| event.independent && event.start < archive);
+                prop_assert!(moved, "no independent move before the archive at lag {}", lag);
+                prop_assert_eq!(full.archive_fades[0].unwrap().1, archive, "lag {}", lag);
+            }
+        }
+    }
 
     #[test]
     fn nearby_archive_and_birth_do_not_move_survivors_out_and_back() {
@@ -2249,19 +3256,20 @@ pub(crate) mod tests {
         for row in &mut rows[62..] {
             *row = vec![3.0, 4.0, 1.0, 2.0];
         }
-        let services = [(1, 0), (62, 2)].map(|(tick, repository)| {
-            crate::tile_planner::Service { tick, repository }
-        });
+        let services =
+            [(1, 0), (62, 2)].map(|(tick, repository)| Service { tick, repository });
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.order_hold_ticks = 45;
         let plan = Program::compile_with_services(
             Timeline {
                 live_items: &rows,
                 births: &[(0, 0); 4],
                 archives: &[None; 4],
             },
-            Space::new(4.0, 1.0),
+            space,
             128 * 1024 * 1024,
             None,
-            crate::tile_planner::Services {
+            Services {
                 commits: &services,
                 lifetime: 0,
                 flight: 0,
@@ -2271,8 +3279,14 @@ pub(crate) mod tests {
         let first = &plan.events[0];
         let moving_end = first.start + first.sequence.ticks;
         assert!(first.start < 122 && 122 < moving_end);
-        assert_eq!(first.end, moving_end + ORDER_HOLD_TICKS);
+        assert_eq!(first.end, moving_end + 45);
         assert!(plan.events[1].start >= first.end);
+        assert!(plan.moving_members(moving_end - 1).next().is_some());
+        assert!(!plan.order_held(moving_end - 1));
+        assert!(plan.moving_members(moving_end).next().is_none());
+        assert!(plan.order_held(moving_end));
+        assert!(plan.order_held(first.end - 1));
+        assert!(!plan.order_held(first.end));
         assert_eq!(plan.source_tick(moving_end + 30), moving_end + 30);
     }
     #[test]
@@ -2283,17 +3297,16 @@ pub(crate) mod tests {
         space.motion.speed = crate::tile_planner::MotionSpeed(0.5);
         let mut rows = vec![vec![6.0, 5.0, 4.0, 3.0, 2.0, 0.0]; 501];
         for row in &mut rows[1..62] {
-            *row = vec![4.0, 5.0, 6.0, 3.0, 2.0, 0.0];
+            *row = vec![5.0, 6.0, 3.0, 4.0, 2.0, 0.0];
         }
         for row in &mut rows[62..123] {
-            *row = vec![4.0, 5.0, 6.0, 3.0, 2.0, 1.0];
+            *row = vec![5.0, 6.0, 3.0, 4.0, 2.0, 1.0];
         }
         for row in &mut rows[123..] {
-            *row = vec![4.0, 5.0, 6.0, 3.0, 1.0, 2.0];
+            *row = vec![5.0, 6.0, 3.0, 4.0, 1.0, 2.0];
         }
-        let services = [(1, 0), (62, 5), (123, 5), (184, 0), (185, 5)].map(
-            |(tick, repository)| crate::tile_planner::Service { tick, repository },
-        );
+        let services = [(1, 0), (62, 5), (123, 5), (184, 0), (185, 5)]
+            .map(|(tick, repository)| Service { tick, repository });
         let plan = Program::compile_with_services(
             Timeline {
                 live_items: &rows,
@@ -2303,7 +3316,7 @@ pub(crate) mod tests {
             space,
             128 * 1024 * 1024,
             None,
-            crate::tile_planner::Services {
+            Services {
                 commits: &services,
                 lifetime: 0,
                 flight: 0,
@@ -2380,7 +3393,7 @@ pub(crate) mod tests {
                 space,
                 2 * 1024 * 1024 * 1024,
                 Some(std::time::Duration::from_nanos(nanoseconds)),
-                crate::tile_planner::Services::default(),
+                Services::default(),
             )
             .unwrap();
             super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
@@ -2418,7 +3431,7 @@ pub(crate) mod tests {
             Space::new(4.0, 1.0),
             2 * 1024 * 1024 * 1024,
             None,
-            crate::tile_planner::Services::default(),
+            Services::default(),
         );
         super::super::search::BACKSTOP_WORK.set(None);
         let plan = plan.unwrap();
@@ -2448,108 +3461,10 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn a_deferred_birth_opens_a_column_when_the_last_one_is_full() {
-        let mut rows = vec![vec![10.0; 6]; 400];
-        for row in &mut rows[..200] {
-            row[5] = 0.0;
-        }
-        let births = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (110, 200)];
-        // Heads 200 px tall leave room for three rows in a column.
-        let heads = [glam::Vec2::new(26.0, 200.0); 6];
-        super::super::search::BACKSTOP_WORK.set(Some(0));
-        let plan = Program::compile_bounded(
-            Timeline {
-                live_items: &rows,
-                births: &births,
-                archives: &[None; 6],
-            },
-            Space::new(4.0, 1.0),
-            MEMBERSHIP_LOOK_AHEAD_TICKS,
-            2 * 1024 * 1024 * 1024,
-            None,
-            crate::tile_planner::Services::default(),
-            &heads,
-        );
-        super::super::search::BACKSTOP_WORK.set(None);
-        let plan = plan.unwrap();
-        let columns = |layout| super::super::topology::Slots::from_layout(layout).0;
-        assert_eq!(columns(&plan.opening), [vec![0, 1], vec![2, 3, 4]]);
-        assert_eq!(
-            columns(&plan.events[0].sequence.after),
-            [vec![0, 1], vec![2, 3, 4], vec![5]]
-        );
-        super::super::motion_checks::hard(&plan, plan.field(), 4.0, rows.len())
-            .unwrap();
-    }
-
-    /// Three equal repositories, the last born at tick 200 beside a first whose
-    /// title is 1,000 px wide, with every title `title_height` px tall.
-    fn birth_beside_a_wide_title(
-        title_height: f32,
-    ) -> Result<Program, crate::tile_planner::Error> {
-        let mut rows = vec![vec![10.0; 3]; 400];
-        for row in &mut rows[..200] {
-            row[2] = 0.0;
-        }
-        let mut heads = [glam::Vec2::new(26.0, title_height); 3];
-        heads[0].x = 1000.0;
-        Program::compile_bounded(
-            Timeline {
-                live_items: &rows,
-                births: &[(0, 0), (0, 0), (200, 300)],
-                archives: &[None; 3],
-            },
-            Space::new(4.0, 1.0),
-            MEMBERSHIP_LOOK_AHEAD_TICKS,
-            2 * 1024 * 1024 * 1024,
-            None,
-            crate::tile_planner::Services::default(),
-            &heads,
-        )
-    }
-
-    fn assert_settled_beside_the_wide_title(plan: &Program) {
-        let settled = plan.sample(plan.last_tick());
-        assert_eq!(
-            super::super::topology::Slots::from_layout(&settled).0,
-            [vec![0], vec![1, 2]]
-        );
-        assert!(settled.heads_fit());
-        for tile in settled.tiles.iter().flatten() {
-            assert!((0.5..=5.0).contains(&tile.ground_aspect()), "{tile:?}");
-        }
-        super::super::motion_checks::hard(plan, plan.field(), 4.0, 400).unwrap();
-        for event in &plan.events {
-            event.sequence.audit(Space::new(4.0, 1.0));
-        }
-    }
-
-    #[test]
-    fn a_birth_beside_a_wide_title_reaches_the_sorted_layout() {
-        for title_height in [200.0, 220.0] {
-            DEFERRED_REORDERS.set(0);
-            let plan = birth_beside_a_wide_title(title_height).unwrap();
-            assert_eq!(DEFERRED_REORDERS.get(), 0, "{title_height}");
-            assert_settled_beside_the_wide_title(&plan);
-        }
-    }
-
-    #[test]
-    fn a_deferred_birth_beside_a_wide_title_settles_inside_the_aspect_caps() {
-        for title_height in [200.0, 220.0] {
-            super::super::search::BACKSTOP_WORK.set(Some(0));
-            let plan = birth_beside_a_wide_title(title_height);
-            super::super::search::BACKSTOP_WORK.set(None);
-            assert_settled_beside_the_wide_title(&plan.unwrap());
-        }
-    }
-
     /// Two columns of two whose top tiles have traded places but kept their own widths,
     /// leaving each column with two widths.
-    fn staggered_columns(space: Space, titles: &[glam::Vec2]) -> Layout {
+    fn staggered_columns(space: Space) -> Layout {
         let mut aligned = Layout {
-            minimum_heads: titles.into(),
             tiles: vec![None; 5],
             gutters: vec![None; 5],
             ..Layout::default()
@@ -2575,7 +3490,7 @@ pub(crate) mod tests {
     #[test]
     fn a_deferred_archive_and_birth_from_staggered_columns_keep_tiles_apart() {
         let space = Space::new(4.0, 1.0);
-        let staggered = staggered_columns(space, &[]);
+        let staggered = staggered_columns(space);
         let target = endpoint::select(
             space,
             &[10.0; 5],
@@ -2592,34 +3507,6 @@ pub(crate) mod tests {
         assert_eq!(held.tiles[3], None);
         assert!(held.tiles[4].is_some());
         Sequence::grouped(staggered, held, route.motions, route.groups).audit(space);
-    }
-
-    #[test]
-    fn a_deferred_archive_lets_titles_yield_when_staggered_columns_cannot_align() {
-        let space = Space::new(4.0, 1.0);
-        let (narrow, wide) = (glam::Vec2::splat(16.0), glam::Vec2::new(700.0, 16.0));
-        // Staggering leaves the two 700 px titles in different columns.
-        let staggered = staggered_columns(space, &[narrow, narrow, wide, wide, narrow]);
-        let target = endpoint::select(
-            space,
-            &[10.0; 5],
-            &[true, false, true, true, false],
-            &staggered,
-        );
-        let (held, route) = super::super::search::constructive::membership_only(
-            &staggered,
-            &target,
-            space,
-            u128::MAX,
-        )
-        .unwrap();
-        assert!(held.allow_title_gap);
-        assert_eq!(held.tiles[1], None);
-        let untitled = Layout {
-            allow_title_gap: true,
-            ..staggered
-        };
-        Sequence::grouped(untitled, held, route.motions, route.groups).audit(space);
     }
 
     #[test]
@@ -2713,7 +3600,7 @@ pub(crate) mod tests {
     #[test]
     fn a_deferred_route_over_the_memory_limit_reports_the_limit() {
         let space = Space::new(4.0, 1.0);
-        let staggered = staggered_columns(space, &[]);
+        let staggered = staggered_columns(space);
         let target = endpoint::select(
             space,
             &[10.0; 5],
@@ -2729,24 +3616,6 @@ pub(crate) mod tests {
         .unwrap()
         .1
         .peak_bytes;
-        super::super::search::BACKSTOP_WORK.set(Some(0));
-        let stopped = search_event(
-            &staggered,
-            &target,
-            space,
-            (0, needed - 1),
-            17,
-            super::super::search::Budget::default(),
-        );
-        super::super::search::BACKSTOP_WORK.set(None);
-        assert!(matches!(
-            stopped,
-            Err(crate::tile_planner::Error::MemoryLimit {
-                source_tick: 17,
-                retained,
-                limit,
-            }) if retained > limit && limit == needed - 1
-        ));
         let early_limit = needed / 2;
         super::super::search::BACKSTOP_WORK.set(Some(0));
         let stopped = search_event(
@@ -2772,7 +3641,7 @@ pub(crate) mod tests {
     fn a_tile_replacing_the_only_one_is_born_once_the_field_has_closed() {
         let mut rows = vec![vec![10.0, 0.0]; 400];
         rows[200..].fill(vec![0.0, 10.0]);
-        let commit = crate::tile_planner::Service {
+        let commit = Service {
             tick: 201,
             repository: 1,
         };
@@ -2791,7 +3660,7 @@ pub(crate) mod tests {
             Space::new(4.0, 1.0),
             2 * 1024 * 1024 * 1024,
             None,
-            crate::tile_planner::Services {
+            Services {
                 commits: &[commit],
                 lifetime: 0,
                 flight: 0,
@@ -2823,7 +3692,7 @@ pub(crate) mod tests {
     fn rays_drain_before_motion_and_unchanged_count_services_survive() {
         let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 91];
         rows[90] = vec![1.0, 2.0, 3.0, 4.0];
-        let services = [0, 30, 60, 90].map(|tick| crate::tile_planner::Service {
+        let services = [0, 30, 60, 90].map(|tick| Service {
             tick,
             repository: 0,
         });
@@ -2836,7 +3705,7 @@ pub(crate) mod tests {
             Space::new(4.0, 1.0),
             2 * 1024 * 1024 * 1024,
             None,
-            crate::tile_planner::Services {
+            Services {
                 commits: &services,
                 lifetime: 158,
                 flight: 55,
@@ -2987,13 +3856,7 @@ pub(crate) mod tests {
                 .collect();
             let plan = audited_jump(&rows);
             let settled = plan.sample(plan.layout_tick(plan.source_end));
-            let areas: Vec<_> = settled
-                .columns
-                .iter()
-                .flat_map(super::super::columns::Column::members)
-                .map(|id| settled.gutters[id].unwrap().area())
-                .collect();
-            assert!(areas.is_sorted_by(|a, b| a + 1e-6 >= *b));
+            super::super::motion_checks::width_then_area_order(&settled).unwrap();
             for tile in settled.tiles.iter().flatten() {
                 assert!((0.5 - 1e-5..=5.0 + 1e-5).contains(&tile.ground_aspect()));
             }

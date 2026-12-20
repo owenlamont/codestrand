@@ -59,7 +59,7 @@ pub(crate) use trace::Trace;
 use trace::{Phase, Scope};
 pub(crate) mod treemap;
 
-pub(super) const TICK_RATE: u32 = 60;
+pub(super) use crate::tile_planner::TICK_RATE;
 pub(super) const PREVIEW_FPS: u16 = 30;
 const LEAD_IN: f32 = 0.5;
 const TAIL: f32 = 2.5;
@@ -1990,6 +1990,19 @@ impl Simulation {
         repository: usize,
     ) -> Option<crate::layout::packing::Tile> {
         self.layout().repositories[repository].tile
+    }
+
+    pub(super) fn tile_counts(&self) -> Vec<crate::layout::packing::TileCount> {
+        let (tiles, content) = self.clock.rows(self.state.tick);
+        // The planner reserves each cast until its landing on the paced layout clock.
+        let landed = tiles
+            .checked_sub(self.service_lifetime_ticks() as u64)
+            .map_or(0, |tick| self.clock.history.applied(tick));
+        let casting = self.events[..self.state.next_event]
+            .iter()
+            .skip(landed)
+            .map(|event| event.repository);
+        self.packing.tile_counts(tiles, content, casting)
     }
 
     pub(super) fn repository_trails(
@@ -4929,6 +4942,37 @@ mod tests {
     }
 
     #[test]
+    fn tile_count_includes_the_root_and_marks_the_cast_until_landing() {
+        let mut event = timeline::synthetic().remove(0);
+        event.changes.truncate(1);
+        event.changes[0].path = "src/file.rs".into();
+        let mut simulation = Simulation::new(
+            vec![event],
+            &Options::default(),
+            &Theme::neon(),
+            &Mappings::default(),
+        );
+        let start = super::frames_for(simulation.schedule.starts[0], 60).unwrap();
+        let landing =
+            start + u32::try_from(simulation.service_lifetime_ticks()).unwrap();
+        simulation.advance_to(start - 1, 60);
+        let opening = simulation.tile_counts();
+        assert_eq!(opening[0].items, 1.0);
+        assert_eq!(opening[0].lock, None);
+        for frame in [start, landing - 1, landing] {
+            simulation.advance_to(frame, 60);
+            let tiles = simulation.tile_counts();
+            assert_eq!(tiles.len(), 1);
+            assert_eq!(tiles[0].items, 3.0);
+            assert_eq!(
+                tiles[0].lock,
+                (frame < landing)
+                    .then_some(crate::layout::packing::TileLock::Contributor)
+            );
+        }
+    }
+
+    #[test]
     fn a_birth_reopens_the_field_after_the_only_tile_archives() {
         let (mut events, labels) = short_repository_history(2);
         events.truncate(2);
@@ -4953,6 +4997,9 @@ mod tests {
             let first = simulation.visible_repository_tile(0);
             let second = simulation.visible_repository_tile(1);
             saw_empty |= first.is_none() && second.is_none();
+            if first.is_none() && second.is_none() {
+                assert!(simulation.tile_counts().is_empty());
+            }
             if let Some(tile) = second {
                 assert!(saw_empty && first.is_none());
                 assert_eq!(tile, opening);
@@ -4961,6 +5008,14 @@ mod tests {
         }
         assert!(saw_opening);
         assert_eq!(simulation.visible_repository_tile(1), Some(opening));
+        assert_eq!(
+            simulation
+                .tile_counts()
+                .iter()
+                .map(|tile| tile.id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
     }
 
     #[test]

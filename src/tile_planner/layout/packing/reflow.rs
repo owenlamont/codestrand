@@ -54,13 +54,27 @@ pub struct Layout {
     pub tiles: Vec<Option<Tile>>,
     pub gutters: Vec<Option<Tile>>,
     pub(crate) columns: Vec<columns::Column>,
+    /// Per-tile head floors a motion sets, such as an insert's combined tile; empty
+    /// means every head keeps the minimum side.
     pub(crate) minimum_heads: std::sync::Arc<[glam::Vec2]>,
-    pub(crate) allow_title_gap: bool,
+}
+
+fn aspect_fits(tile: Tile) -> bool {
+    let size = tile.pixels();
+    size.x <= 5.0 * size.y + 0.001 && size.y <= 2.0 * size.x + 0.001
 }
 
 impl Layout {
     pub(crate) fn order(&self) -> impl Iterator<Item = usize> + '_ {
         self.columns.iter().flat_map(columns::Column::members)
+    }
+
+    fn column_depth(&self) -> usize {
+        self.columns
+            .iter()
+            .map(|column| column.members().count())
+            .max()
+            .unwrap_or(0)
     }
 
     fn same_membership(&self, other: &Self) -> bool {
@@ -71,13 +85,6 @@ impl Layout {
     }
 
     fn minimum_head(&self, id: usize) -> glam::Vec2 {
-        if self.allow_title_gap {
-            return glam::Vec2::splat(super::MIN_TILE_SIDE_PX);
-        }
-        self.requested_head(id)
-    }
-
-    fn requested_head(&self, id: usize) -> glam::Vec2 {
         self.minimum_heads
             .get(id)
             .copied()
@@ -96,6 +103,10 @@ impl Layout {
             .iter()
             .enumerate()
             .all(|(id, tile)| tile.is_none_or(|tile| self.head_fits(id, tile)))
+    }
+
+    fn settled_geometry_fits(&self) -> bool {
+        self.heads_fit() && self.tiles.iter().flatten().copied().all(aspect_fits)
     }
     fn can_align_to(&self, goal: &Self) -> bool {
         self.columns == goal.columns
