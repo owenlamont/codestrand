@@ -166,6 +166,8 @@ largest count first. At the first difference prefer the shorter distance to the
 range of ranks tied on count. Protect higher ranks already in place. A gain can
 push lower ranks out of their target columns. Break ties by column and inversion
 counts, then action order. At maximum lag try immediate gains before a later retry.
+When column widths prevent exact count order, keep the whole route as a fallback
+if no better move or retry fits.
 
 During motion, content and title stay in a head that keeps the minimum side; tails are
 plain tile background.

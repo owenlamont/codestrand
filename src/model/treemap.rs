@@ -11,9 +11,10 @@ mod gaps;
 const EMPTY_RECTANGLE_WORK: usize = 1_000_000;
 
 fn definitions(hold_ticks: usize) -> String {
+    const THREE_SECONDS: usize = 3 * super::TICK_RATE as usize;
     let hold = match hold_ticks {
         0 => "no hold".to_owned(),
-        180 => "a three-second hold".to_owned(),
+        THREE_SECONDS => "a three-second hold".to_owned(),
         ticks => format!("a {ticks}-tick hold"),
     };
     format!(

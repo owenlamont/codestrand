@@ -333,6 +333,8 @@ impl Source {
             "--min-stable-rank-commits {stable} must exceed --overdue-tile-commits {overdue}"
         );
         let rate = f64::from(model::TICK_RATE);
+        // Check the remainder in seconds since 4.15 × 60 rounds just above 249.
+        let whole_hold_ticks = (self.min_tile_order_hold * rate).floor();
         let ticks = |whole_ticks| {
             usize::try_from(std::time::Duration::from_secs_f64(whole_ticks).as_secs())
                 .expect("bounded tile duration")
@@ -343,7 +345,8 @@ impl Source {
             max_reorder_lag: self.max_reorder_lag,
             overdue_commits: usize::try_from(overdue)
                 .expect("bounded commit threshold"),
-            order_hold_ticks: ticks((self.min_tile_order_hold * rate).ceil()),
+            order_hold_ticks: ticks(whole_hold_ticks)
+                + usize::from(self.min_tile_order_hold > whole_hold_ticks / rate),
             pause_ticks: ticks((self.max_overdue_tile_pause * rate).floor()),
         })
     }

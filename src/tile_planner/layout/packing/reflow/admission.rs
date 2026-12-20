@@ -510,7 +510,8 @@ impl Attempt<'_, '_> {
                 deferred.get_or_insert(choice);
             }
         }
-        deferred
+        // Only fall back to a worse count rank when no better move or retry fits.
+        deferred.or(route)
     }
 
     /// `event` moved to start when it delays no commit, at once or else behind an

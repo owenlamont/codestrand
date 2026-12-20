@@ -389,7 +389,34 @@ impl Slots {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Space, endpoint};
     use super::*;
+
+    #[test]
+    fn distinct_counts_measure_displacement_largest_first() {
+        let slots = Slots(vec![vec![2, 0], vec![3, 1]]);
+        assert_eq!(slots.rank_distances(&[1., 4., 2., 3.]), [3, 1, 2, 2]);
+    }
+
+    #[test]
+    fn touching_seam_pairs_extend_the_snake_swaps_without_duplicates() {
+        use Action::Swap;
+
+        let layout = endpoint::select(
+            Space::new(4.0, 1.0),
+            &[1.0; 4],
+            &[true; 4],
+            &Layout::default(),
+        );
+        let slots = Slots::from_layout(&layout);
+        let mut swaps: Vec<_> = slots
+            .discretionary_actions(&slots, &layout)
+            .into_iter()
+            .filter(|action| matches!(action, Swap(..)))
+            .collect();
+        swaps.sort_unstable();
+        assert_eq!(swaps, [Swap(0, 1), Swap(0, 3), Swap(1, 2), Swap(2, 3)]);
+    }
 
     #[test]
     fn tied_tiles_keep_their_correct_ranks_and_measure_to_the_nearest_end() {

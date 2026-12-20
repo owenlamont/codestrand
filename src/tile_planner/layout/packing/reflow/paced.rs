@@ -2007,6 +2007,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_rank_gain_does_not_strand_a_width_constrained_route() {
+        use super::super::topology::Slots;
+
+        let counts = [1.0, 2.0, 2.0];
+        let mut rows = vec![counts.to_vec(); 2201];
+        rows[0] = vec![3.0, 2.0, 1.0];
+        rows[901..1801].fill(vec![2.0, 3.0, 3.0]);
+        let ticks = [700, 1400, 2100];
+        for lag in [1, u32::MAX] {
+            let plan = inversion_with_services(lag, &rows, &ticks);
+            let goal = endpoint::select(plan.space, &counts, &[true; 3], &plan.opening);
+            assert_eq!(Slots::from_layout(&goal).rank_distances(&counts), [0, 1, 1]);
+            let gain = Slots::from_layout(&plan.events[0].sequence.after);
+            assert_eq!(gain.rank_distances(&counts), [0; 3]);
+            assert_eq!(plan.sample(ticks[0]).columns, goal.columns);
+            assert!(
+                plan.events[1..]
+                    .iter()
+                    .all(|event| event.sequence.after.columns == goal.columns)
+            );
+            for (index, tick) in ticks.into_iter().enumerate() {
+                assert_eq!(plan.pacing().service_tick(index, tick), tick);
+            }
+        }
+    }
+
+    #[test]
+    fn a_finite_lag_seam_swap_keeps_serving_the_snake_turn() {
+        let mut rows = vec![vec![11.0, 12.0, 10.0, 13.0]; 801];
+        rows[0] = vec![12.0, 13.0, 11.0, 10.0];
+        let ticks = [70, 90, 700];
+        let plan = inversion_with_services(2, &rows, &ticks);
+        let swap = &plan.events[0].sequence;
+        assert_eq!(swap.before.order().collect::<Vec<_>>(), [1, 0, 2, 3]);
+        assert_eq!(swap.after.order().collect::<Vec<_>>(), [3, 0, 2, 1]);
+        for &tick in &ticks[..2] {
+            assert!(plan.independent_move_at(tick));
+        }
+        for (index, tick) in ticks.into_iter().enumerate() {
+            assert_eq!(plan.pacing().service_tick(index, tick), tick);
+        }
+    }
+
+    #[test]
     fn a_coalesced_count_change_keeps_the_first_inversion() {
         let mut rows = vec![vec![11.0, 10.0]; 13];
         rows[1..].fill(vec![10.0, 11.0]);

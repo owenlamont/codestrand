@@ -26,6 +26,7 @@ pub use layout::packing::{Space, Tile};
 pub use model::RepositoryExit;
 pub use pacing::Pacing;
 
+pub(crate) const TICK_RATE: u32 = 60;
 pub const REPOSITORY_FADE_TICKS: u64 = 150;
 
 /// Proptest settings for an invariant property: `default_cases` generated cases, or
@@ -143,7 +144,8 @@ impl Default for MotionOptions {
         Self {
             speed: MotionSpeed::default(),
             max_reorder_lag: 0,
-            order_hold_ticks: usize::from(DEFAULT_ORDER_HOLD_SECONDS) * 60,
+            order_hold_ticks: usize::from(DEFAULT_ORDER_HOLD_SECONDS)
+                * TICK_RATE as usize,
             overdue_commits: 0,
             stable_commits: 0,
             pause_ticks: 0,

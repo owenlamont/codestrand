@@ -83,6 +83,9 @@ fn tile_order_hold_rounds_up_and_accepts_a_zero_override() {
         for (flags, ticks) in [
             (&[][..], 31),
             (&["--min-tile-order-hold", "0"], 0),
+            (&["--min-tile-order-hold", "4.15"], 249),
+            (&["--min-tile-order-hold", "4.150000000000001"], 250),
+            (&["--min-tile-order-hold", "8.05"], 483),
             (&["--min-tile-order-hold", "86400"], 86_400 * 60),
         ] {
             let args = arguments(command, &file, flags);

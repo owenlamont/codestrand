@@ -59,7 +59,7 @@ pub(crate) use trace::Trace;
 use trace::{Phase, Scope};
 pub(crate) mod treemap;
 
-pub(super) const TICK_RATE: u32 = 60;
+pub(super) use crate::tile_planner::TICK_RATE;
 pub(super) const PREVIEW_FPS: u16 = 30;
 const LEAD_IN: f32 = 0.5;
 const TAIL: f32 = 2.5;
