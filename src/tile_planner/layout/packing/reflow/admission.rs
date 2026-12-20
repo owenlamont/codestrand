@@ -386,40 +386,49 @@ impl Attempt<'_, '_> {
         Ok((ranked, coalesce_retry(retry, deadline)))
     }
 
-    /// Try the whole route first so disjoint moves can run together. At unlimited lag
-    /// prefer an immediate move among column corrections, then among position changes.
+    fn whole_route(
+        &self,
+        latest: usize,
+        remaining: u128,
+        debt: &Debt,
+    ) -> Option<Opportunity> {
+        // Improving the route would spend the whole planning budget on each attempt.
+        let plan = super::super::search::constructive_route(
+            self.current,
+            self.target,
+            self.space,
+            remaining,
+        )?;
+        self.admit(
+            self.schedule(plan, self.target.clone(), None),
+            latest,
+            remaining,
+            debt,
+        )
+    }
+
     fn independent_move(
         &self,
+        counts: &[f32],
         latest: usize,
         budget: Budget,
         remaining: u128,
         debt: &Debt,
     ) -> Option<Opportunity> {
         let unlimited = self.space.motion.max_reorder_lag == u32::MAX;
-        let mut deferred = None;
-        let consider = |event, deferred: &mut Option<Opportunity>| {
-            let choice = self.admit(event, latest, remaining, debt)?;
-            if unlimited && choice.step.is_none() {
-                deferred.get_or_insert(choice);
-                return None;
-            }
-            Some(choice)
-        };
-        // Improving the route would spend the whole planning budget on each attempt.
-        if let Some(plan) = super::super::search::constructive_route(
-            self.current,
-            self.target,
-            self.space,
-            remaining,
-        ) && let Some(admitted) = consider(
-            self.schedule(plan, self.target.clone(), None),
-            &mut deferred,
-        ) {
-            return Some(admitted);
-        }
         let goal = Slots::from_layout(self.target);
         let present = Slots::from_layout(self.current);
-        let priority = |slots: &Slots| {
+        let before = present.rank_distances(counts);
+        let target = goal.rank_distances(counts);
+        let mut route = self.whole_route(latest, remaining, debt);
+        if route
+            .as_ref()
+            .is_some_and(|choice| !unlimited || choice.step.is_some())
+            && target.iter().all(|&distance| distance == 0)
+        {
+            return route;
+        }
+        let tie_break = |slots: &Slots| {
             let (outside, within, snake) = slots.disorder(&goal);
             if unlimited {
                 (outside, snake, within)
@@ -427,27 +436,40 @@ impl Attempt<'_, '_> {
                 (outside, within, snake)
             }
         };
-        let disorder = priority(&present);
+        let disorder = tie_break(&present);
         let mut candidates: Vec<_> = present
-            .actions(&goal)
+            .discretionary_actions(&goal, self.current)
             .into_iter()
-            .filter(|action| action.is_discretionary())
             .filter_map(|action| {
-                let after = priority(&present.apply(action));
-                (after < disorder).then_some((after, action))
+                let after = present.apply(action);
+                let distances = after.rank_distances(counts);
+                if distances > before {
+                    return None;
+                }
+                let score = tie_break(&after);
+                (distances < before || score < disorder).then_some((
+                    distances,
+                    score,
+                    Some(action),
+                ))
             })
             .collect();
+        // A width-constrained endpoint can still miss a count rank.
+        if route.is_some() && target <= before {
+            candidates.push((target, (0, 0, 0), None));
+        }
         candidates.sort_unstable();
+        let mut deferred = None;
         let mut extra = 0;
-        let mut fixing_columns = disorder.0 > 0;
-        for (after, action) in candidates {
-            if fixing_columns && after.0 == disorder.0 {
-                // Keep the retry window for a column correction if one fits.
-                if deferred.is_some() {
-                    break;
+        for (_, _, action) in candidates {
+            let Some(action) = action else {
+                let choice = route.take().expect("ranked route was admitted");
+                if !unlimited || choice.step.is_some() {
+                    return Some(choice);
                 }
-                fixing_columns = false;
-            }
+                deferred.get_or_insert(choice);
+                continue;
+            };
             if deferred.is_some() {
                 if extra == EXTRA_MOVE_ATTEMPTS {
                     eprintln!(
@@ -481,8 +503,11 @@ impl Attempt<'_, '_> {
             let sequence =
                 Sequence::new(self.current.clone(), step.current, step.moves);
             let event = self.schedule_sequence(sequence, None, true);
-            if let Some(admitted) = consider(event, &mut deferred) {
-                return Some(admitted);
+            if let Some(choice) = self.admit(event, latest, remaining, debt) {
+                if !unlimited || choice.step.is_some() {
+                    return Some(choice);
+                }
+                deferred.get_or_insert(choice);
             }
         }
         deferred
@@ -581,7 +606,8 @@ impl Attempt<'_, '_> {
             (held, retry)
         } else {
             let remaining = self.remaining.saturating_sub(cached + held.cache_bytes());
-            if let Some(choice) = self.independent_move(latest, budget, remaining, debt)
+            if let Some(choice) =
+                self.independent_move(counts, latest, budget, remaining, debt)
             {
                 (choice.step.unwrap_or(held), choice.retry)
             } else {
@@ -771,6 +797,7 @@ mod tests {
             remaining: 128 << 20,
         };
         attempt.independent_move(
+            &next,
             latest,
             Budget::default(),
             attempt.remaining,
@@ -794,25 +821,47 @@ mod tests {
     const SHIFT_RIGHT: [f32; 4] = [20.0, 1.0, 8.0, 2.0];
 
     #[test]
-    fn snake_progress_outweighs_one_more_inversion_within_a_column() {
-        // Before the ray lands at tick 101, swapping 1 and 2 cuts snake
-        // inversions from two to one with one tile still in the wrong column.
+    fn second_place_can_improve_while_first_place_is_busy() {
         let choice = during_casts(TWO_PAIRS, SHIFT_RIGHT, &[0], 100).unwrap();
         let after = choice.step.unwrap().sequence.after;
         assert_eq!(after.order().collect::<Vec<_>>(), [0, 2, 1, 3]);
     }
 
     #[test]
-    fn fixing_a_pair_within_a_column_cannot_make_the_snake_worse() {
+    fn a_lower_pair_cannot_displace_a_correct_higher_rank() {
         let next = [20.0, 8.0, 1.0, 2.0];
         assert!(during_casts(TWO_PAIRS, next, &[3], 100).is_none());
     }
 
     #[test]
-    fn a_safe_column_correction_beats_an_immediate_change_of_position() {
+    fn an_immediate_rank_gain_beats_a_later_column_correction() {
         let choice = during_casts(TWO_PAIRS, SHIFT_RIGHT, &[0], 1000).unwrap();
-        assert!(choice.step.is_none());
-        assert_eq!(choice.retry, 101);
+        let event = choice.step.unwrap();
+        assert_eq!(event.start, 20);
+        assert_eq!(
+            event.sequence.after.order().collect::<Vec<_>>(),
+            [0, 2, 1, 3]
+        );
+    }
+
+    #[test]
+    fn the_highest_misplaced_rank_beats_correcting_a_lower_pair() {
+        let next = [13.0, 10.0, 11.0, 12.0];
+        let choice = during_casts(TWO_PAIRS, next, &[0], 100).unwrap();
+        let after = choice.step.unwrap().sequence.after;
+        assert_eq!(after.order().collect::<Vec<_>>(), [0, 1, 3, 2]);
+    }
+
+    #[test]
+    fn touching_heads_swap_across_the_seam_while_the_snake_turn_is_busy() {
+        let next = [12.0, 11.0, 10.0, 13.0];
+        let choice = during_casts(TWO_PAIRS, next, &[1, 2], 100).unwrap();
+        let event = choice.step.unwrap();
+        assert_eq!((event.start, event.sequence.ticks), (20, 80));
+        assert_eq!(
+            event.sequence.after.order().collect::<Vec<_>>(),
+            [3, 1, 2, 0]
+        );
     }
 
     #[test]

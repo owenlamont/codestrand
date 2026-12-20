@@ -159,6 +159,14 @@ At maximum lag, existing tiles can also start a cast during
 an in-place resize. A discretionary reorder starts at once or during service to
 unaffected repositories only when it delays no commit. At finite lag, check the
 hold and any resize it postpones before admitting the move.
+
+Discretionary moves include swaps across a shared column seam even when the tiles
+are not consecutive along the snake. Compare moves and whole routes by target rank,
+largest count first. At the first difference prefer the shorter distance to the
+range of ranks tied on count. Protect higher ranks already in place. A gain can
+push lower ranks out of their target columns. Break ties by column and inversion
+counts, then action order. At maximum lag try immediate gains before a later retry.
+
 During motion, content and title stay in a head that keeps the minimum side; tails are
 plain tile background.
 Rank 2's aspect caps apply to settled tiles, and its minimum side is waived only while

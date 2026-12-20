@@ -1738,16 +1738,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unlimited_lag_prefers_goal_columns_then_snake_order() {
+    fn unlimited_lag_corrects_first_place_before_the_column_cut() {
         let counts = [[4.0, 3.0, 2.0, 1.0], [12.0, 13.0, 11.0, 10.0]];
         let commits = [Service {
             tick: 71,
             repository: 3,
         }];
         let held = independent_layout_during_casts(counts, 12, &commits);
-        // Moving 1 beside 0 fixes its column and keeps 2 and 3 at their ranks.
-        assert_eq!(held.columns[0].members().collect::<Vec<_>>(), [0, 1]);
-        assert_eq!(held.order().collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(held.columns[0].members().collect::<Vec<_>>(), [1]);
+        assert_eq!(held.order().collect::<Vec<_>>(), [1, 0, 2, 3]);
     }
 
     /// The pair away from the served tile sorts while its rays land, whether the casts

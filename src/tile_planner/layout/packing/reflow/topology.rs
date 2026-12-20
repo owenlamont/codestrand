@@ -73,6 +73,52 @@ fn batched(rows: u64, row: usize) -> bool {
 }
 
 impl Slots {
+    /// Distances in descending count order, keeping tied tiles in valid slots and
+    /// matching the rest to the vacant ranks in snake order.
+    pub fn rank_distances(&self, counts: &[f32]) -> Vec<usize> {
+        let snake: Vec<_> = self.0.iter().flatten().map(|&id| counts[id]).collect();
+        let mut positions: Vec<_> = (0..snake.len()).collect();
+        positions.sort_by(|&a, &b| snake[b].total_cmp(&snake[a]));
+        let mut distances = vec![0; snake.len()];
+        let mut first = 0;
+        for tied in
+            positions.chunk_by(|&a, &b| snake[a].to_bits() == snake[b].to_bits())
+        {
+            let end = first + tied.len();
+            let vacant = (first..end)
+                .filter(|&rank| snake[rank].to_bits() != snake[tied[0]].to_bits());
+            let displaced =
+                tied.iter().copied().filter(|at| !(first..end).contains(at));
+            for (rank, at) in vacant.zip(displaced) {
+                distances[rank] = at.abs_diff(at.clamp(first, end - 1));
+            }
+            first = end;
+        }
+        distances
+    }
+
+    pub fn discretionary_actions(&self, goal: &Self, current: &Layout) -> Vec<Action> {
+        let mut actions = self.actions(goal);
+        actions.retain(|action| action.is_discretionary());
+        for [left, right] in self.0.array_windows() {
+            let pairs = left
+                .iter()
+                .flat_map(|&a| right.iter().map(move |&b| (a, b)));
+            for (a, b) in pairs {
+                if left.last() == Some(&a) && right.first() == Some(&b) {
+                    continue;
+                }
+                if let Some((l, r)) = current.gutters[a].zip(current.gutters[b])
+                    && (l.high.x - r.low.x).abs() < 1e-6
+                    && l.high.y.min(r.high.y) > l.low.y.max(r.low.y)
+                {
+                    actions.push(Action::Swap(a, b));
+                }
+            }
+        }
+        actions
+    }
+
     /// How far the slots are from `goal`: tiles outside their goal column, then pairs that
     /// share a column in both but stand in the other order, then pairs in the other order
     /// along the snake.
@@ -344,6 +390,12 @@ impl Slots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tied_tiles_keep_their_correct_ranks_and_measure_to_the_nearest_end() {
+        let slots = Slots(vec![vec![0, 1], vec![2, 3, 4]]);
+        assert_eq!(slots.rank_distances(&[2., 3., 2., 1., 2.]), [1, 1, 0, 1, 1]);
+    }
 
     #[test]
     fn candidate_edits_restore_every_slot() {
