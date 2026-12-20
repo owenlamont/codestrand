@@ -1501,27 +1501,16 @@ fn sync_frame(
     simulation: &Simulation,
     restored: bool,
 ) {
-    if tile_labels::showing(world) {
-        if pools.sync_stamp.take().is_some() {
-            for &entity in pools.files.values().chain(&pools.edges) {
-                set_visible(world, entity, false);
-            }
-            styling::reset_pools(world);
-        }
-        pools.glyph_scale.sample(simulation);
-        sync_directory_rays(pools, simulation);
-    } else {
-        sync_names(world, pools, simulation);
-        if restored
-            || pools
-                .sync_stamp
-                .as_ref()
-                .is_none_or(|stamp| !stamp.matches(simulation))
-        {
-            sync_files(world, palette, pools, simulation);
-            sync_structure(world, palette, pools, simulation);
-            pools.sync_stamp = Some(SyncStamp::new(simulation));
-        }
+    sync_names(world, pools, simulation);
+    if restored
+        || pools
+            .sync_stamp
+            .as_ref()
+            .is_none_or(|stamp| !stamp.matches(simulation))
+    {
+        sync_files(world, palette, pools, simulation);
+        sync_structure(world, palette, pools, simulation);
+        pools.sync_stamp = Some(SyncStamp::new(simulation));
     }
     sync_activity(world, palette, pools, simulation);
     sync_repository_regions(world, simulation);
@@ -1945,15 +1934,11 @@ fn sync_structure(
 ) {
     pools.hues.sync(simulation.layout());
     sync_directory_edges(world, palette, pools, simulation);
-    sync_directory_rays(pools, simulation);
+    pools.directory_arrival_beams.clear();
+    push_directory_arrival_beams(simulation, &mut pools.directory_arrival_beams);
     if world.contains_resource::<styling::Styles>() {
         styling::sync_territories(world, palette, &pools.hues.slots, simulation);
     }
-}
-
-fn sync_directory_rays(pools: &mut Pools, simulation: &Simulation) {
-    pools.directory_arrival_beams.clear();
-    push_directory_arrival_beams(simulation, &mut pools.directory_arrival_beams);
 }
 
 fn push_directory_arrival_beams(simulation: &Simulation, beams: &mut Vec<model::Beam>) {
@@ -2803,18 +2788,13 @@ fn label_camera(world: &mut World) -> Option<(Camera, GlobalTransform)> {
     ))
 }
 
-fn label_candidates(world: &World, counts: bool) -> impl Iterator<Item = model::Label> {
+fn label_candidates(world: &World) -> impl Iterator<Item = model::Label> {
     let simulation = &world.resource::<Playback>().0;
     let names = &world.resource::<Pools>().names;
-    let (labels, detail) = if counts {
-        (simulation.avatar_labels().collect(), &[][..])
-    } else {
-        (
-            simulation.labels_with_names(&names.targets),
-            names.labels.as_slice(),
-        )
-    };
-    labels.into_iter().chain(detail.iter().cloned())
+    simulation
+        .labels_with_names(&names.targets)
+        .into_iter()
+        .chain(names.labels.iter().cloned())
 }
 
 fn labels(world: &mut World) {
@@ -2840,7 +2820,7 @@ fn labels(world: &mut World) {
         .iter()
         .enumerate()
         .filter(|(_, avatar)| avatar.presence > 0.0);
-    let wanted = label_candidates(world, counts).filter_map(|mut label| {
+    let wanted = label_candidates(world).filter_map(|mut label| {
         let physical_height = camera
             .physical_viewport_size()
             .map_or(720.0, |size| model::count_u32(size.y));
@@ -4064,7 +4044,7 @@ mod tests {
     }
 
     #[test]
-    fn count_labels_restore_the_graph_until_the_preview_returns_to_fit() {
+    fn count_labels_overlay_the_graph_only_in_the_preview_overview() {
         use crate::camera::Input;
 
         let mut world = rewind_preview_world(Simulation::two_synthetic_repositories());
@@ -4090,7 +4070,6 @@ mod tests {
             .query_filtered::<&Visibility, (With<OverlayText>, With<UiTargetCamera>)>();
         world.resource_mut::<Frame>().index = 240;
         animate(&mut world);
-        assert!(world.resource::<Pools>().files.is_empty());
 
         let view = world.resource::<Playback>().0.world_view();
         let mut check = |input, elapsed, counts: bool| {
@@ -4115,8 +4094,8 @@ mod tests {
             let visible = |entity: &Entity| {
                 world.get::<Visibility>(*entity) == Some(&Visibility::Inherited)
             };
-            assert_eq!(pools.files.values().any(visible), !counts);
-            assert_eq!(pools.edges.iter().any(visible), !counts);
+            assert!(pools.files.values().any(visible));
+            assert!(pools.edges.iter().any(visible));
         };
         let zoom = || Input {
             zoom: 1.0,

@@ -2773,16 +2773,12 @@ impl Simulation {
                 labels.extend(self.activity_label(target));
             }
         }
-        labels.extend(self.avatar_labels());
+        for avatar in &self.state.avatars {
+            if avatar.presence > 0.0 {
+                labels.push(self.state.avatar_label(avatar));
+            }
+        }
         labels
-    }
-
-    pub(super) fn avatar_labels(&self) -> impl Iterator<Item = Label> {
-        self.state
-            .avatars
-            .iter()
-            .filter(|avatar| avatar.presence > 0.0)
-            .map(|avatar| self.state.avatar_label(avatar))
     }
 
     fn activity_label(&self, target: Target) -> Option<Label> {

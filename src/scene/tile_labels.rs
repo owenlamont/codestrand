@@ -81,6 +81,7 @@ pub(super) fn setup(world: &mut World, camera: Entity, repositories: usize) {
                 TextLayout::new(Justify::Center, bevy::text::LineBreak::NoWrap),
                 TextColor(Color::WHITE),
                 BackgroundColor(Color::srgba_u8(7, 14, 25, 230)),
+                GlobalZIndex(1),
                 BorderColor::default(),
                 Node {
                     position_type: PositionType::Absolute,

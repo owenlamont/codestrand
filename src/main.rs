@@ -111,7 +111,7 @@ enum TestInput {
 
 #[derive(clap::Args)]
 struct LabelOptions {
-    /// Show live item counts, snake ranks and move locks in place of file trees in the default overview.
+    /// Show live item counts, snake ranks and move locks over files and directory trees in the default overview.
     #[arg(long, value_enum, default_value = "off")]
     tile_labels: scene::TileLabels,
 }

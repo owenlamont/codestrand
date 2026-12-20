@@ -609,10 +609,9 @@ a fixed time at the default speed, from about a quarter of a second for a resize
 Apart from an ending tile's
 fade and closure, only gutters show the background. Tiles stay disjoint during every move.
 
-`--tile-labels counts` replaces files and directory trees with labels in the default
-overview. Titles, rays and contributors stay visible. The default is `off`.
-Moving the preview camera restores the trees until Space returns to the overview.
-Exports with `--camera-path` always show the trees.
+`--tile-labels counts` draws labels over files and directory trees in the default
+overview. The default is `off`. Moving the preview camera hides the labels until
+Space returns to the overview. Exports with `--camera-path` omit count labels.
 
 ```sh
 codestrand export frames --repositories-file repositories.toml \
