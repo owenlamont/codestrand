@@ -14,9 +14,13 @@ pub(crate) const FILE_GRAPHEMES: usize = 32;
 pub(crate) const CONTRIBUTOR_GRAPHEMES: usize = 32;
 
 pub(crate) fn contributor(name: &str) -> Cow<'_, str> {
+    overlay(name, CONTRIBUTOR_GRAPHEMES)
+}
+
+pub(crate) fn overlay(name: &str, cap: usize) -> Cow<'_, str> {
     // Leave room for case mapping and normalization before Parley's u8 count.
     const MAX_CLUSTER_BYTES: usize = 128;
-    let shown = middle_ellipsis(name, CONTRIBUTOR_GRAPHEMES);
+    let shown = middle_ellipsis(name, cap);
     if shown
         .graphemes(true)
         .all(|cluster| cluster.len() <= MAX_CLUSTER_BYTES)

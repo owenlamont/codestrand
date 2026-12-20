@@ -645,7 +645,7 @@ impl Sequence {
         true
     }
 
-    fn active(&self, tick: usize) -> Vec<usize> {
+    pub(super) fn active(&self, tick: usize) -> Vec<usize> {
         let mut active: Vec<_> = self
             .tracks
             .iter()

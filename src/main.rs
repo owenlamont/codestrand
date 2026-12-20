@@ -203,6 +203,9 @@ struct Source {
     /// Repository caption colour treatment.
     #[arg(long, value_enum, default_value = "bar")]
     caption_style: model::caption::Style,
+    /// Show live item counts, snake ranks and move locks in place of file trees in the default overview.
+    #[arg(long, value_enum, default_value = "off")]
+    tile_labels: scene::TileLabels,
     /// Local repository to play; repeat for a shared timeline; default discovers the current repository.
     #[arg(long)]
     repository: Vec<PathBuf>,
@@ -1036,13 +1039,17 @@ fn preview(
     let (progress, updates) = Progress::channel(std::time::Duration::from_millis(50));
     let (selection, selections) = mpsc::channel();
     source.preview_selection = Some(selection);
+    let tile_labels = source.tile_labels;
     let theme = theme.build();
     let worker = std::thread::spawn(move || {
         let (mut simulation, title) = source.load(&progress)?;
         simulation.set_theme(theme);
         Ok((simulation, title))
     });
-    scene::preview(scene::Loading::new(updates, selections, worker, launched))
+    scene::preview(
+        scene::Loading::new(updates, selections, worker, launched),
+        tile_labels,
+    )
 }
 
 fn run() -> anyhow::Result<()> {
@@ -1138,7 +1145,10 @@ fn dispatch(cli: Cli, launched: Instant) -> anyhow::Result<()> {
             }
             let encoder = encoding.start(fps, resolution)?;
             export::prepare(&directory)?;
-            let (app, target) = scene::headless(simulation, title, fps, resolution);
+            let (mut app, target) = scene::headless(simulation, title, fps, resolution);
+            if camera_path.is_none() {
+                app.insert_resource(source.tile_labels);
+            }
             export::render(
                 &directory,
                 (app, target),
@@ -1202,7 +1212,8 @@ mod tests {
         simulation.set_theme(theme.build());
         let encoder = encoding.start(fps, resolution)?;
         export::prepare(&directory)?;
-        let (app, target) = scene::headless(simulation, title, fps, resolution);
+        let (mut app, target) = scene::headless(simulation, title, fps, resolution);
+        app.insert_resource(source.tile_labels);
         export::render(&directory, (app, target), frames, fps, encoder, None)
     }
 

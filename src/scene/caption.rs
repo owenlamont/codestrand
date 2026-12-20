@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 
-use super::{Caption, Playback};
+use super::{Caption, OverlayText, Playback};
 use crate::{
     camera::PreviewCamera,
     model::caption::{Columns, FONT_SIZE, SEPARATOR_WIDTH, Style},
@@ -8,9 +8,6 @@ use crate::{
 
 #[derive(Component)]
 struct Bar;
-
-#[derive(Component)]
-pub(super) struct CaptionText;
 
 #[derive(Component)]
 enum Part {
@@ -23,7 +20,7 @@ fn text(world: &mut World, part: Part, value: &str, left: f32, width: Val) -> En
     world
         .spawn((
             part,
-            CaptionText,
+            OverlayText,
             Text::new(value),
             TextFont::from_font_size(FONT_SIZE),
             TextColor(Color::WHITE),

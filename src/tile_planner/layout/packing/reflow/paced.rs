@@ -190,6 +190,34 @@ impl Event {
 }
 
 impl Event {
+    fn displayed_order(
+        &self,
+        tick: usize,
+        mut growing: impl FnMut(usize),
+    ) -> Vec<usize> {
+        let seq = &self.sequence;
+        if tick >= self.start + seq.ticks {
+            return seq.after.order().collect();
+        }
+        let mut order: Vec<_> = seq.before.order().collect();
+        for (id, _, end) in self
+            .birth_intervals()
+            .filter(|&(_, start, _)| start <= tick)
+        {
+            if tick < end {
+                growing(id);
+            }
+            let position = seq
+                .after
+                .order()
+                .skip_while(|&next| next != id)
+                .find_map(|next| order.iter().position(|&present| present == next))
+                .unwrap_or(order.len());
+            order.insert(position, id);
+        }
+        order
+    }
+
     /// Whether this event, started by `tick`, swaps `repository` in an exchange there.
     fn exchanges(&self, tick: usize, repository: usize) -> bool {
         tick < self.end
@@ -1036,6 +1064,35 @@ impl Program {
     fn latest_started(&self, tick: usize) -> Option<&Event> {
         let index = self.events.partition_point(|event| event.start <= tick);
         index.checked_sub(1).map(|index| &self.events[index])
+    }
+
+    pub(crate) fn displayed_order(&self, tick: usize) -> Vec<usize> {
+        self.latest_started(tick).map_or_else(
+            || self.opening.order().collect(),
+            |event| event.displayed_order(tick, |_| {}),
+        )
+    }
+
+    pub(crate) fn moving_members(&self, tick: usize) -> impl Iterator<Item = usize> {
+        self.latest_started(tick)
+            .into_iter()
+            .flat_map(move |event| {
+                let sequence = &event.sequence;
+                sequence
+                    .active(tick - event.start)
+                    .into_iter()
+                    .flat_map(move |index| {
+                        sequence.motions[index].members.iter().copied()
+                    })
+            })
+    }
+
+    pub(crate) fn order_held(&self, tick: usize) -> bool {
+        self.reaching(tick).any(|event| {
+            event.holds_order
+                && event.start + event.sequence.ticks <= tick
+                && tick < event.end
+        })
     }
 
     pub fn sample(&self, tick: usize) -> Layout {
@@ -2705,6 +2762,12 @@ pub(crate) mod tests {
         assert!(first.start < 122 && 122 < moving_end);
         assert_eq!(first.end, moving_end + ORDER_HOLD_TICKS);
         assert!(plan.events[1].start >= first.end);
+        assert!(plan.moving_members(moving_end - 1).next().is_some());
+        assert!(!plan.order_held(moving_end - 1));
+        assert!(plan.moving_members(moving_end).next().is_none());
+        assert!(plan.order_held(moving_end));
+        assert!(plan.order_held(first.end - 1));
+        assert!(!plan.order_held(first.end));
         assert_eq!(plan.source_tick(moving_end + 30), moving_end + 30);
     }
     #[test]

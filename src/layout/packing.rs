@@ -46,6 +46,20 @@ struct Sample {
     presence: Vec<f32>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TileLock {
+    Moving,
+    Contributor,
+    Hold,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TileCount {
+    pub id: usize,
+    pub items: f32,
+    pub lock: Option<TileLock>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Placement {
     tile: Option<Tile>,
@@ -534,6 +548,48 @@ impl Packing {
             .as_ref()
             .is_some_and(|program| program.shifting(tick))
     }
+
+    pub(crate) fn tile_counts(
+        &self,
+        tiles: u64,
+        content: u64,
+        casting: impl Iterator<Item = usize>,
+    ) -> Vec<TileCount> {
+        let Some(plan) = &self.lifecycle else {
+            return Vec::new();
+        };
+        let tick = usize::try_from(tiles).expect("bounded layout tick");
+        let row = usize::try_from(content)
+            .expect("bounded content tick")
+            .min(self.samples.len() - 1);
+        let items = &self.samples[row].items;
+        let mut locks =
+            vec![plan.order_held(tick).then_some(TileLock::Hold); items.len()];
+        for id in casting {
+            locks[id] = Some(TileLock::Contributor);
+        }
+        for id in plan.moving_members(tick) {
+            locks[id] = Some(TileLock::Moving);
+        }
+        plan.displayed_order(tick)
+            .into_iter()
+            .filter(|&id| {
+                self.inputs[row][id].live
+                    && self
+                        .exits
+                        .get(id)
+                        .copied()
+                        .flatten()
+                        .is_none_or(|exit| content < exit.start)
+            })
+            .map(|id| TileCount {
+                id,
+                items: items[id],
+                lock: locks[id],
+            })
+            .collect()
+    }
+
     pub(crate) fn trails(&self, tick: u64) -> Vec<(usize, Tile)> {
         self.lifecycle.as_ref().map_or_else(Vec::new, |program| {
             program.trails(usize::try_from(tick).unwrap_or(usize::MAX))

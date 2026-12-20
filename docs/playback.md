@@ -333,6 +333,31 @@ a fixed time at the default speed, from about a quarter of a second for a resize
 Apart from an ending tile's
 fade and closure, only gutters show the background. Tiles stay disjoint during every move.
 
+`--tile-labels counts` replaces files and directory trees with labels in the default
+overview. Titles, rays and contributors stay visible. The default is `off`.
+Moving the preview camera restores the trees until Space returns to the overview.
+Exports with `--camera-path` always show the trees.
+
+```sh
+codestrand export frames --repositories-file repositories.toml \
+  --tile-labels counts --frames 60
+```
+
+In `toga 8 ◊ #3→#19`, 8 counts live files and directories, including the root.
+Read ranks from 1 down the first column, up the second and so on. The arrow points
+to the nearest rank in descending count order. Equal counts can share a range of
+ranks. An amber diamond replaces the divider when a tile is outside that range.
+
+A cyan outline and a letter show why a tile has to wait before it can change
+places. If several reasons apply, the first in this list wins.
+
+- `M` means the tile is already moving or resizing.
+- `C` means the planner has reserved the tile for a contributor's cast.
+- `H` means the whole layout is holding its new order.
+
+An unmarked tile may still have to wait. The planner checks whether a proposed
+move would delay a future commit, and that depends on the move.
+
 `--max-reorder-lag` sets how many displayed commits a tile can wait to reach its place
 (0 through 4294967295 inclusive). The default, 4294967295, never forces a reorder.
 Set it to 0 for eager reordering. With positive lag, a local reorder can
