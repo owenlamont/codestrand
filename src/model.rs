@@ -324,6 +324,35 @@ struct Pulse {
     prelude: f32,
 }
 
+// Undocking can retire a pulse before the switch that needs its deadline.
+struct PendingCast {
+    commit: usize,
+    author: usize,
+    free: u64,
+    revisions: std::ops::RangeInclusive<u64>,
+}
+
+impl PendingCast {
+    fn from_pulse(pulse: &Pulse) -> Option<Self> {
+        Some(Self {
+            commit: pulse.commit,
+            author: pulse.author,
+            free: schedule::first_tick(pulse.arrivals_land? + tick_seconds()),
+            revisions: pulse.arrival_revisions.clone(),
+        })
+    }
+
+    fn in_flight(&self, layout: &Layout) -> bool {
+        layout
+            .arriving_files()
+            .any(|(_, file)| self.revisions.contains(&file.arrival_revision))
+            || layout.dirs().any(|(_, dir)| {
+                dir.arrival
+                    .is_some_and(|arrival| self.revisions.contains(&arrival.revision))
+            })
+    }
+}
+
 impl Pulse {
     fn awaits_arrival_source(&self, now: Time) -> bool {
         self.source.is_none() && self.arrivals_land.is_some_and(|land| now <= land)
@@ -1200,24 +1229,27 @@ impl Simulation {
         let mode = std::mem::replace(&mut self.visuals, Visuals::Seating);
         let mut held = false;
         // The route capture omits unfrozen trips, which can invent a walk back to cast.
-        for commit in self.travel.frozen..self.events.len() {
+        let mut pending: Vec<_> = self
+            .state
+            .pulses
+            .iter()
+            .filter_map(PendingCast::from_pulse)
+            .collect();
+        for commit in self.state.next_event..self.events.len() {
             let tick = self.schedule.commit_tick(commit);
-            self.advance_to(u32::try_from(tick - 1)?, 60);
-            let event = &self.events[commit];
-            for contributor in event.participants() {
-                let Some(&author) = self.state.authors.get(&contributor.key) else {
-                    continue;
-                };
-                let prior = &self.state.avatars[author];
-                if prior.repository == event.repository {
-                    continue;
-                }
-                let free = schedule::first_tick(prior.arrivals_land + tick_seconds());
-                if free < tick {
+            self.advance_to(u32::try_from(tick)?, 60);
+            pending.retain(|cast| cast.free >= tick);
+            for prior in &pending {
+                if commit < self.travel.frozen
+                    || self.state.avatars[prior.author].commit != commit
+                    || self.events[prior.commit].repository
+                        == self.events[commit].repository
+                    || !prior.in_flight(self.layout())
+                {
                     continue;
                 }
                 // Even a one-tick fade hides the contributor before the switch.
-                let gap = free + 1 - self.schedule.commit_tick(prior.commit);
+                let gap = prior.free + 1 - self.schedule.commit_tick(prior.commit);
                 anyhow::ensure!(
                     pass < TRAVEL_PASSES,
                     "arrival rays need {gap} ticks between events {} and {} after {pass} travel passes",
@@ -1227,12 +1259,12 @@ impl Simulation {
                 history.protect_arrivals(commit, prior.commit, gap);
                 held = true;
             }
-        }
-        // Windows measure the last cast when they replay to their checkpoint.
-        if self.window.is_none()
-            && let Some(&last) = self.schedule.starts.last()
-        {
-            self.advance_to(u32::try_from(schedule::first_tick(last))?, 60);
+            if let Some(pulse) = self.state.pulses.back()
+                && pulse.commit == commit
+                && let Some(cast) = PendingCast::from_pulse(pulse)
+            {
+                pending.push(cast);
+            }
         }
         self.trace.count_replay(self.state.tick - begin);
         self.trace.add_ticks(&mut self.tick_times);

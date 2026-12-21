@@ -958,6 +958,53 @@ fn a_completed_cast_adds_no_wait_to_the_return_trip() {
     assert_eq!(sim.schedule.commit_ticks().last(), Some(due));
 }
 
+fn overlapping_casts(replace: &str) -> Vec<u64> {
+    let service = |repo, day, team: &[&str], changes| {
+        let mut authors = team.iter().map(|name| {
+            Identity::new(&format!("{name}[bot]"), &format!("{name}@example.test"))
+        });
+        let mut event = namespaced_event(repo, day, authors.next().unwrap(), changes);
+        event.co_authors.extend(authors);
+        event
+    };
+    let swap = |old, new| vec![change(old, Kind::Deleted), change(new, Kind::Added)];
+    let edit = || vec![change("anchor", Kind::Modified)];
+    let seed = || vec!["anchor".into(), "one".into(), "two".into()];
+    let events = vec![
+        write(0, 0, seed()),
+        write(1, 1, seed()),
+        service(1, 2, &["Wen", "Zoe"], swap("one", "first")),
+        service(0, 3, &["Xia", "Qin"], swap("one", "first")),
+        service(1, 4, &["Yui"], swap(replace, "second")),
+        service(0, 5, &["Vic"], swap("two", "second")),
+        service(0, 6, &["Xia", "Wen", "Yui"], edit()),
+        service(1, 7, &["Xia", "Vic"], edit()),
+    ];
+    let options = Options {
+        start: 2,
+        seconds_per_day: 0.05,
+        ..Options::default()
+    };
+    let sim = Simulation::with_repositories(
+        events,
+        &options,
+        &Theme::neon(),
+        &Mappings::default(),
+        &["A".into(), "B".into()],
+    );
+    sim.schedule.commit_ticks().collect()
+}
+
+#[test]
+fn a_later_participation_does_not_restart_an_earlier_flight() {
+    assert_eq!(overlapping_casts("two"), [30, 33, 36, 39, 106, 109]);
+}
+
+#[test]
+fn cancelling_one_flight_leaves_only_the_other_switch_waiting() {
+    assert_eq!(overlapping_casts("first"), [30, 33, 36, 39, 94, 109]);
+}
+
 #[test]
 fn balanced_history_preserves_every_write() {
     let history = History {
