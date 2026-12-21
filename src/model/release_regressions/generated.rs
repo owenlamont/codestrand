@@ -901,6 +901,19 @@ fn check_motion_events(
 }
 
 #[test]
+fn shared_author_finishes_arrivals_before_switching_repositories() {
+    let history = History {
+        repositories: 4,
+        files_per_repo: 6,
+        skew: Skew::Balanced,
+        archive: 0,
+        shared_contributor: true,
+        writes: vec![0],
+    };
+    history.replay(CI_TICK_LIMIT).unwrap();
+}
+
+#[test]
 fn balanced_history_preserves_every_write() {
     let history = History {
         repositories: 4,
@@ -1019,6 +1032,13 @@ fn scaled_generated_histories_reach_forty_eight_repositories() {
 fn generated_histories_keep_every_playback_invariant() {
     let config = property_config(4);
     let seed = config.rng_seed;
+    TestRunner::new(config.clone())
+        .run(&histories(2..=5, 1..=8, 0..=2, 6..=12), |history| {
+            history.replay(CI_TICK_LIMIT).map(drop)
+        })
+        .unwrap_or_else(|error| {
+            panic!("unmodified contributors seed {seed:?}: {error}")
+        });
     let size = |short, full| crate::tile_planner::property_size(4, short, full);
     let narrow = |short, full| u8::try_from(size(short, full)).unwrap();
     let histories = histories(

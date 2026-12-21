@@ -788,6 +788,9 @@ impl Simulation {
                 break;
             }
             self.plan_travel(options, padding);
+            if !self.travel.pending_holds.is_empty() {
+                break;
+            }
             let adjusted = self.adjust_travel_padding(options, padding);
             if adjusted != padding
                 && (options.travel_cap == crate::model::TravelCap::None

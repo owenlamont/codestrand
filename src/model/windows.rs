@@ -190,7 +190,7 @@ impl Simulation {
         let mut planned: Option<Vec<(usize, u32)>> = None;
         loop {
             pass += 1;
-            if pass > 32 {
+            if pass > super::TRAVEL_PASSES {
                 anyhow::bail!(
                     "window travel did not converge at commit {}",
                     self.travel
@@ -241,8 +241,9 @@ impl Simulation {
                 planned = Some(padding.clone());
             }
             self.plan_travel(options, padding);
-            if options.travel_cap == TravelCap::None
-                && self.travel.protect_birth_walks(history)
+            if self.protect_arrivals(history, pass)?
+                || options.travel_cap == TravelCap::None
+                    && self.travel.protect_birth_walks(history)
             {
                 planned = None;
                 compactions = 0;
@@ -263,6 +264,11 @@ impl Simulation {
                 continue;
             }
             let refined = self.refine_service_slots(options, padding);
+            if self.protect_arrivals(history, pass)? {
+                planned = None;
+                compactions = 0;
+                continue;
+            }
             if refined != *padding {
                 *padding = refined;
                 continue;

@@ -95,14 +95,15 @@ const ARRIVAL_SPACING: f32 = 0.025;
 const MAX_ARRIVAL_OFFSET: f32 = 0.25;
 const FRAGMENT_TARGETS: usize = 24;
 const SETTLE_TICKS: u32 = 1200;
+const TRAVEL_PASSES: u32 = 32;
 /// Ticks of the global replay whose region samples are held before they become inputs.
 const REGION_BATCH: usize = 512;
 const DIR_LABELS: usize = 20;
 
 fn check_travel_pass(pass: u32) -> anyhow::Result<()> {
     anyhow::ensure!(
-        pass <= 32,
-        "avatar travel planning did not converge within 32 passes; shorten the history or reduce the playback times"
+        pass <= TRAVEL_PASSES,
+        "avatar travel planning did not converge within {TRAVEL_PASSES} passes; shorten the history or reduce the playback times"
     );
     Ok(())
 }
@@ -1130,7 +1131,8 @@ impl Simulation {
             check_travel_pass(pass)?;
             options.progress.pass(pass);
             let _pass = trace.phase(Phase::Pass);
-            if pass > 1 || history.needs_presentation(&padding) {
+            let replayed = pass > 1 || history.needs_presentation(&padding);
+            if replayed {
                 simulation.apply_padding(
                     &events,
                     options,
@@ -1140,15 +1142,11 @@ impl Simulation {
                 )?;
             }
             simulation.plan_travel(options, &padding);
-            if trace.on() {
-                eprintln!(
-                    "travel_replan pass={} fades={} padding_seconds={}",
-                    pass,
-                    simulation.travel.stats.faded,
-                    simulation.travel.stats.padding_seconds
-                );
-            }
-            if walk && simulation.travel.protect_birth_walks(&mut history) {
+            simulation.report_travel_pass(pass);
+            // The initial layout snapshots can overstate the walk back to cast.
+            if replayed && simulation.protect_arrivals(&mut history, pass)?
+                || walk && simulation.travel.protect_birth_walks(&mut history)
+            {
                 compactions = 0;
                 continue;
             }
@@ -1161,6 +1159,10 @@ impl Simulation {
             }
             if compactions > 0 {
                 let refined = simulation.refine_service_slots(options, &padding);
+                if simulation.protect_arrivals(&mut history, pass)? {
+                    compactions = 0;
+                    continue;
+                }
                 if refined != padding {
                     padding = refined;
                     continue;
@@ -1202,6 +1204,15 @@ impl Simulation {
         self.visuals = mode;
         self.restart();
         Ok(())
+    }
+
+    fn report_travel_pass(&self, pass: u32) {
+        if self.trace.on() {
+            eprintln!(
+                "travel_replan pass={pass} fades={} padding_seconds={}",
+                self.travel.stats.faded, self.travel.stats.padding_seconds
+            );
+        }
     }
 
     fn report_global(&self, passes: u32, elapsed: Duration) {

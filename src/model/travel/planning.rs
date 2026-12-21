@@ -696,18 +696,11 @@ pub(super) fn trips(
     bots: crate::model::BotTravel,
     walk: bool,
 ) -> (Vec<Trip>, usize) {
-    let mut previous = vec![None; capture.poses.len()];
     let mut result = Vec::<Trip>::new();
     let mut router = Router::default();
-    for (index, service) in capture.services.iter().enumerate() {
-        let Some(prior) = previous[service.author]
-            .replace(index)
-            .map(|i| &capture.services[i])
-        else {
-            continue;
-        };
+    for (prior, service) in capture.successive_services() {
         let commit = service.commit;
-        if commit < capture.frozen {
+        if commit < capture.frozen || prior.arrivals_land >= service.tick {
             continue;
         }
         let must_walk = walk && (!service.bot || bots != crate::model::BotTravel::Fade);
@@ -718,8 +711,8 @@ pub(super) fn trips(
         let earliest = capture.begin + if capture.begin == 0 { 0 } else { 120 };
         let free = (prior.tick + 1)
             .max(earliest)
-            .max(prior.arrivals_land)
-            .min(service.tick - 1);
+            .min(service.tick - 1)
+            .max(prior.arrivals_land);
         let source = capture
             .pose(service.author, free)
             .expect("existing author")
