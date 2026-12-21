@@ -19,7 +19,8 @@ struct Footprint {
     arriving: bool,
     depth: f32,
     centre: Vec2,
-    slot: Vec2,
+    slots: [Vec2; 2],
+    progress: f32,
     radius: f32,
     fraction: f32,
 }
@@ -67,6 +68,7 @@ pub(super) fn fit(simulation: &Simulation, draws: &mut Vec<Draw>) {
             };
             let depth = focus.y + distance - point.y - glyph.translation.y * scale;
             let radius = glyph.scale.x * scale * 0.5 / depth;
+            let (slots, progress) = layout.placed_slots(file);
             tiles[dir.repository].push(Footprint {
                 index: draws.len(),
                 offset: anchor_offset(id, radius),
@@ -74,7 +76,8 @@ pub(super) fn fit(simulation: &Simulation, draws: &mut Vec<Draw>) {
                 arriving,
                 depth,
                 centre: (point.xz() - focus.xz()) / depth,
-                slot: (layout.placed_slot(file) - focus.xz()) / depth,
+                slots: slots.map(|slot| (slot - focus.xz()) / depth),
+                progress,
                 radius,
                 fraction: 1.0,
             });
@@ -110,12 +113,14 @@ fn separate(mut tile: &mut [Footprint]) {
                 continue;
             }
             let offset = a.offset - b.offset;
-            let fit = |gap: Vec2| {
+            let fit_at = |gap: Vec2| {
                 let anchors = gap + offset;
                 let reach = Vec2::splat(span) + anchors.signum() * offset;
-                (anchors.abs() / reach).max_element()
+                (anchors.abs() / reach).max_element().min(1.0)
             };
-            let fit = fit(gap).max(fit(a.slot - b.slot));
+            // Blend the available widths because the slot paths themselves can cross.
+            let [from, to] = [0, 1].map(|i| fit_at(a.slots[i] - b.slots[i]));
+            let fit = fit_at(gap).max(from.lerp(to, a.progress.min(b.progress)));
             let fraction = fit + (1.0 - a.presence.min(b.presence)) * (1.0 - fit);
             a.fraction = a.fraction.min(fraction);
             b.fraction = b.fraction.min(fraction);
@@ -125,15 +130,16 @@ fn separate(mut tile: &mut [Footprint]) {
 }
 
 #[cfg(test)]
-fn square(index: usize, centre: Vec2) -> Footprint {
+fn square(index: usize) -> Footprint {
     Footprint {
         index,
         offset: anchor_offset(index as u64, 0.5),
         presence: 1.0,
         arriving: false,
         depth: 1.0,
-        centre,
-        slot: centre,
+        centre: Vec2::ZERO,
+        slots: [Vec2::ZERO; 2],
+        progress: 1.0,
         radius: 0.5,
         fraction: 1.0,
     }
@@ -141,7 +147,7 @@ fn square(index: usize, centre: Vec2) -> Footprint {
 
 #[test]
 fn overlapping_slots_keep_settled_files_distinct() {
-    let mut tile = [square(0, Vec2::ZERO), square(1, Vec2::ZERO)];
+    let mut tile = [square(0), square(1)];
     separate(&mut tile);
     let [a, b] = tile.map(|file| {
         let mut draw = Transform::IDENTITY;
@@ -153,9 +159,25 @@ fn overlapping_slots_keep_settled_files_distinct() {
 }
 
 #[test]
+fn a_crowded_slot_releases_its_neighbour_gradually() {
+    let width = |progress| {
+        let mut tile = [square(0), square(1)];
+        tile[1].slots[1] = Vec2::X;
+        tile[1].progress = progress;
+        separate(&mut tile);
+        assert_eq!(tile[0].fraction, tile[1].fraction);
+        tile[0].fraction
+    };
+    let crowded = width(0.0);
+    assert!(crowded > 0.0 && crowded < 1.0);
+    assert_eq!(width(0.5), crowded.midpoint(1.0));
+    assert_eq!(width(1.0), 1.0);
+}
+
+#[test]
 fn neighbours_make_room_during_arrival_and_reclaim_it_during_fade() {
     let width = |presence, arriving| {
-        let mut tile = [square(0, Vec2::ZERO), square(1, Vec2::ZERO)];
+        let mut tile = [square(0), square(1)];
         tile[1].presence = presence;
         tile[1].arriving = arriving;
         separate(&mut tile);

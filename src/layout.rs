@@ -75,6 +75,7 @@ pub(super) struct File {
     pub dir: usize,
     slot: usize,
     slot_offset: Vec2,
+    previous_slot: Option<(Vec2, f32)>,
     pub position: Vec2,
     velocity: Vec2,
     pub presence: f32,
@@ -97,9 +98,9 @@ impl File {
 
     fn replay_bytes(&self) -> u128 {
         let (path,) = retained_fields!(self, Self {
-            path; local_position, dir, slot, slot_offset, position, velocity, presence,
-            state, delay, heat, activity, author, arrival_author, arrival_revision, flight,
-            arrival_cancelled,
+            path; local_position, dir, slot, slot_offset, previous_slot, position, velocity,
+            presence, state, delay, heat, activity, author, arrival_author,
+            arrival_revision, flight, arrival_cancelled,
         });
         path.capacity() as u128
     }
@@ -127,7 +128,11 @@ impl File {
         self.flight = None;
         self.arrival_cancelled = false;
     }
-    fn set_slot(&mut self, slot: usize) {
+    fn set_slot(&mut self, slot: usize, shift: Vec2) {
+        if slot == self.slot && shift == Vec2::ZERO {
+            return;
+        }
+        self.previous_slot = Some((self.slot_offset + shift, 0.0));
         self.slot = slot;
         self.slot_offset = spiral(slot);
     }
@@ -565,10 +570,15 @@ impl Layout {
         Some(self.dirs[file.dir].position + spiral(file.slot))
     }
 
-    pub(super) fn placed_slot(&self, file: &File) -> Vec2 {
+    pub(super) fn placed_slots(&self, file: &File) -> ([Vec2; 2], f32) {
         let dir = self.dir(file.dir);
-        dir.position
-            + self.repositories[dir.repository].local_axes(file.slot_offset) * dir.scale
+        let region = &self.repositories[dir.repository];
+        let place = |offset| dir.position + region.local_axes(offset) * dir.scale;
+        let to = place(file.slot_offset);
+        match file.previous_slot {
+            Some((from, progress)) => ([place(from), to], progress),
+            None => ([to; 2], 1.0),
+        }
     }
 
     pub(super) fn add(&mut self, path: &str, delay: f32, author: usize) -> u64 {
@@ -599,6 +609,7 @@ impl Layout {
                 dir,
                 slot,
                 slot_offset: spiral(slot),
+                previous_slot: None,
                 position: self.dirs[dir].position + spiral(slot),
                 velocity: Vec2::ZERO,
                 presence: 0.0,
@@ -698,8 +709,8 @@ impl Layout {
         };
         let file = self.files.get_mut(&id).expect("indexed files exist");
         to.clone_into(&mut file.path);
+        file.set_slot(slot, self.dirs[file.dir].position - self.dirs[dir].position);
         file.dir = dir;
-        file.set_slot(slot);
         file.author = author;
         file.activity = 1.0;
         if file.state == Presence::Leaving {
@@ -763,6 +774,12 @@ impl Layout {
             return;
         }
         for file in self.files.values_mut() {
+            if let Some((_, progress)) = &mut file.previous_slot {
+                *progress += dt * FILE_EASE;
+                if *progress >= 1.0 {
+                    file.previous_slot = None;
+                }
+            }
             let target = self.dirs[file.dir].position + file.slot_offset;
             let desired =
                 ((target - file.position) * FILE_EASE).clamp_length_max(MAX_SPEED);
@@ -840,6 +857,7 @@ impl Layout {
         for file in self.files.values_mut() {
             file.position = self.dirs[file.dir].position + file.slot_offset;
             file.velocity = Vec2::ZERO;
+            file.previous_slot = None;
         }
     }
 
@@ -906,7 +924,7 @@ impl Layout {
                 self.files
                     .get_mut(&id)
                     .expect("occupied slots have files")
-                    .set_slot(packed.len());
+                    .set_slot(packed.len(), Vec2::ZERO);
                 packed.push(Some(id));
             }
             dir.slots = packed;
@@ -1066,7 +1084,7 @@ mod tests {
 
     #[test]
     fn slot_offsets_follow_compaction_and_cross_directory_renames() {
-        let mut layout = Layout::empty();
+        let mut layout = Layout::planned_paths(&["source/4", "target/occupied"], 0);
         for index in 0..5 {
             layout.add(&format!("source/{index}"), 0.0, 0);
         }
@@ -1079,12 +1097,17 @@ mod tests {
         layout.compact_slots();
         assert_eq!(layout.files[&kept].slot, 0);
         assert_eq!(layout.files[&kept].slot_offset, spiral(0));
+        assert_eq!(layout.files[&kept].previous_slot, Some((spiral(4), 0.0)));
         layout.add("target/occupied", 0.0, 0);
         assert_eq!(layout.rename("source/4", "target/moved", 0), kept);
         assert_eq!(layout.files[&kept].slot, 1);
         assert_eq!(layout.files[&kept].slot_offset, spiral(1));
+        layout.step(DT);
+        let transition = layout.files[&kept].previous_slot;
+        assert!(transition.is_some_and(|(_, progress)| progress > 0.0));
         assert_eq!(layout.rename("target/moved", "target/renamed", 0), kept);
         assert_eq!(layout.files[&kept].slot_offset, spiral(1));
+        assert_eq!(layout.files[&kept].previous_slot, transition);
     }
 
     #[test]
