@@ -187,8 +187,9 @@ within their boundaries. The ground patterns and beam dashes are steady. Switchi
 
 Neon gives each repository one of eleven fixed tints, and Outrun one of eight synthwave
 hues. In both, directory edges share a brighter shade of the tile colour and a steady
-halo. Every theme draws directory edges at the same width. Dense trees have thinner
-cores to separate neighbouring branches. Zooming scales the entire tree together.
+halo. All themes use the same width for a given edge. Dense trees have thinner
+cores to separate neighbouring branches. An edge narrows further where its halo
+would cover a file in another directory. Zooming scales the entire tree together.
 Rounded joins keep the same brightness as isolated edges. Directories appear only as
 edges: no theme draws a marker at a directory, including the tile root.
 
@@ -310,10 +311,17 @@ When the target changes, moves already under
 way finish and unstarted moves are replaced. By default, a new order stays in place
 for at least three seconds after the tiles settle. History continues during the hold.
 
-Each repository keeps file identity,
-local layout and one uniform scale, with a fixed quarter-turn chosen for its history.
-Content grows to use the space in roomy tiles and scales down as its tile shrinks.
-Zoom anticipates tree growth and changes gradually in the direction of tile motion.
+Each repository keeps file identity and one uniform scale. Its orientation stays
+fixed, with a possible quarter-turn chosen for its history. Zoom anticipates tree
+growth and changes gradually in the direction of tile motion.
+
+When a tile changes shape, the tree can spread into the extra space to make the
+icons larger. Directories and files move together. Files keep their positions
+within a directory wherever they still fit. If the next change to the tree is
+too close, the tree keeps its arrangement and zoom alone adjusts the icon size.
+An increase in one dimension can give little extra room when the other dimension
+limits the fit.
+
 Each repository title fills the tile as far as its proportions and padding allow.
 A new tile shows its title as soon as the title fits, before its first commit.
 The visible letters are centered on the tile surface underneath files and directories.

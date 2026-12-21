@@ -203,7 +203,7 @@ impl ContributorTravel {
 
 #[derive(clap::Args, serde::Serialize)]
 struct Source {
-    /// Seconds per tile event and per repository’s directory layout
+    /// Seconds per tile event, initial directory layout and refit
     /// (0.01–86400, both endpoints inclusive). Target selection and the initial
     /// layout can take longer. Any time left goes to improvements. Results can
     /// vary between machines at the limit.

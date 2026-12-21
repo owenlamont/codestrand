@@ -132,8 +132,12 @@ Keep the cyclic order of branches, including the parent. Reuse free slots before
 growing a cell. Scale uniformly, including during transitions. At equal glyph
 size prefer even sibling angles and shorter edges to smaller subtrees.
 
-Settled files must stay distinct. Files may
-overlap only while repositioning within a tile. Keep their full local width as
+When a settled tile grows on either axis, try to fit its tree to the new space.
+Keep the old arrangement unless a larger glyph fits. Check the whole move and
+allow time to return before the next change to the tree.
+
+Settled files must stay distinct. Files in one directory may overlap only while
+repositioning within a tile. Keep their full local width as
 they pass each other. A shared limit once made tiles that stayed too large for
 their contents easy to spot. Tiles now resize soon enough that a dense repository
 need not shrink the files on every other tile.
