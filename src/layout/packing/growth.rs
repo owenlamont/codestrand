@@ -261,6 +261,30 @@ fn distribution(name: &str, mut values: Vec<f64>) {
 }
 
 #[test]
+fn a_crowded_minimum_tile_grows_to_either_aspect_limit() {
+    let tree = Tree {
+        parents: vec![0; 1_999],
+        files: vec![1; 2_000],
+    };
+    let mut layout = tree.settle(1.0);
+    let original = check(&mut layout, Vec2::splat(16.0)).unwrap();
+    for size in [Vec2::new(80.0, 16.0), Vec2::new(16.0, 32.0)] {
+        assert!(check(&mut layout, size).unwrap() > original);
+    }
+}
+
+#[test]
+fn a_single_file_still_grows_when_the_shorter_side_stays_fixed() {
+    let mut layout = Tree {
+        parents: Vec::new(),
+        files: vec![1],
+    }
+    .settle(3072.0 / 2160.0);
+    let original = check(&mut layout, Vec2::new(3072.0, 2160.0)).unwrap();
+    assert!(check(&mut layout, Vec2::new(3840.0, 2160.0)).unwrap() > original);
+}
+
+#[test]
 fn growing_either_side_increases_settled_square_area() {
     let mut runner = TestRunner::new(crate::tile_planner::property_config(48));
     let stats = RefCell::new(Vec::new());
