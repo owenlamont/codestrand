@@ -2000,6 +2000,32 @@ mod tests {
     }
 
     #[test]
+    fn a_cast_waits_for_the_rest_of_a_walk_between_repositories() {
+        let (events, labels) = super::super::tests::short_repository_history(2);
+        let mut sim = Simulation::with_repositories(
+            events,
+            &super::super::Options::default(),
+            &crate::theme::Theme::neon(),
+            &crate::contributors::Mappings::default(),
+            &labels,
+        );
+        sim.advance_to(60, 60);
+        let state = &mut *sim.state;
+        state.layout.repositories[1].gutter = Some(crate::layout::packing::Tile {
+            low: Vec2::ZERO,
+            high: Vec2::ONE,
+        });
+        let walker = &mut state.avatars[0];
+        walker.repository = 0;
+        walker.position = slots::world(Vec2::new(-300.0, 0.0));
+        walker.presence = 1.0;
+        walker.travelling = true;
+
+        let seconds = state.return_to_cast_seconds(1, 0, &Plan::default());
+        assert!(seconds * state.avatar_max_speed >= 299.99);
+    }
+
+    #[test]
     fn a_cast_budgets_the_walk_around_a_foreign_tile() {
         let foreign = Rect::from_corners(Vec2::ZERO, Vec2::splat(100.0));
         let home = Rect::from_corners(Vec2::new(100.0, 0.0), Vec2::new(200.0, 100.0));

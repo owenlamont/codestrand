@@ -3390,7 +3390,10 @@ impl State {
     ) -> f32 {
         let avatar = &self.avatars[author];
         let gutter = self.layout.repositories[repository].gutter;
-        if avatar.repository == repository
+        // The previous cast can keep a walker at its source past the planned
+        // departure. Budget the remaining distance from its actual position.
+        let returning = avatar.repository == repository;
+        if (returning || avatar.travelling)
             && avatar.presence > 0.0
             && !avatar.beside_gutter(gutter, self.avatar_radius())
             && let Some(tile) = gutter
@@ -3400,7 +3403,13 @@ impl State {
                 .docks
                 .get(&(self.next_event, author))
                 .copied()
-                .or_else(|| avatar.slot.as_ref().map(|slot| slot.dock));
+                .or_else(|| {
+                    avatar
+                        .slot
+                        .as_ref()
+                        .filter(|_| returning)
+                        .map(|slot| slot.dock)
+                });
             let rect = travel::field_rect(tile);
             let target = dock.map_or_else(
                 || position.clamp(rect.min, rect.max),
