@@ -37,11 +37,6 @@ pub(super) struct Target {
 
 impl Target {
     pub(super) fn new(target: &Layout) -> Self {
-        let count = target
-            .columns
-            .iter()
-            .map(|column| column.members().count())
-            .sum();
         let length = target
             .columns
             .iter()
@@ -61,8 +56,31 @@ impl Target {
         Self {
             ranks,
             sizes,
-            count,
+            count: rank,
         }
+    }
+
+    fn position(&self, id: usize) -> Option<(usize, usize)> {
+        self.ranks.get(id).copied().flatten()
+    }
+
+    /// Among surviving tiles, count wrong columns, reversed pairs sharing a column
+    /// in both layouts and all reversed pairs along the snake.
+    pub(super) fn disorder(&self, slots: &Slots) -> (usize, usize, usize) {
+        let mut previous = Vec::with_capacity(self.count);
+        let (mut misplaced, mut inverted, mut crossed) = (0, 0, 0);
+        for (column, members) in slots.0.iter().enumerate() {
+            for (rank, goal) in members.iter().filter_map(|&id| self.position(id)) {
+                misplaced += usize::from(column != goal);
+                for &(earlier, from, to) in &previous {
+                    let reversed = earlier > rank;
+                    crossed += usize::from(reversed);
+                    inverted += usize::from(reversed && column == from && goal == to);
+                }
+                previous.push((rank, column, goal));
+            }
+        }
+        (misplaced, inverted, crossed)
     }
 
     pub(super) fn estimate(&self, before: &Slots) -> usize {
@@ -84,9 +102,7 @@ impl Target {
                 members.iter().map(move |&id| (column, id))
             })
         {
-            let Some(&(rank, wanted_column)) =
-                self.ranks.get(id).and_then(Option::as_ref)
-            else {
+            let Some((rank, wanted_column)) = self.position(id) else {
                 archives += 1;
                 continue;
             };
@@ -139,6 +155,16 @@ mod tests {
         let mut result = Layout::default();
         super::super::construct::Builder::columns(&mut result, &[order.to_vec()]);
         result
+    }
+
+    #[test]
+    fn disorder_ignores_births_and_archives_when_counting_reversed_pairs() {
+        let goal = Layout {
+            columns: Slots(vec![vec![1, 3], vec![0, 5, 2]]).columns(),
+            ..Layout::default()
+        };
+        let before = Slots(vec![vec![5, 4, 0], vec![3, 6, 1]]);
+        assert_eq!(Target::new(&goal).disorder(&before), (4, 2, 6));
     }
 
     fn assert_insert_distance(count: usize) {

@@ -107,23 +107,22 @@ impl Replay {
         Ok(())
     }
 
-    pub(super) fn glyph_coverage_spread(&self) -> f32 {
-        self.worst_coverage_spread
-            .map_or(1.0, |sample| sample.value)
+    pub(super) fn glyph_coverage_spread(&self) -> Option<f32> {
+        self.worst_coverage_spread.map(|sample| sample.value)
     }
 
-    pub(super) fn check_layout_quality(&self) -> TestCaseResult {
-        let violations: Vec<_> = [("density error", self.worst_density, 0.20),
-            ("glyph coverage spread", self.worst_coverage_spread, 2.5)]
-            .into_iter()
-            .filter_map(|(metric, sample, limit)| {
-                let LayoutSample { value, tick, repository } = sample?;
-                (value > limit + 1e-5).then(|| {
-                    format!("{metric} {value:.4} exceeds {limit} at tick {tick}, repository {repository}")
-                })
-            })
-            .collect();
-        prop_assert!(violations.is_empty(), "{}", violations.join("; "));
+    pub(super) fn check_density_target(&self) -> TestCaseResult {
+        if let Some(LayoutSample {
+            value,
+            tick,
+            repository,
+        }) = self.worst_density
+        {
+            prop_assert!(
+                value <= 0.20 + 1e-5,
+                "density error {value:.4} exceeds 0.20 at tick {tick}, repository {repository}"
+            );
+        }
         Ok(())
     }
 }

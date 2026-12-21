@@ -329,7 +329,7 @@ fn audit_visible(
         if !tile.low.is_finite() || !tile.high.is_finite() {
             return Err(format!("non-finite at {tick}, tile {id}"));
         }
-        if !lifecycle && !layout.head_fits(id, tile) {
+        if !lifecycle && !tile.head_fits() {
             return Err(format!("minimum at {tick}, tile {id}"));
         }
     }
@@ -961,7 +961,6 @@ mod tests {
     fn seam_swap_restores_column_width_before_unequal_heights() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 4],
             gutters: vec![None; 4],
             columns: Vec::new(),

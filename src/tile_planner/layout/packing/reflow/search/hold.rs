@@ -3,7 +3,9 @@
 use glam::DVec2;
 
 use super::super::{
+    MIN_TILE_SIDE_PX,
     endpoint::{self, SHARE_TOLERANCE, TALL_CAP, WIDE_CAP},
+    order_bound::Target,
     swap::Rect,
 };
 use super::{Builder, Layout, Slots, Space};
@@ -42,20 +44,16 @@ fn fill(total: f64, weights: &[f64], bounds: &[(f64, f64)]) -> Option<Vec<f64>> 
 }
 
 fn capped_lane(builder: &Builder, members: &[usize], gap: f64) -> Option<(f64, f64)> {
-    let mut floors: Vec<_> = members
-        .iter()
-        .map(|&id| f64::from(builder.current.minimum_head(id).y) + 0.001)
-        .collect();
-    floors.sort_unstable_by(|a, b| b.total_cmp(a));
+    let floor = f64::from(MIN_TILE_SIDE_PX) + 0.001;
     let count = |n| f64::from(u32::try_from(n).unwrap());
-    let available = builder.height() - gap * count(floors.len());
-    let tallest = floors[0].max(available / count(floors.len()));
-    let minimum = builder.minimum_width(members).max(tallest / TALL_CAP + gap);
+    let available = builder.height() - gap * count(members.len());
+    let tallest = floor.max(available / count(members.len()));
+    let minimum = builder.minimum().max(tallest / TALL_CAP + gap);
     let mut remaining = available;
     let mut widest = f64::INFINITY;
     // Each possible set of floor-bound rows leaves a height budget for the other rows.
-    for (index, floor) in floors.iter().enumerate() {
-        widest = widest.min(remaining / count(floors.len() - index) * WIDE_CAP + gap);
+    for rows in (1..=members.len()).rev() {
+        widest = widest.min(remaining / count(rows) * WIDE_CAP + gap);
         remaining -= floor;
     }
     (remaining >= 0.0).then_some((minimum, widest))
@@ -178,16 +176,9 @@ fn place(
         } else {
             left + lane
         };
-        let rows: Vec<_> = members
-            .iter()
-            .map(|&id| {
-                let floor = f64::from(layout.minimum_head(id).y) + gap + 0.001;
-                (
-                    floor.max((lane - gap) / WIDE_CAP + gap),
-                    TALL_CAP * (lane - gap) + gap,
-                )
-            })
-            .collect();
+        let low = builder.minimum().max((lane - gap) / WIDE_CAP + gap);
+        let high = TALL_CAP * (lane - gap) + gap;
+        let rows = vec![(low, high); members.len()];
         let shares: Vec<_> = members.iter().map(|&id| weights[id]).collect();
         let mut cursor = 0.0;
         for (row, (&id, tall)) in members
@@ -227,15 +218,8 @@ fn share_error(layout: &Layout, weights: &[f64]) -> f64 {
         .iter()
         .map(|&id| f64::from(layout.tiles[id].unwrap().pixels().element_product()))
         .collect();
-    let floors: Vec<_> = members
-        .iter()
-        .map(|&id| {
-            (
-                f64::from(layout.minimum_head(id).element_product()),
-                f64::INFINITY,
-            )
-        })
-        .collect();
+    let floor = f64::from(MIN_TILE_SIDE_PX).powi(2);
+    let floors = vec![(floor, f64::INFINITY); members.len()];
     let weights: Vec<_> = members.iter().map(|&id| weights[id]).collect();
     fill(areas.iter().sum(), &weights, &floors).map_or(f64::INFINITY, |ideal| {
         areas
@@ -442,7 +426,7 @@ fn rank_births(
     goal: &Layout,
     weights: &[f64],
 ) {
-    let wanted = Slots::from_layout(goal);
+    let wanted = Target::new(goal);
     let priority = |layout: &Layout| {
         let error = share_error(layout, weights);
         let misses = error > SHARE_TOLERANCE;
@@ -451,7 +435,7 @@ fn rank_births(
             endpoint::width_inversions(layout),
             if misses { error.to_bits() } else { 0 },
             area_inversions(layout),
-            Slots::from_layout(layout).disorder(&wanted),
+            wanted.disorder(&Slots::from_layout(layout)),
             error.to_bits(),
         )
     };

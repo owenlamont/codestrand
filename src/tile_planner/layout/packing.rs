@@ -80,6 +80,12 @@ impl Tile {
         (self.high - self.low) * framing::VIEWPORT * 0.5
     }
 
+    fn head_fits(self) -> bool {
+        (self.pixels() + Vec2::splat(0.001))
+            .cmpge(Vec2::splat(MIN_TILE_SIDE_PX))
+            .all()
+    }
+
     pub fn ground_aspect(self) -> f32 {
         let size = self.pixels();
         size.x / size.y

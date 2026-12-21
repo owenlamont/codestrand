@@ -1,8 +1,9 @@
 use super::super::{
     columns::Column,
+    order_bound::Target,
     search::{Budget, Plan, builder_bytes, constructive::held_route},
     successors,
-    topology::Slots,
+    topology::{CountRanks, Slots},
 };
 use super::{
     CastPolicy, Event, Layout, Sequence, Space, after_archive_fade, clock::Clock,
@@ -460,8 +461,7 @@ impl Attempt<'_, '_> {
     ) -> Option<Opportunity> {
         let unlimited = self.space.motion.max_reorder_lag == u32::MAX;
         let goal = Slots::from_layout(self.target);
-        let present = Slots::from_layout(self.current);
-        let before = present.rank_distances(counts);
+        let mut present = Slots::from_layout(self.current);
         let target = goal.rank_distances(counts);
         let mut route = self.whole_route(latest, remaining, debt);
         if route
@@ -471,8 +471,11 @@ impl Attempt<'_, '_> {
         {
             return route;
         }
+        let mut ranks = CountRanks::new(&present, counts);
+        let before = ranks.distances(&present);
+        let order = Target::new(self.target);
         let tie_break = |slots: &Slots| {
-            let (outside, within, snake) = slots.disorder(&goal);
+            let (outside, within, snake) = order.disorder(slots);
             if unlimited {
                 (outside, snake, within)
             } else {
@@ -480,23 +483,19 @@ impl Attempt<'_, '_> {
             }
         };
         let disorder = tie_break(&present);
-        let mut candidates: Vec<_> = present
-            .discretionary_actions(&goal, self.current)
-            .into_iter()
-            .filter_map(|action| {
-                let after = present.apply(action);
-                let distances = after.rank_distances(counts);
-                if distances > before {
-                    return None;
+        let mut candidates = Vec::new();
+        let mut flat = Vec::new();
+        for action in present.discretionary_actions(&goal, self.current) {
+            let undo = present.apply_mut(action, &mut flat);
+            let distances = ranks.distances(&present);
+            if distances <= before {
+                let score = tie_break(&present);
+                if distances < before || score < disorder {
+                    candidates.push((distances, score, Some(action)));
                 }
-                let score = tie_break(&after);
-                (distances < before || score < disorder).then_some((
-                    distances,
-                    score,
-                    Some(action),
-                ))
-            })
-            .collect();
+            }
+            present.apply_mut(undo, &mut flat);
+        }
         // A width-constrained endpoint can still miss a count rank.
         if route.is_some() && target <= before {
             candidates.push((target, (0, 0, 0), None));

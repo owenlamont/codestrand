@@ -105,8 +105,8 @@ impl Builder {
         let (left, right) = (cell.low.x, cell.high.x);
         columns[index].retain(|&id| id != guest);
         let rest = columns[index].clone();
-        let lowest = self.minimum_width(&[guest]);
-        let highest = right - left - self.minimum_width(&rest);
+        let lowest = self.minimum();
+        let highest = right - left - lowest;
         if lowest > highest {
             return None;
         }
@@ -152,12 +152,7 @@ impl Builder {
 
     /// Widens column `index` until its rest and `guest` both fit side by side.
     pub fn prepare_opening(&mut self, index: usize, guest: usize) -> Option<()> {
-        let rest: Vec<_> = self.members()[index]
-            .iter()
-            .copied()
-            .filter(|&id| id != guest)
-            .collect();
-        let required = self.minimum_width(&rest) + self.minimum_width(&[guest]) + 0.01;
+        let required = 2.0 * self.minimum() + 0.01;
         let cell = self.cell(guest);
         if cell.high.x - cell.low.x < required {
             self.widen(&[index], required)?;
@@ -298,7 +293,7 @@ impl Builder {
         }
         let floor = self.minimum();
         if members[seam - 1..=seam].iter().flatten().any(|&id| {
-            layout.tiles[id].is_none_or(|tile| !layout.head_fits(id, tile))
+            layout.tiles[id].is_none_or(|tile| !tile.head_fits())
                 || layout.gutters[id].is_none_or(|cell| {
                     Rect::from_tile(cell).high.y - Rect::from_tile(cell).low.y
                         < floor - 1e-6
@@ -353,14 +348,7 @@ impl Builder {
         let right_column = source.max(destination);
         let left = self.cell(columns[left_column][0]).low.x;
         let right = self.cell(columns[right_column][0]).high.x;
-        let floor =
-            [left_column, right_column]
-                .into_iter()
-                .fold(0.0_f64, |floor, index| {
-                    floor
-                        .max(self.minimum_width(&columns[index]))
-                        .max(self.minimum_width(&target_columns[index]))
-                });
+        let floor = self.minimum();
         // Keep the seam where it stands when both columns fit, so a slide straight after
         // another move never drags the seam back; otherwise even the widths.
         let seam = self.cell(columns[left_column][0]).high.x;
@@ -438,7 +426,7 @@ impl Builder {
         Self::columns(&mut after, target_columns);
         if [guest, filler, yielder]
             .into_iter()
-            .any(|id| !after.head_fits(id, after.tiles[id].expect("slid member")))
+            .any(|id| !after.tiles[id].expect("slid member").head_fits())
         {
             return None;
         }
@@ -470,7 +458,7 @@ impl Builder {
         self.stack(layout, members, index, span, &heights);
         members
             .iter()
-            .all(|&id| layout.head_fits(id, layout.tiles[id].expect("recut member")))
+            .all(|&id| layout.tiles[id].expect("recut member").head_fits())
             .then_some(())
     }
 
@@ -677,7 +665,6 @@ mod tests {
         }
         let total = if opening { count } else { 2 * count - 1 };
         let mut layout = Layout {
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; total],
             gutters: vec![None; total],
             columns: Vec::new(),
@@ -809,7 +796,6 @@ mod tests {
     fn a_stack_of_three_opens_by_pivoting_its_end_tile() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 3],
             gutters: vec![None; 3],
             columns: Vec::new(),
@@ -894,7 +880,6 @@ mod tests {
     fn a_column_open_takes_the_next_widths_and_leaves_its_row_cut_for_after() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 3],
             gutters: vec![None; 3],
             columns: Vec::new(),

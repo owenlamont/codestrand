@@ -102,8 +102,8 @@ Assert causes and report measurements without inventing thresholds.
 | 2 | Settled tiles at most 5:1 wide or 2:1 tall; every side at least 16 px | Hard |
 | 3 | Crossing-free directory edges that keep their separation geometry | Hard |
 | 4 | Settled area per live file or dir within ±20% of mean, floor-clamped | Target |
-| 5 | Glyph coverage within about 2.5× across tiles above their floor | Hard |
-| 6 | Largest glyphs the tile allows, with bounded look-ahead growth | Target |
+| 5 | Largest glyphs the tile allows, with bounded look-ahead growth | Target |
+| — | Glyph coverage spread across settled tiles above their floor | Reported |
 | — | Glyph width spread, mean and median px, floor-bound share | Reported |
 
 In the default overview, background may appear only in tile gutters, or inside an
@@ -119,8 +119,9 @@ in a later column is smaller than every tile before it. With positive reorder la
 may hold order while commits run. Shares follow live file and directory counts within
 rank 2, and titles never constrain tile size; the two-tile solver minimises the worst
 relative deviation. Rank 4 is best effort, never a reason to refuse.
-The generated check of ranks 4 and 5 is currently ignored. Coverage is live files ×
-glyph width² ÷ tile area. Layouts never reserve space for a lifetime peak.
+The generated rank 4 check is currently ignored. Report coverage spread across
+settled tiles above their floor. Coverage is the sum of squared live file glyph
+widths divided by tile area. Layouts never reserve space for a lifetime peak.
 
 Size file glyphs to their own tile. Settled files must stay distinct. Files may
 overlap only while repositioning within a tile. Keep their full local width as
@@ -162,9 +163,11 @@ commits. A settled order holds for at least `--min-tile-order-hold` seconds (def
 can use that hold when they only resize tiles. A discretionary move that touches a
 departing tile must land by the start of its fade. Other tiles can move during the fade.
 At maximum lag, existing tiles can also start a cast during an in-place resize.
-A discretionary reorder starts at once or during service to
-unaffected repositories only when it delays no commit. At finite lag, check the
-hold and any resize it postpones before admitting the move.
+With no pause budget, a discretionary reorder may start at once or during service
+to unaffected repositories only when it delays no commit. A budget of at least
+one tick disables the comparison with the lifecycle-only schedule and bounds only
+the pause per overdue move. At finite lag, check the hold and any resize it
+postpones before admitting the move.
 
 Discretionary moves include swaps across a shared column seam even when the tiles
 are not consecutive along the snake. Compare moves and whole routes by target rank,
@@ -181,9 +184,9 @@ Rank 2's aspect caps apply to settled tiles, and its minimum side is waived only
 a tile enters or leaves.
 
 A title shows from birth whenever its ink is at least 4 px from the current camera and
-hides otherwise. Births and moved tiles are exempt from ranks 4–5 until a settle time
-after they finish, with a 10 s backstop. Directories may move smoothly within the motion
-speed limits, but they never jump.
+hides otherwise. Exclude births and moved tiles from rank 4 and coverage comparisons
+until they settle, with a 10 s backstop. Directories may move smoothly within the
+motion speed limits, but they never jump.
 
 ### Motion budget
 

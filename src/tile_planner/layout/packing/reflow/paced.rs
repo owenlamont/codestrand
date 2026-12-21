@@ -750,7 +750,6 @@ impl Program {
     pub(crate) fn occupied_transfer_heads(space: Space) -> Vec<[super::Tile; 3]> {
         let mut builder = Builder::new(Layout::default(), space);
         let mut layout = Layout {
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 4],
             gutters: vec![None; 4],
             columns: Vec::new(),
@@ -790,7 +789,6 @@ impl Program {
     ) -> Vec<super::Tile> {
         let mut builder = Builder::new(Layout::default(), space);
         let mut layout = Layout {
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; members + 1],
             gutters: vec![None; members + 1],
             columns: Vec::new(),

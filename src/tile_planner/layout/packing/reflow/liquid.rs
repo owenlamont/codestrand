@@ -21,7 +21,7 @@
 
 use glam::DVec2;
 
-use super::{Layout, Space, Tile, swap::Rect};
+use super::{Layout, MIN_TILE_SIDE_PX, Space, Tile, swap::Rect};
 
 const EPSILON: f64 = 1e-6;
 /// Pixels a head may overhang its colour: tile geometry is stored as `f32`.
@@ -394,13 +394,12 @@ impl Liquid {
         let starts = [glass(pair[0])?, glass(pair[1])?];
         let ends = [starts[1], starts[0]];
         let aspects = ends.map(|end| end.width() / end.height());
-        let floors = pair.map(|id| from.minimum_head(id).as_dvec2());
+        let floor = f64::from(MIN_TILE_SIDE_PX);
         let (seam, first, last) = (p.x1, q.y0, p.y1);
         // Each head crosses into the other cell, whose glass bounds it, at least as wide as
         // its final aspect needs.
         let rooms = [q.width() - 2.0 * padding, p.width() - 2.0 * padding];
-        let needs: [f64; 2] =
-            std::array::from_fn(|k| floors[k].y.max(floors[k].x / aspects[k]));
+        let needs = aspects.map(|aspect| floor.max(floor / aspect));
         if (0..2).any(|k| needs[k] * aspects[k] > rooms[k] + EPSILON) {
             return None;
         }
@@ -643,7 +642,7 @@ impl Liquid {
         )?;
         carried.cap = self.cap;
         carried.carry = Some(carry);
-        let floors = self.pair.map(|id| target.minimum_head(id).as_dvec2());
+        let floor = f64::from(MIN_TILE_SIDE_PX) - TOLERANCE;
         let heads: Vec<[Quad; 2]> = (0..=self.ticks)
             .map(|tick| {
                 std::array::from_fn(|k| {
@@ -655,12 +654,10 @@ impl Liquid {
                 })
             })
             .collect();
-        let squeezed = heads[1..self.ticks].iter().any(|pair| {
-            pair.iter().zip(&floors).any(|(head, floor)| {
-                head.width() < floor.x - TOLERANCE
-                    || head.height() < floor.y - TOLERANCE
-            })
-        });
+        let squeezed = heads[1..self.ticks]
+            .iter()
+            .flatten()
+            .any(|head| head.width() < floor || head.height() < floor);
         let jumps = heads.windows(2).any(|ticks| {
             ticks[0].iter().zip(&ticks[1]).any(|(before, after)| {
                 [
@@ -975,7 +972,7 @@ mod tests {
     /// Asserts that on `tick` the two tiles partition the pair's cells, each tile is one
     /// connected region of at most three rectangles, and each head sits on its own colour
     /// above its floor.
-    fn check_regions(from: &Layout, liquid: &Liquid, tick: usize) {
+    fn check_regions(liquid: &Liquid, tick: usize) {
         let (p, q) = (liquid.left, liquid.right);
         let regions = liquid.regions(tick);
         let all: Vec<_> = regions.iter().flatten().copied().collect();
@@ -1000,9 +997,9 @@ mod tests {
                 covered(head.grown(liquid.padding), quads),
                 "head {k} at {tick}"
             );
-            let floor = from.minimum_head(liquid.pair[k]).as_dvec2();
+            let floor = f64::from(MIN_TILE_SIDE_PX);
             let size = DVec2::new(head.width(), head.height());
-            assert!(size.cmpge(floor - 0.001).all(), "floor {k} at {tick}");
+            assert!(size.min_element() >= floor - 0.001, "floor {k} at {tick}");
         }
     }
 
@@ -1089,9 +1086,9 @@ mod tests {
         );
         let step = f64::from(speed.jump_px());
         let crossed = liquid.spans[0] + liquid.spans[1];
-        check_regions(from, liquid, 0);
+        check_regions(liquid, 0);
         for tick in 1..=liquid.duration() {
-            check_regions(from, liquid, tick);
+            check_regions(liquid, tick);
             check_cuts(liquid, tick, step);
             check_head_step(liquid, 0, tick, step);
             check_head_step(liquid, 1, tick, step);
@@ -1229,7 +1226,7 @@ mod tests {
         let swap = Swap::landing(&from, &[[0, 1]], space).unwrap();
         let liquid = liquid(&swap);
         for tick in 0..=liquid.duration() {
-            check_regions(&from, liquid, tick);
+            check_regions(liquid, tick);
             check_glass(&swap, liquid, tick);
         }
         Sequence::new(

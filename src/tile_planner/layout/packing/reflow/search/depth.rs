@@ -41,18 +41,17 @@ struct Worker<'a> {
 }
 
 fn ordered_actions(current: &Layout, goal: &Layout) -> Vec<(usize, Action)> {
-    let slots = Slots::from_layout(current);
+    let mut projected = Slots::from_layout(current);
     let wanted = Slots::from_layout(goal);
     let bound = order_bound::Target::new(goal);
-    let mut projected = slots.clone();
-    let mut tails = Vec::new();
-    let mut actions: Vec<_> = slots
+    let mut scratch = Vec::new();
+    let mut actions: Vec<_> = projected
         .actions(&wanted)
         .into_iter()
         .map(|action| {
-            let undo = projected.apply_mut(action);
-            let remaining = bound.estimate_with(&projected, &mut tails);
-            projected.apply_mut(undo);
+            let undo = projected.apply_mut(action, &mut scratch);
+            let remaining = bound.estimate_with(&projected, &mut scratch);
+            projected.apply_mut(undo, &mut scratch);
             (remaining, action)
         })
         .collect();
