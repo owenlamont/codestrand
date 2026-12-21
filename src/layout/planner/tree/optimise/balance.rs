@@ -1,3 +1,4 @@
+use super::super::{Candidate, Preview};
 use super::{Cell, Cost, DVec2, Instant, Pose, TAU, Topology, cells, count, minimise};
 
 // Keep the cyclic gaps between siblings, including the gap across the parent,
@@ -57,30 +58,34 @@ impl<'a> Preferences<'a> {
     }
 }
 
-// Freeze the primary objective. The caller checks the final rounded positions
-// with the playback clearance calculation before accepting this proposal.
-pub(in crate::layout::planner::tree) fn propose(
+// Freeze the primary fit. Try moving the whole tree together, then split
+// rejected groups so one tight contact need not pin an unrelated branch.
+// Each site belongs to one leaf of this bounded binary subdivision.
+pub(in crate::layout::planner::tree) fn settle(
     tree: &Topology<'_>,
-    counts: &[usize],
-    sites: &[DVec2],
+    preview: &Preview<'_>,
+    mut sites: Vec<DVec2>,
     cells: &[Cell],
-    aspect: DVec2,
+    target: f32,
+    mut best: Candidate,
     deadline: Option<Instant>,
-) -> Option<Vec<DVec2>> {
+) -> Candidate {
     if deadline.is_some_and(|end| Instant::now() >= end) {
-        return None;
+        return best;
     }
+    let counts = &preview.counts;
     let preferences = Preferences::new(tree, counts);
-    let (low, high) = cells::bounds(sites, cells);
+    let aspect = DVec2::new(f64::from(target), 1.0);
+    let (low, high) = cells::bounds(&sites, cells);
     let centre = (low + high) * 0.5;
     let mut pose = Pose {
         sites: sites.iter().map(|p| *p - centre).collect(),
         height: ((high - low) / aspect).max_element(),
     };
-    let mut cost = Cost::new(tree, &[], aspect, sites);
+    let mut cost = Cost::new(tree, &[], aspect, &sites);
     cost.cells = Some(cells);
     let mut gradient = vec![DVec2::ZERO; sites.len()];
-    let before = preferences.cost(sites, &mut gradient, 1.0);
+    let mut score = preferences.cost(&sites, &mut gradient, 1.0);
     for weight in [0.02, 0.001, 0.00001] {
         minimise(&mut pose, 160, deadline, |pose, gradient| {
             let hard = cost.cost(pose, gradient, 0.0);
@@ -92,8 +97,37 @@ pub(in crate::layout::planner::tree) fn propose(
             )
         });
     }
-    let after = preferences.cost(&pose.sites, &mut gradient, 1.0);
-    (after < before && tree.certified(&pose.sites)).then_some(pose.sites)
+    for point in &mut pose.sites {
+        *point += centre;
+    }
+    let mut trial = sites.clone();
+    let mut pending = vec![(0, sites.len())];
+    while let Some((a, b)) = pending.pop() {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            break;
+        }
+        trial[a..b].copy_from_slice(&pose.sites[a..b]);
+        gradient.fill(DVec2::ZERO);
+        let next = preferences.cost(&trial, &mut gradient, 1.0);
+        if next < score
+            && let Some(candidate) =
+                Candidate::measure(tree, &trial, cells, counts, target)
+            && candidate.size <= best.size
+            && preview.preserves_fit(&best.grids, &candidate.grids, deadline)
+        {
+            best = candidate;
+            score = next;
+            sites[a..b].copy_from_slice(&trial[a..b]);
+        } else {
+            trial[a..b].copy_from_slice(&sites[a..b]);
+            if b - a > 1 {
+                let mid = a.midpoint(b);
+                pending.push((mid, b));
+                pending.push((a, mid));
+            }
+        }
+    }
+    best
 }
 
 #[cfg(test)]

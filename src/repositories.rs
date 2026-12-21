@@ -440,6 +440,7 @@ mod tests {
             &crate::progress::Progress::default(),
             None,
             4.0,
+            0,
         );
         let mut identity = None;
         for event in events.iter().filter(|event| event.repository == 0) {

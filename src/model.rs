@@ -1383,6 +1383,7 @@ impl Simulation {
                 &options.progress,
                 options.planning_time,
                 options.gutter,
+                options.tile_motion.max_reorder_lag,
             );
             *layout_cache = Some((layout_starts.to_vec(), layout.clone()));
             layout

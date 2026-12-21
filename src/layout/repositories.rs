@@ -1,6 +1,6 @@
 use bevy::math::Vec2;
 
-use super::{Layout, RepositoryRegion};
+use super::{Layout, RepositoryRegion, planner::TileAspect};
 use crate::timeline::{Event, Kind};
 
 fn opening_aspects(
@@ -8,9 +8,13 @@ fn opening_aspects(
     starts: &[crate::model::Time],
     repositories: usize,
     gutter: f32,
-) -> Vec<f32> {
+    max_reorder_lag: u32,
+) -> Vec<TileAspect> {
     let mut aspects =
-        vec![crate::tile_planner::Tile::viewport().ground_aspect(); repositories];
+        vec![
+            TileAspect::fixed(crate::tile_planner::Tile::viewport().ground_aspect());
+            repositories
+        ];
     if !(2..=crate::tile_planner::MAX_REBALANCE_TILES).contains(&repositories) {
         return aspects;
     }
@@ -43,7 +47,12 @@ fn opening_aspects(
         if let Some(layout) = crate::tile_planner::Layout::forecast(&counts, gutter)
             && let Some(tile) = layout.tiles[i]
         {
-            aspects[i] = tile.ground_aspect();
+            let opening = tile.ground_aspect();
+            aspects[i] = if max_reorder_lag == 0 {
+                TileAspect::fixed(opening)
+            } else {
+                TileAspect::forecast(opening)
+            };
         }
     }
     aspects
@@ -181,8 +190,10 @@ impl Layout {
         progress: &crate::progress::Progress,
         limit: Option<std::time::Duration>,
         gutter: f32,
+        max_reorder_lag: u32,
     ) -> Self {
-        let aspects = opening_aspects(events, starts, names.len(), gutter);
+        let aspects =
+            opening_aspects(events, starts, names.len(), gutter, max_reorder_lag);
         let mut combined = Self::empty();
         combined.dirs.clear();
         combined.dir_index.clear();
@@ -217,7 +228,7 @@ impl Layout {
         repositories: std::ops::Range<usize>,
         progress: &crate::progress::Progress,
         limit: Option<std::time::Duration>,
-        aspects: &[f32],
+        aspects: &[TileAspect],
     ) -> Vec<Self> {
         std::thread::scope(|scope| {
             let handles: Vec<_> = repositories
@@ -281,7 +292,7 @@ impl Layout {
         repository: usize,
         progress: &crate::progress::Progress,
         limit: Option<std::time::Duration>,
-        aspect: f32,
+        aspect: TileAspect,
     ) -> Self {
         let mut local = Vec::new();
         let mut times = Vec::new();
@@ -633,6 +644,7 @@ mod tests {
             &crate::progress::Progress::default(),
             None,
             4.0,
+            0,
         );
         let first = layout.add("0/src/layout.rs", 0.0, 0);
         let second = layout.add("1/src/layout.rs", 0.0, 0);

@@ -106,7 +106,7 @@ impl Tree {
             0,
             &Progress::default(),
             Some(Duration::from_millis(12)),
-            aspect,
+            crate::layout::planner::TileAspect::fixed(aspect),
         );
         for change in &event.changes {
             layout.add(&change.path, 0.0, 0);

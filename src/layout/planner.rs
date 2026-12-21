@@ -17,6 +17,32 @@ const SAMPLE_TICKS: usize = 15;
 pub(super) const OPENING_SECONDS: f32 = 4.0;
 pub(super) const RELEASE_RADIUS: f32 = 0.05;
 
+#[derive(Clone, Copy)]
+pub(super) struct TileAspect {
+    pub(super) opening: f32,
+    pub(super) rigid: f32,
+}
+
+impl TileAspect {
+    pub(super) fn fixed(aspect: f32) -> Self {
+        Self {
+            opening: aspect,
+            rigid: aspect,
+        }
+    }
+
+    // A held order can elongate a tile beyond the sorted forecast. A fixed fan
+    // cannot change proportions. The geometric mean minimises the worst loss
+    // of uniform scale between the forecast and that orientation's aspect cap.
+    pub(super) fn forecast(opening: f32) -> Self {
+        let limit = if opening >= 1.0 { 5.0 } else { 0.5 };
+        Self {
+            opening,
+            rigid: (opening * limit).sqrt(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Plan {
     pub(super) parts: Vec<(usize, Plan)>,
@@ -55,7 +81,7 @@ impl Plan {
         skip: usize,
         progress: &Progress,
         deadline: Option<std::time::Instant>,
-        aspect: f32,
+        aspect: TileAspect,
     ) -> Self {
         for (index, event) in events.iter().enumerate() {
             progress.report(Stage::Directories, index as u64, events.len() as u64);
@@ -71,12 +97,13 @@ impl Plan {
             }
         }
         let preview = Time::seconds(OPENING_SECONDS).steps(step, usize::MAX).0;
-        let tree = tree::Tree::new(&children, &required, deadline, aspect, preview);
-        tree.install(&mut layout.dirs);
-        // Two filters and the spline reach up to four samples beyond their support.
         let horizon = Time::seconds(model::WINDOW_SECONDS)
             .steps(step, usize::MAX)
             .0;
+        let tree =
+            tree::Tree::new(&children, &required, deadline, aspect, preview, horizon);
+        tree.install(&mut layout.dirs);
+        // Two filters and the spline reach up to four samples beyond their support.
         let max_window = (horizon.saturating_sub(4) / 2).max(1);
         let initial_window = 8_usize.min(max_window);
         let mut windows = vec![initial_window; required[0].len()];
@@ -592,19 +619,19 @@ impl Layout {
             0,
             &Progress::default(),
             None,
-            16.0 / 9.0,
+            TileAspect::fixed(16.0 / 9.0),
         )
     }
 
     /// Plans directories for `events`, whose paths all start with `skip` bytes of
     /// repository prefix that the layout omits.
-    pub(crate) fn scheduled(
+    pub(super) fn scheduled(
         events: &[&Event],
         starts: &[Time],
         skip: usize,
         progress: &Progress,
         limit: Option<std::time::Duration>,
-        aspect: f32,
+        aspect: TileAspect,
     ) -> Self {
         let mut layout = Self::empty();
         let started = std::time::Instant::now();
@@ -765,6 +792,7 @@ mod tests {
             &crate::progress::Progress::default(),
             None,
             4.0,
+            0,
         );
         for mut layout in [Layout::planned(&crate::timeline::synthetic()), combined] {
             for tick in [0, 1, 13, 90, 1000, 10_000, 90, 1] {
@@ -796,6 +824,7 @@ mod tests {
             &progress,
             None,
             4.0,
+            0,
         );
 
         let updates: Vec<_> = updates.try_iter().collect();
@@ -894,7 +923,14 @@ mod tests {
         let starts = [Time::ZERO, Time::seconds(12.0)];
         let events: Vec<_> = events.iter().collect();
         let (progress, updates) = Progress::channel(std::time::Duration::ZERO);
-        Layout::scheduled(&events, &starts, 0, &progress, None, 16.0 / 9.0);
+        Layout::scheduled(
+            &events,
+            &starts,
+            0,
+            &progress,
+            None,
+            TileAspect::fixed(16.0 / 9.0),
+        );
 
         let packing: Vec<_> = updates
             .try_iter()
@@ -965,6 +1001,14 @@ mod tests {
         replay.step(1.0 / 60.0);
         assert!(Arc::ptr_eq(&layout.plan.samples, &replay.plan.samples));
         assert_eq!(layout.plan.time, 0.0);
+    }
+
+    #[test]
+    fn a_rigid_fan_balances_uniform_fit_at_both_ends_of_its_aspect_range() {
+        for (opening, limit) in [(1.5, 5.0), (0.8, 0.5)] {
+            let fan = TileAspect::forecast(opening).rigid;
+            assert!((opening / fan - fan / limit).abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -1090,7 +1134,7 @@ mod tests {
             0,
             &Progress::default(),
             None,
-            16.0 / 9.0,
+            TileAspect::fixed(16.0 / 9.0),
         );
         assert!(layout.plan.samples[0].len() <= 8_194);
     }

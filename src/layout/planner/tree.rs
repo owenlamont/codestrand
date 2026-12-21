@@ -16,6 +16,7 @@ const MAX_SEARCH_FILES: usize = 8192;
 const PITCH: f32 = 0.69;
 const HALF: f32 = 0.5 * crate::theme::GLYPH_WIDTH * super::super::GLYPH_SCALE;
 const NODE: f32 = super::super::NODE_RADIUS;
+const EDGE_MARGIN: f32 = 0.1 * PITCH;
 
 #[derive(Clone, Copy, Debug)]
 struct Slot {
@@ -93,7 +94,8 @@ fn clearance<'a>(active: impl Iterator<Item = (&'a Grid, usize)>) -> f32 {
     let cells: Vec<_> = active.collect();
     let mut scale = 0.0_f32;
     for (i, &(grid, files)) in cells.iter().enumerate() {
-        let diameter = 2.0 * grid.reach(files);
+        let radius = grid.reach(files);
+        let diameter = 2.0 * radius;
         for (j, &(other, _)) in cells.iter().enumerate() {
             if i == j {
                 continue;
@@ -113,29 +115,107 @@ fn clearance<'a>(active: impl Iterator<Item = (&'a Grid, usize)>) -> f32 {
             }
             let to_edge = normal + edge * (along / edge.length_squared());
             let distance = to_edge.length_squared();
-            let margin = 0.1 * PITCH;
+            let margin = EDGE_MARGIN;
             if distance * scale * scale
-                < (diameter * 0.5 + margin * std::f32::consts::SQRT_2).powi(2)
+                < (radius + margin * std::f32::consts::SQRT_2).powi(2)
             {
                 scale = scale.max(grid.support(files, to_edge, margin) / distance);
             }
         }
     }
-    (scale * 1.002).max(0.001)
+    scale * 1.002
 }
 
-fn initial(required: &[Vec<f32>], preview: usize) -> Vec<usize> {
-    let opening = required
+struct Preview<'a> {
+    rows: &'a [Vec<f32>],
+    start: usize,
+    end: usize,
+    counts: Vec<usize>,
+}
+
+impl<'a> Preview<'a> {
+    fn new(rows: &'a [Vec<f32>], opening: usize, horizon: usize) -> Self {
+        let start = rows
+            .iter()
+            .skip(1)
+            .filter_map(|row| row.iter().position(|&x| x > 0.0))
+            .min()
+            .unwrap_or(0);
+        let end = (start + horizon).min(rows[0].len() - 1);
+        let initial = (start + opening).min(end);
+        let counts = rows
+            .iter()
+            .map(|row| {
+                row[initial]
+                    .to_usize()
+                    .expect("slot count")
+                    .saturating_sub(1)
+            })
+            .collect();
+        Self {
+            rows,
+            start,
+            end,
+            counts,
+        }
+    }
+
+    // The same opening box can hide a worse fit after a deletion. Test each
+    // different occupied prefix on both axes, since the tile can resize.
+    fn preserves_fit(
+        &self,
+        first: &[Grid],
+        next: &[Grid],
+        deadline: Option<Instant>,
+    ) -> bool {
+        for sample in self.start..=self.end {
+            if sample > self.start && !changed(self.rows, sample) {
+                continue;
+            }
+            let counts: Vec<_> =
+                self.rows.iter().map(|row| demand(row[sample])).collect();
+            if deadline.is_some_and(|end| Instant::now() >= end)
+                || counts.iter().flatten().sum::<usize>() > MAX_SEARCH_FILES
+            {
+                return false;
+            }
+            let size = |grids: &[Grid]| extent(grids, counts.iter().copied());
+            if size(next) != size(first) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn demand(value: f32) -> Option<usize> {
+    value.to_usize()?.checked_sub(1)
+}
+
+fn changed(rows: &[Vec<f32>], sample: usize) -> bool {
+    rows.iter()
+        .any(|row| row[sample].to_bits() != row[sample - 1].to_bits())
+}
+
+fn extent(grids: &[Grid], counts: impl Iterator<Item = Option<usize>> + Clone) -> Vec2 {
+    let active = grids
         .iter()
-        .skip(1)
-        .filter_map(|row| row.iter().position(|&x| x > 0.0))
-        .min()
-        .unwrap_or(0);
-    let end = (opening + preview).min(required[0].len() - 1);
-    required
-        .iter()
-        .map(|row| row[end].to_usize().expect("slot count").saturating_sub(1))
-        .collect()
+        .zip(counts)
+        .filter_map(|(grid, n)| Some((grid, n?)));
+    let scale = clearance(active.clone());
+    let mut low = Vec2::splat(-NODE);
+    let mut high = -low;
+    for (grid, count) in active {
+        let site = grid.site * scale;
+        low = low.min(site - NODE);
+        high = high.max(site + NODE);
+        for i in 0..count {
+            let point = site + grid.offset(i);
+            low = low.min(point - HALF);
+            high = high.max(point + HALF);
+        }
+    }
+    high - low
 }
 
 struct Candidate {
@@ -165,34 +245,28 @@ impl Candidate {
         for (a, b) in tree.edges() {
             grids[b].parent = Some(grids[a].site);
         }
-        let scale = clearance(grids.iter().zip(counts.iter().copied()));
-        let mut low = Vec2::splat(-NODE);
-        let mut high = -low;
-        for (grid, &count) in grids.iter().zip(counts) {
-            let site = grid.site * scale;
-            low = low.min(site - NODE);
-            high = high.max(site + NODE);
-            for i in 0..count {
-                let point = site + grid.offset(i);
-                low = low.min(point - HALF);
-                high = high.max(point + HALF);
-            }
-        }
-        let size = ((high - low) / Vec2::new(aspect, 1.0)).max_element();
+        let bounds = extent(&grids, counts.iter().copied().map(Some));
+        let size = (bounds / Vec2::new(aspect, 1.0)).max_element();
         size.is_finite().then_some(Self { grids, size })
     }
 }
 
 fn choose(
     tree: &geometry::Topology<'_>,
-    counts: &[usize],
+    preview: &Preview<'_>,
     deadline: Option<Instant>,
     target: f32,
 ) -> Option<Vec<Grid>> {
-    if counts.len() < 2
-        || counts.len() > MAX_SEARCH_SITES
-        || counts.iter().sum::<usize>() > MAX_SEARCH_FILES
-    {
+    let counts = &preview.counts;
+    if counts.len() < 2 {
+        return None;
+    }
+    let files = counts.iter().sum::<usize>();
+    if counts.len() > MAX_SEARCH_SITES || files > MAX_SEARCH_FILES {
+        eprintln!(
+            "directory planning limit sites={} files={files} baseline=true reason=search-size",
+            counts.len()
+        );
         return None;
     }
     let radii: Vec<_> = counts
@@ -207,11 +281,21 @@ fn choose(
         .collect();
     let aspect = DVec2::new(f64::from(target), 1.0);
     let mut best: Option<(Candidate, Vec<DVec2>, Vec<cells::Cell>)> = None;
-    for seed in [(1.0, 0.5), (1.34, 0.68), (0.8, 0.22)] {
+    // Swapping a circular seed for a wider one can change which fans open.
+    // Refine all accepted seeds against the tile's own bounding box.
+    let landscape = 16.0 / 9.0;
+    let opening = f64::from(target).min(landscape);
+    let retry = if opening < landscape { landscape } else { 1.0 };
+    for (ratio, seed) in [
+        (opening, (1.0, 0.5)),
+        (retry, (1.0, 0.5)),
+        (opening, (1.34, 0.68)),
+        (opening, (0.8, 0.22)),
+    ] {
         if deadline.is_some_and(|end| Instant::now() >= end) {
             break;
         }
-        let seed_aspect = DVec2::new(f64::from(target).min(16.0 / 9.0), 1.0);
+        let seed_aspect = DVec2::new(ratio, 1.0);
         let Some(mut sites) =
             optimise::solve(tree, &radii, seed_aspect, seed, deadline)
         else {
@@ -241,15 +325,10 @@ fn choose(
         }
     }
     let result = best.map(|(primary, sites, cells)| {
-        if let Some(proposal) =
-            optimise::balance::propose(tree, counts, &sites, &cells, aspect, deadline)
-            && let Some(secondary) =
-                Candidate::measure(tree, &proposal, &cells, counts, target)
-            && secondary.size <= primary.size
-        {
-            return secondary.grids;
-        }
-        primary.grids
+        optimise::balance::settle(
+            tree, preview, sites, &cells, target, primary, deadline,
+        )
+        .grids
     });
     if deadline.is_some_and(|end| Instant::now() >= end) {
         eprintln!(
@@ -272,13 +351,14 @@ impl Tree {
         children: &[Vec<usize>],
         required: &[Vec<f32>],
         deadline: Option<Instant>,
-        aspect: f32,
-        preview: usize,
+        aspect: super::TileAspect,
+        opening: usize,
+        horizon: usize,
     ) -> Self {
-        let counts = initial(required, preview);
+        let preview = Preview::new(required, opening, horizon);
         let tree = geometry::Topology::new(children);
-        let bands = Bands::new(&tree, &counts, aspect, deadline);
-        if let Some(grids) = choose(&tree, &counts, deadline, aspect) {
+        let bands = Bands::new(&tree, &preview.counts, aspect.opening, deadline);
+        if let Some(grids) = choose(&tree, &preview, deadline, aspect.rigid) {
             Self { grids, bands: None }
         } else {
             Self {
@@ -313,19 +393,18 @@ impl Tree {
         let mut scale = 1.0;
         for sample in 0..length {
             report(sample, length);
-            if sample == 0
-                || reserved
-                    .iter()
-                    .any(|row| row[sample].to_bits() != row[sample - 1].to_bits())
-            {
-                scale = clearance(self.grids.iter().zip(reserved).filter_map(
-                    |(grid, row)| {
-                        row[sample]
-                            .to_usize()?
-                            .checked_sub(1)
-                            .map(|files| (grid, files))
-                    },
-                ));
+            if sample == 0 || changed(reserved, sample) {
+                let required = clearance(
+                    self.grids
+                        .iter()
+                        .zip(reserved)
+                        .filter_map(|(grid, row)| Some((grid, demand(row[sample])?))),
+                );
+                // With no pair of active nodes there is no separation to
+                // optimise. Keep the last spacing for any outstanding fades.
+                if required > 0.0 {
+                    scale = required;
+                }
             }
             scales.push(scale);
         }
@@ -334,6 +413,20 @@ impl Tree {
             .map(|grid| scales.iter().map(|&s| grid.site * s).collect())
             .collect()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_early_prune_keeps_separation_until_the_last_fade() {
+    let root = Grid::new(DVec2::ZERO, &[]);
+    let branch = Grid::new(DVec2::X, &[DVec2::splat(-0.5)]);
+    let tree = Tree {
+        grids: vec![root, branch],
+        bands: None,
+    };
+    let samples = tree.pack(&[vec![1.0; 2], vec![2.0, 0.0]], |_, _| {});
+    assert_eq!(samples[1][0], samples[1][1]);
+    assert!(samples[1][1].x > 2.0 * HALF);
 }
 
 // A delayed event or a cursor held back by the motion limit can see a different
