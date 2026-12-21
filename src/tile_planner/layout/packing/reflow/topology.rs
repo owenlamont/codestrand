@@ -191,11 +191,11 @@ impl Slots {
 
     pub fn apply(&self, action: Action) -> Self {
         let mut next = self.clone();
-        next.apply_mut(action);
+        next.apply_mut(action, &mut Vec::new());
         next
     }
 
-    pub fn apply_mut(&mut self, action: Action) -> Action {
+    pub fn apply_mut(&mut self, action: Action, flat: &mut Vec<usize>) -> Action {
         match action {
             Action::Swap(a, b) | Action::SettledSwap(a, b) => {
                 for id in self.0.iter_mut().flatten() {
@@ -208,7 +208,10 @@ impl Slots {
                 action
             }
             Action::Insert { from, to } | Action::AlignedInsert { from, to } => {
-                let mut flat: Vec<_> = self.0.iter().flatten().copied().collect();
+                flat.clear();
+                for column in &self.0 {
+                    flat.extend_from_slice(column);
+                }
                 let guest = flat.remove(from);
                 flat.insert(to, guest);
                 let mut cursor = 0;
@@ -422,9 +425,10 @@ mod tests {
                 crossed,
             ] {
                 let mut scratch = before.clone();
+                let mut flat = Vec::new();
                 for action in before.actions(&goal) {
-                    let undo = scratch.apply_mut(action);
-                    scratch.apply_mut(undo);
+                    let undo = scratch.apply_mut(action, &mut flat);
+                    scratch.apply_mut(undo, &mut flat);
                     assert_eq!(scratch, before, "{action:?}");
                 }
             }
