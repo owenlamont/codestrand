@@ -392,8 +392,11 @@ wait. It can run during an uninterrupted sequence of casts at another repository
 At finite lag the planner checks whether the hold would push a resize past the
 next commit.
 
-Use `--max-overdue-tile-pause` to allow a contributor pause per reorder (0 through
+`--max-overdue-tile-pause` sets a pause budget per overdue tile move (0 through
 86400 seconds inclusive, default 0). Budgets below 1/60 second allow no pause.
+At 1/60 second or more, Codestrand skips the check against the schedule with
+only births, archives and resizes. **A commit can be delayed longer than the budget.**
+
 A tile qualifies after **more than**
 `--overdue-tile-commits` consecutive commits outside the same ideal rank range
 (0 through 4294967295 inclusive, default 1). Repositories tied by weight can

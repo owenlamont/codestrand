@@ -297,7 +297,9 @@ struct Source {
     #[arg(long, default_value_t = f64::from(tile_planner::DEFAULT_ORDER_HOLD_SECONDS), value_parser = tile_seconds, value_name = "SECONDS")]
     #[serde(skip_serializing_if = "default_order_hold")]
     min_tile_order_hold: f64,
-    /// Maximum contributor pause per overdue tile move, in seconds (0–86400 inclusive). Below 1/60 s no pause is allowed.
+    /// Pause budget per overdue tile move in seconds (0–86400 inclusive).
+    /// Below 1/60 s no pause is allowed. At 1/60 s or more, Codestrand skips
+    /// the no-wait check and a commit can be delayed longer than the budget.
     #[arg(long, default_value_t = 0.0, value_parser = tile_seconds, value_name = "SECONDS")]
     max_overdue_tile_pause: f64,
     /// A tile becomes overdue after more than this many commits outside one ideal rank range (0–4294967295 inclusive).
@@ -321,6 +323,8 @@ struct Source {
 
 impl Source {
     fn tile_motion(&self) -> anyhow::Result<tile_planner::MotionOptions> {
+        use num_traits::ToPrimitive as _;
+
         let overdue = self.overdue_tile_commits;
         let stable = self.min_stable_rank_commits.unwrap_or(4 * overdue);
         if self.min_stable_rank_commits.is_none() && overdue == 0 {
@@ -335,10 +339,7 @@ impl Source {
         let rate = f64::from(model::TICK_RATE);
         // Check the remainder in seconds since 4.15 × 60 rounds just above 249.
         let whole_hold_ticks = (self.min_tile_order_hold * rate).floor();
-        let ticks = |whole_ticks| {
-            usize::try_from(std::time::Duration::from_secs_f64(whole_ticks).as_secs())
-                .expect("bounded tile duration")
-        };
+        let ticks = |whole: f64| whole.to_usize().expect("bounded tile duration");
         Ok(tile_planner::MotionOptions {
             stable_commits: stable,
             speed: tile_planner::MotionSpeed(self.tile_motion_speed),
