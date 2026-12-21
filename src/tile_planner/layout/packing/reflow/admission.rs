@@ -3,7 +3,7 @@ use super::super::{
     order_bound::Target,
     search::{Budget, Plan, builder_bytes, constructive::held_route},
     successors,
-    topology::Slots,
+    topology::{CountRanks, Slots},
 };
 use super::{
     CastPolicy, Event, Layout, Sequence, Space, after_archive_fade, clock::Clock,
@@ -462,7 +462,6 @@ impl Attempt<'_, '_> {
         let unlimited = self.space.motion.max_reorder_lag == u32::MAX;
         let goal = Slots::from_layout(self.target);
         let mut present = Slots::from_layout(self.current);
-        let before = present.rank_distances(counts);
         let target = goal.rank_distances(counts);
         let mut route = self.whole_route(latest, remaining, debt);
         if route
@@ -472,6 +471,8 @@ impl Attempt<'_, '_> {
         {
             return route;
         }
+        let mut ranks = CountRanks::new(&present, counts);
+        let before = ranks.distances(&present);
         let order = Target::new(self.target);
         let tie_break = |slots: &Slots| {
             let (outside, within, snake) = order.disorder(slots);
@@ -486,7 +487,7 @@ impl Attempt<'_, '_> {
         let mut flat = Vec::new();
         for action in present.discretionary_actions(&goal, self.current) {
             let undo = present.apply_mut(action, &mut flat);
-            let distances = present.rank_distances(counts);
+            let distances = ranks.distances(&present);
             if distances <= before {
                 let score = tie_break(&present);
                 if distances < before || score < disorder {
