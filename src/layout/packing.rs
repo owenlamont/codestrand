@@ -10,6 +10,8 @@ use crate::model::{BIRTH_TICKS, framing};
 pub(crate) use crate::tile_planner::{MIN_TILE_SIDE_PX, minimum_tile_span};
 
 mod fit;
+mod refit;
+pub(crate) use refit::Survey;
 #[cfg(test)]
 mod growth;
 use crate::tile_planner::timing;
@@ -84,6 +86,7 @@ pub(crate) struct Packing {
     rotated: Vec<bool>,
     content_scales: Arc<[f32]>,
     center_jumps: Arc<[(usize, Vec2)]>,
+    refits: refit::Tracks,
     exits: Arc<[Option<crate::model::RepositoryExit>]>,
 }
 
@@ -228,6 +231,7 @@ impl Packing {
         self.lifecycle
             .as_ref()
             .map_or(0, |program| program.retained_bytes())
+            + self.refits.bytes
     }
     #[cfg(test)]
     pub(crate) fn inspect_motion(&self, tick: u64) -> serde_json::Value {
@@ -255,7 +259,7 @@ impl Packing {
 
         let (rotated,) = retained_fields!(self, Packing {
             rotated;
-            gutter_scale, growth, lifecycle, labels, inputs, samples, exits, content_scales, center_jumps,
+            gutter_scale, growth, lifecycle, labels, inputs, samples, exits, content_scales, center_jumps, refits,
         });
         buffer_bytes::<bool>(rotated.capacity())
     }
@@ -319,6 +323,10 @@ impl Packing {
             None,
             tile_planner::MotionOptions::default(),
         )
+        .map(|mut packing| {
+            packing.finish_fit();
+            packing
+        })
     }
 
     pub(crate) fn from_services(
@@ -400,6 +408,7 @@ impl Packing {
             rotated,
             content_scales: Arc::default(),
             center_jumps: Arc::default(),
+            refits: refit::Tracks::default(),
             exits,
         };
         packing.rotated = rotations(&program, &packing.inputs);
@@ -417,9 +426,14 @@ impl Packing {
                 );
             }
         }
-        packing.center_jumps = packing.plan_center_jumps();
-        packing.content_scales = packing.plan_content_scales();
         Ok(packing)
+    }
+
+    pub(crate) fn finish_fit(&mut self) {
+        if !self.inputs.is_empty() {
+            self.center_jumps = self.plan_center_jumps();
+            self.content_scales = self.plan_content_scales();
+        }
     }
 
     pub(crate) fn sample(

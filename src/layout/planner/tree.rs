@@ -11,12 +11,13 @@ use glam::{DVec2, Vec2};
 use num_traits::ToPrimitive;
 use std::{sync::Arc, time::Instant};
 
-const MAX_SEARCH_SITES: usize = 192;
-const MAX_SEARCH_FILES: usize = 8192;
+pub(in crate::layout) use geometry::edge_normal;
+pub(in crate::layout) const MAX_SEARCH_SITES: usize = 192;
+pub(in crate::layout) const MAX_SEARCH_FILES: usize = 8192;
 const PITCH: f32 = 0.69;
 const HALF: f32 = 0.5 * crate::theme::GLYPH_WIDTH * super::super::GLYPH_SCALE;
 const NODE: f32 = super::super::NODE_RADIUS;
-const EDGE_MARGIN: f32 = 0.1 * PITCH;
+pub(in crate::layout) const EDGE_MARGIN: f32 = 0.1 * PITCH;
 
 #[derive(Clone, Copy, Debug)]
 struct Slot {
@@ -58,6 +59,24 @@ impl Grid {
         self.slots
             .get(slot)
             .map_or_else(|| cells::lattice(slot).as_vec2() * PITCH, |s| s.offset)
+    }
+
+    pub(in crate::layout) fn candidates(
+        &self,
+        files: usize,
+    ) -> impl Iterator<Item = Vec2> {
+        let side = files.isqrt() + 3;
+        let count = if self.lanes.is_some() {
+            2 * side * (2 * side + 1)
+        } else {
+            4 * files + 16
+        };
+        (0..count).map(move |i| {
+            self.lanes.map_or_else(
+                || cells::lattice(i).as_vec2() * PITCH,
+                |lanes| lanes.refit_offset(i, side),
+            )
+        })
     }
 
     pub(super) fn reach(&self, files: usize) -> f32 {

@@ -10,7 +10,9 @@ use crate::{
 };
 
 mod tree;
-pub(super) use tree::Grid;
+pub(super) use tree::{
+    EDGE_MARGIN, Grid, MAX_SEARCH_FILES, MAX_SEARCH_SITES, edge_normal,
+};
 
 const SAMPLE_TICKS: usize = 15;
 // The first two passes each smooth eight quarter-second samples.

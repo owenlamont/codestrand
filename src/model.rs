@@ -1645,12 +1645,22 @@ impl Simulation {
             tick_time(self.end_tick()),
             0,
         )?;
+        let mut survey = crate::layout::packing::Survey::new(
+            self.layout(),
+            motion_memory,
+            REGION_BATCH,
+        );
+        survey.observe(self.layout(), 0);
         let mut pending = vec![self.layout().region_sample(&active)];
         let files = self.file_motion(FileMotion::Glide);
         for tick in 0..ticks {
             self.progress
                 .report(Stage::Layout, tick.into(), ticks.into());
             self.tick_layout_with_files(files);
+            survey.observe(
+                self.layout(),
+                usize::try_from(tick).expect("bounded packing tick") + 1,
+            );
             for event in &self.events[sampled_events..self.state.next_event] {
                 active[event.repository] = true;
             }
@@ -1669,7 +1679,7 @@ impl Simulation {
         self.packing = self.compile_packing(samples, motion_memory, options)?;
         let pacing = self.packing.pacing();
         self.schedule = self.schedule.paced(&pacing);
-        planning_memory::check(
+        let remaining = planning_memory::check(
             &self.events,
             options,
             &labels,
@@ -1680,6 +1690,17 @@ impl Simulation {
             )),
             self.packing.motion_bytes(),
         )?;
+        self.packing.plan_refits(
+            survey,
+            &self.state.layout,
+            self.state.geometry,
+            options.planning_time,
+            remaining,
+        );
+        self.packing.finish_fit();
+        if self.packing.has_refits() {
+            snapshots = None;
+        }
         self.clock = schedule::Clock::new(self.schedule.clone(), self.schedule.clone());
         self.clock.set_pacing(pacing, self.packing.rebalances());
         self.departures = self
@@ -1690,6 +1711,11 @@ impl Simulation {
         self.finals =
             lifecycle::finals(&self.events, &self.schedule.starts, &self.departures);
         self.progress.report(Stage::Tiles, 1, 1);
+        self.reset_placement(options);
+        Ok(snapshots)
+    }
+
+    fn reset_placement(&mut self, options: &Options) {
         self.state = SharedState(self.initial.clone());
         self.state.field_growth = self.packing.overview_growth();
         self.state.avatar_max_speed =
@@ -1704,7 +1730,6 @@ impl Simulation {
             );
         }
         self.initial = self.state.0.clone();
-        Ok(snapshots)
     }
     pub(super) fn duration(&self) -> Time {
         if self.ready_end.is_some() {
@@ -2113,10 +2138,8 @@ impl Simulation {
     fn tick_local_layout(&mut self, files: FileMotion) {
         self.tick_times.laps.begin(&self.trace);
         let canonical = self.state.tick + 1;
-        let plan_time = self
-            .clock
-            .history
-            .layout_time(tick_time(self.clock.rows(canonical).1));
+        let content = self.clock.rows(canonical).1;
+        let plan_time = self.clock.history.layout_time(tick_time(content));
         let state = &mut *self.state;
         state.tick = canonical;
 
@@ -2186,6 +2209,7 @@ impl Simulation {
                 });
             },
         );
+        self.packing.apply_refits(&mut state.layout, content);
     }
 
     fn tick(&mut self) {

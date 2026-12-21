@@ -1,0 +1,273 @@
+use super::{Cell, HALF, Instant, Layout, Pose, Target};
+use crate::layout::{NODE_RADIUS, planner::EDGE_MARGIN};
+use glam::{DVec2, Vec2};
+use std::cmp::Ordering;
+
+#[derive(Clone, Copy)]
+struct Plane {
+    normal: DVec2,
+    support: f64,
+}
+
+impl Plane {
+    fn new(normal: DVec2, pad: DVec2) -> Self {
+        Self {
+            normal,
+            support: normal.abs().dot(pad),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    offset: Vec2,
+    pressure: f64,
+}
+
+pub(super) fn working_bytes(cells: usize, files: usize) -> u128 {
+    // With k = floor(sqrt(n)) + 3 the paired lattice has 4k²+2k sites.
+    // 26 sqrt(n) <= 2n+85. Keep room for old slots beyond the search box.
+    let slots = (7 * files + 127 * cells) * size_of::<Slot>();
+    let choices = files * (size_of::<usize>() + size_of::<bool>() + size_of::<Vec2>());
+    let per_cell = size_of::<Vec<Slot>>()
+        + 2 * size_of::<crate::layout::sweep::Edge>()
+        + 3 * size_of::<DVec2>()
+        + 2 * size_of::<Plane>();
+    (slots + choices + per_cell * cells + 4 * size_of::<Plane>()) as u128
+}
+
+fn order(a: Vec2, b: Vec2) -> Ordering {
+    a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y))
+}
+
+// Retain every old slot that still fits at the common pitch. Pair the
+// remaining files and holes in spatial order, independently in each cell.
+fn reuse(old: &[Vec2], mut choices: Vec<Slot>, limit: f64) -> Box<[Vec2]> {
+    if old.is_empty() {
+        return Box::default();
+    }
+    let mut result = old.to_vec();
+    let mut ids: Vec<_> = (0..old.len()).collect();
+    ids.sort_unstable_by(|&i, &j| order(old[i], old[j]));
+    let mut retained = vec![false; old.len()];
+    choices.retain(|candidate| {
+        if candidate.pressure > limit {
+            return false;
+        }
+        if let Ok(index) = ids.binary_search_by(|&i| order(old[i], candidate.offset)) {
+            retained[ids[index]] = true;
+            return false;
+        }
+        true
+    });
+    ids.retain(|&i| !retained[i]);
+    if ids.len() < choices.len() {
+        choices.select_nth_unstable_by(ids.len(), |a, b| {
+            a.pressure.total_cmp(&b.pressure)
+        });
+        choices.truncate(ids.len());
+    }
+    choices.sort_unstable_by(|a, b| order(a.offset, b.offset));
+    debug_assert_eq!(ids.len(), choices.len());
+    for (id, slot) in ids.into_iter().zip(choices) {
+        result[id] = slot.offset;
+    }
+    result.into()
+}
+
+impl Pose {
+    // Share free space among adjacent projected sites. Short gaps receive a
+    // little more per unit length. Neither slots nor glyphs change shape.
+    fn spread(&self, target: Target, share: f64) -> Vec<DVec2> {
+        let room = target.size().as_dvec2();
+        let (low, high) = self.outline(target.pad);
+        let extent = (high - low).as_dvec2();
+        let factor = (extent / room).max_element();
+        let center = low.midpoint(high).as_dvec2();
+        let mut sites: Vec<_> = self
+            .cells
+            .iter()
+            .map(|c| (c.point.as_dvec2() - center) / factor)
+            .collect();
+        let extra = room - extent / factor;
+        let axis = usize::from(extra.y > extra.x);
+        let mut ids: Vec<_> = (0..sites.len()).collect();
+        ids.sort_unstable_by(|&i, &j| sites[i][axis].total_cmp(&sites[j][axis]));
+        let mut lengths = vec![0.0; sites.len()];
+        for (i, pair) in ids.windows(2).enumerate() {
+            let gap = sites[pair[1]][axis] - sites[pair[0]][axis];
+            lengths[i + 1] = lengths[i] + gap.powf(0.85);
+        }
+        let total = lengths[sites.len() - 1];
+        if total > 0.0 {
+            for (id, distance) in ids.into_iter().zip(lengths) {
+                sites[id][axis] += extra[axis] * share * (distance / total - 0.5);
+            }
+        }
+        sites
+    }
+
+    fn planes(
+        &self,
+        sites: &[DVec2],
+        index: usize,
+        target: Target,
+    ) -> Option<Vec<Plane>> {
+        let point = sites[index];
+        let mut planes = Vec::with_capacity(4 + 2 * sites.len());
+        for axis in [DVec2::X, DVec2::Y, DVec2::NEG_X, DVec2::NEG_Y] {
+            let gap = 0.5 * axis.abs().dot(target.size().as_dvec2()) - axis.dot(point);
+            if gap <= 0.0 {
+                return None;
+            }
+            planes.push(Plane::new(axis / gap, target.pad.as_dvec2()));
+        }
+        for (j, &other) in sites.iter().enumerate() {
+            if j == index {
+                continue;
+            }
+            let delta = other - point;
+            let normal = 2.0 * delta / delta.length_squared();
+            planes.push(Plane::new(normal, DVec2::splat(f64::from(HALF))));
+            if let Some(k) = self.cells[j].parent.filter(|&k| k != index)
+                && let Some(normal) =
+                    crate::layout::planner::edge_normal(point, other, sites[k])
+            {
+                planes.push(Plane::new(
+                    normal / normal.length_squared(),
+                    DVec2::splat(f64::from(HALF + EDGE_MARGIN)),
+                ));
+            }
+        }
+        Some(planes)
+    }
+
+    // At fixed sites a slot needs one minimum spacing from each half-plane.
+    // The nth smallest maximum fits n files. Take the largest over all cells.
+    fn refill(
+        &self,
+        layout: &Layout,
+        sites: &[DVec2],
+        target: Target,
+        deadline: Option<Instant>,
+    ) -> Option<Self> {
+        let mut rows = Vec::with_capacity(sites.len());
+        let mut needed = 0.0_f64;
+        for (i, cell) in self.cells.iter().enumerate() {
+            let planes = self.planes(sites, i, target)?;
+            for plane in &planes {
+                needed = needed.max(plane.normal.length() * f64::from(NODE_RADIUS));
+            }
+            let slots = choices(layout, cell, &planes, &mut needed, deadline)?;
+            rows.push(slots);
+        }
+        if !needed.is_finite() || needed <= 0.0 {
+            return None;
+        }
+        let factor = needed * 1.002 * f64::from(self.scale);
+        let cells = self
+            .cells
+            .iter()
+            .zip(sites)
+            .zip(rows)
+            .map(|((cell, p), row)| Cell {
+                id: cell.id,
+                parent: cell.parent,
+                point: (*p * factor).as_vec2(),
+                offsets: reuse(&cell.offsets, row, needed),
+            })
+            .collect();
+        let mut pose = Self::new(cells, self.scale);
+        let shift = self.center() - pose.center();
+        for cell in &mut pose.cells {
+            cell.point += shift;
+        }
+        pose.low += shift;
+        pose.high += shift;
+        Some(pose)
+    }
+}
+
+fn choices(
+    layout: &Layout,
+    cell: &Cell,
+    planes: &[Plane],
+    needed: &mut f64,
+    deadline: Option<Instant>,
+) -> Option<Vec<Slot>> {
+    let grid = &layout.dir(cell.id).grid;
+    let count = cell.offsets.len();
+    let mut slots = Vec::new();
+    if count > 0 {
+        let lattice = grid.candidates(count);
+        slots.reserve_exact(count + lattice.size_hint().0);
+        for (slot, offset) in lattice.chain(cell.offsets.iter().copied()).enumerate() {
+            if slot.is_multiple_of(128) && expired(deadline) {
+                return None;
+            }
+            let pressure = planes
+                .iter()
+                .map(|plane| offset.as_dvec2().dot(plane.normal) + plane.support)
+                .fold(0.0, f64::max);
+            slots.push(Slot { offset, pressure });
+        }
+        slots.sort_unstable_by(|a, b| order(a.offset, b.offset));
+        slots.dedup_by(|a, b| a.offset == b.offset);
+        let (_, last, _) = slots.select_nth_unstable_by(count - 1, |a, b| {
+            a.pressure.total_cmp(&b.pressure)
+        });
+        *needed = needed.max(last.pressure);
+    }
+
+    Some(slots)
+}
+
+pub(super) fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|end| Instant::now() >= end)
+}
+
+pub(super) struct Search<'a> {
+    pub(super) layout: &'a Layout,
+    pub(super) base: &'a Pose,
+    pub(super) current: &'a Pose,
+    pub(super) target: Target,
+    pub(super) deadline: Option<Instant>,
+}
+
+impl Search<'_> {
+    pub(super) fn improve(
+        &self,
+        mut fits: impl FnMut(&Pose) -> bool,
+    ) -> (Option<Pose>, bool) {
+        let mut best = None;
+        let mut score = self.target.score(self.current);
+        if self.target.score(self.base) > score && fits(self.base) {
+            score = self.target.score(self.base);
+            best = Some(self.base.clone());
+        }
+        for fraction in [0.75, 0.0, 1.0, 0.35, 0.9, 0.55] {
+            if expired(self.deadline) {
+                break;
+            }
+            let sites = self.base.spread(self.target, fraction);
+            let Some(candidate) =
+                self.current
+                    .refill(self.layout, &sites, self.target, self.deadline)
+            else {
+                continue;
+            };
+            let next = self.target.score(&candidate);
+            if next > score
+                && fits(&candidate)
+                && self.current.reaches(&candidate, self.deadline)
+                && (std::ptr::eq(self.base, self.current)
+                    || self.base.reaches(&candidate, self.deadline))
+                && !expired(self.deadline)
+            {
+                best = Some(candidate);
+                score = next;
+            }
+        }
+        (best, expired(self.deadline))
+    }
+}

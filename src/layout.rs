@@ -10,6 +10,7 @@ pub(crate) mod outline;
 pub(crate) mod packing;
 mod planner;
 mod repositories;
+pub(crate) mod sweep;
 pub(crate) use repositories::{RegionSample, in_order};
 
 #[derive(Clone, Debug)]
@@ -325,6 +326,7 @@ pub(super) struct Layout {
     pub repositories: Vec<RepositoryRegion>,
     placed: bool,
     reserve_fixed_points: Vec<Option<u32>>,
+    refitted: Vec<(usize, Vec2)>,
 }
 
 impl Layout {
@@ -339,9 +341,10 @@ impl Layout {
             plan,
             repositories,
             reserve_fixed_points,
+            refitted,
         ) = retained_fields!(self, Self {
             dirs, dir_index, files, fading, file_index, file_index_capacity, plan,
-            repositories, reserve_fixed_points; next_id, revision, placed,
+            repositories, reserve_fixed_points, refitted; next_id, revision, placed,
         });
         buffer_bytes::<Dir>(dirs.capacity())
             + dirs.iter().map(Dir::replay_bytes).sum::<u128>()
@@ -365,6 +368,7 @@ impl Layout {
                 .map(RepositoryRegion::replay_bytes)
                 .sum::<u128>()
             + buffer_bytes::<Option<u32>>(reserve_fixed_points.capacity())
+            + buffer_bytes::<(usize, Vec2)>(refitted.capacity())
     }
 }
 
@@ -446,6 +450,7 @@ impl Layout {
             repositories: Vec::new(),
             placed: false,
             reserve_fixed_points: Vec::new(),
+            refitted: Vec::new(),
         }
     }
 
@@ -827,6 +832,21 @@ impl Layout {
         done(StepPart::Files);
     }
 
+    // The next tick starts from the original spline and logical slot numbers.
+    // The displayed pose must never feed back into compaction or a later birth.
+    fn restore_refits(&mut self) {
+        for (id, point) in self.refitted.drain(..) {
+            let dir = &mut self.dirs[id];
+            dir.position = point;
+            for key in dir.slots.iter().flatten() {
+                let file = self.files.get_mut(key).expect("settled slot");
+                file.slot_offset = dir.grid.offset(file.slot);
+                file.previous_slot = None;
+                file.position = point + file.slot_offset * dir.file_scale;
+            }
+        }
+    }
+
     pub(super) fn heat(&mut self, id: u64, amount: f32) {
         let file = self.files.get_mut(&id).expect("touched file exists");
         file.heat = (file.heat + amount).min(1.0);
@@ -842,6 +862,7 @@ impl Layout {
                 dir.scale = 1.0;
             }
         }
+        self.restore_refits();
         match files {
             FileMotion::Hold => return,
             FileMotion::Glide => {
@@ -929,6 +950,7 @@ impl Layout {
                     file.presence = (file.presence - dt / LEAVE_SECONDS).max(0.0);
                     if file.presence <= 0.0 {
                         gone.push(*id);
+                        return false;
                     }
                 }
                 Presence::Present => {}
@@ -1225,6 +1247,17 @@ mod tests {
             layout.dir(dir).position.distance(before) < 0.05,
             "directory jumped"
         );
+    }
+
+    #[test]
+    fn completed_deletion_releases_the_fade_and_its_slot_on_the_same_tick() {
+        let mut layout = Layout::planned_paths(&["a"], 0);
+        layout.add("a", 0.0, 0);
+        layout.fade_files(1.0);
+        layout.remove("a", 0.0, 0).unwrap();
+        layout.fade_files(super::LEAVE_SECONDS);
+        assert!(layout.fading.is_empty());
+        assert_eq!(layout.dir(0).files, 0);
     }
 
     #[test]

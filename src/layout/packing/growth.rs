@@ -166,14 +166,18 @@ fn assert_edges(layout: &Layout) -> TestCaseResult {
     Ok(())
 }
 
+fn rectangle(size: Vec2) -> Tile {
+    Tile {
+        low: -size / framing::VIEWPORT,
+        high: size / framing::VIEWPORT,
+    }
+}
+
 fn check(
     layout: &mut Layout,
     size: Vec2,
 ) -> Result<f64, proptest::test_runner::TestCaseError> {
-    let tile = Tile {
-        low: -size / framing::VIEWPORT,
-        high: size / framing::VIEWPORT,
-    };
+    let tile = rectangle(size);
     let width = place(layout, tile);
     prop_assert!(width.is_finite() && width > 0.0);
     assert_edges(layout)?;
@@ -278,7 +282,10 @@ fn growing_either_side_increases_settled_square_area() {
     runner
         .run(&(trees(), growth()), |(tree, (small, big))| {
             let mut layout = tree.settle(small.x / small.y);
+            let base = super::refit::Pose::settled(&layout);
+            let initial = base.resize(&base, &mut layout, rectangle(small));
             let a = check(&mut layout, small)?;
+            base.resize(&initial, &mut layout, rectangle(big));
             let b = check(&mut layout, big)?;
             let ratio =
                 f64::from(big.element_product()) / f64::from(small.element_product());
@@ -302,6 +309,11 @@ fn growing_either_side_increases_settled_square_area() {
         .unwrap();
     let (elasticity, coverage): (Vec<_>, Vec<_>) =
         stats.into_inner().into_iter().unzip();
+    println!(
+        "elasticity below 0.25={} below 0.5={}",
+        elasticity.iter().filter(|&&e| e < 0.25).count(),
+        elasticity.iter().filter(|&&e| e < 0.5).count()
+    );
     distribution("elasticity", elasticity);
     if let Some((_, tree, small, big)) = minimum.into_inner() {
         println!("Least elastic case {small} to {big} with {tree:?}");

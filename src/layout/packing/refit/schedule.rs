@@ -1,0 +1,635 @@
+use super::{
+    Arc, Duration, Instant, Layout, Packing, Pose, Site, Target, Tile, Vec2, outline,
+    search::Search,
+};
+use crate::layout::planner::{MAX_SEARCH_FILES, MAX_SEARCH_SITES};
+use crate::model::Time;
+
+#[derive(Default)]
+struct Observation {
+    latest: Vec<Site>,
+    current: Vec<Site>,
+    first: usize,
+    scale: f32,
+    busy: bool,
+}
+
+struct Still {
+    start: usize,
+    end: usize,
+    sites: Box<[Site]>,
+    scale: f32,
+}
+
+pub(crate) struct Survey {
+    observations: Vec<Observation>,
+    runs: Vec<Vec<Still>>,
+    bytes: u128,
+    remaining: u128,
+    minimum: usize,
+    limited: bool,
+}
+
+fn ticks(seconds: f32) -> usize {
+    usize::try_from(Time::seconds(seconds).ticks(true)).expect("bounded refit time")
+}
+
+impl Survey {
+    pub(crate) fn new(layout: &Layout, memory: u128, batch_ticks: usize) -> Self {
+        // Tile planning can use its entire allowance. Keep the observations
+        // it inherits within the storage released by the final region batch.
+        let batch =
+            batch_ticks * crate::layout::RegionSample::bytes(layout.dir_count(), 0);
+        let memory = memory.min(batch as u128);
+        let repositories = layout.repositories.len();
+        // Each directory occurs once per buffer. Include room for Vec growth
+        // and the first allocation of small per-repository buffers.
+        let bytes = (repositories
+            * (size_of::<Observation>()
+                + size_of::<Vec<Still>>()
+                + 8 * size_of::<Site>())
+            + 4 * layout.dir_count() * size_of::<Site>()) as u128;
+        let limited = bytes > memory;
+        let repositories = if limited { 0 } else { repositories };
+        Self {
+            observations: (0..repositories).map(|_| Observation::default()).collect(),
+            runs: (0..repositories).map(|_| Vec::new()).collect(),
+            bytes,
+            remaining: memory.saturating_sub(bytes),
+            minimum: ticks(crate::layout::slot_duration(0.0)),
+            limited,
+        }
+    }
+
+    // A resize must fit between changes to the live tree. Sample only directory
+    // IDs, centres and slot counts. The grid reconstructs every settled offset.
+    pub(crate) fn observe(&mut self, layout: &Layout, tick: usize) {
+        if self.limited {
+            return;
+        }
+        for obs in &mut self.observations {
+            obs.latest.clear();
+            obs.busy = false;
+        }
+        for id in &layout.fading {
+            let dir = layout.dir(layout.files[id].dir);
+            self.observations[dir.repository].busy = true;
+        }
+        for (id, dir) in layout.dirs() {
+            let obs = &mut self.observations[dir.repository];
+            obs.busy |= dir.shifting > 0
+                || dir.slots.len() != dir.files
+                || dir.file_scale <= 0.0;
+            if !obs.busy {
+                obs.latest.push(Site {
+                    id,
+                    point: dir.position,
+                    files: dir.files,
+                });
+            }
+        }
+        for (repo, obs) in self.observations.iter_mut().enumerate() {
+            if obs.busy {
+                obs.latest.clear();
+            }
+            let scale = obs
+                .latest
+                .first()
+                .map_or(1.0, |site| layout.dir(site.id).file_scale);
+            if obs.latest != obs.current || scale.to_bits() != obs.scale.to_bits() {
+                if !Self::close(
+                    obs,
+                    tick,
+                    self.minimum,
+                    &mut self.runs[repo],
+                    &mut self.remaining,
+                    &mut self.bytes,
+                ) {
+                    self.limited = true;
+                    break;
+                }
+                obs.first = tick;
+                obs.scale = scale;
+                std::mem::swap(&mut obs.current, &mut obs.latest);
+            }
+        }
+    }
+
+    fn close(
+        obs: &Observation,
+        end: usize,
+        minimum: usize,
+        runs: &mut Vec<Still>,
+        remaining: &mut u128,
+        bytes: &mut u128,
+    ) -> bool {
+        if obs.first + minimum >= end
+            || obs.current.is_empty()
+            || !obs.current.iter().any(|s| s.files > 0)
+        {
+            return true;
+        }
+        let cost = (std::mem::size_of_val(obs.current.as_slice())
+            + 4 * size_of::<Still>()) as u128;
+        if cost > *remaining {
+            return false;
+        }
+        *remaining -= cost;
+        *bytes += cost;
+        runs.push(Still {
+            start: obs.first,
+            end,
+            sites: obs.current.clone().into(),
+            scale: obs.scale,
+        });
+        true
+    }
+
+    fn finish(&mut self, ticks: usize) {
+        for (obs, runs) in self.observations.iter().zip(&mut self.runs) {
+            if !self.limited {
+                self.limited = !Self::close(
+                    obs,
+                    ticks,
+                    self.minimum,
+                    runs,
+                    &mut self.remaining,
+                    &mut self.bytes,
+                );
+            }
+        }
+        self.observations = Vec::new();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Move {
+    start: usize,
+    arrive: usize,
+    end: usize,
+    from: Arc<Pose>,
+    to: Arc<Pose>,
+}
+
+impl Move {
+    fn progress(&self, tick: usize) -> f32 {
+        if tick >= self.arrive {
+            return 1.0;
+        }
+        crate::tile_planner::timing::progress(
+            tick - self.start,
+            self.arrive - self.start,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(in crate::layout::packing) struct Tracks {
+    rows: Arc<[Vec<Move>]>,
+    pub(in crate::layout::packing) bytes: u128,
+}
+
+impl Tracks {
+    pub(in crate::layout::packing) fn apply(&self, layout: &mut Layout, tick: usize) {
+        for moves in self.rows.iter() {
+            let index = moves.partition_point(|m| m.end <= tick);
+            let Some(motion) = moves.get(index).filter(|m| tick >= m.start) else {
+                continue;
+            };
+            // A delayed landing can outlive the occupancy forecast.
+            if motion.from.cells.iter().all(|cell| {
+                let dir = layout.dir(cell.id);
+                dir.live
+                    && dir.shifting == 0
+                    && dir.slots.len() == cell.offsets.len()
+                    && dir.files == dir.slots.len()
+            }) {
+                motion.from.apply(&motion.to, motion.progress(tick), layout);
+            }
+        }
+    }
+
+    pub(in crate::layout::packing) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct Counts {
+    attempts: usize,
+    accepted: usize,
+    opening: usize,
+    resize: usize,
+    timed: usize,
+    storage: usize,
+    size: usize,
+    short: usize,
+    longest: usize,
+}
+
+impl Counts {
+    fn record(&mut self, travel: usize, opening: bool) {
+        self.accepted += 1;
+        self.longest = self.longest.max(travel);
+        if opening {
+            self.opening += 1;
+        } else {
+            self.resize += 1;
+        }
+    }
+
+    fn report(&self) {
+        eprintln!(
+            "directory refits attempts={} accepted={} opening={} resizes={} short={} time_limits={} memory_limits={} size_limits={} longest_ticks={}",
+            self.attempts,
+            self.accepted,
+            self.opening,
+            self.resize,
+            self.short,
+            self.timed,
+            self.storage,
+            self.size,
+            self.longest,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Resize {
+    tick: usize,
+    tile: Tile,
+}
+
+impl Resize {
+    fn collect(
+        program: &crate::tile_planner::MotionPlan,
+        ticks: usize,
+        width: usize,
+        available: &mut u128,
+    ) -> Option<Vec<Vec<Self>>> {
+        let mut targets = vec![Vec::<Resize>::new(); width];
+        let events =
+            std::iter::once(0).chain(program.motion_intervals().map(|(_, end)| end));
+        for end in events {
+            let tick = program.source_tick(end).min(ticks - 1);
+            for (row, tile) in targets.iter_mut().zip(program.sample(end).tiles) {
+                let Some(tile) = tile else { continue };
+                if let Some(previous) =
+                    row.last_mut().filter(|previous| previous.tick == tick)
+                {
+                    previous.tile = tile;
+                    continue;
+                }
+                if row
+                    .last()
+                    .is_some_and(|previous| previous.tile.pixels() == tile.pixels())
+                {
+                    continue;
+                }
+                let cost = (4 * size_of::<Resize>()) as u128;
+                if cost > *available {
+                    return None;
+                }
+                *available -= cost;
+                row.push(Resize { tick, tile });
+            }
+        }
+
+        Some(targets)
+    }
+}
+
+struct Allowance {
+    duration: Option<Duration>,
+    bytes: u128,
+    stats: Counts,
+}
+
+impl Still {
+    fn plan(
+        &self,
+        layout: &Layout,
+        targets: &[Resize],
+        mut target: Target,
+        output: &mut Vec<Move>,
+        budget: &mut Allowance,
+        last: bool,
+    ) {
+        let files = self.sites.iter().map(|s| s.files).sum::<usize>();
+        if self.sites.len() > MAX_SEARCH_SITES || files > MAX_SEARCH_FILES {
+            budget.stats.size += 1;
+            return;
+        }
+        // A retained pose owns one point per file and a slice for every cell.
+        // Search also holds the ranked candidates, indices and swept edges.
+        let cells = self.sites.len();
+        let retained = (size_of::<Pose>()
+            + 2 * size_of::<usize>()
+            + size_of::<super::Cell>() * cells
+            + size_of::<Vec2>() * files
+            + 2 * size_of::<Move>()) as u128;
+        let scratch = retained * 4 + super::search::working_bytes(cells, files);
+        if scratch > budget.bytes {
+            budget.stats.storage += 1;
+            return;
+        }
+        let base = Arc::new(Pose::capture(layout, &self.sites, self.scale));
+        let mut current = base.clone();
+        let first_move = output.len();
+        let mut free = self.start;
+        let horizon = ticks(crate::model::WINDOW_SECONDS);
+        for (index, resize) in targets.iter().enumerate() {
+            let start = resize.tick.max(free);
+            // Coalesce resizes during an earlier move. Refit its most recent
+            // destination once the shared motion clock is free.
+            if start >= self.end
+                || targets
+                    .get(index + 1)
+                    .is_some_and(|next| next.tick <= start)
+            {
+                continue;
+            }
+            if scratch + retained * 2 > budget.bytes {
+                budget.stats.storage += 1;
+                break;
+            }
+            let deadline = budget.duration.and_then(|d| Instant::now().checked_add(d));
+            target.tile = resize.tile;
+            let mut short = false;
+            budget.stats.attempts += 1;
+            let search = Search {
+                layout,
+                base: &base,
+                current: &current,
+                target,
+                deadline,
+            };
+            let (next, limited) = search.improve(|candidate| {
+                let travel = current.duration(candidate);
+                let back = if last { 0 } else { candidate.duration(&base) };
+                let ok = travel + back <= horizon && start + travel + back < self.end;
+                short |= !ok;
+                ok
+            });
+            if limited {
+                budget.stats.timed += 1;
+                eprintln!(
+                    "directory refit planning limit tick={start} sites={cells} files={files}"
+                );
+            }
+            let Some(next) = next else {
+                budget.stats.short += usize::from(short);
+                continue;
+            };
+            let travel = current.duration(&next);
+            if output.len() > first_move {
+                output.last_mut().expect("earlier refit").end = start;
+            } else {
+                budget.bytes -= retained;
+            }
+            budget.bytes -= retained;
+            let to = Arc::new(next);
+            free = start + travel;
+            output.push(Move {
+                start,
+                arrive: free,
+                end: self.end,
+                from: current,
+                to: to.clone(),
+            });
+            current = to;
+            budget.stats.record(travel, resize.tick <= self.start);
+        }
+        if !last && output.len() > first_move {
+            let back = current.duration(&base);
+            if back > 0 {
+                let start = self.end - 1 - back;
+                output.last_mut().expect("committed refit").end = start;
+                output.push(Move {
+                    start,
+                    arrive: self.end - 1,
+                    end: self.end,
+                    from: current,
+                    to: base,
+                });
+            }
+        }
+    }
+}
+
+impl Packing {
+    pub(crate) fn has_refits(&self) -> bool {
+        !self.refits.is_empty()
+    }
+
+    pub(crate) fn apply_refits(&self, layout: &mut Layout, tick: u64) {
+        if self.has_refits() {
+            let tick = usize::try_from(tick).expect("bounded source tick");
+            self.refits.apply(layout, tick.min(self.inputs.len() - 1));
+        }
+    }
+
+    pub(crate) fn plan_refits(
+        &mut self,
+        mut survey: Survey,
+        layout: &Layout,
+        geometry: crate::theme::Geometry,
+        limit: Option<Duration>,
+        memory: u128,
+    ) {
+        let Some(program) = &self.lifecycle else {
+            return;
+        };
+        survey.finish(self.inputs.len());
+        let width = self.rotated.len();
+        let mut available = memory.saturating_sub(survey.bytes);
+        let mut stats = Counts::default();
+        let overhead =
+            (width * (size_of::<Vec<Move>>() + size_of::<Vec<Resize>>())) as u128;
+        if survey.limited || overhead > available {
+            stats.storage += 1;
+            stats.report();
+            return;
+        }
+        available -= overhead;
+        let Some(targets) =
+            Resize::collect(program, self.inputs.len(), width, &mut available)
+        else {
+            stats.storage += 1;
+            stats.report();
+            return;
+        };
+        let pad = Target::padding(geometry);
+        let mut rows = vec![Vec::new(); width];
+        let mut budget = Allowance {
+            duration: limit,
+            bytes: available,
+            stats,
+        };
+        for (repo, runs) in survey.runs.into_iter().enumerate() {
+            let resizes = &targets[repo];
+            let exit = self
+                .exits
+                .get(repo)
+                .copied()
+                .flatten()
+                .map_or(self.inputs.len(), |e| {
+                    usize::try_from(e.start).expect("bounded archive")
+                });
+            for mut run in runs {
+                if run.start >= exit {
+                    break;
+                }
+                let last = run.end == self.inputs.len() || run.end >= exit;
+                let end = run.end.min(exit);
+                let first = resizes
+                    .partition_point(|r| r.tick <= run.start)
+                    .saturating_sub(1);
+                let until = resizes.partition_point(|r| r.tick < end);
+                if until <= first {
+                    continue;
+                }
+                let target = Target::new(
+                    resizes[first].tile,
+                    self.rotated[repo],
+                    geometry,
+                    self.inputs[run.start][repo].height / self.overview_growth(),
+                );
+                if last && exit < run.end {
+                    run.end = exit;
+                }
+                run.plan(
+                    layout,
+                    &resizes[first..until],
+                    target,
+                    &mut rows[repo],
+                    &mut budget,
+                    last,
+                );
+                if last
+                    && exit < self.inputs.len()
+                    && let Some(last) = rows[repo].last_mut()
+                    && last.end == exit
+                {
+                    last.end = self.inputs.len();
+                }
+            }
+        }
+        budget.stats.report();
+        if budget.stats.accepted == 0 {
+            return;
+        }
+        self.reserve_paths(&rows, pad);
+        self.refits = Tracks {
+            rows: rows.into(),
+            bytes: available - budget.bytes + overhead,
+        };
+    }
+
+    fn reserve_paths(&mut self, rows: &[Vec<Move>], pad: Vec2) {
+        let inputs =
+            Arc::get_mut(&mut self.inputs).expect("unshared packing during planning");
+        for (repo, moves) in rows.iter().enumerate() {
+            for m in moves {
+                let (low, high) = m.from.outline(pad);
+                let (next_low, next_high) = m.to.outline(pad);
+                for (dt, row) in inputs[m.start..m.end].iter_mut().enumerate() {
+                    let t = m.progress(m.start + dt);
+                    let eased = t * t * (3.0 - 2.0 * t);
+                    // Support of a set of linearly moving corners is convex. The
+                    // interpolation of its endpoint bounds encloses every sample.
+                    let input = &mut row[repo];
+                    input.low = low.lerp(next_low, eased);
+                    input.high = high.lerp(next_high, eased);
+                    input.outline =
+                        outline::rectangle(input.low, input.high).into_boxed_slice();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model::framing, theme::Theme};
+
+    fn box_at(size: Vec2) -> Tile {
+        Tile {
+            low: -size / framing::VIEWPORT,
+            high: size / framing::VIEWPORT,
+        }
+    }
+
+    #[test]
+    fn a_wider_tile_refills_the_grid_and_returns_before_the_next_birth() {
+        let paths = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let mut layout = Layout::planned_paths(&paths, 0);
+        for path in paths {
+            layout.add(path, 0.0, 0);
+        }
+        layout.settle(1, 1.0 / 60.0);
+        let still = Still {
+            start: 0,
+            end: 600,
+            sites: Box::new([Site {
+                id: 0,
+                point: layout.dir(0).position,
+                files: 8,
+            }]),
+            scale: layout.dir(0).file_scale,
+        };
+        let base = Pose::settled(&layout);
+        let tile = box_at(Vec2::new(500.0, 100.0));
+        let resizes = [Resize { tick: 60, tile }];
+        let geometry = Theme::neon().geometry();
+        let target = Target::new(tile, false, geometry, geometry.file_max.y);
+        let mut output = Vec::new();
+        let mut budget = Allowance {
+            duration: None,
+            bytes: 1 << 20,
+            stats: Counts::default(),
+        };
+        still.plan(&layout, &resizes, target, &mut output, &mut budget, false);
+        assert_eq!(budget.stats.resize, 1);
+        let [outward, back] = output.as_slice() else {
+            panic!("expected outward and return moves")
+        };
+        assert_eq!(outward.start, 60);
+        assert!(outward.arrive <= back.start);
+        assert_eq!(back.arrive, still.end - 1);
+        assert!(target.score(&outward.to) > target.score(&base));
+        let tracks = Tracks {
+            rows: vec![output].into(),
+            bytes: 0,
+        };
+        let mut previous: Vec<_> = layout.files().map(|(_, f)| f.position).collect();
+        for tick in 0..=still.end {
+            layout.restore_refits();
+            tracks.apply(&mut layout, tick);
+            for (before, (_, file)) in previous.iter_mut().zip(layout.files()) {
+                assert!(
+                    before.distance(file.position)
+                        <= crate::layout::MAX_SPEED / 60.0 + 1e-5
+                );
+                *before = file.position;
+            }
+        }
+        assert_eq!(layout.refitted, [] as [(usize, Vec2); 0]);
+        for (_, file) in layout.files() {
+            assert_eq!(
+                file.slot_offset,
+                layout.dir(file.dir).grid.offset(file.slot)
+            );
+        }
+        budget.duration = Some(Duration::ZERO);
+        let mut fallback = Vec::new();
+        still.plan(&layout, &resizes, target, &mut fallback, &mut budget, false);
+        assert!(fallback.is_empty());
+        assert_eq!(budget.stats.timed, 1);
+        budget.bytes = 0;
+        still.plan(&layout, &resizes, target, &mut fallback, &mut budget, false);
+        assert!(fallback.is_empty());
+        assert_eq!(budget.stats.storage, 1);
+    }
+}
