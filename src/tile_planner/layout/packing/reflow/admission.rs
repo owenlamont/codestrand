@@ -460,7 +460,7 @@ impl Attempt<'_, '_> {
     ) -> Option<Opportunity> {
         let unlimited = self.space.motion.max_reorder_lag == u32::MAX;
         let goal = Slots::from_layout(self.target);
-        let present = Slots::from_layout(self.current);
+        let mut present = Slots::from_layout(self.current);
         let before = present.rank_distances(counts);
         let target = goal.rank_distances(counts);
         let mut route = self.whole_route(latest, remaining, debt);
@@ -480,23 +480,19 @@ impl Attempt<'_, '_> {
             }
         };
         let disorder = tie_break(&present);
-        let mut candidates: Vec<_> = present
-            .discretionary_actions(&goal, self.current)
-            .into_iter()
-            .filter_map(|action| {
-                let after = present.apply(action);
-                let distances = after.rank_distances(counts);
-                if distances > before {
-                    return None;
+        let mut candidates = Vec::new();
+        let mut flat = Vec::new();
+        for action in present.discretionary_actions(&goal, self.current) {
+            let undo = present.apply_mut(action, &mut flat);
+            let distances = present.rank_distances(counts);
+            if distances <= before {
+                let score = tie_break(&present);
+                if distances < before || score < disorder {
+                    candidates.push((distances, score, Some(action)));
                 }
-                let score = tie_break(&after);
-                (distances < before || score < disorder).then_some((
-                    distances,
-                    score,
-                    Some(action),
-                ))
-            })
-            .collect();
+            }
+            present.apply_mut(undo, &mut flat);
+        }
         // A width-constrained endpoint can still miss a count rank.
         if route.is_some() && target <= before {
             candidates.push((target, (0, 0, 0), None));
