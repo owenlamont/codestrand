@@ -958,7 +958,7 @@ fn a_completed_cast_adds_no_wait_to_the_return_trip() {
     assert_eq!(sim.schedule.commit_ticks().last(), Some(due));
 }
 
-fn overlapping_casts(replace: &str) -> Vec<u64> {
+fn check_overlapping_casts(replace: &str, seconds_per_day: f32, ticks: [u64; 6]) {
     let service = |repo, day, team: &[&str], changes| {
         let mut authors = team.iter().map(|name| {
             Identity::new(&format!("{name}[bot]"), &format!("{name}@example.test"))
@@ -982,27 +982,35 @@ fn overlapping_casts(replace: &str) -> Vec<u64> {
     ];
     let options = Options {
         start: 2,
-        seconds_per_day: 0.05,
+        seconds_per_day,
         ..Options::default()
     };
-    let sim = Simulation::with_repositories(
+    replay_checked(
         events,
-        &options,
-        &Theme::neon(),
-        &Mappings::default(),
         &["A".into(), "B".into()],
-    );
-    sim.schedule.commit_ticks().collect()
+        &options,
+        (CI_TICK_LIMIT, Fault::None),
+        |sim| {
+            assert_eq!(sim.schedule.commit_ticks().collect::<Vec<_>>(), ticks);
+            Ok(())
+        },
+    )
+    .unwrap();
 }
 
 #[test]
 fn a_later_participation_does_not_restart_an_earlier_flight() {
-    assert_eq!(overlapping_casts("two"), [30, 33, 36, 39, 106, 109]);
+    check_overlapping_casts("two", 0.05, [30, 33, 36, 39, 106, 109]);
 }
 
 #[test]
 fn cancelling_one_flight_leaves_only_the_other_switch_waiting() {
-    assert_eq!(overlapping_casts("first"), [30, 33, 36, 39, 94, 109]);
+    check_overlapping_casts("first", 0.05, [30, 33, 36, 39, 94, 109]);
+}
+
+#[test]
+fn a_fade_waits_for_the_last_tick_of_the_previous_flight() {
+    check_overlapping_casts("two", 0.115, [30, 37, 44, 51, 106, 113]);
 }
 
 #[test]

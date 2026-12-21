@@ -1237,18 +1237,21 @@ impl Simulation {
             .collect();
         for commit in self.state.next_event..self.events.len() {
             let tick = self.schedule.commit_tick(commit);
-            self.advance_to(u32::try_from(tick)?, 60);
-            pending.retain(|cast| cast.free >= tick);
+            let frame = u32::try_from(tick)?;
+            // A one-tick fade can hide the last ray just before its file lands.
+            if tick > self.state.tick {
+                self.advance_to(frame - 1, 60);
+            }
+            pending.retain(|cast| cast.free >= tick && cast.in_flight(self.layout()));
+            self.advance_to(frame, 60);
             for prior in &pending {
                 if commit < self.travel.frozen
                     || self.state.avatars[prior.author].commit != commit
                     || self.events[prior.commit].repository
                         == self.events[commit].repository
-                    || !prior.in_flight(self.layout())
                 {
                     continue;
                 }
-                // Even a one-tick fade hides the contributor before the switch.
                 let gap = prior.free + 1 - self.schedule.commit_tick(prior.commit);
                 anyhow::ensure!(
                     pass < TRAVEL_PASSES,
