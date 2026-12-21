@@ -43,6 +43,8 @@ mod name_tests;
 mod names;
 mod navigation;
 mod neon;
+#[cfg(test)]
+pub(crate) use neon::core_radii;
 mod ordering;
 mod settings;
 #[cfg(test)]
@@ -1847,16 +1849,9 @@ fn sync_directory_edges(
     let layout = simulation.layout();
     let theme = simulation.theme();
     let field_scale = simulation.field_space().scale();
-    let glyph_diameter = theme.file_glyph_transform.scale.x;
-    let tile_widths: Vec<_> = layout
-        .repositories
-        .iter()
-        .map(|region| neon::nominal_width(region, field_scale))
-        .collect();
-    let edges: Vec<_> = layout
-        .dirs()
-        .filter_map(|(index, dir)| {
-            let parent_index = dir.parent?;
+    let edges: Vec<_> = neon::directory_edges(layout, field_scale)
+        .filter_map(|(index, parent_index, width)| {
+            let dir = layout.dir(index);
             if !dir.has_landed_file {
                 return None;
             }
@@ -1865,7 +1860,6 @@ fn sync_directory_edges(
             let height = palette.directory_edge_height(slot, dir.depth);
             let from = ground(parent.position) + Vec3::Y * (height - 0.05);
             let to = ground(dir.position) + Vec3::Y * (height - 0.05);
-            let width = tile_widths[dir.repository].min(glyph_diameter * dir.scale);
             let color = if theme.glowing_edges() {
                 theme.repository_tint(dir.repository)
             } else {

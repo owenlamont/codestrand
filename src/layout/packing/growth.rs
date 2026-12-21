@@ -177,6 +177,7 @@ fn check(
     let width = place(layout, tile);
     prop_assert!(width.is_finite() && width > 0.0);
     assert_edges(layout)?;
+    let cores = crate::scene::core_radii(layout, 1.0);
     let glyph = Theme::neon().glyph_transform().scale;
     prop_assert_eq!(glyph.x.to_bits(), glyph.y.to_bits());
     let mut centres = Vec::new();
@@ -197,7 +198,7 @@ fn check(
                         node.position.as_dvec2(),
                         layout.dir(parent).position.as_dvec2(),
                         p,
-                        f64::from(width) * 0.5
+                        f64::from(width) * 0.5 + cores[i]
                     ),
                     "file {id} under edge {parent}-{i}"
                 );

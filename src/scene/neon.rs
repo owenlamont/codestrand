@@ -166,9 +166,107 @@ pub(super) fn nominal_width(
     core_width(side, field_scale)
 }
 
+struct EdgeRoom {
+    nominal: f32,
+    half: f32,
+    files: Vec<(Vec2, usize)>,
+}
+
+impl EdgeRoom {
+    fn width(&self, ends: [usize; 2], a: Vec2, b: Vec2, diameter: f32) -> f32 {
+        let width = self.nominal.min(diameter);
+        if width <= 0.0 || a == b {
+            return 0.0;
+        }
+        let pad = self.half + RADIUS * width;
+        let low = a.min(b) - pad;
+        let high = a.max(b) + pad;
+        let first = self.files.partition_point(|(p, _)| p.x < low.x);
+        let edge = b - a;
+        let extent = edge.abs() * 0.5;
+        let norm = edge.abs().element_sum();
+        let mut gap = f32::INFINITY;
+        for &(p, owner) in &self.files[first..] {
+            if p.x > high.x {
+                break;
+            }
+            if p.y < low.y || p.y > high.y || ends.contains(&owner) {
+                continue;
+            }
+            // Grow the square until it meets the segment. The separating axes
+            // are the two sides and the edge normal. Leave room for the halo.
+            let offset = p - a.midpoint(b);
+            let axial = (offset.abs() - extent).max_element();
+            let normal = edge.perp_dot(offset).abs() / norm;
+            gap = gap.min(axial.max(normal) - self.half);
+        }
+        width.min(gap.max(0.0) / RADIUS)
+    }
+}
+
+/// Child, parent and core width. Reserve the whole floor square during flight
+/// and fading, so the edge is already clear when the file lands.
+pub(crate) fn directory_edges(
+    layout: &crate::layout::Layout,
+    field_scale: f32,
+) -> impl Iterator<Item = (usize, usize, f32)> + '_ {
+    let mut rooms: Vec<_> = layout
+        .repositories
+        .iter()
+        .map(|region| EdgeRoom {
+            nominal: nominal_width(region, field_scale),
+            half: 0.0,
+            files: Vec::new(),
+        })
+        .collect();
+    for (_, file) in layout.files() {
+        let room = &mut rooms[layout.dir(file.dir).repository];
+        room.half = 0.5 * crate::theme::GLYPH_WIDTH * file.draw_scale(layout);
+        room.files.push((file.position, file.dir));
+    }
+    for room in &mut rooms {
+        room.files.sort_unstable_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    }
+    layout.dirs().filter_map(move |(index, dir)| {
+        let parent = dir.parent?;
+        let width = rooms[dir.repository].width(
+            [index, parent],
+            dir.position,
+            layout.dir(parent).position,
+            crate::theme::GLYPH_WIDTH * dir.scale,
+        );
+        Some((index, parent, width))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn core_radii(layout: &crate::layout::Layout, field_scale: f32) -> Vec<f64> {
+    let mut radii = vec![0.0; layout.dir_count()];
+    for (id, _, width) in directory_edges(layout, field_scale) {
+        radii[id] = f64::from(width) * 0.5;
+    }
+    radii
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_glow_stops_at_an_unrelated_file() {
+        let room = EdgeRoom {
+            nominal: 1.0,
+            half: 0.5,
+            files: vec![(Vec2::new(2.0, 0.0), 0), (Vec2::new(4.0, 1.0), 2)],
+        };
+        let line = Vec2::new(10.0, 0.0);
+        let width = room.width([0, 1], Vec2::ZERO, line, 1.0);
+        assert!(width > 0.0 && width * RADIUS <= 0.5);
+        assert_eq!(
+            room.width([0, 2], Vec2::ZERO, line, 1.0).to_bits(),
+            1.0_f32.to_bits()
+        );
+    }
 
     #[test]
     fn neon_and_outrun_ribbons_brighten_a_distinct_tint_per_tile() {

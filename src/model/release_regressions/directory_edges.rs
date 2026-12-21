@@ -253,6 +253,7 @@ impl DirectoryAudit {
 fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseError> {
     let layout = sim.layout();
     layout.check_branch_order()?;
+    let cores = crate::scene::core_radii(layout, sim.field_space().scale());
     let mut widths = vec![None; layout.repositories.len()];
     let tick = sim.state.tick;
     for (id, file) in layout.files() {
@@ -285,7 +286,7 @@ fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseEr
                         other.position.as_dvec2(),
                         layout.dir(parent).position.as_dvec2(),
                         centre,
-                        half
+                        half + cores[i]
                     ),
                     "tick {}: file {} under foreign edge to {}",
                     tick,
