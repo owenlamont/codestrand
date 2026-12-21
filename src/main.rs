@@ -203,9 +203,10 @@ impl ContributorTravel {
 
 #[derive(clap::Args, serde::Serialize)]
 struct Source {
-    /// Seconds per tile event and per repository’s directory layout (0.01–86400 inclusive).
-    /// Target selection and the initial layout can take longer. Any time left
-    /// goes to improvements. Results can vary between machines at the limit.
+    /// Seconds per tile event and per repository’s directory layout
+    /// (0.01–86400, both endpoints inclusive). Target selection and the initial
+    /// layout can take longer. Any time left goes to improvements. Results can
+    /// vary between machines at the limit.
     #[arg(long, default_value_t = 5.0, value_parser = positive_seconds, help_heading = "Advanced settings")]
     max_planning_time: f32,
     /// Planner memory limit in MiB (1–1048576, both endpoints inclusive).
