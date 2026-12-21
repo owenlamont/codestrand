@@ -25,7 +25,6 @@ fn file_scene(mut simulation: Simulation) -> (World, Palette, Pools, Simulation)
     world.init_resource::<Assets<StandardMaterial>>();
     let palette = Palette::new(&mut world, simulation.theme());
     let mut pools = Pools::default();
-    sync_names(&mut world, &mut pools, &simulation);
     sync_files(&mut world, &palette, &mut pools, &simulation);
     (world, palette, pools, simulation)
 }
