@@ -1113,11 +1113,7 @@ impl Simulation {
             &mut layout_cache,
         )?;
         if let Some(seconds) = options.travel_window_seconds {
-            let elapsed = global_started.elapsed();
-            if trace.on() {
-                eprintln!("global_plan_seconds={}", elapsed.as_secs_f64());
-            }
-            simulation.report_global(0, elapsed);
+            simulation.report_global(0, global_started.elapsed());
             return simulation.plan_windows(events, options, repositories, seconds);
         }
         let mut padding = simulation.travel_padding(options);
@@ -1143,17 +1139,19 @@ impl Simulation {
             }
             simulation.plan_travel(options, &padding);
             simulation.report_travel_pass(pass);
+            let adjustable =
+                walk || pass < 4 || simulation.travel.unsettled_relocation();
             // The initial layout snapshots can overstate the walk back to cast.
-            if replayed && simulation.protect_arrivals(&mut history, pass)?
-                || walk && simulation.travel.protect_birth_walks(&mut history)
-            {
+            let held = replayed && simulation.protect_arrivals(&mut history, pass)?;
+            if held || walk && simulation.travel.protect_birth_walks(&mut history) {
+                if held && adjustable {
+                    padding = simulation.adjust_travel_padding(options, &padding);
+                }
                 compactions = 0;
                 continue;
             }
             let adjusted = simulation.adjust_travel_padding(options, &padding);
-            let settled = adjusted == padding
-                || (!walk && !simulation.travel.unsettled_relocation() && pass >= 4);
-            if !settled {
+            if adjustable && adjusted != padding {
                 padding = adjusted;
                 continue;
             }
@@ -1216,6 +1214,9 @@ impl Simulation {
     }
 
     fn report_global(&self, passes: u32, elapsed: Duration) {
+        if passes == 0 && self.trace.on() {
+            eprintln!("global_plan_seconds={}", elapsed.as_secs_f64());
+        }
         self.trace
             .report(Scope::Global, self.events.len(), passes, elapsed);
     }

@@ -185,6 +185,7 @@ impl Simulation {
         padding: &mut Vec<(usize, u32)>,
     ) -> anyhow::Result<u32> {
         let trace = &options.trace;
+        let walk = options.travel_cap == TravelCap::None;
         let mut pass = 0;
         let mut compactions = 0;
         let mut planned: Option<Vec<(usize, u32)>> = None;
@@ -241,20 +242,18 @@ impl Simulation {
                 planned = Some(padding.clone());
             }
             self.plan_travel(options, padding);
-            if self.protect_arrivals(history, pass)?
-                || options.travel_cap == TravelCap::None
-                    && self.travel.protect_birth_walks(history)
-            {
+            let adjustable = walk || pass < 4 || self.travel.unsettled_relocation();
+            let held = self.protect_arrivals(history, pass)?;
+            if held || walk && self.travel.protect_birth_walks(history) {
+                if held && adjustable {
+                    *padding = self.adjust_travel_padding(options, padding);
+                }
                 planned = None;
                 compactions = 0;
                 continue;
             }
             let adjusted = self.adjust_travel_padding(options, padding);
-            if adjusted != *padding
-                && (options.travel_cap == TravelCap::None
-                    || self.travel.unsettled_relocation()
-                    || pass < 4)
-            {
+            if adjustable && adjusted != *padding {
                 *padding = adjusted;
                 continue;
             }
@@ -275,7 +274,7 @@ impl Simulation {
             }
             break;
         }
-        if options.travel_cap == TravelCap::None {
+        if walk {
             self.travel.require_birth_routes(options.bot_travel)?;
         }
         self.align_travel_arrivals();
