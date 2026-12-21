@@ -793,7 +793,8 @@ fn replay_reports_glyph_coverage_when_a_neighbour_arrives() {
     let (events, labels, mut options) = history.scenario(None);
     options.tile_motion.max_reorder_lag = 5;
     let held = replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
-    assert!(held.glyph_coverage_spread().is_some_and(f32::is_finite));
+    let spread = held.glyph_coverage_spread().unwrap();
+    assert!(spread.is_finite() && spread > 1.0, "{spread}");
 }
 
 #[test]

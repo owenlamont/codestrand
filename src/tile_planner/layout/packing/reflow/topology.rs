@@ -110,6 +110,7 @@ impl CountRanks {
         let mut distances = vec![0; self.snake.len()];
         for (at, &id) in self.snake.iter().enumerate() {
             let ranks = &self.by_id[id];
+            debug_assert!(!ranks.is_empty(), "tile {id} has no count rank");
             if ranks.contains(&at) {
                 continue;
             }
