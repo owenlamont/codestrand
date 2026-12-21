@@ -36,7 +36,7 @@ impl<'a> Topology<'a> {
             .chain(self.children[i].iter().copied())
     }
 
-    pub(super) fn ordered(&self, sites: &[DVec2]) -> bool {
+    fn ordered(&self, sites: &[DVec2]) -> bool {
         (0..sites.len()).all(|i| {
             let mut ring = self.neighbours(i);
             let Some(first) = ring.next() else {
@@ -144,6 +144,6 @@ mod tests {
         let mut sites = [DVec2::ZERO, DVec2::X, DVec2::Y, -DVec2::X];
         assert!(topology.certified(&sites));
         sites.swap(1, 2);
-        assert!(!topology.ordered(&sites));
+        assert!(!topology.certified(&sites));
     }
 }
