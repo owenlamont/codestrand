@@ -900,17 +900,29 @@ fn check_motion_events(
     ))
 }
 
-#[test]
-fn shared_author_finishes_arrivals_before_switching_repositories() {
-    let history = History {
+fn shared_author_switch() -> History {
+    History {
         repositories: 4,
         files_per_repo: 6,
         skew: Skew::Balanced,
         archive: 0,
         shared_contributor: true,
         writes: vec![0],
-    };
-    history.replay(CI_TICK_LIMIT).unwrap();
+    }
+}
+
+#[test]
+fn shared_author_finishes_arrivals_before_switching_repositories() {
+    shared_author_switch().replay(CI_TICK_LIMIT).unwrap();
+}
+
+#[test]
+fn whole_history_keeps_the_shared_author_until_arrivals_land() {
+    let (mut events, labels, mut options) = shared_author_switch().scenario(None);
+    // The trailing deletion changes the swap timing when planned all at once.
+    events.pop();
+    options.travel_window_seconds = None;
+    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
 }
 
 #[test]
