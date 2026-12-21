@@ -900,6 +900,119 @@ fn check_motion_events(
     ))
 }
 
+fn shared_author_switch() -> History {
+    History {
+        repositories: 4,
+        files_per_repo: 6,
+        skew: Skew::Balanced,
+        archive: 0,
+        shared_contributor: true,
+        writes: vec![0],
+    }
+}
+
+#[test]
+fn shared_author_finishes_arrivals_before_switching_repositories() {
+    shared_author_switch().replay(CI_TICK_LIMIT).unwrap();
+}
+
+#[test]
+fn whole_history_keeps_the_shared_author_until_arrivals_land() {
+    let (mut events, labels, mut options) = shared_author_switch().scenario(None);
+    // The trailing deletion changes the swap timing when planned all at once.
+    events.pop();
+    options.travel_window_seconds = None;
+    replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
+}
+
+#[test]
+fn a_completed_cast_adds_no_wait_to_the_return_trip() {
+    let events = [0, 1, 1, 0]
+        .into_iter()
+        .zip(0..)
+        .map(|(repo, day)| {
+            namespaced_event(
+                repo,
+                day,
+                contributor(0),
+                vec![change(&format!("{day}.rs"), Kind::Added)],
+            )
+        })
+        .collect();
+    let mut options = Options {
+        travel_cap: TravelCap::Seconds(0.0),
+        ..Options::default()
+    };
+    options.tile_motion.max_reorder_lag = u32::MAX;
+    let mut sim = Simulation::with_repositories(
+        events,
+        &options,
+        &Theme::neon(),
+        &Mappings::default(),
+        &["A".into(), "B".into()],
+    );
+    let due = sim.clock.history.commit_ticks().last().unwrap();
+    sim.advance_to(u32::try_from(due - 1).unwrap(), 60);
+    assert_eq!(sim.state.next_event, 3);
+    assert!(sim.state.avatars[0].arrivals_land < sim.seconds());
+    assert_eq!(sim.schedule.commit_ticks().last(), Some(due));
+}
+
+fn check_overlapping_casts(replace: &str, seconds_per_day: f32, ticks: [u64; 6]) {
+    let service = |repo, day, team: &[&str], changes| {
+        let mut authors = team.iter().map(|name| {
+            Identity::new(&format!("{name}[bot]"), &format!("{name}@example.test"))
+        });
+        let mut event = namespaced_event(repo, day, authors.next().unwrap(), changes);
+        event.co_authors.extend(authors);
+        event
+    };
+    let swap = |old, new| vec![change(old, Kind::Deleted), change(new, Kind::Added)];
+    let edit = || vec![change("anchor", Kind::Modified)];
+    let seed = || vec!["anchor".into(), "one".into(), "two".into()];
+    let events = vec![
+        write(0, 0, seed()),
+        write(1, 1, seed()),
+        service(1, 2, &["Wen", "Zoe"], swap("one", "first")),
+        service(0, 3, &["Xia", "Qin"], swap("one", "first")),
+        service(1, 4, &["Yui"], swap(replace, "second")),
+        service(0, 5, &["Vic"], swap("two", "second")),
+        service(0, 6, &["Xia", "Wen", "Yui"], edit()),
+        service(1, 7, &["Xia", "Vic"], edit()),
+    ];
+    let options = Options {
+        start: 2,
+        seconds_per_day,
+        ..Options::default()
+    };
+    replay_checked(
+        events,
+        &["A".into(), "B".into()],
+        &options,
+        (CI_TICK_LIMIT, Fault::None),
+        |sim| {
+            assert_eq!(sim.schedule.commit_ticks().collect::<Vec<_>>(), ticks);
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_later_participation_does_not_restart_an_earlier_flight() {
+    check_overlapping_casts("two", 0.05, [30, 33, 36, 39, 106, 109]);
+}
+
+#[test]
+fn cancelling_one_flight_leaves_only_the_other_switch_waiting() {
+    check_overlapping_casts("first", 0.05, [30, 33, 36, 39, 94, 109]);
+}
+
+#[test]
+fn a_fade_waits_for_the_last_tick_of_the_previous_flight() {
+    check_overlapping_casts("two", 0.115, [30, 37, 44, 51, 106, 113]);
+}
+
 #[test]
 fn balanced_history_preserves_every_write() {
     let history = History {
@@ -1019,6 +1132,13 @@ fn scaled_generated_histories_reach_forty_eight_repositories() {
 fn generated_histories_keep_every_playback_invariant() {
     let config = property_config(4);
     let seed = config.rng_seed;
+    TestRunner::new(config.clone())
+        .run(&histories(2..=5, 1..=8, 0..=2, 6..=12), |history| {
+            history.replay(CI_TICK_LIMIT).map(drop)
+        })
+        .unwrap_or_else(|error| {
+            panic!("unmodified contributors seed {seed:?}: {error}")
+        });
     let size = |short, full| crate::tile_planner::property_size(4, short, full);
     let narrow = |short, full| u8::try_from(size(short, full)).unwrap();
     let histories = histories(
