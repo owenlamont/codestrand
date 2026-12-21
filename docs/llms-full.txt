@@ -422,9 +422,15 @@ Export defaults to the overhead perspective camera at explicit frame times;
 [scripted paths](https://codestrand.pages.dev/export/#scripted-camera) can override the view. Default
 framing reserves space for elevated avatars and labels; clearance guarantees apply to
 the fitted view. Free orbit and zoom can crop content. File glyphs lie flat with upright
-artwork in the overhead view. Each tile sizes its file icons to fit its own directory
-tree. Settled icons stay distinct. Files may overlap briefly while repositioning
-within a tile, keeping their full size as they pass each other.
+artwork in the overhead view. Each tile uses one size for all its square file icons.
+The directory tree fits the tile without stretching. Branches keep their order and
+never cross. Edges can cross empty space but stay clear of other directories’ files.
+
+New files reuse vacant positions in their directory first. Each file has a square
+slot on the floor. All four corners stay closer to its directory than to any other
+in the tile, even while the file arrives or fades. Settled icons stay distinct.
+Files in the same directory may pass over one another at full size as they move.
+
 Directory structures, membership rings and activity halos remain on the file plane.
 Avatar portraits face the camera. Co-authors seated in a shared circle retain their
 relative positions in the circle as the camera orbits.
@@ -1226,12 +1232,15 @@ preserving the settled hold and archive fade durations.
 
 ## Advanced settings
 
-`--max-planning-time` sets the time allowed for each layout event in seconds. The
-default is 5; the accepted range is 0.01 through 86,400, both endpoints inclusive. The
-timer starts before target selection. Target selection and a legal baseline always
-finish, even if they exceed the allowance; whatever time remains improves the route.
-When the limit binds, the result can vary between machines. Codestrand reports each
-limit hit, the route's move count, its lower bound and the gap.
+`--max-planning-time` sets a separate time allowance for each tile event and each
+repository’s directory layout. The default is 5 seconds. The accepted range is
+0.01 through 86,400, both endpoints inclusive. Choosing a target and finding a legal
+layout can take longer. Codestrand uses any remaining time to improve the result.
+When the limit binds, the result can vary between machines.
+
+For tile moves, Codestrand reports each limit hit, the move count, the lower bound
+and the gap. If a directory search hits its time or size limit, Codestrand reports
+the directory and file counts and whether it kept the initial layout.
 
 `--max-memory` optionally caps planner memory in MiB. The accepted range is 1 through
 1,048,576, both endpoints inclusive. The effective limit is the smaller of the cap and

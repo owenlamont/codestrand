@@ -146,9 +146,15 @@ Export defaults to the overhead perspective camera at explicit frame times;
 [scripted paths](export.md#scripted-camera) can override the view. Default
 framing reserves space for elevated avatars and labels; clearance guarantees apply to
 the fitted view. Free orbit and zoom can crop content. File glyphs lie flat with upright
-artwork in the overhead view. Each tile sizes its file icons to fit its own directory
-tree. Settled icons stay distinct. Files may overlap briefly while repositioning
-within a tile, keeping their full size as they pass each other.
+artwork in the overhead view. Each tile uses one size for all its square file icons.
+The directory tree fits the tile without stretching. Branches keep their order and
+never cross. Edges can cross empty space but stay clear of other directories’ files.
+
+New files reuse vacant positions in their directory first. Each file has a square
+slot on the floor. All four corners stay closer to its directory than to any other
+in the tile, even while the file arrives or fades. Settled icons stay distinct.
+Files in the same directory may pass over one another at full size as they move.
+
 Directory structures, membership rings and activity halos remain on the file plane.
 Avatar portraits face the camera. Co-authors seated in a shared circle retain their
 relative positions in the circle as the camera orbits.
