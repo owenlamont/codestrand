@@ -16,6 +16,13 @@ from prepare import REVISIONS, ROOT
 REPORT: Final = ROOT / "results"
 INPUT: Final = ROOT / "main/capture/inputs.jsonl"
 PAIRS: Final = 8
+_STEPS: Final = {
+    "clean to inserts": ("clean", "inserts"),
+    "inserts to scratch": ("inserts", "scratch"),
+    "clean to scratch": ("clean", "scratch"),
+    "scratch to index": ("scratch", "index"),
+    "index to branch": ("index", "branch"),
+}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -31,8 +38,8 @@ class _Run:
 
 @dataclass(frozen=True, kw_only=True)
 class _Pair:
-    main_first: bool
-    main: _Run
+    baseline_first: bool
+    baseline: _Run
     candidate: _Run
 
 
@@ -79,12 +86,12 @@ def _run(*, name: str, extent: str, warm: bool) -> _Run:
         )
 
 
-def _pair(*, name: str, extent: str, main_first: bool) -> _Pair:
-    order = ["main", name] if main_first else [name, "main"]
+def _pair(*, baseline: str, name: str, extent: str, baseline_first: bool) -> _Pair:
+    order = [baseline, name] if baseline_first else [name, baseline]
     runs = [_run(name=build, extent=extent, warm=False) for build in order]
-    if not main_first:
+    if not baseline_first:
         runs.reverse()
-    return _Pair(main_first=main_first, main=runs[0], candidate=runs[1])
+    return _Pair(baseline_first=baseline_first, baseline=runs[0], candidate=runs[1])
 
 
 def _range(values: list[float]) -> str:
@@ -94,19 +101,23 @@ def _range(values: list[float]) -> str:
 
 def _summary(samples: dict[str, list[_Pair]]) -> str:
     lines = [
-        "| Change | Main s | Candidate s | Paired saving % | Main first % |"
-        " Candidate first % |",
+        (
+            "| Change | Baseline s | Candidate s | Paired saving % |"
+            " Baseline first % | Candidate first % |"
+        ),
         "| --- | --- | --- | --- | --- | --- |",
     ]
     for name, pairs in samples.items():
-        main = _range([p.main.seconds for p in pairs])
+        baseline = _range([p.baseline.seconds for p in pairs])
         candidate = _range([p.candidate.seconds for p in pairs])
-        gains = [100.0 * (1.0 - p.candidate.seconds / p.main.seconds) for p in pairs]
-        main_first = statistics.median(gains[::2])
+        gains = [
+            100.0 * (1.0 - p.candidate.seconds / p.baseline.seconds) for p in pairs
+        ]
+        baseline_first = statistics.median(gains[::2])
         candidate_first = statistics.median(gains[1::2])
         lines.append(
-            f"| {name} | {main} | {candidate} | {_range(gains)} |"
-            f" {main_first:.2f} | {candidate_first:.2f} |"
+            f"| {name} | {baseline} | {candidate} | {_range(gains)} |"
+            f" {baseline_first:.2f} | {candidate_first:.2f} |"
         )
     return "\n".join(lines)
 
@@ -128,21 +139,30 @@ def _measure(extent: str) -> str:
         for file in sorted((ROOT / f"reference-{extent}").iterdir())
     }
     print("All schedules and 36,000 samples match", extent, proof, flush=True)
-    samples: dict[str, list[_Pair]] = {name: [] for name in REVISIONS}
+    comparisons = {name: ("main", name) for name in REVISIONS} | _STEPS
+    samples: dict[str, list[_Pair]] = {label: [] for label in comparisons}
     for number in range(PAIRS):
-        names = list(REVISIONS)
+        names = list(comparisons)
         if number % 2:
             names.reverse()
-        for name in names:
-            print(extent, "pair", number + 1, name, flush=True)
-            pair = _pair(name=name, extent=extent, main_first=number % 2 == 0)
-            samples[name].append(pair)
+        for label in names:
+            print(extent, "pair", number + 1, label, flush=True)
+            baseline, name = comparisons[label]
+            pair = _pair(
+                baseline=baseline,
+                name=name,
+                extent=extent,
+                baseline_first=number % 2 == 0,
+            )
+            samples[label].append(pair)
             print(
-                f"{pair.main.seconds:.5f} vs {pair.candidate.seconds:.5f}", flush=True
+                f"{pair.baseline.seconds:.5f} vs {pair.candidate.seconds:.5f}",
+                flush=True,
             )
         data = {
             "commits": REVISIONS,
             "proof": proof,
+            "comparisons": comparisons,
             "pairs": {
                 name: [asdict(sample) for sample in pairs]
                 for name, pairs in samples.items()
@@ -158,7 +178,6 @@ def _main() -> None:
     (REPORT / "application.json").write_text(application)
     print("The control runs main twice. Each pair reverses run order.", flush=True)
     full = _measure("full")
-    prefix = _measure("prefix")
     text = (
         "# Pinned BeeWare planning\n\n"
         "All schedules and 36,000 geometry samples matched main byte for byte. "
@@ -167,9 +186,10 @@ def _main() -> None:
         "median [min, max]. Positive savings favour the candidate. "
         "The main row compares the same binary twice. Shared runners can be noisy.\n\n"
         "## Full plan used by the ten-minute export\n\n"
-        f"{full}\n\n"
-        "## Additional check on the first 36,000 source ticks\n\n"
-        f"{prefix}\n"
+        "The first six rows use main as the baseline. The last five isolate "
+        "each change and the combined insert edits. Each build uses the "
+        "same complete input, including events beyond the displayed window.\n\n"
+        f"{full}\n"
     )
     (REPORT / "result.md").write_text(text)
     print(text)
