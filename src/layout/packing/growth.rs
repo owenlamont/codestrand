@@ -273,6 +273,7 @@ fn a_single_file_still_grows_when_the_shorter_side_stays_fixed() {
 fn growing_either_side_increases_settled_square_area() {
     let mut runner = TestRunner::new(crate::tile_planner::property_config(48));
     let stats = RefCell::new(Vec::new());
+    let minimum = RefCell::new(None::<(f64, Tree, Vec2, Vec2)>);
     runner
         .run(&(trees(), growth()), |(tree, (small, big))| {
             let mut layout = tree.settle(small.x / small.y);
@@ -284,6 +285,10 @@ fn growing_either_side_increases_settled_square_area() {
             prop_assert!(b > a, "glyph area {a} to {b} at {small} to {big}");
             let elasticity = (b / a).ln() / ratio.ln();
             let files = f64::from(crate::model::count(layout.present_files()));
+            let mut least = minimum.borrow_mut();
+            if least.as_ref().is_none_or(|(value, ..)| elasticity < *value) {
+                *least = Some((elasticity, tree, small, big));
+            }
             stats.borrow_mut().push((
                 elasticity,
                 [
@@ -297,5 +302,8 @@ fn growing_either_side_increases_settled_square_area() {
     let (elasticity, coverage): (Vec<_>, Vec<_>) =
         stats.into_inner().into_iter().unzip();
     distribution("elasticity", elasticity);
+    if let Some((_, tree, small, big)) = minimum.into_inner() {
+        println!("Least elastic case {small} to {big} with {tree:?}");
+    }
     distribution("coverage", coverage.into_iter().flatten().collect());
 }
