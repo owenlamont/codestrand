@@ -504,6 +504,7 @@ impl Packing {
             .map(|(_, start, end)| (start as u64, end as u64))
     }
 
+    #[cfg(test)]
     pub(crate) fn exchanging(&self, tick: u64, repository: usize) -> bool {
         let tick = usize::try_from(tick).expect("bounded swap tick");
         self.lifecycle

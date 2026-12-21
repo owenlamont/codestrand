@@ -219,6 +219,7 @@ impl Event {
     }
 
     /// Whether this event, started by `tick`, swaps `repository` in an exchange there.
+    #[cfg(test)]
     fn exchanges(&self, tick: usize, repository: usize) -> bool {
         tick < self.end
             && self.sequence.motions.iter().any(|motion| {
@@ -1299,6 +1300,7 @@ impl Program {
             .any(|event| tick < event.start + event.sequence.ticks)
     }
 
+    #[cfg(test)]
     pub fn exchanges(&self, tick: usize, repository: usize) -> bool {
         self.reaching(tick)
             .any(|event| event.exchanges(tick, repository))
