@@ -54,7 +54,7 @@ impl RepositoryRegion {
 }
 
 const SPACING: f32 = 0.62;
-const GOLDEN_ANGLE: f32 = 2.399_963_2;
+pub(super) const GOLDEN_ANGLE: f32 = 2.399_963_2;
 pub(crate) const MAX_SPEED: f32 = 3.0;
 const MAX_ACCELERATION: f32 = 48.0;
 const FILE_EASE: f32 = 5.0;

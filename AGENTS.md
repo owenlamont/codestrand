@@ -94,8 +94,7 @@ Explore steady neon glow without strobing; visual effects must preserve readabil
 
 These rules govern tiles, files and directories. Hard rules hold in every frame of the
 whole playback, including transitions, unless an exemption applies. Earlier rows win.
-Assert causes, not post-cap symptoms, and report soft figures without inventing
-thresholds.
+Assert causes and report measurements without inventing thresholds.
 
 | Rank | Rule | Kind |
 | --- | --- | --- |
@@ -105,8 +104,7 @@ thresholds.
 | 4 | Settled area per live file or dir within ±20% of mean, floor-clamped | Target |
 | 5 | Glyph coverage within about 2.5× across tiles above their floor | Hard |
 | 6 | Largest glyphs the tile allows, with bounded look-ahead growth | Target |
-| 7 | Glyph width at most 2× the file-weighted median | Soft |
-| — | Pre-cap spread, mean and median px, cap cost, floor-bound share | Reported |
+| — | Glyph width spread, mean and median px, floor-bound share | Reported |
 
 In the default overview, background may appear only in tile gutters, or inside an
 archived tile's frozen rectangle while it fades and while the gap closes. An archived
@@ -123,6 +121,10 @@ rank 2, and titles never constrain tile size; the two-tile solver minimises the 
 relative deviation. Rank 4 is best effort, never a reason to refuse.
 The generated check of ranks 4 and 5 is currently ignored. Coverage is live files ×
 glyph width² ÷ tile area. Layouts never reserve space for a lifetime peak.
+
+Size file glyphs to their own tile. A shared limit once made tiles that stayed
+too large for their contents easy to spot. Tiles now resize soon enough that a
+dense repository need not shrink the files on every other tile.
 
 Every valid count timeline produces a playable schedule. Each layout event builds a
 legal route first, then improves it within `--max-planning-time`. Log each limit hit

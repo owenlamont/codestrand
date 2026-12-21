@@ -36,6 +36,7 @@ pub(crate) use acceptance::drawn_geometry;
 mod environment;
 #[cfg(test)]
 mod file_sync_tests;
+mod glyphs;
 mod loading;
 #[cfg(test)]
 mod name_tests;
@@ -356,9 +357,9 @@ impl DirectoryHues {
 
 #[derive(Resource, Default)]
 struct Pools {
-    glyph_scale: model::glyph_scale::GlyphScale,
     sync_stamp: Option<SyncStamp>,
     names: names::Names,
+    draws: Vec<glyphs::Draw>,
     files: HashMap<u64, Entity>,
     beams: Vec<Entity>,
     directory_arrival_beams: Vec<model::Beam>,
@@ -373,9 +374,9 @@ struct Pools {
 pub(super) fn reset_scene_pools(world: &mut World) {
     if let Some(pools) = world.remove_resource::<Pools>() {
         let Pools {
-            glyph_scale: _,
             sync_stamp: _,
             names: _,
+            draws: _,
             hues: _,
             files,
             beams,
@@ -1501,7 +1502,6 @@ fn sync_frame(
     simulation: &Simulation,
     restored: bool,
 ) {
-    sync_names(world, pools, simulation);
     if restored
         || pools
             .sync_stamp
@@ -1512,6 +1512,7 @@ fn sync_frame(
         sync_structure(world, palette, pools, simulation);
         pools.sync_stamp = Some(SyncStamp::new(simulation));
     }
+    sync_names(world, pools, simulation);
     sync_activity(world, palette, pools, simulation);
     sync_repository_regions(world, simulation);
     environment::place_tile_floor(world, simulation);
@@ -1529,7 +1530,7 @@ fn sync_names(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
                 * simulation.field_space().transform().to_matrix(),
             viewport: reference_viewport(camera),
         };
-        pools.names.sample(simulation, &view);
+        pools.names.sample_draws(simulation, &view, &pools.draws);
     }
 }
 
@@ -1583,28 +1584,20 @@ fn sync_files(
     simulation: &Simulation,
 ) {
     let layout = simulation.layout();
-    pools.glyph_scale.sample(simulation);
     pools.hues.sync(layout);
-    let mut seen = 0;
-    for (id, file) in layout.files() {
+    glyphs::fit(simulation, &mut pools.draws);
+    for ((id, file), draw) in layout.files().zip(&pools.draws) {
+        let glyphs::Draw {
+            transform,
+            grey,
+            alpha,
+        } = *draw;
         let entity = *pools.files.entry(id).or_insert_with(|| {
             spawn_file(world, palette, simulation.theme(), file.name())
         });
-        seen += 1;
-        let (position, grey, alpha) = simulation.file_effect(id, file);
         set_visible(world, entity, alpha > 0.0);
-        if let Some(mut transform) = world.get_mut::<Transform>(entity) {
-            let dir = layout.dir(file.dir);
-            let nominal = pools.glyph_scale.scale(dir.repository, dir.scale);
-            let ratio = if dir.scale > 0.0 {
-                nominal / dir.scale
-            } else {
-                1.0
-            };
-            transform.set_if_neq(
-                Transform::from_translation(position)
-                    .with_scale(Vec3::splat(file.draw_scale(dir) * ratio)),
-            );
+        if let Some(mut current) = world.get_mut::<Transform>(entity) {
+            current.set_if_neq(transform);
         }
         let visual = world
             .get::<FileVisual>(entity)
@@ -1662,7 +1655,7 @@ fn sync_files(
             fade(world, entity, grey, alpha);
         }
     }
-    if seen != pools.files.len() {
+    if pools.draws.len() != pools.files.len() {
         let mut removed: Vec<_> = pools
             .files
             .keys()
@@ -1860,7 +1853,6 @@ fn sync_directory_edges(
         .iter()
         .map(|region| neon::nominal_width(region, field_scale))
         .collect();
-    pools.glyph_scale.sample(simulation);
     let edges: Vec<_> = layout
         .dirs()
         .filter_map(|(index, dir)| {
@@ -1873,12 +1865,7 @@ fn sync_directory_edges(
             let height = palette.directory_edge_height(slot, dir.depth);
             let from = ground(parent.position) + Vec3::Y * (height - 0.05);
             let to = ground(dir.position) + Vec3::Y * (height - 0.05);
-            let width = pools.glyph_scale.edge_width(
-                dir.repository,
-                dir.scale,
-                glyph_diameter,
-                tile_widths[dir.repository],
-            );
+            let width = tile_widths[dir.repository].min(glyph_diameter * dir.scale);
             let color = if theme.glowing_edges() {
                 theme.repository_tint(dir.repository)
             } else {
