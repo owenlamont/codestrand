@@ -1,5 +1,6 @@
 use super::super::{
     columns::Column,
+    order_bound::Target,
     search::{Budget, Plan, builder_bytes, constructive::held_route},
     successors,
     topology::Slots,
@@ -471,8 +472,9 @@ impl Attempt<'_, '_> {
         {
             return route;
         }
+        let order = Target::new(self.target);
         let tie_break = |slots: &Slots| {
-            let (outside, within, snake) = slots.disorder(&goal);
+            let (outside, within, snake) = order.disorder(slots);
             if unlimited {
                 (outside, snake, within)
             } else {

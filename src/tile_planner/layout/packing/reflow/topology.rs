@@ -119,40 +119,6 @@ impl Slots {
         actions
     }
 
-    /// How far the slots are from `goal`: tiles outside their goal column, then pairs that
-    /// share a column in both but stand in the other order, then pairs in the other order
-    /// along the snake.
-    pub fn disorder(&self, goal: &Self) -> (usize, usize, usize) {
-        let position = |id: usize| {
-            goal.0.iter().enumerate().find_map(|(column, members)| {
-                let row = members.iter().position(|&member| member == id)?;
-                Some((column, row))
-            })
-        };
-        // Scanning the goal for every pair would make this cubic.
-        let destinations: Vec<_> = self
-            .0
-            .iter()
-            .enumerate()
-            .flat_map(|(column, members)| {
-                members
-                    .iter()
-                    .filter_map(move |&id| Some((column, position(id)?)))
-            })
-            .collect();
-        let (mut misplaced, mut inverted, mut crossed) = (0, 0, 0);
-        for (index, &(column, first)) in destinations.iter().enumerate() {
-            misplaced += usize::from(column != first.0);
-            for &(other, second) in &destinations[index + 1..] {
-                if first > second {
-                    crossed += 1;
-                    inverted += usize::from(column == other && first.0 == second.0);
-                }
-            }
-        }
-        (misplaced, inverted, crossed)
-    }
-
     pub fn from_layout(layout: &Layout) -> Self {
         Self(
             layout
