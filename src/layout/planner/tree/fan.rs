@@ -3,7 +3,10 @@ use glam::DVec2;
 use std::f64::consts::{PI, TAU};
 
 // Reroot at a busy junction without changing the cyclic order, including the parent.
-fn branches(tree: &Topology<'_>, root: usize) -> (Vec<usize>, Vec<Vec<usize>>) {
+pub(super) fn branches(
+    tree: &Topology<'_>,
+    root: usize,
+) -> (Vec<usize>, Vec<Vec<usize>>) {
     let mut queue = vec![root];
     let mut children = vec![Vec::new(); tree.parent.len()];
     children[root].extend(tree.neighbours(root));

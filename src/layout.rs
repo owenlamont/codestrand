@@ -52,6 +52,8 @@ impl RepositoryRegion {
 
 pub(crate) const MAX_SPEED: f32 = 3.0;
 const MAX_ACCELERATION: f32 = 48.0;
+const GLYPH_SCALE: f32 = 1.25;
+const NODE_RADIUS: f32 = 0.14;
 const LEAVE_SECONDS: f32 = 1.2;
 
 fn slot_duration(length: f32) -> f32 {
@@ -142,8 +144,16 @@ impl File {
         }
     }
 
-    pub(super) fn visible_presence(&self, dir: &Dir) -> f32 {
-        self.presence * dir.glyph_scale()
+    pub(super) fn visible_half_width(&self, dir: &Dir) -> f32 {
+        self.visible_scale(dir) * crate::theme::GLYPH_WIDTH * 0.5
+    }
+
+    pub(super) fn visible_scale(&self, dir: &Dir) -> f32 {
+        if self.presence > 0.0 {
+            dir.glyph_scale()
+        } else {
+            0.0
+        }
     }
 
     pub(super) fn name(&self) -> &str {
@@ -287,11 +297,11 @@ impl Dir {
     }
 
     fn glyph_scale(&self) -> f32 {
-        self.scale * self.file_scale * 1.25
+        self.scale * self.file_scale * GLYPH_SCALE
     }
 
     pub(super) fn radius(&self) -> f32 {
-        0.14 * self.scale * self.file_scale
+        NODE_RADIUS * self.scale * self.file_scale
     }
 
     pub(super) fn name(&self) -> &str {
@@ -1060,7 +1070,9 @@ mod tests {
             let file = layout.files.get_mut(&id).unwrap();
             file.state = state;
             file.presence = 0.5;
-            assert_eq!(layout.files[&id].draw_scale(&layout), landed);
+            let file = &layout.files[&id];
+            assert_eq!(file.draw_scale(&layout), landed);
+            assert_eq!(file.visible_scale(layout.dir(file.dir)), landed);
         }
     }
 

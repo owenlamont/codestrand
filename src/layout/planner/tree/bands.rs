@@ -1,81 +1,220 @@
-use super::{Dir, Grid};
-use glam::Vec2;
+use super::{Dir, fan, geometry::Topology};
+use glam::{Vec2, Vec2Swizzles};
 use num_traits::ToPrimitive;
+use std::time::Instant;
+
+mod lanes;
+pub(super) use lanes::Lanes;
 
 #[derive(Clone, Debug)]
 pub(in crate::layout::planner) struct Bands {
     levels: Vec<Vec<usize>>,
-    parents: Vec<usize>,
-    turn: bool,
+    links: Vec<(usize, usize, usize)>,
+    slope: f32,
+    pub(super) lanes: Lanes,
 }
 
-// All edges between two depths run between the same two parallel lines. The
-// order on each line rules out crossings. A slope below sqrt(3) keeps an edge
-// at least one radius from the next site when successive sites are two radii apart.
-const SLOPE: f32 = 1.5;
-
-impl Bands {
-    pub(super) fn new(children: &[Vec<usize>], aspect: f32) -> Self {
-        let mut levels: Vec<Vec<_>> = Vec::new();
-        let mut parents = vec![0; children.len()];
-        let mut stack = vec![(0, 0)];
-        while let Some((i, depth)) = stack.pop() {
-            if levels.len() == depth {
-                levels.push(Vec::new());
-            }
-            levels[depth].push(i);
-            for &child in children[i].iter().rev() {
-                stack.push((child, depth + 1));
-                parents[child] = i;
-            }
+// The two runs of a cyclic fan face opposite ways. Visit one in reverse
+// so neighbours on each side retain their order around the junction.
+fn wings(tree: &Topology<'_>, pivot: usize, start: usize, cut: usize) -> Bands {
+    let (_, mut children) = fan::branches(tree, pivot);
+    children[pivot].rotate_left(start);
+    let spread = |group: &[usize]| {
+        let mut levels = Vec::new();
+        let mut row = group.to_vec();
+        while !row.is_empty() {
+            let next = row
+                .iter()
+                .flat_map(|&i| children[i].iter().copied())
+                .collect();
+            levels.push(row);
+            row = next;
         }
-        let breadth = levels.iter().map(Vec::len).max().unwrap_or(0);
-        let turn = (breadth > levels.len()) == (aspect > 1.0);
-        Self {
-            levels,
-            parents,
-            turn,
+        levels
+    };
+    let (left, right) = children[pivot].split_at(cut);
+    let mut levels = spread(left);
+    levels.reverse();
+    for level in &mut levels {
+        level.reverse();
+    }
+    levels.push(vec![pivot]);
+    levels.extend(spread(right));
+    let mut depths = vec![0; children.len()];
+    for (depth, level) in levels.iter().enumerate() {
+        for &i in level {
+            depths[i] = depth;
         }
     }
-
-    fn axes(&self, v: Vec2) -> Vec2 {
-        if self.turn { v.perp() } else { v }
+    let links = tree
+        .edges()
+        .map(|(i, j)| {
+            if depths[i] < depths[j] {
+                (i, j, depths[i])
+            } else {
+                (j, i, depths[j])
+            }
+        })
+        .collect();
+    Bands {
+        levels,
+        links,
+        slope: 0.9,
+        lanes: Lanes {
+            columns: 1,
+            turn: false,
+        },
     }
+}
 
-    fn position_level(
-        &self,
+struct Work {
+    points: Vec<Vec2>,
+    widths: Vec<f32>,
+    gaps: Vec<Vec2>,
+}
+
+impl Work {
+    fn place_level(
+        &mut self,
+        bands: &Bands,
         level: &[usize],
-        lateral: &mut [f32],
-        radius: impl Fn(usize) -> f32,
-    ) -> (f32, f32) {
-        let mut y = 0.0_f32;
+        count: &impl Fn(usize) -> Option<usize>,
+    ) -> f32 {
+        let (mut widest, mut previous, mut y) = (0.0_f32, 0.0_f32, 0.0_f32);
         let mut first = None;
         let mut last = 0.0;
-        let mut widest = 0.0_f32;
-        let mut previous = 0.0_f32;
         for &i in level {
-            let r = radius(i);
-            if r > 0.0 {
+            let gap = count(i)
+                .map_or(Vec2::ZERO, |files| bands.lanes.gaps(files, bands.slope));
+            self.gaps[i] = gap;
+            if gap.y > 0.0 {
                 if previous > 0.0 {
-                    y += 2.0 * previous.max(r);
+                    y += previous.max(gap.y);
                 }
                 first.get_or_insert(y);
                 last = y;
-                previous = r;
-                widest = widest.max(r);
+                previous = gap.y;
+                widest = widest.max(gap.x);
             }
-            lateral[i] = y;
+            self.points[i].y = y;
             y += 0.001;
         }
-        let middle = last.midpoint(first.unwrap_or(0.0));
-        let mut run = 0.0_f32;
+        let mid = first.unwrap_or(last).midpoint(last);
         for &i in level {
-            lateral[i] -= middle;
-            if i != 0 && radius(i) > 0.0 {
-                run = run.max((lateral[i] - lateral[self.parents[i]]).abs() / SLOPE);
+            self.points[i].y -= mid;
+        }
+        widest
+    }
+
+    fn new(n: usize) -> Self {
+        Self {
+            points: vec![Vec2::ZERO; n],
+            widths: vec![0.0; n],
+            gaps: vec![Vec2::ZERO; n],
+        }
+    }
+}
+
+impl Bands {
+    pub(super) fn new(
+        tree: &Topology<'_>,
+        counts: &[usize],
+        aspect: f32,
+        deadline: Option<Instant>,
+    ) -> Self {
+        let mut best = wings(tree, 0, 0, 0);
+        let n = counts.len();
+        let mut work = Work::new(n);
+        best.lanes.turn = (best.levels.len()
+            > best.levels.iter().map(Vec::len).max().unwrap_or(0))
+            != (aspect > 1.0);
+        let mut score = f32::INFINITY;
+        if n == 1 || deadline.is_some_and(|d| Instant::now() >= d) {
+            return best;
+        }
+        let mut junctions: Vec<_> = (0..n).collect();
+        junctions.sort_by_key(|&i| std::cmp::Reverse(tree.neighbours(i).count()));
+        let aspect = Vec2::new(aspect, 1.0);
+        for pivot in
+            std::iter::once(0).chain(junctions.into_iter().filter(|&i| i != 0).take(4))
+        {
+            let degree = tree.neighbours(pivot).count();
+            let cuts = [
+                (0, 0),
+                (0, degree / 2),
+                (degree / 3, degree / 2),
+                (degree * 2 / 3, degree / 2),
+            ];
+            for &(start, cut) in &cuts[..if degree > 1 { 4 } else { 1 }] {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return best;
+                }
+                let mut trial = wings(tree, pivot, start, cut);
+                let cost = trial.select_grid(&mut work, counts, aspect);
+                if cost < score {
+                    score = cost;
+                    best = trial;
+                }
             }
         }
-        (widest, run)
+        best
+    }
+
+    fn select_grid(&mut self, work: &mut Work, counts: &[usize], aspect: Vec2) -> f32 {
+        let mut choice = (self.lanes, self.slope);
+        let mut best = f32::INFINITY;
+        for (columns, slope) in [(1, 0.9), (2, 0.6), (1, 1.4)] {
+            self.lanes.columns = columns;
+            self.slope = slope;
+            // The unit tree only chooses the embedding. Inactive branches
+            // have no files to accommodate when a frame is packed.
+            let unit = self.place(work, |_| Some(1));
+            let initial = self.place(work, |i| Some(counts[i]));
+            for turn in [false, true] {
+                let fit =
+                    |v: Vec2| ((if turn { v.yx() } else { v }) / aspect).max_element();
+                let cost = fit(unit) * fit(initial);
+                if cost < best {
+                    best = cost;
+                    self.lanes.turn = turn;
+                    choice = (self.lanes, slope);
+                }
+            }
+        }
+        (self.lanes, self.slope) = choice;
+        best
+    }
+
+    fn place(&self, work: &mut Work, count: impl Fn(usize) -> Option<usize>) -> Vec2 {
+        let mut prior = 0.0_f32;
+        for (d, level) in self.levels.iter().enumerate() {
+            let widest = work.place_level(self, level, &count);
+            if d > 0 {
+                work.widths[d - 1] = widest.max(prior).max(0.001);
+            }
+            prior = widest;
+        }
+        for &(a, b, d) in &self.links {
+            if work.gaps[a].x > 0.0 && work.gaps[b].x > 0.0 {
+                let delta = (work.points[a].y - work.points[b].y).abs();
+                work.widths[d] = work.widths[d].max(delta / self.slope);
+            }
+        }
+        let mut x = 0.0;
+        let mut min = Vec2::splat(f32::INFINITY);
+        let mut max = -min;
+        for (d, level) in self.levels.iter().enumerate() {
+            for &i in level {
+                work.points[i].x = x;
+                if let Some(files) = count(i) {
+                    let r = self.lanes.extent(files);
+                    min = min.min(work.points[i] - r);
+                    max = max.max(work.points[i] + r);
+                }
+            }
+            x += work.widths[d];
+        }
+        max - min
     }
 
     pub(super) fn pack(
@@ -83,67 +222,65 @@ impl Bands {
         reserved: &[Vec<f32>],
         report: impl Fn(usize, usize),
     ) -> Vec<Vec<Vec2>> {
-        let samples = reserved[0].len();
-        let mut positions = vec![vec![Vec2::ZERO; samples]; reserved.len()];
-        let mut lateral = vec![0.0; reserved.len()];
-        let grid = Grid::default();
-        for tick in 0..samples {
-            report(tick, samples);
-            let radius = |i: usize| {
-                reserved[i][tick]
-                    .to_usize()
-                    .and_then(|n| n.checked_sub(1))
-                    .map_or(0.0, |files| grid.reach(files) * 1.01)
-            };
-            let mut x = 0.0;
-            let mut last = 0.0_f32;
-            for (depth, level) in self.levels.iter().enumerate() {
-                let (widest, run) = self.position_level(level, &mut lateral, radius);
-                let gap = (2.0 * widest.max(last)).max(run);
-                if depth > 0 {
-                    x += gap.max(0.001);
-                }
-                for &i in level {
-                    positions[i][tick] = self.axes(Vec2::new(x, lateral[i]));
-                }
-                last = widest;
+        let length = reserved[0].len();
+        let mut work = Work::new(reserved.len());
+        let mut positions = vec![vec![Vec2::ZERO; length]; reserved.len()];
+        for sample in 0..length {
+            report(sample, length);
+            if sample == 0
+                || reserved
+                    .iter()
+                    .any(|v| v[sample].to_bits() != v[sample - 1].to_bits())
+            {
+                self.place(&mut work, |i| {
+                    reserved[i][sample].to_usize()?.checked_sub(1)
+                });
+            }
+            for (row, &p) in positions.iter_mut().zip(&work.points) {
+                row[sample] = self.lanes.axes(p);
             }
         }
         positions
     }
 
     pub(in crate::layout::planner) fn fit(&self, dirs: &[Dir]) -> f32 {
+        let axes = |v: Vec2| if self.lanes.turn { -v.perp() } else { v };
+        let slope = self
+            .links
+            .iter()
+            .filter(|&&(i, j, _)| dirs[i].live && dirs[j].live)
+            .map(|&(i, j, _)| {
+                let d = axes(dirs[j].position - dirs[i].position);
+                d.y.abs() / d.x
+            })
+            .fold(self.slope, f32::max);
         let mut scale = 1.0_f32;
         let mut last: Option<(f32, f32)> = None;
         for level in &self.levels {
             let mut previous: Option<(f32, f32)> = None;
-            let mut widest = 0.0_f32;
+            let mut wide = 0.0_f32;
             let mut x = 0.0;
             for &i in level {
                 let dir = &dirs[i];
                 if !dir.live {
                     continue;
                 }
-                let r = dir.grid.reach(dir.slots.len().max(dir.shifting));
-                widest = widest.max(r);
-                let point = if self.turn {
-                    -dir.position.perp()
-                } else {
-                    dir.position
-                };
-                x = point.x;
-                if let Some((y, reach)) = previous {
-                    scale = scale.min((point.y - y) / (2.01 * reach.max(r)));
+                let gap = self.lanes.gaps(dir.slots.len().max(dir.shifting), slope);
+                wide = wide.max(gap.x);
+                let p = axes(dir.position);
+                x = p.x;
+                if let Some((y, height)) = previous {
+                    scale = scale.min((p.y - y) / height.max(gap.y));
                 }
-                previous = Some((point.y, r));
+                previous = Some((p.y, gap.y));
             }
             if previous.is_none() {
-                break;
+                continue;
             }
-            if let Some((left, reach)) = last {
-                scale = scale.min((x - left) / (2.01 * reach.max(widest)));
+            if let Some((left, width)) = last {
+                scale = scale.min((x - left) / width.max(wide));
             }
-            last = Some((x, widest));
+            last = Some((x, wide));
         }
         scale.clamp(0.0, 1.0)
     }

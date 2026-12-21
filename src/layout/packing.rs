@@ -863,37 +863,94 @@ impl Packing {
                 }));
             }
         }
-        // Preview a tighter fit early enough to remain below it without reversing tile motion.
-        let permitted = |from, to, scale: f32| {
-            let (a, b) = (areas[from], areas[to]);
-            (a > 0.0 && b > 0.0).then(|| {
-                // A settled tile can recover between changes to its content.
-                if b > a + 1e-6 {
-                    0.02
-                } else if b + 1e-6 >= a {
-                    (scale * 0.005).clamp(0.002, 0.02)
-                } else {
-                    0.0
-                }
-            })
-        };
-        for index in (0..count - width).rev() {
-            if let Some(step) = permitted(index + width, index, scales[index]) {
-                scales[index] = scales[index].min(scales[index + width] + step);
-            }
-        }
+        let preview = crate::model::Time::seconds(crate::model::WINDOW_SECONDS);
+        let ticks = usize::try_from(preview.ticks(true)).expect("bounded window");
+        preview_scales(&mut scales, &areas, width, ticks);
         for index in width..count {
-            if let Some(step) = permitted(index - width, index, scales[index]) {
-                scales[index] = scales[index].min(scales[index - width] + step);
+            let previous = index - width;
+            if areas[index] > 0.0 && areas[previous] > 0.0 {
+                let step = scale_step(areas[previous], areas[index], scales[index]);
+                scales[index] = scales[index].min(scales[previous] + step);
             }
         }
         scales.into()
     }
 }
 
+// Each entry caps the scale now by the space its future tile can provide,
+// plus the permitted movement between the two. Subtracting the accumulated
+// movement lets one sliding minimum serve the entire preview window.
+fn preview_scales(scales: &mut [f32], areas: &[f32], width: usize, ticks: usize) {
+    use num_traits::ToPrimitive;
+    use std::collections::VecDeque;
+
+    let mut future = VecDeque::<(usize, f64)>::new();
+    for column in 0..width {
+        future.clear();
+        let mut budget = 0.0_f64;
+        for i in (column..scales.len()).step_by(width).rev() {
+            if areas[i] <= 0.0 {
+                future.clear();
+                budget = 0.0;
+                continue;
+            }
+            if i + width < scales.len() {
+                budget += f64::from(scale_step(areas[i + width], areas[i], scales[i]));
+            }
+            while future
+                .front()
+                .is_some_and(|&(j, _)| (j - i) / width > ticks)
+            {
+                future.pop_front();
+            }
+            let limit = f64::from(scales[i]) - budget;
+            while future.back().is_some_and(|&(_, value)| value >= limit) {
+                future.pop_back();
+            }
+            future.push_back((i, limit));
+            if let Some(&(j, lowest)) = future.front()
+                && j != i
+            {
+                scales[i] = (lowest + budget).to_f32().expect("bounded scale");
+            }
+        }
+    }
+}
+
+fn scale_step(from: f32, to: f32, scale: f32) -> f32 {
+    if to > from + 1e-6 {
+        0.02
+    } else if to + 1e-6 >= from {
+        (scale * 0.005).clamp(0.002, 0.02)
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_burst_only_constrains_the_scale_inside_the_preview() {
+        // Two tiles. The first needs a smaller scale in the last frame.
+        let mut scales = [2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 0.5, 1.0];
+        preview_scales(&mut scales, &[1.0; 8], 2, 2);
+        assert_eq!(scales[0], 2.0);
+        assert!((scales[2] - 0.52).abs() < 1e-6);
+        assert!((scales[4] - 0.51).abs() < 1e-6);
+        assert_eq!(scales[6], 0.5);
+        for other in scales.iter().skip(1).step_by(2) {
+            assert_eq!(*other, 1.0);
+        }
+    }
+
+    #[test]
+    fn an_absent_tile_breaks_a_preview() {
+        let mut scales = [2.0, 1.0, 0.5];
+        preview_scales(&mut scales, &[1.0, 0.0, 1.0], 1, 3);
+        assert_eq!(scales, [2.0, 1.0, 0.5]);
+    }
 
     #[test]
     fn count_planner_coordinates_match_the_renderer() {

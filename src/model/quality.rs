@@ -8,7 +8,7 @@ use super::{Simulation, Vec2, Vec3, ground, project, view_direction};
 
 /// Overlap is an unordered strict disc-intersection count, including hierarchy edges.
 /// Frame counts and pair-frame sums use every explicit 60 Hz tick, including lead/tail.
-/// Visibility measures four-cardinal-point disc spans with fade-scaled radius 0.27,
+/// Visibility measures the horizontal and vertical spans of visible file squares,
 /// divided by viewport height through the simulation's smoothed 16:9 fit camera.
 /// Mean size weights visible file-frame observations; the minimum includes fades.
 /// Extent use divides the projected directory-cardinal-point AABB area by viewport area.
@@ -17,7 +17,7 @@ use super::{Simulation, Vec2, Vec3, ground, project, view_direction};
 /// Per-commit intervals start at the commit tick and end before the next commit tick.
 /// Net movement sums lengths of accumulated displacement vectors per identity, so
 /// backtracking cancels; path length and maximum individual tick jumps do not cancel.
-const DEFINITIONS: &str = "Frames include t=0 and every 1/60 second through ceil(duration*60). Overlap counts unordered pairs of live directory discs with centre distance strictly less than summed radii (tangency excluded, parent/child and root included). Hotspots count pair-frames and record first/last commit, not necessarily a continuous interval. Movement is summed Euclidean ground-plane path length between consecutive ticks for IDs present in both snapshots; new entries and reactivated directories have no placement cost, retained IDs across renames do. Existing entries displaced by growth DO count. Per-commit movement belongs to the latest applied commit, including its idle interval and final tail; commit 0 is lead-in. Maximum jump is the largest individual retained-ID tick displacement. Visibility uses visible files (presence>0), a planar disc radius 0.27 times presence, and the actual smoothed fit camera at 16:9, 45 degree vertical FOV: diameter is the maximum horizontal/vertical span of four projected cardinal points as a fraction of viewport height, not pixels or glyph ink area. Extent use is the AABB of four projected cardinal points per live directory disc area divided by viewport area (unclipped, can exceed 1 during camera lag). Mean diameter weights file-frame observations; mean extent weights all frames; empty visibility is null. Net displacement sums magnitudes of retained-ID displacement vectors over the whole animation or each commit interval; unlike path length, backtracking cancels. Directory reactivation placement is omitted from both. Distances are world units; no occlusion or label readability is measured.";
+const DEFINITIONS: &str = "Frames include t=0 and every 1/60 second through ceil(duration*60). Overlap counts unordered pairs of live directory discs with centre distance strictly less than summed radii (tangency excluded, parent/child and root included). Hotspots count pair-frames and record first/last commit, not necessarily a continuous interval. Movement is summed Euclidean ground-plane path length between consecutive ticks for IDs present in both snapshots; new entries and reactivated directories have no placement cost, retained IDs across renames do. Existing entries displaced by growth DO count. Per-commit movement belongs to the latest applied commit, including its idle interval and final tail; commit 0 is lead-in. Maximum jump is the largest individual retained-ID tick displacement. Visibility uses visible files (presence>0), the full file square on the floor during arrivals and fades, and the actual smoothed fit camera at 16:9, 45 degree vertical FOV: diameter is the maximum horizontal/vertical span of four projected cardinal points as a fraction of viewport height, not pixels or glyph ink area. Extent use is the AABB of four projected cardinal points per live directory disc area divided by viewport area (unclipped, can exceed 1 during camera lag). Mean diameter weights file-frame observations; mean extent weights all frames; empty visibility is null. Net displacement sums magnitudes of retained-ID displacement vectors over the whole animation or each commit interval; unlike path length, backtracking cancels. Directory reactivation placement is omitted from both. Distances are world units; no occlusion or label readability is measured.";
 
 #[derive(Default, Serialize)]
 struct Movement {
@@ -137,7 +137,7 @@ impl FileClearance {
             if own.scale <= 0.0 || (visible && file.presence <= 0.0) {
                 continue;
             }
-            let half = 0.24 * file.draw_scale(layout);
+            let half = 0.5 * crate::theme::GLYPH_WIDTH * file.draw_scale(layout);
             let mut outside = 0.0_f32;
             for (_, dir) in layout
                 .dirs()
@@ -171,11 +171,13 @@ fn visibility(simulation: &Simulation) -> (f64, u32, Option<f64>, f64) {
     let mut sum = 0.0;
     let mut count = 0;
     let mut minimum = f64::INFINITY;
-    for (_, file) in simulation.layout().files().filter(|(_, file)| {
-        file.visible_presence(simulation.layout().dir(file.dir)) > 0.0
-    }) {
+    for (_, file) in simulation
+        .layout()
+        .files()
+        .filter(|(_, file)| file.visible_scale(simulation.layout().dir(file.dir)) > 0.0)
+    {
         let centre = ground(file.position);
-        let radius = 0.27 * file.visible_presence(simulation.layout().dir(file.dir));
+        let radius = file.visible_half_width(simulation.layout().dir(file.dir));
         let points = [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z]
             .map(|side| centre + side * radius);
         let diameter = projected_extent(eye, focus, &points);
@@ -767,7 +769,7 @@ fn definitions(writer: &mut impl Write) -> anyhow::Result<()> {
         &mut *writer,
         &serde_json::json!({"definitions": DEFINITIONS,
             "file_clearance_definitions": "file_clearance includes all floor slots. visible_file_clearance excludes files with zero presence. Each competing site counts once per tick when a corner of the file square lies past its perpendicular bisector with the owner. Outside-own ticks count such files once. Depths are in world units.",
-            "speed_definitions": "Nearest-rank p95/p99/max over retained-ID per-tick speeds, including stationary observations, separately for files and live directories. World units per playback second (tick distance times 60). Birth/reactivation placement excluded. Fast distance sums the full tick distance when speed strictly exceeds 6 world units/s: 0.1 units per 60 Hz tick, approximately 19% of a full-size file's 0.54-unit diameter per tick. Threshold is world-space, independent of camera zoom."}),
+            "speed_definitions": "Nearest-rank p95/p99/max over retained-ID per-tick speeds, including stationary observations, separately for files and live directories. World units per playback second (tick distance times 60). Birth/reactivation placement excluded. Fast distance sums the full tick distance when speed strictly exceeds 6 world units/s: 0.1 units per 60 Hz tick. Threshold is world-space, independent of camera zoom."}),
     )?;
     Ok(())
 }

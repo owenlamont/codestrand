@@ -591,7 +591,7 @@ mod tests {
             }
             for (_, file) in layout
                 .files()
-                .filter(|(_, f)| f.visible_presence(layout.dir(f.dir)) > 0.0)
+                .filter(|(_, f)| f.visible_scale(layout.dir(f.dir)) > 0.0)
             {
                 let region = &layout.repositories[layout.dir(file.dir).repository];
                 assert!(

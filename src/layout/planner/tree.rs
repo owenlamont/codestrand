@@ -14,8 +14,8 @@ use std::{sync::Arc, time::Instant};
 const MAX_SEARCH_SITES: usize = 192;
 const MAX_SEARCH_FILES: usize = 8192;
 const PITCH: f32 = 0.69;
-const HALF: f32 = 0.30;
-const NODE: f32 = 0.14;
+const HALF: f32 = 0.5 * crate::theme::GLYPH_WIDTH * super::super::GLYPH_SCALE;
+const NODE: f32 = super::super::NODE_RADIUS;
 
 #[derive(Clone, Copy, Debug)]
 struct Slot {
@@ -28,6 +28,7 @@ pub(in crate::layout) struct Grid {
     site: Vec2,
     parent: Option<Vec2>,
     slots: Arc<[Slot]>,
+    lanes: Option<bands::Lanes>,
 }
 
 impl Grid {
@@ -44,11 +45,15 @@ impl Grid {
         Self {
             site: site.as_vec2() * PITCH,
             parent: None,
+            lanes: None,
             slots,
         }
     }
 
     pub(in crate::layout) fn offset(&self, slot: usize) -> Vec2 {
+        if let Some(lanes) = self.lanes {
+            return lanes.offset(slot);
+        }
         self.slots
             .get(slot)
             .map_or_else(|| cells::lattice(slot).as_vec2() * PITCH, |s| s.offset)
@@ -57,6 +62,9 @@ impl Grid {
     pub(super) fn reach(&self, files: usize) -> f32 {
         if files == 0 {
             return NODE;
+        }
+        if let Some(lanes) = self.lanes {
+            return lanes.extent(files).length();
         }
         self.slots.get(files - 1).map_or_else(
             || {
@@ -269,12 +277,19 @@ impl Tree {
     ) -> Self {
         let counts = initial(required, preview);
         let tree = geometry::Topology::new(children);
+        let bands = Bands::new(&tree, &counts, aspect, deadline);
         if let Some(grids) = choose(&tree, &counts, deadline, aspect) {
             Self { grids, bands: None }
         } else {
             Self {
-                grids: vec![Grid::default(); children.len()],
-                bands: Some(Arc::new(Bands::new(children, aspect))),
+                grids: vec![
+                    Grid {
+                        lanes: Some(bands.lanes),
+                        ..Grid::default()
+                    };
+                    children.len()
+                ],
+                bands: Some(Arc::new(bands)),
             }
         }
     }

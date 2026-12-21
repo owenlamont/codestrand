@@ -6509,7 +6509,7 @@ mod tests {
             let layout = simulation.layout();
             let geometry = simulation.theme().geometry();
             for (_, file) in layout.files() {
-                let presence = file.visible_presence(layout.dir(file.dir));
+                let presence = file.visible_scale(layout.dir(file.dir));
                 if presence <= 0.0 {
                     continue;
                 }

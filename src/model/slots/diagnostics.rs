@@ -464,7 +464,7 @@ impl MovingBeams {
             let footprint = match target {
                 Target::File(id) => {
                     let file = state.layout.file(id).expect("existing beam file");
-                    let scale = file.visible_presence(state.layout.dir(file.dir));
+                    let scale = file.visible_scale(state.layout.dir(file.dir));
                     let low = state.geometry.file_min;
                     let high = state.geometry.file_max;
                     Rect::from_corners(
