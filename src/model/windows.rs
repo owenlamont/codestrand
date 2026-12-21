@@ -242,18 +242,15 @@ impl Simulation {
                 planned = Some(padding.clone());
             }
             self.plan_travel(options, padding);
-            let adjustable = walk || pass < 4 || self.travel.unsettled_relocation();
-            let held = self.protect_arrivals(history, pass)?;
-            if held || walk && self.travel.protect_birth_walks(history) {
-                if held && adjustable {
-                    *padding = self.adjust_travel_padding(options, padding);
-                }
+            if walk && self.travel.protect_birth_walks(history) {
                 planned = None;
                 compactions = 0;
                 continue;
             }
             let adjusted = self.adjust_travel_padding(options, padding);
-            if adjustable && adjusted != *padding {
+            if adjusted != *padding
+                && (walk || pass < 4 || self.travel.unsettled_relocation())
+            {
                 *padding = adjusted;
                 continue;
             }
@@ -263,13 +260,13 @@ impl Simulation {
                 continue;
             }
             let refined = self.refine_service_slots(options, padding);
-            if self.protect_arrivals(history, pass)? {
-                planned = None;
-                compactions = 0;
-                continue;
-            }
             if refined != *padding {
                 *padding = refined;
+                continue;
+            }
+            if self.protect_arrivals(options, padding, history, pass)? {
+                planned = None;
+                compactions = 0;
                 continue;
             }
             break;
@@ -277,8 +274,6 @@ impl Simulation {
         if walk {
             self.travel.require_birth_routes(options.bot_travel)?;
         }
-        self.align_travel_arrivals();
-        self.repair_walk_departures(options, padding);
         Ok(pass)
     }
 

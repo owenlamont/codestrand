@@ -1127,8 +1127,7 @@ impl Simulation {
             check_travel_pass(pass)?;
             options.progress.pass(pass);
             let _pass = trace.phase(Phase::Pass);
-            let replayed = pass > 1 || history.needs_presentation(&padding);
-            if replayed {
+            if pass > 1 || history.needs_presentation(&padding) {
                 simulation.apply_padding(
                     &events,
                     options,
@@ -1139,28 +1138,19 @@ impl Simulation {
             }
             simulation.plan_travel(options, &padding);
             simulation.report_travel_pass(pass);
-            let adjustable =
-                walk || pass < 4 || simulation.travel.unsettled_relocation();
-            // The initial layout snapshots can overstate the walk back to cast.
-            let held = replayed && simulation.protect_arrivals(&mut history, pass)?;
-            if held || walk && simulation.travel.protect_birth_walks(&mut history) {
-                if held && adjustable {
-                    padding = simulation.adjust_travel_padding(options, &padding);
-                }
+            if walk && simulation.travel.protect_birth_walks(&mut history) {
                 compactions = 0;
                 continue;
             }
             let adjusted = simulation.adjust_travel_padding(options, &padding);
-            if adjustable && adjusted != padding {
+            if adjusted != padding
+                && (walk || pass < 4 || simulation.travel.unsettled_relocation())
+            {
                 padding = adjusted;
                 continue;
             }
             if compactions > 0 {
                 let refined = simulation.refine_service_slots(options, &padding);
-                if simulation.protect_arrivals(&mut history, pass)? {
-                    compactions = 0;
-                    continue;
-                }
                 if refined != padding {
                     padding = refined;
                     continue;
@@ -1168,6 +1158,10 @@ impl Simulation {
                 if compactions == 1 && walk {
                     compactions = 2;
                     padding = simulation.compact_travel_padding(&padding);
+                    continue;
+                }
+                if simulation.protect_arrivals(options, &padding, &mut history, pass)? {
+                    compactions = 0;
                     continue;
                 }
                 break;
@@ -1178,9 +1172,6 @@ impl Simulation {
         if walk {
             simulation.travel.require_birth_routes(options.bot_travel)?;
         }
-        simulation.align_travel_arrivals();
-        simulation.repair_walk_departures(options, &padding);
-        simulation.measure_cast_end()?;
         simulation.cover_playback_pulses(slots::PULSE_COVER_ROUNDS)?;
         {
             let _phase = trace.phase(Phase::Caption);
@@ -1193,15 +1184,61 @@ impl Simulation {
         Ok(simulation)
     }
 
-    fn measure_cast_end(&mut self) -> anyhow::Result<()> {
+    fn protect_arrivals(
+        &mut self,
+        options: &Options,
+        padding: &[(usize, u32)],
+        history: &mut Schedule,
+        pass: u32,
+    ) -> anyhow::Result<bool> {
+        self.align_travel_arrivals();
+        self.repair_walk_departures(options, padding);
+        let _phase = self.trace.phase(Phase::Reserve);
         self.restart();
+        let begin = self.state.tick;
         self.travel.cast_end = self.state.cast_end;
         let mode = std::mem::replace(&mut self.visuals, Visuals::Seating);
-        let last = self.schedule.starts.last().copied().unwrap_or(Time::ZERO);
-        self.advance_to(u32::try_from(schedule::first_tick(last))?, 60);
+        let mut held = false;
+        // The route capture omits unfrozen trips, which can invent a walk back to cast.
+        for commit in self.travel.frozen..self.events.len() {
+            let tick = self.schedule.commit_tick(commit);
+            self.advance_to(u32::try_from(tick - 1)?, 60);
+            let event = &self.events[commit];
+            for contributor in event.participants() {
+                let Some(&author) = self.state.authors.get(&contributor.key) else {
+                    continue;
+                };
+                let prior = &self.state.avatars[author];
+                if prior.repository == event.repository {
+                    continue;
+                }
+                let free = schedule::first_tick(prior.arrivals_land + tick_seconds());
+                if free < tick {
+                    continue;
+                }
+                // Even a one-tick fade hides the contributor before the switch.
+                let gap = free + 1 - self.schedule.commit_tick(prior.commit);
+                anyhow::ensure!(
+                    pass < TRAVEL_PASSES,
+                    "arrival rays need {gap} ticks between events {} and {} after {pass} travel passes",
+                    self.offset + prior.commit + 1,
+                    self.offset + commit + 1
+                );
+                history.protect_arrivals(commit, prior.commit, gap);
+                held = true;
+            }
+        }
+        // Windows measure the last cast when they replay to their checkpoint.
+        if self.window.is_none()
+            && let Some(&last) = self.schedule.starts.last()
+        {
+            self.advance_to(u32::try_from(schedule::first_tick(last))?, 60);
+        }
+        self.trace.count_replay(self.state.tick - begin);
+        self.trace.add_ticks(&mut self.tick_times);
         self.visuals = mode;
         self.restart();
-        Ok(())
+        Ok(held)
     }
 
     fn report_travel_pass(&self, pass: u32) {

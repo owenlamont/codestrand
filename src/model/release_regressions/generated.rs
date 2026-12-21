@@ -926,6 +926,39 @@ fn whole_history_keeps_the_shared_author_until_arrivals_land() {
 }
 
 #[test]
+fn a_completed_cast_adds_no_wait_to_the_return_trip() {
+    let events = [0, 1, 1, 0]
+        .into_iter()
+        .zip(0..)
+        .map(|(repo, day)| {
+            namespaced_event(
+                repo,
+                day,
+                contributor(0),
+                vec![change(&format!("{day}.rs"), Kind::Added)],
+            )
+        })
+        .collect();
+    let mut options = Options {
+        travel_cap: TravelCap::Seconds(0.0),
+        ..Options::default()
+    };
+    options.tile_motion.max_reorder_lag = u32::MAX;
+    let mut sim = Simulation::with_repositories(
+        events,
+        &options,
+        &Theme::neon(),
+        &Mappings::default(),
+        &["A".into(), "B".into()],
+    );
+    let due = sim.clock.history.commit_ticks().last().unwrap();
+    sim.advance_to(u32::try_from(due - 1).unwrap(), 60);
+    assert_eq!(sim.state.next_event, 3);
+    assert!(sim.state.avatars[0].arrivals_land < sim.seconds());
+    assert_eq!(sim.schedule.commit_ticks().last(), Some(due));
+}
+
+#[test]
 fn balanced_history_preserves_every_write() {
     let history = History {
         repositories: 4,

@@ -213,14 +213,6 @@ impl WalkObstacles {
 }
 
 impl Capture {
-    fn successive_services(&self) -> impl Iterator<Item = (&Service, &Service)> {
-        let mut previous = vec![None; self.poses.len()];
-        self.services.iter().filter_map(move |service| {
-            let prior = previous[service.author].replace(service)?;
-            Some((prior, service))
-        })
-    }
-
     fn bytes(&self) -> usize {
         row_bytes(&self.gutters)
             + row_bytes(&self.tiles)
@@ -504,7 +496,6 @@ pub(super) struct Statistics {
 #[derive(Clone, Default)]
 pub(super) struct Plan {
     trips: Vec<Trip>,
-    pending_holds: Vec<(usize, usize, u64)>,
     /// Planned docks by commit and avatar.
     pub(super) docks: BTreeMap<(usize, usize), slots::Dock>,
     pub(super) cast_end: super::Time,
@@ -581,7 +572,6 @@ impl Plan {
             })
             .sum::<u128>();
         trips as u128
-            + (self.pending_holds.capacity() * size_of::<(usize, usize, u64)>()) as u128
             + routes
             + occupancy
             + unreachable
@@ -992,23 +982,6 @@ fn fade_clearance(capture: &Capture, begin: u64, point: Vec2, radius: f32) -> u6
 }
 
 impl Simulation {
-    pub(super) fn protect_arrivals(
-        &self,
-        history: &mut super::Schedule,
-        pass: u32,
-    ) -> anyhow::Result<bool> {
-        for &(commit, earlier, gap) in &self.travel.pending_holds {
-            anyhow::ensure!(
-                pass < super::TRAVEL_PASSES,
-                "arrival rays need {gap} ticks between events {} and {} after {pass} travel passes",
-                self.offset + earlier + 1,
-                self.offset + commit + 1
-            );
-            history.protect_arrivals(commit, earlier, gap);
-        }
-        Ok(!self.travel.pending_holds.is_empty())
-    }
-
     /// Checks the settled playback for walks that cannot finish clear of other avatars.
     pub(super) fn repair_walk_departures(
         &mut self,
@@ -1039,10 +1012,7 @@ impl Simulation {
         self.align_travel_arrivals();
         let retry = self.repair_walk_routes().unwrap_or_default();
         let solved = !rejected.is_subset(&retry) && retry.is_subset(&blocked);
-        if !solved
-            || !self.travel.pending_holds.is_empty()
-            || self.adjust_travel_padding(options, padding) != padding
-        {
+        if !solved || self.adjust_travel_padding(options, padding) != padding {
             self.travel = previous;
             if let Some(window) = &mut self.window {
                 window.captured = captured.expect("saved window services");
@@ -1306,17 +1276,15 @@ impl Simulation {
                 .cloned(),
         );
         trips.sort_by_key(|t| t.commit);
-        let mut pending_holds = Vec::new();
+        let mut previous = vec![None; capture.poses.len()];
         let mut human_switches = 0;
-        for (prior, service) in capture.successive_services() {
-            if prior.repository == service.repository {
-                continue;
-            }
-            human_switches += usize::from(!service.bot);
-            if service.commit >= capture.frozen && prior.arrivals_land >= service.tick {
-                // Even a one-tick fade hides the contributor before the switch.
-                let gap = prior.arrivals_land - prior.tick + 1;
-                pending_holds.push((service.commit, prior.commit, gap));
+        for service in &capture.services {
+            if previous[service.author]
+                .replace(service.repository)
+                .is_some_and(|r| r != service.repository)
+                && !service.bot
+            {
+                human_switches += 1;
             }
         }
         let humans = |keep: fn(&Trip) -> bool| {
@@ -1366,7 +1334,6 @@ impl Simulation {
         }
         self.travel = Plan {
             trips,
-            pending_holds,
             docks,
             stats,
             cast_end: self.travel.cast_end,

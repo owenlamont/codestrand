@@ -401,12 +401,16 @@ impl Schedule {
     }
 
     pub(super) fn protect_arrivals(&mut self, commit: usize, earlier: usize, gap: u64) {
-        match self
-            .ray_holds
-            .binary_search_by_key(&(commit, earlier), |&(i, j, _)| (i, j))
-        {
-            Ok(index) => self.ray_holds[index].2 = self.ray_holds[index].2.max(gap),
-            Err(index) => self.ray_holds.insert(index, (commit, earlier, gap)),
+        // The initial holds are sorted only by destination.
+        let start = self.ray_holds.partition_point(|&(i, ..)| i < commit);
+        let existing = self.ray_holds[start..]
+            .iter_mut()
+            .take_while(|(i, ..)| *i == commit)
+            .find(|(_, j, _)| *j == earlier);
+        if let Some((_, _, ticks)) = existing {
+            *ticks = (*ticks).max(gap);
+        } else {
+            self.ray_holds.insert(start, (commit, earlier, gap));
         }
     }
 
@@ -610,6 +614,10 @@ impl Schedule {
 
     pub(super) fn commit_ticks(&self) -> impl Iterator<Item = u64> + '_ {
         self.services.iter().map(|service| service.tick)
+    }
+
+    pub(super) fn commit_tick(&self, index: usize) -> u64 {
+        self.services[index].tick
     }
 
     pub(super) fn padding(&self, index: usize) -> u32 {
