@@ -847,8 +847,11 @@ fn capture_poses(capture: &mut Capture, state: &super::State) {
     for (index, avatar) in state.avatars.iter().enumerate() {
         let visible = avatar.slot_presence > 0.0;
         let actual = slots::field_point(avatar.position);
+        // During a cast the ring holds its members even when the tile moves
+        // their nominal slots. They depart from the dock after the cast.
         let seated = avatar.slot.as_ref().is_some_and(|slot| {
-            slots::field_point(avatar.position).distance(slot.point) < NETWORK_EPSILON
+            state.casting_ring_seat(index).is_some()
+                || actual.distance(slot.point) < NETWORK_EPSILON
         });
         if let Some(slot) = &avatar.slot
             && capture.poses[index].last().is_none_or(|last| {
@@ -1579,7 +1582,7 @@ pub(super) fn join_gutter(
     let path = Router::default().route(entrance, target, cells).ok()?;
     let next = std::iter::once(entrance)
         .chain(path)
-        .find(|point| point.distance_squared(from) > 0.00001)
+        .find(|point| point.distance_squared(from) >= JUNCTION_EPSILON.powi(2))
         .unwrap_or(target);
     Some((
         from.move_towards(next, step),
@@ -1935,8 +1938,13 @@ mod tests {
         let slot = sim.state.avatars[1].slot.as_ref().unwrap();
         let normal = slots::world(slot.centre()) - slots::world(slot.point);
         assert!(normal.length() > 0.0);
-        let source = slot.centre();
-        let destination = source + slot.offset.normalize() * 80.0;
+        // Leave from the gutter beside the departing member. Routing via the
+        // group's centre would send this walk through the stationary lead.
+        let gutter = field_rect(sim.state.layout.repositories[0].gutter.unwrap());
+        let source = nearest_gutter_edge(slot.point, gutter);
+        let destination =
+            nearest_gutter_edge(source + slot.offset.normalize() * 80.0, gutter);
+        assert!(destination.distance(source) > 0.0);
         let departure = first + 65;
         sim.travel.trips.push(Trip {
             author: 1,
@@ -2221,6 +2229,20 @@ mod tests {
             captured.pose(0, route.departure).unwrap().point
         );
         assert!(captured.poses[0].len() < captured.radii.len() / 2);
+    }
+
+    #[test]
+    fn a_walker_just_off_the_gutter_joins_it_before_turning() {
+        let tile = crate::layout::packing::Tile {
+            low: Vec2::ZERO,
+            high: Vec2::ONE,
+        };
+        let cells = [field_rect(tile)];
+        let from = Vec2::new(1.5 * JUNCTION_EPSILON, 240.0);
+        let target = Vec2::new(0.0, 20.0);
+        assert!(!on_network(from, &cells));
+        let (next, _) = join_gutter(from, target, Some(tile), &cells, 8.0).unwrap();
+        assert!(on_network(next, &cells));
     }
 
     #[test]

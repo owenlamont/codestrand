@@ -13,7 +13,8 @@ mod tree;
 pub(super) use tree::Grid;
 
 const SAMPLE_TICKS: usize = 15;
-pub(super) const OPENING_SECONDS: f32 = 10.0;
+// The first two passes each smooth eight quarter-second samples.
+pub(super) const OPENING_SECONDS: f32 = 4.0;
 pub(super) const RELEASE_RADIUS: f32 = 0.05;
 
 #[derive(Clone, Debug, Default)]
