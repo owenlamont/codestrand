@@ -122,9 +122,11 @@ relative deviation. Rank 4 is best effort, never a reason to refuse.
 The generated check of ranks 4 and 5 is currently ignored. Coverage is live files ×
 glyph width² ÷ tile area. Layouts never reserve space for a lifetime peak.
 
-Size file glyphs to their own tile. A shared limit once made tiles that stayed
-too large for their contents easy to spot. Tiles now resize soon enough that a
-dense repository need not shrink the files on every other tile.
+Size file glyphs to their own tile. Settled files must stay distinct. Files may
+overlap only while repositioning within a tile. Keep their full local width as
+they pass each other. A shared limit once made tiles that stayed too large for
+their contents easy to spot. Tiles now resize soon enough that a dense repository
+need not shrink the files on every other tile.
 
 Every valid count timeline produces a playable schedule. Each layout event builds a
 legal route first, then improves it within `--max-planning-time`. Log each limit hit

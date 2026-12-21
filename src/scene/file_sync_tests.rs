@@ -63,7 +63,7 @@ fn a_dense_neighbour_does_not_shrink_a_lone_file() {
 }
 
 #[test]
-fn compacting_file_slots_keeps_both_survivors_distinct() {
+fn crossing_files_keep_full_width_while_repositioning() {
     let mut files: Vec<_> = (0..6).map(|i| added(&format!("{i}.rs"))).collect();
     let start = Event::at(0, files.clone());
     files.truncate(4);
@@ -73,29 +73,36 @@ fn compacting_file_slots_keeps_both_survivors_distinct() {
     let (mut world, palette, mut pools, mut simulation) =
         fixture(vec![start, Event::at(86_400, files)]);
     let glyph = simulation.theme().glyph_transform();
-    let mut fitted = false;
-    for frame in 18..simulation.frames(30).unwrap() {
-        simulation.advance_to(frame, 30);
-        if simulation.layout().files().count() != 2 {
+    let mut crossed = false;
+    let mut distinct = false;
+    for frame in 36..simulation.frames(60).unwrap() {
+        simulation.advance_to(frame, 60);
+        let layout = simulation.layout();
+        if layout.files().count() != 2 {
             continue;
         }
         sync_files(&mut world, &palette, &mut pools, &simulation);
         let (focus, distance) = simulation.planner_view();
         let [a, b] = [4, 5].map(|id| {
             let transform = world.get::<Transform>(pools.files[&id]).unwrap();
+            let file = layout.file(id).unwrap();
+            let scale = file.draw_scale(layout.dir(file.dir));
+            assert_eq!(
+                transform.scale,
+                Vec3::splat(scale),
+                "file {id}, frame {frame}"
+            );
             let centre = transform.transform_point(glyph.translation) - focus;
             let depth = distance - centre.y;
             let width = glyph.scale.x * transform.scale.x / depth;
-            let layout = simulation.layout();
-            let file = layout.file(id).unwrap();
-            let room = file.draw_scale(layout.dir(file.dir));
-            assert_eq!(width > 0.0, room > 0.0, "frame {frame}");
-            fitted |= transform.scale.x < transform.scale.y;
             Rect::from_center_size(centre.xz() / depth, Vec2::splat(width))
         });
-        assert!(a.intersect(b).size().min_element() < 1e-6, "frame {frame}");
+        let overlap = a.intersect(b).size().min_element() > 0.0;
+        crossed |= overlap;
+        distinct = !overlap && a.width() > 0.0 && b.width() > 0.0;
     }
-    assert!(fitted);
+    assert!(crossed);
+    assert!(distinct, "the survivors must settle in separate slots");
 }
 
 #[test]

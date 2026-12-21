@@ -565,6 +565,12 @@ impl Layout {
         Some(self.dirs[file.dir].position + spiral(file.slot))
     }
 
+    pub(super) fn placed_slot(&self, file: &File) -> Vec2 {
+        let dir = self.dir(file.dir);
+        dir.position
+            + self.repositories[dir.repository].local_axes(file.slot_offset) * dir.scale
+    }
+
     pub(super) fn add(&mut self, path: &str, delay: f32, author: usize) -> u64 {
         self.revision += 1;
         if let Some(&id) = self.file_index.get(path) {

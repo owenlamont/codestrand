@@ -147,7 +147,8 @@ Export defaults to the overhead perspective camera at explicit frame times;
 framing reserves space for elevated avatars and labels; clearance guarantees apply to
 the fitted view. Free orbit and zoom can crop content. File glyphs lie flat with upright
 artwork in the overhead view. Each tile sizes its file icons to fit its own directory
-tree. Where files would overlap, their icons shrink to share the available space.
+tree. Settled icons stay distinct. Files may overlap briefly while repositioning
+within a tile, keeping their full size as they pass each other.
 Directory structures, membership rings and activity halos remain on the file plane.
 Avatar portraits face the camera. Co-authors seated in a shared circle retain their
 relative positions in the circle as the camera orbits.

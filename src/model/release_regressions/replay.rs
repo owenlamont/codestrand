@@ -73,7 +73,6 @@ pub(super) struct Replay {
     pub worst_glyph_at: (u64, usize, usize),
     pub comparable_glyph_frames: usize,
     pub glyph_ratio_p90: (f32, u64, usize, usize),
-    pub glyph_frames_over_twofold_spread: usize,
     pub glyph_settle_ticks: Vec<u64>,
     pub longest_glyph_exemption: u64,
     pub exempt_tile_frames: usize,
@@ -553,7 +552,6 @@ impl Audit {
         if comparable {
             let ratio = maximum.0 / minimum.0;
             self.report.comparable_glyph_frames += 1;
-            self.report.glyph_frames_over_twofold_spread += usize::from(ratio > 2.0);
             self.glyph_ratios.push((ratio, tick, minimum.1, maximum.1));
             if ratio > self.report.worst_glyph_ratio {
                 self.report.worst_glyph_ratio = ratio;

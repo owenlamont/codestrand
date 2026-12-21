@@ -19,6 +19,7 @@ struct Footprint {
     arriving: bool,
     depth: f32,
     centre: Vec2,
+    slot: Vec2,
     radius: f32,
     fraction: f32,
 }
@@ -73,6 +74,7 @@ pub(super) fn fit(simulation: &Simulation, draws: &mut Vec<Draw>) {
                 arriving,
                 depth,
                 centre: (point.xz() - focus.xz()) / depth,
+                slot: (layout.placed_slot(file) - focus.xz()) / depth,
                 radius,
                 fraction: 1.0,
             });
@@ -94,32 +96,8 @@ pub(super) fn fit(simulation: &Simulation, draws: &mut Vec<Draw>) {
     }
 }
 
-/// Shrink overlapping squares towards fixed anchors so crossing files never swap
-/// sides abruptly. Each smaller square stays inside all its previous bounds.
-fn separate(tile: &mut [Footprint]) {
-    if fit_pairs(tile) {
-        return;
-    }
-    // Ordered X offsets separate coincident anchors without reversing any pair.
-    tile.sort_unstable_by(|a, b| {
-        a.centre
-            .x
-            .total_cmp(&b.centre.x)
-            .then(a.index.cmp(&b.index))
-    });
-    let radius = tile
-        .iter()
-        .map(|file| file.radius)
-        .fold(f32::INFINITY, f32::min);
-    let step = radius / count(tile.len());
-    for (i, file) in tile.iter_mut().enumerate() {
-        file.offset = Vec2::X * ((count(i) + 0.5) * step - radius * 0.5);
-        file.fraction = 1.0;
-    }
-    fit_pairs(tile);
-}
-
-fn fit_pairs(mut tile: &mut [Footprint]) -> bool {
+/// Files may cross at full width when their destination slots are separate.
+fn separate(mut tile: &mut [Footprint]) {
     tile.sort_unstable_by(|a, b| a.left().total_cmp(&b.left()));
     while let Some((a, rest)) = tile.split_first_mut() {
         for b in &mut *rest {
@@ -132,20 +110,18 @@ fn fit_pairs(mut tile: &mut [Footprint]) -> bool {
                 continue;
             }
             let offset = a.offset - b.offset;
-            let anchors = gap + offset;
-            if anchors == Vec2::ZERO {
-                return false;
-            }
-            // Along either axis, the facing edges meet after growing by the anchor gap.
-            let reach = Vec2::splat(span) + anchors.signum() * offset;
-            let fit = (anchors.abs() / reach).max_element();
+            let fit = |gap: Vec2| {
+                let anchors = gap + offset;
+                let reach = Vec2::splat(span) + anchors.signum() * offset;
+                (anchors.abs() / reach).max_element()
+            };
+            let fit = fit(gap).max(fit(a.slot - b.slot));
             let fraction = fit + (1.0 - a.presence.min(b.presence)) * (1.0 - fit);
             a.fraction = a.fraction.min(fraction);
             b.fraction = b.fraction.min(fraction);
         }
         tile = rest;
     }
-    true
 }
 
 #[cfg(test)]
@@ -157,26 +133,23 @@ fn square(index: usize, centre: Vec2) -> Footprint {
         arriving: false,
         depth: 1.0,
         centre,
+        slot: centre,
         radius: 0.5,
         fraction: 1.0,
     }
 }
 
 #[test]
-fn coincident_anchors_leave_room_for_both_files() {
-    let shared = anchor_offset(1, 0.5) - anchor_offset(0, 0.5);
-    for x in [-0.01, 0.0, 0.01] {
-        for y in [-0.01, 0.0, 0.01] {
-            let mut tile = [square(0, shared + Vec2::new(x, y)), square(1, Vec2::ZERO)];
-            separate(&mut tile);
-            let [a, b] = tile.map(|file| {
-                assert!(file.fraction > 0.0);
-                let centre = file.centre + file.offset * (1.0 - file.fraction);
-                Rect::from_center_size(centre, Vec2::splat(file.fraction))
-            });
-            assert!(a.intersect(b).size().min_element() < 1e-6);
-        }
-    }
+fn overlapping_slots_keep_settled_files_distinct() {
+    let mut tile = [square(0, Vec2::ZERO), square(1, Vec2::ZERO)];
+    separate(&mut tile);
+    let [a, b] = tile.map(|file| {
+        let mut draw = Transform::IDENTITY;
+        file.fit(&mut draw);
+        assert!(draw.scale.x > 0.0);
+        Rect::from_center_size(draw.translation.xz(), draw.scale.xz())
+    });
+    assert!(a.intersect(b).size().min_element() < 1e-6);
 }
 
 #[test]
@@ -204,34 +177,5 @@ fn neighbours_make_room_during_arrival_and_reclaim_it_during_fade() {
         assert_eq!(width(0.0, arriving), 1.0);
         assert_eq!(width(0.5, arriving), full.midpoint(1.0));
         assert_eq!(width(1.0, arriving), full);
-    }
-}
-
-#[test]
-fn crossing_files_keep_moving_smoothly_through_a_shared_centre() {
-    let mut previous = None;
-    for step in -50_i16..=50 {
-        let x = f32::from(step) / 100.0;
-        let mut tile = [x, -x, 2.0]
-            .into_iter()
-            .enumerate()
-            .map(|(index, x)| square(index, Vec2::X * x))
-            .collect::<Vec<_>>();
-        separate(&mut tile);
-        let mut files = [Transform::IDENTITY; 3];
-        for file in &tile {
-            let transform = &mut files[file.index];
-            transform.translation.x = file.centre.x;
-            file.fit(transform);
-        }
-        let [a, b, neighbour] = files;
-        assert_eq!(neighbour, Transform::from_xyz(2.0, 0.0, 0.0));
-        let gap = (a.translation - b.translation).xz().abs().max_element();
-        assert!(gap + 1e-6 >= a.scale.x.midpoint(b.scale.x));
-        assert!(a.scale.x > 0.0 && b.scale.x > 0.0);
-        if let Some(last) = previous {
-            assert!(a.translation.distance(last) < 0.04);
-        }
-        previous = Some(a.translation);
     }
 }
