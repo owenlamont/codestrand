@@ -289,19 +289,9 @@ fn layout_bytes(
             }
         }
     }
-    let schedule = Schedule::with_padding(
-        events,
-        options.seconds_per_day,
-        options.max_idle_seconds,
-        |index| {
-            index
-                .checked_sub(options.start)
-                .filter(|&index| index < selected.starts.len())
-                .map_or(0, |index| selected.padding(index))
-        },
-    );
+    let starts = selected.layout_starts(events, options);
     let mut ends = vec![super::Time::seconds(0.5); repositories];
-    for (event, &start) in events.iter().zip(&schedule.starts) {
+    for (event, &start) in events.iter().zip(&starts) {
         ends[event.repository] = start;
     }
     let count = directories.iter().map(HashSet::len).sum();

@@ -1393,23 +1393,13 @@ impl Simulation {
         events: &[Event],
         options: &Options,
         padding: &[(usize, u32)],
-    ) -> (Schedule, Schedule) {
+    ) -> (Schedule, Vec<Time>) {
         let start = options.start;
         let history = Schedule::for_replay(events, options);
         let schedule = history.with_travel(history.starts.len(), |index| {
             schedule::padding_at(padding, start + index)
         });
-        let layout_starts = Schedule::with_padding(
-            events,
-            options.seconds_per_day,
-            options.max_idle_seconds,
-            |index| {
-                index
-                    .checked_sub(start)
-                    .filter(|&i| i < schedule.starts.len())
-                    .map_or(0, |i| schedule.padding(i))
-            },
-        );
+        let layout_starts = schedule.layout_starts(events, options);
         (schedule, layout_starts)
     }
 
@@ -1452,7 +1442,7 @@ impl Simulation {
             let _phase = options.trace.phase(Phase::ScheduledLayout);
             Self::scheduled_layout(
                 events,
-                &layout_starts.starts,
+                &layout_starts,
                 repositories,
                 layout_cache,
                 options,
@@ -1462,7 +1452,7 @@ impl Simulation {
         state.apply_history(&events[..start]);
         if start > 0 {
             state.layout.plan_time(
-                layout_starts.starts[start.min(layout_starts.starts.len() - 1)].since(
+                layout_starts[start.min(layout_starts.len() - 1)].since(
                     schedule
                         .starts
                         .first()
