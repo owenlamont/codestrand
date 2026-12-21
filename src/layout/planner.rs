@@ -10,19 +10,11 @@ use crate::{
 };
 
 mod tree;
+pub(super) use tree::Grid;
 
 const SAMPLE_TICKS: usize = 15;
-const GAP: f32 = 0.08;
+pub(super) const OPENING_SECONDS: f32 = 10.0;
 pub(super) const RELEASE_RADIUS: f32 = 0.05;
-
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "directory motion exceeds the planning window near commit {commit} at {seconds:.2}s"
-)]
-pub(crate) struct DirectoryMotionLimit {
-    commit: String,
-    seconds: f32,
-}
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Plan {
@@ -33,6 +25,8 @@ pub(super) struct Plan {
     cursor: Time,
     step: f32,
     seconds: f64,
+    clearance: f32,
+    bands: Option<Arc<tree::Bands>>,
 }
 
 impl Plan {
@@ -40,7 +34,7 @@ impl Plan {
         use crate::model::checkpoint_memory::{buffer_bytes, retained_fields};
 
         let (parts,) = retained_fields!(self, Plan {
-            parts; samples, time, origin, cursor, step, seconds,
+            parts; samples, time, origin, cursor, step, seconds, clearance, bands,
         });
         buffer_bytes::<(usize, Self)>(parts.capacity())
             + parts
@@ -59,7 +53,9 @@ impl Plan {
         starts: &[Time],
         skip: usize,
         progress: &Progress,
-    ) -> Result<Self, DirectoryMotionLimit> {
+        deadline: Option<std::time::Instant>,
+        aspect: f32,
+    ) -> Self {
         for (index, event) in events.iter().enumerate() {
             progress.report(Stage::Directories, index as u64, events.len() as u64);
             for change in &event.changes {
@@ -73,7 +69,9 @@ impl Plan {
                 children[parent].push(index);
             }
         }
-        let mut tree = tree::Tree::new(&children, &required);
+        let preview = Time::seconds(OPENING_SECONDS).steps(step, usize::MAX).0;
+        let tree = tree::Tree::new(&children, &required, deadline, aspect, preview);
+        tree.install(&mut layout.dirs);
         // Two filters and the spline reach up to four samples beyond their support.
         let horizon = Time::seconds(model::WINDOW_SECONDS)
             .steps(step, usize::MAX)
@@ -82,7 +80,7 @@ impl Plan {
         let initial_window = 8_usize.min(max_window);
         let mut windows = vec![initial_window; required[0].len()];
         let mut pass = 1;
-        let mut samples = loop {
+        let samples = loop {
             let report = |phase, done, total| {
                 progress.report_part(
                     Stage::DirectoryPacking,
@@ -117,36 +115,23 @@ impl Plan {
             let failed = motion_failures(&samples, &required, step, |done, total| {
                 report(4, done, total);
             });
-            let Some(failure) = failed.iter().position(|&value| value) else {
+            if !failed.contains(&true) {
                 break samples;
-            };
+            }
             let widened = widen_windows(&windows, &failed, max_window);
             if widened == windows {
-                if tree.retry_with_depth_bands(&children) {
-                    windows.fill(initial_window);
-                    pass += 1;
-                    continue;
-                }
-                let seconds =
-                    model::count_u32(u32::try_from(failure).expect("sample fits u32"))
-                        * step;
-                let event =
-                    starts.partition_point(|&time| time < Time::seconds(seconds));
-                return Err(DirectoryMotionLimit {
-                    commit: events
-                        .get(event)
-                        .or_else(|| events.last())
-                        .map_or_else(String::new, |event| event.commit.clone()),
-                    seconds,
-                });
+                // The shared playback cursor enforces speed when the look-ahead runs out.
+                eprintln!(
+                    "directory motion reached {max_window} samples of look-ahead"
+                );
+                break samples;
             }
             pass += 1;
             windows = widened;
         };
-        for position in samples.iter_mut().flatten() {
-            *position = Vec2::new(position.y, -position.x);
-        }
-        Ok(Self {
+        Self {
+            clearance: 0.0,
+            bands: tree.bands,
             parts: Vec::new(),
             samples: samples.into(),
             time: Time::ZERO,
@@ -154,7 +139,7 @@ impl Plan {
             cursor: Time::ZERO,
             step,
             seconds: 0.0,
-        })
+        }
     }
 
     pub(super) fn position(&self, dir: usize) -> Option<Vec2> {
@@ -193,7 +178,10 @@ impl Plan {
             dirs.iter().zip(self.samples.iter()).all(|(dir, row)| {
                 !dir.live
                     || !dir.has_landed_file
-                    || dir.position.distance_squared(sample(row)) <= max_step * max_step
+                    || dir.position.distance_squared(sample(row))
+                        <= max_step
+                            * max_step
+                            * if dir.shifting > 0 { 0.25 } else { 1.0 }
             })
         };
         self.cursor = if allows(time) {
@@ -213,8 +201,23 @@ impl Plan {
             start + low
         };
         let sample = interpolator(self.cursor, self.step, self.samples[0].len());
+        let mut recovery = 1.0_f32;
         for (dir, row) in dirs.iter_mut().zip(self.samples.iter()) {
-            dir.position = sample(row);
+            let position = sample(row);
+            if dir.live && dir.has_landed_file && dir.file_scale < 1.0 {
+                let remaining = (max_step - position.distance(dir.position)).max(0.0);
+                let reach = dir.grid.reach(dir.slots.len().max(dir.shifting));
+                recovery = recovery.min(dir.file_scale + remaining * 0.5 / reach);
+            }
+            dir.position = position;
+        }
+        let scale = if let Some(bands) = &self.bands {
+            bands.fit(dirs)
+        } else {
+            tree::fit(dirs, &mut self.clearance)
+        };
+        for dir in dirs {
+            dir.file_scale = scale.min(recovery);
         }
     }
 }
@@ -308,9 +311,14 @@ fn occupancy(
     let mut releases = std::collections::BinaryHeap::new();
     let mut deadlines = std::collections::HashMap::new();
     let mut tick = 0;
+    let mut previous = Time::ZERO;
     while tick <= ticks {
         progress.report(Stage::DirectoryOccupancy, tick, ticks);
         let time = model::tick_time(tick);
+        for dir in &mut shadow.dirs {
+            dir.release_shifts(time - previous);
+        }
+        previous = time;
         while starts.get(event_index).is_some_and(|&start| start <= time) {
             for change in &events[event_index].changes {
                 let id = model::apply_within(&mut shadow, change, skip, 0);
@@ -319,7 +327,7 @@ fn occupancy(
                 {
                     let end = (time
                         + shadow.files[&id].delay
-                        + super::FADE_SECONDS
+                        + super::LEAVE_SECONDS
                         + 2.0 / 60.0)
                         .ticks(true);
                     deadlines.insert(id, end);
@@ -361,9 +369,14 @@ fn occupancy(
         let sample =
             usize::try_from(tick).expect("tick count fits usize") / sample_ticks;
         for (index, dir) in shadow.dirs.iter().enumerate() {
-            let radius = if active[index] { dir.radius() } else { 0.0 };
-            required[index][sample] = required[index][sample].max(radius);
-            required[index][sample + 1] = required[index][sample + 1].max(radius);
+            // Zero denotes an absent node. A live empty directory needs its own cell.
+            let demand = if active[index] {
+                super::slot_count(dir.slots.len().max(dir.shifting) + 1)
+            } else {
+                0.0
+            };
+            required[index][sample] = required[index][sample].max(demand);
+            required[index][sample + 1] = required[index][sample + 1].max(demand);
         }
         let next_sample =
             u64::try_from((sample + 1) * sample_ticks).expect("sample tick fits u64");
@@ -523,12 +536,7 @@ fn anchor_motion(
             .zip(&previous)
             .zip(required)
             .map(|((row, &previous), radii)| {
-                let radius = radii[sample].min(radii[sample - 1]);
-                let weight = if radius > 0.0 {
-                    1.0 + ((radius - 0.4) / super::SPACING).powi(2)
-                } else {
-                    0.0
-                };
+                let weight = radii[sample].min(radii[sample - 1]);
                 (row[sample] - previous, weight)
             })
             .collect();
@@ -582,8 +590,9 @@ impl Layout {
             &starts,
             0,
             &Progress::default(),
+            None,
+            16.0 / 9.0,
         )
-        .unwrap()
     }
 
     /// Plans directories for `events`, whose paths all start with `skip` bytes of
@@ -593,10 +602,21 @@ impl Layout {
         starts: &[Time],
         skip: usize,
         progress: &Progress,
-    ) -> Result<Self, DirectoryMotionLimit> {
+        limit: Option<std::time::Duration>,
+        aspect: f32,
+    ) -> Self {
         let mut layout = Self::empty();
         let started = std::time::Instant::now();
-        layout.plan = Plan::new(&mut layout, events, starts, skip, progress)?;
+        let deadline = limit.and_then(|duration| started.checked_add(duration));
+        layout.plan = Plan::new(
+            &mut layout,
+            events,
+            starts,
+            skip,
+            progress,
+            deadline,
+            aspect,
+        );
         layout.plan.seconds = started.elapsed().as_secs_f64();
         for (index, dir) in layout.dirs.iter_mut().enumerate() {
             dir.live = index == 0;
@@ -605,7 +625,7 @@ impl Layout {
                 dir.position = position;
             }
         }
-        Ok(layout)
+        layout
     }
 
     pub(crate) fn planning_seconds(&self) -> f64 {
@@ -638,7 +658,7 @@ impl Layout {
             let target = if index != 0 && dir.files == 0 && dir.children == 0 {
                 0.0
             } else {
-                dir.radius()
+                dir.reserve_target()
             };
             let before = dir.reserve.to_bits();
             dir.reserve += (target - dir.reserve) * coefficient;
@@ -668,7 +688,7 @@ mod tests {
             let target = if index != 0 && dir.files == 0 && dir.children == 0 {
                 0.0
             } else {
-                dir.radius()
+                dir.reserve_target()
             };
             dir.reserve += (target - dir.reserve) * (1.0 - (-dt / 0.2).exp());
         }
@@ -742,8 +762,9 @@ mod tests {
             &starts,
             &["First".into(), "Second".into(), "Third".into()],
             &crate::progress::Progress::default(),
-        )
-        .unwrap();
+            None,
+            4.0,
+        );
         for mut layout in [Layout::planned(&crate::timeline::synthetic()), combined] {
             for tick in [0, 1, 13, 90, 1000, 10_000, 90, 1] {
                 layout.plan.time = model::tick_time(tick);
@@ -772,8 +793,9 @@ mod tests {
             &starts,
             &["Fixture".into()],
             &progress,
-        )
-        .unwrap();
+            None,
+            4.0,
+        );
 
         let updates: Vec<_> = updates.try_iter().collect();
         for stage in [
@@ -871,7 +893,7 @@ mod tests {
         let starts = [Time::ZERO, Time::seconds(12.0)];
         let events: Vec<_> = events.iter().collect();
         let (progress, updates) = Progress::channel(std::time::Duration::ZERO);
-        Layout::scheduled(&events, &starts, 0, &progress).unwrap();
+        Layout::scheduled(&events, &starts, 0, &progress, None, 16.0 / 9.0);
 
         let packing: Vec<_> = updates
             .try_iter()
@@ -1003,6 +1025,7 @@ mod tests {
             let positions: BTreeMap<_, _> = sim
                 .layout()
                 .files()
+                .filter(|(_, file)| file.presence > 0.0)
                 .map(|(id, file)| ((false, id), file.local_position))
                 .chain(sim.layout().dirs().map(|(id, dir)| {
                     ((true, u64::try_from(id).unwrap()), dir.local_position)
@@ -1065,8 +1088,9 @@ mod tests {
             &starts,
             0,
             &Progress::default(),
-        )
-        .unwrap();
+            None,
+            16.0 / 9.0,
+        );
         assert!(layout.plan.samples[0].len() <= 8_194);
     }
 
@@ -1156,18 +1180,29 @@ mod probes {
             sim.tick_layout();
             assert_separated(&sim);
             for (id, file) in sim.layout().files() {
-                if let Some(before) = previous.insert(id, file.local_position) {
+                if file.presence == 0.0 {
+                    previous.remove(&id);
+                } else if let Some(before) = previous.insert(id, file.local_position) {
                     assert!(
                         file.local_position.distance(before) * 60.0
                             <= MAX_SPEED + 0.001
                     );
                 }
                 let own = sim.layout().dir(file.dir);
-                let presence = file.visible_presence(own);
-                if presence > 0.0 {
+                let half = 0.5
+                    * file.draw_scale(sim.layout())
+                    * sim.theme().glyph_transform().scale.x;
+                for (i, other) in sim
+                    .layout()
+                    .dirs()
+                    .filter(|(i, d)| *i != file.dir && d.repository == own.repository)
+                {
+                    let normal = other.position - own.position;
+                    let extent = normal.dot(file.position - own.position)
+                        + half * normal.abs().element_sum();
                     assert!(
-                        file.position.distance(own.position) + 0.27 * presence
-                            <= own.radius() + 0.0001
+                        2.0 * extent < normal.length_squared(),
+                        "file {id} has a corner in cell {i}"
                     );
                 }
             }

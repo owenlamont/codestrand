@@ -100,7 +100,7 @@ Assert causes and report measurements without inventing thresholds.
 | --- | --- | --- |
 | 1 | Full cover apart from gutters, disjoint tiles and connected gutters | Hard |
 | 2 | Settled tiles at most 5:1 wide or 2:1 tall; every side at least 16 px | Hard |
-| 3 | Crossing-free directory edges that keep their separation geometry | Hard |
+| 3 | Straight, noncrossing edges clear of unrelated files | Hard |
 | 4 | Settled area per live file or dir within ±20% of mean, floor-clamped | Target |
 | 5 | Largest glyphs the tile allows, with bounded look-ahead growth | Target |
 | — | Glyph coverage spread across settled tiles above their floor | Reported |
@@ -123,7 +123,16 @@ The generated rank 4 check is currently ignored. Report coverage spread across
 settled tiles above their floor. Coverage is the sum of squared live file glyph
 widths divided by tile area. Layouts never reserve space for a lifetime peak.
 
-Size file glyphs to their own tile. Settled files must stay distinct. Files may
+Use one square glyph size per tile. Every corner of a file's floor slot must be
+strictly closer to its own directory node than to any other live node in that
+repository. This includes reserved landing slots and fading files. The airborne
+part of a ray follows the contributor. Straight edges may pass through other
+Voronoi cells if they keep positive clearance from those cells' file squares.
+Keep the cyclic order of branches, including the parent. Reuse free slots before
+growing a cell. Scale uniformly, including during transitions. At equal glyph
+size prefer even sibling angles and shorter edges to smaller subtrees.
+
+Settled files must stay distinct. Files may
 overlap only while repositioning within a tile. Keep their full local width as
 they pass each other. A shared limit once made tiles that stayed too large for
 their contents easy to spot. Tiles now resize soon enough that a dense repository

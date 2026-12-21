@@ -18,6 +18,14 @@ pub struct Space {
 }
 
 impl Space {
+    fn growth(items: f32, repositories: usize) -> f32 {
+        let area = items * 100.0
+            + crate::tile_planner::model::count(repositories) * 96.0_f32.powi(2);
+        (area / Tile::viewport().pixels().element_product())
+            .sqrt()
+            .max(1.0)
+    }
+
     pub fn new(gap: f32, growth: f32) -> Self {
         Self {
             gap,
@@ -166,11 +174,7 @@ pub(crate) fn plan(
         .iter()
         .map(|row| row.iter().sum::<f32>())
         .fold(1.0, f32::max);
-    let area = peak * 100.0
-        + crate::tile_planner::model::count(repositories) * 96.0_f32.powi(2);
-    let growth = (area / Tile::viewport().pixels().element_product())
-        .sqrt()
-        .max(1.0);
+    let growth = Space::growth(peak, repositories);
     Ok(Planned {
         plan: crate::tile_planner::MotionPlan::compile_with_services(
             timeline,

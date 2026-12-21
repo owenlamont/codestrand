@@ -38,7 +38,6 @@ impl Simulation {
             .map(|&t| self.clock.present_layout(t))
             .collect();
         self.births = self.births_for(&self.schedule);
-        self.replan_display_aspects();
     }
 
     /// Replays the window to its boundary, returning the boundary tick and how each
@@ -121,11 +120,6 @@ impl Simulation {
         #[cfg(test)]
         shown.assert_sampled_through_last_pulse(&self.envelope_sampled);
         drop(shown);
-        let clock = &self.clock;
-        let births = &self.births;
-        self.packing.checkpoint_display_aspects(boundary, |tick| {
-            Self::packing_rows(clock, births, tick)
-        });
         self.boundaries.push(self.state.0.clone());
         if self.trace.on() {
             eprintln!(
@@ -410,7 +404,7 @@ impl Simulation {
             repository_exits: self.repository_exits.clone(),
             caption_style: self.caption_style,
             caption_plan: self.caption_plan.clone(),
-            packing: self.packing.for_playback(),
+            packing: self.packing.clone(),
             envelopes: self.envelopes.clone(),
             pulse_until: Vec::new(),
             envelope_sampled: Vec::new(),

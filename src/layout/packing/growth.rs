@@ -1,0 +1,292 @@
+use super::{Tile, fit};
+use crate::{
+    layout::{FileMotion, Layout},
+    model::{Time, framing},
+    progress::Progress,
+    theme::Theme,
+    timeline::{Event, FileChange, Kind},
+};
+use glam::Vec2;
+use proptest::{
+    prelude::*,
+    test_runner::{TestCaseResult, TestRunner},
+};
+use std::{cell::RefCell, time::Duration};
+
+#[derive(Debug)]
+struct Tree {
+    parents: Vec<usize>,
+    files: Vec<usize>,
+}
+
+fn trees() -> impl Strategy<Value = Tree> {
+    (
+        1..=2_000_usize,
+        1..=64_usize,
+        0..4_u8,
+        any::<bool>(),
+        any::<u64>(),
+    )
+        .prop_map(|(total, sites, shape, skewed, mut state)| {
+            let sites = sites.min(total);
+            let mut choose = |size: usize| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                usize::try_from(state >> 32).expect("32-bit random choice") % size
+            };
+            let parents = (1..sites)
+                .map(|i| match shape {
+                    0 => 0,
+                    1 => i - 1,
+                    2 => (i - 1) / 2,
+                    _ => choose(i),
+                })
+                .collect();
+            let hot = choose(sites);
+            let mut files = vec![1; sites];
+            for i in sites..total {
+                let dir = if skewed && i % 5 != 0 {
+                    hot
+                } else {
+                    choose(sites)
+                };
+                files[dir] += 1;
+            }
+            Tree { parents, files }
+        })
+}
+
+fn growth() -> impl Strategy<Value = (Vec2, Vec2)> {
+    (any::<bool>(), 16..=3840_u16, any::<u16>(), any::<u16>()).prop_map(
+        |(wide, fixed, start, end)| {
+            let (low, high) = if wide {
+                (fixed.div_ceil(2).max(16), fixed.saturating_mul(5).min(3840))
+            } else {
+                (fixed.div_ceil(5).max(16), (fixed * 2).min(3840))
+            };
+            let before = low + start % (high * 4 / 5 - low + 1);
+            let minimum = (before * 5).div_ceil(4);
+            let after = minimum + end % (high - minimum + 1);
+            let size = |side: u16| {
+                if wide {
+                    Vec2::new(f32::from(side), f32::from(fixed))
+                } else {
+                    Vec2::new(f32::from(fixed), f32::from(side))
+                }
+            };
+            (size(before), size(after))
+        },
+    )
+}
+
+impl Tree {
+    fn settle(&self, aspect: f32) -> Layout {
+        let mut paths = vec![String::new()];
+        for (i, &parent) in self.parents.iter().enumerate() {
+            paths.push(format!("{}{i}/", paths[parent]));
+        }
+        let changes = paths
+            .iter()
+            .zip(&self.files)
+            .flat_map(|(prefix, &files)| {
+                (0..files).map(move |file| FileChange {
+                    path: format!("{prefix}f{file}"),
+                    kind: Kind::Added,
+                    insertions: 1,
+                    removals: 0,
+                    samples: Vec::new(),
+                })
+            })
+            .collect();
+        let event = Event::at(0, changes);
+        let mut layout = Layout::scheduled(
+            &[&event],
+            &[Time::ZERO],
+            0,
+            &Progress::default(),
+            Some(Duration::from_millis(12)),
+            aspect,
+        );
+        for change in &event.changes {
+            layout.add(&change.path, 0.0, 0);
+        }
+        layout.settle(1, 1.0 / 60.0);
+        layout
+    }
+}
+
+fn place(layout: &mut Layout, tile: Tile) -> f32 {
+    layout.remove_offsets();
+    let theme = Theme::neon();
+    let mut regions = layout
+        .region_sample(&[true])
+        .regions(&[String::new()], theme.geometry());
+    let region = &mut regions[0];
+    region.tile = Some(tile);
+    let (origin, scale) = fit::anchored_scale(
+        tile.usable(),
+        &region.outline,
+        region.height,
+        Vec2::splat(0.5),
+    );
+    let mut origins = [origin];
+    let mut scales = [scale];
+    layout.constrain_directory_fit(&mut regions, &mut origins, &mut scales);
+    layout.place_regions(regions, &origins, &scales, FileMotion::Advance);
+    let (_, file) = layout.files().next().expect("at least one file");
+    file.draw_scale(layout) * theme.glyph_transform().scale.x
+}
+
+fn assert_edges(layout: &Layout) -> TestCaseResult {
+    for (i, dir) in layout.dirs() {
+        let site = dir.position.as_dvec2();
+        let mut neighbours = dir.parent.into_iter().chain(
+            layout
+                .dirs()
+                .filter_map(|(id, node)| (node.parent == Some(i)).then_some(id)),
+        );
+        if let Some(first) = neighbours.next() {
+            let axis = layout.dir(first).position.as_dvec2() - site;
+            let mut previous = 0.0;
+            for j in neighbours {
+                let ray = layout.dir(j).position.as_dvec2() - site;
+                let angle = axis.angle_to(ray).rem_euclid(std::f64::consts::TAU);
+                prop_assert!(angle > previous, "branch {i} to {j} changed order");
+                previous = angle;
+            }
+        }
+        let Some(parent) = dir.parent else { continue };
+        let end = layout.dir(parent).position.as_dvec2();
+        prop_assert!(site.distance_squared(end) > 0.0);
+        for (j, other) in layout.dirs().take_while(|(j, _)| *j < i) {
+            let Some(k) = other.parent else { continue };
+            if k == parent || k == i || j == parent {
+                continue;
+            }
+            let c = other.position.as_dvec2();
+            let d = layout.dir(k).position.as_dvec2();
+            let separated =
+                |a: glam::DVec2, b: glam::DVec2, p: glam::DVec2, q: glam::DVec2| {
+                    (b - a).perp_dot(p - a) * (b - a).perp_dot(q - a) > 0.0
+                        || a.max(b).cmplt(p.min(q)).any()
+                        || p.max(q).cmplt(a.min(b)).any()
+                };
+            prop_assert!(
+                separated(site, end, c, d) || separated(c, d, site, end),
+                "crossing {parent}-{i} with {k}-{j}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check(
+    layout: &mut Layout,
+    size: Vec2,
+) -> Result<f64, proptest::test_runner::TestCaseError> {
+    let tile = Tile {
+        low: -size / framing::VIEWPORT,
+        high: size / framing::VIEWPORT,
+    };
+    let width = place(layout, tile);
+    prop_assert!(width.is_finite() && width > 0.0);
+    assert_edges(layout)?;
+    let glyph = Theme::neon().glyph_transform().scale;
+    prop_assert_eq!(glyph.x.to_bits(), glyph.y.to_bits());
+    let mut centres = Vec::new();
+    let room = tile.usable();
+    for (id, file) in layout.files() {
+        let owner = layout.dir(file.dir);
+        prop_assert_eq!(
+            (file.draw_scale(layout) * glyph.x).to_bits(),
+            width.to_bits()
+        );
+        let p = file.position.as_dvec2();
+        centres.push(p);
+        for (i, node) in layout.dirs() {
+            let Some(parent) = node.parent else { continue };
+            if i != file.dir && parent != file.dir {
+                prop_assert!(
+                    crate::layout::misses_square(
+                        node.position.as_dvec2(),
+                        layout.dir(parent).position.as_dvec2(),
+                        p,
+                        f64::from(width) * 0.5
+                    ),
+                    "file {id} under edge {parent}-{i}"
+                );
+            }
+        }
+        for sign in [
+            Vec2::ONE,
+            Vec2::new(-1.0, 1.0),
+            -Vec2::ONE,
+            Vec2::new(1.0, -1.0),
+        ] {
+            let corner = p + sign.as_dvec2() * f64::from(width) * 0.5;
+            let point = framing::world_to_field(corner.as_vec2());
+            prop_assert!(
+                point.cmpge(room.low - 1e-5).all()
+                    && point.cmple(room.high + 1e-5).all()
+            );
+            let own = corner.distance_squared(owner.position.as_dvec2());
+            for (j, other) in layout.dirs().filter(|(j, _)| *j != file.dir) {
+                prop_assert!(
+                    own < corner.distance_squared(other.position.as_dvec2()),
+                    "file {id}, rival {j}, corner {corner:?}"
+                );
+            }
+        }
+    }
+    centres.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+    let span = f64::from(width);
+    for (i, &p) in centres.iter().enumerate() {
+        for q in centres[i + 1..].iter().take_while(|q| q.x - p.x < span) {
+            prop_assert!((p.y - q.y).abs() >= span, "overlap at {p:?} and {q:?}");
+        }
+    }
+    Ok((span / f64::from(framing::WORLD_UNITS_PER_REFERENCE_PIXEL)).powi(2))
+}
+
+fn distribution(name: &str, mut values: Vec<f64>) {
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    let median = values[(n - 1) / 2].midpoint(values[n / 2]);
+    println!(
+        "{name} n={n} min={:.8} median={median:.8} max={:.8}",
+        values[0],
+        values[n - 1]
+    );
+}
+
+#[test]
+fn growing_either_side_increases_settled_square_area() {
+    let mut runner = TestRunner::new(crate::tile_planner::property_config(48));
+    let stats = RefCell::new(Vec::new());
+    runner
+        .run(&(trees(), growth()), |(tree, (small, big))| {
+            let mut layout = tree.settle(small.x / small.y);
+            let a = check(&mut layout, small)?;
+            let b = check(&mut layout, big)?;
+            let ratio =
+                f64::from(big.element_product()) / f64::from(small.element_product());
+            prop_assert!(ratio >= 1.25 && big.cmpge(small).all());
+            prop_assert!(b > a, "glyph area {a} to {b} at {small} to {big}");
+            let elasticity = (b / a).ln() / ratio.ln();
+            let files = f64::from(crate::model::count(layout.present_files()));
+            stats.borrow_mut().push((
+                elasticity,
+                [
+                    a * files / f64::from(small.element_product()),
+                    b * files / f64::from(big.element_product()),
+                ],
+            ));
+            Ok(())
+        })
+        .unwrap();
+    let (elasticity, coverage): (Vec<_>, Vec<_>) =
+        stats.into_inner().into_iter().unzip();
+    distribution("elasticity", elasticity);
+    distribution("coverage", coverage.into_iter().flatten().collect());
+}

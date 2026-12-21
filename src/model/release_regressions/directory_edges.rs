@@ -117,7 +117,6 @@ struct DirectoryFrame {
 #[derive(Default)]
 pub(super) struct DirectoryAudit {
     previous: Vec<DirectoryFrame>,
-    stretches: Vec<Vec2>,
 }
 
 impl DirectoryAudit {
@@ -128,7 +127,7 @@ impl DirectoryAudit {
         freeze_transport: bool,
     ) -> Result<(usize, usize, usize), proptest::test_runner::TestCaseError> {
         let layout = sim.layout();
-        self.audit_stretch(sim, previous_tiles)?;
+        audit_cells(sim)?;
         let mut current: Vec<_> = (0..layout.dir_count())
             .map(|id| {
                 let dir = layout.dir(id);
@@ -249,35 +248,62 @@ impl DirectoryAudit {
             }
         }
     }
+}
 
-    fn audit_stretch(
-        &mut self,
-        sim: &Simulation,
-        previous_tiles: &[Option<Tile>],
-    ) -> Result<(), proptest::test_runner::TestCaseError> {
-        let layout = sim.layout();
-        for (repo, region) in layout.repositories.iter().enumerate() {
-            if let Some((old, new)) =
-                previous_tiles.get(repo).copied().flatten().zip(region.tile)
-                && ((old.low - new.low).abs().max_element() > 1e-5
-                    || (old.high - new.high).abs().max_element() > 1e-5)
-            {
-                proptest::prop_assert_eq!(
-                    self.stretches[repo],
-                    region.stretch,
-                    "tick {}: repo {} reshaped while its tile was moving",
-                    sim.state.tick,
-                    repo
+fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseError> {
+    let layout = sim.layout();
+    let mut widths = vec![None; layout.repositories.len()];
+    let tick = sim.state.tick;
+    for (id, file) in layout.files() {
+        let owner = layout.dir(file.dir);
+        if owner.scale <= 0.0 {
+            continue;
+        }
+        let width = file.draw_scale(layout) * sim.theme().glyph_transform().scale.x;
+        let expected = widths[owner.repository].get_or_insert(width);
+        proptest::prop_assert_eq!(
+            width.to_bits(),
+            expected.to_bits(),
+            "tick {}: different file sizes in one tile",
+            tick
+        );
+        let centre = file.position.as_dvec2();
+        let own = owner.position.as_dvec2();
+        let half = f64::from(width) * 0.5;
+        for (i, other) in layout
+            .dirs()
+            .filter(|(_, d)| d.repository == owner.repository)
+        {
+            if i == file.dir {
+                continue;
+            }
+            if let Some(parent) = other.parent.filter(|&parent| parent != file.dir) {
+                proptest::prop_assert!(
+                    crate::layout::misses_square(
+                        other.position.as_dvec2(),
+                        layout.dir(parent).position.as_dvec2(),
+                        centre,
+                        half
+                    ),
+                    "tick {}: file {} under foreign edge to {}",
+                    tick,
+                    id,
+                    other.path
                 );
             }
+            let delta = other.position.as_dvec2() - own;
+            let reach = (centre - own).dot(delta) + half * delta.abs().element_sum();
+            proptest::prop_assert!(
+                2.0 * reach < delta.length_squared(),
+                "tick {}: file {} in {} has a corner outside its cell towards {}",
+                tick,
+                id,
+                owner.path,
+                other.path
+            );
         }
-        self.stretches = layout
-            .repositories
-            .iter()
-            .map(|region| region.stretch)
-            .collect();
-        Ok(())
     }
+    Ok(())
 }
 fn audit_footprints(
     sim: &Simulation,
@@ -289,7 +315,7 @@ fn audit_footprints(
             continue;
         };
         let usable = tile.usable();
-        let pad = region.stretch * dir.radius();
+        let pad = Vec2::splat(dir.radius());
         for corner in [dir.position - pad, dir.position + pad] {
             let point = framing::world_to_field(corner);
             proptest::prop_assert!(

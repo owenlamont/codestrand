@@ -54,7 +54,7 @@ fn a_dense_neighbour_does_not_shrink_a_lone_file() {
     }
     let layout = simulation.layout();
     let file = layout.file(0).unwrap();
-    let local = file.draw_scale(layout.dir(file.dir));
+    let local = file.draw_scale(layout);
     assert_eq!(layout.files().count(), 17);
     assert_eq!(
         world.get::<Transform>(pools.files[&0]).unwrap().scale,
@@ -64,9 +64,10 @@ fn a_dense_neighbour_does_not_shrink_a_lone_file() {
 
 #[test]
 fn crossing_files_keep_full_width_while_repositioning() {
-    let mut files: Vec<_> = (0..6).map(|i| added(&format!("{i}.rs"))).collect();
+    let files: Vec<_> = (0..6).map(|i| added(&format!("{i}.rs"))).collect();
     let start = Event::at(0, files.clone());
-    files.truncate(4);
+    let mut files = files.into_iter().take(3).collect::<Vec<_>>();
+    files.push(added("4.rs"));
     for file in &mut files {
         file.kind = Kind::Deleted;
     }
@@ -83,10 +84,10 @@ fn crossing_files_keep_full_width_while_repositioning() {
         }
         sync_files(&mut world, &palette, &mut pools, &simulation);
         let (focus, distance) = simulation.planner_view();
-        let [a, b] = [4, 5].map(|id| {
+        let [a, b] = [3, 5].map(|id| {
             let transform = world.get::<Transform>(pools.files[&id]).unwrap();
             let file = layout.file(id).unwrap();
-            let scale = file.draw_scale(layout.dir(file.dir));
+            let scale = file.draw_scale(layout);
             assert_eq!(
                 transform.scale,
                 Vec3::splat(scale),

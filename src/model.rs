@@ -1336,7 +1336,6 @@ impl Simulation {
             self.clock = clock;
         }
         self.schedule = schedule;
-        self.replan_display_aspects();
         self.state = SharedState(self.initial.clone());
         self.plan_avatar_envelopes(None);
         self.travel = preferences;
@@ -1367,12 +1366,12 @@ impl Simulation {
         layout_starts: &[Time],
         repositories: &[String],
         layout_cache: &mut Option<(Vec<Time>, Layout)>,
-        progress: &Progress,
-    ) -> Result<Layout, crate::layout::DirectoryMotionLimit> {
+        options: &Options,
+    ) -> Layout {
         if let Some((starts, layout)) = layout_cache
             && *starts == layout_starts
         {
-            Ok(layout.clone())
+            layout.clone()
         } else {
             #[cfg(test)]
             tests::LAYOUT_COUNTS
@@ -1381,10 +1380,12 @@ impl Simulation {
                 events,
                 layout_starts,
                 repositories,
-                progress,
-            )?;
+                &options.progress,
+                options.planning_time,
+                options.gutter,
+            );
             *layout_cache = Some((layout_starts.to_vec(), layout.clone()));
-            Ok(layout)
+            layout
         }
     }
 
@@ -1454,8 +1455,8 @@ impl Simulation {
                 &layout_starts.starts,
                 repositories,
                 layout_cache,
-                &options.progress,
-            )?
+                options,
+            )
         };
         let mut state = State::new(layout, theme.geometry(), options);
         state.apply_history(&events[..start]);
@@ -2034,18 +2035,6 @@ impl Simulation {
             })
             .collect();
         (tiles, content, births)
-    }
-
-    fn replan_display_aspects(&mut self) {
-        let end = self.window.as_ref().map_or_else(
-            || self.end_tick(),
-            |window| self.clock.present_layout(window.end).ticks(true),
-        );
-        let clock = &self.clock;
-        let births = &self.births;
-        self.packing.replan_display_aspects(end, |tick| {
-            Self::packing_rows(clock, births, tick)
-        });
     }
 
     fn packing_sample(
@@ -5227,14 +5216,20 @@ mod tests {
             let region = &layout.repositories[0];
             let tile = simulation.visible_repository_tile(0).unwrap();
             let dirs: Vec<_> = layout.dirs().map(|(_, dir)| dir).collect();
-            let low = dirs.iter().fold(Vec2::splat(f32::INFINITY), |low, dir| {
-                low.min(dir.position - Vec2::splat(dir.radius()))
-            });
-            let high = dirs
+            let (low, high) = dirs
                 .iter()
-                .fold(Vec2::splat(f32::NEG_INFINITY), |high, dir| {
-                    high.max(dir.position + Vec2::splat(dir.radius()))
-                });
+                .map(|dir| (dir.position, dir.radius()))
+                .chain(layout.files().map(|(_, file)| {
+                    (
+                        file.position,
+                        0.5 * file.draw_scale(layout)
+                            * simulation.theme().glyph_transform().scale.x,
+                    )
+                }))
+                .fold(
+                    (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
+                    |(lo, hi), (p, r)| (lo.min(p - r), hi.max(p + r)),
+                );
             let size =
                 (framing::world_to_field(high) - framing::world_to_field(low)).abs();
             let fill = size.element_product() * 0.25 / tile.area();

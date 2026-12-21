@@ -413,8 +413,7 @@ fn review_directory_bounds_include_visible_sides() {
 fn tilted_camera_measures_the_flat_file_footprint() {
     let sim = fixture();
     let (id, file) = sim.layout().files().next().unwrap();
-    let dir = sim.layout().dir(file.dir);
-    let scale = file.draw_scale(dir);
+    let scale = file.draw_scale(sim.layout());
     let glyph = sim.theme().glyph_transform();
     let (point, _, _) = sim.file_effect(id, file);
     let center = point + glyph.translation * scale;

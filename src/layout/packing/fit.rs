@@ -81,6 +81,13 @@ pub(super) fn anchored_scale(
     anchored_at(tile, points, height, anchor, low.midpoint(high))
 }
 
+// Allow a one-pixel margin on an equal-area square. Its fractional cost falls
+// as either side grows, even when the other side still limits the uniform fit.
+fn inset(tile: Tile, scale: f32) -> f32 {
+    let side = tile.pixels().element_product().sqrt();
+    scale.min(32.0) * 0.999 * (side / (side + 1.0))
+}
+
 pub(super) fn anchored_at(
     tile: Tile,
     points: &[Vec2],
@@ -94,8 +101,8 @@ pub(super) fn anchored_at(
         .into_iter()
         .filter(|(p, _)| p.z > 1e-9)
         .map(|(p, bound)| ((bound - p.truncate().dot(origin)) / p.z).max(0.0))
-        .fold(f32::INFINITY, f32::min)
-        * 0.999;
+        .fold(f32::INFINITY, f32::min);
+    let scale = inset(tile, scale);
     (origin - centre * scale, scale)
 }
 
@@ -130,7 +137,7 @@ pub(super) fn best(tile: Tile, points: &[Vec2], height: f32) -> Fit {
         {
             continue;
         }
-        let scale = solution.z * 0.999;
+        let scale = inset(tile, solution.z);
         let trial = finish(tile, points, solution.truncate() - centre * scale, scale);
         if trial.fill > best.fill {
             best = trial;

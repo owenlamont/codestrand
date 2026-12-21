@@ -9,8 +9,9 @@ use crate::model::{BIRTH_TICKS, framing};
 #[cfg(test)]
 pub(crate) use crate::tile_planner::{MIN_TILE_SIDE_PX, minimum_tile_span};
 
-mod aspect;
 mod fit;
+#[cfg(test)]
+mod growth;
 use crate::tile_planner::timing;
 
 use crate::tile_planner::{self, Space};
@@ -83,9 +84,6 @@ pub(crate) struct Packing {
     rotated: Vec<bool>,
     content_scales: Arc<[f32]>,
     center_jumps: Arc<[(usize, Vec2)]>,
-    aspects: aspect::Plan,
-    display_aspects: Option<aspect::Plan>,
-    aspect_checkpoint: Option<aspect::Plan>,
     exits: Arc<[Option<crate::model::RepositoryExit>]>,
 }
 
@@ -161,7 +159,6 @@ impl Input {
             tile: None,
             gutter: None,
             rotated: false,
-            stretch: Vec2::ONE,
         }
     }
 }
@@ -253,28 +250,14 @@ impl Packing {
         })
     }
 
-    pub(crate) fn for_playback(&self) -> Self {
-        Self {
-            aspect_checkpoint: None,
-            ..self.clone()
-        }
-    }
-
     pub(crate) fn replay_bytes(&self) -> u128 {
         use crate::model::checkpoint_memory::{buffer_bytes, retained_fields};
 
-        let (rotated, aspects, display_aspects, aspect_checkpoint) = retained_fields!(self, Packing {
-            rotated, aspects, display_aspects, aspect_checkpoint;
+        let (rotated,) = retained_fields!(self, Packing {
+            rotated;
             gutter_scale, growth, lifecycle, labels, inputs, samples, exits, content_scales, center_jumps,
         });
         buffer_bytes::<bool>(rotated.capacity())
-            + aspects.replay_bytes()
-            + display_aspects
-                .as_ref()
-                .map_or(0, aspect::Plan::replay_bytes)
-            + aspect_checkpoint
-                .as_ref()
-                .map_or(0, aspect::Plan::replay_bytes)
     }
     pub(crate) fn input_bytes() -> usize {
         std::mem::size_of::<Input>()
@@ -417,9 +400,6 @@ impl Packing {
             rotated,
             content_scales: Arc::default(),
             center_jumps: Arc::default(),
-            aspects: aspect::Plan::default(),
-            display_aspects: None,
-            aspect_checkpoint: None,
             exits,
         };
         packing.rotated = rotations(&program, &packing.inputs);
@@ -439,9 +419,6 @@ impl Packing {
         }
         packing.center_jumps = packing.plan_center_jumps();
         packing.content_scales = packing.plan_content_scales();
-        packing.aspects = packing.build_aspects(packing.motion_end(), None, |tick| {
-            (tick, packing.source_tick(tick), Vec::new())
-        });
         Ok(packing)
     }
 
@@ -449,7 +426,7 @@ impl Packing {
         &self,
         tick: u64,
     ) -> Option<(Vec<RepositoryRegion>, Vec<Vec2>, Vec<f32>)> {
-        self.sample_rows(tick, self.source_tick(tick), &[], false, |_| true)
+        self.sample_rows(tick, self.source_tick(tick), &[], |_| true)
     }
 
     pub(crate) fn sample_repositories(
@@ -457,7 +434,7 @@ impl Packing {
         tick: u64,
         repositories: &[usize],
     ) -> Option<(Vec<RepositoryRegion>, Vec<Vec2>, Vec<f32>)> {
-        self.sample_rows(tick, self.source_tick(tick), &[], false, |repo| {
+        self.sample_rows(tick, self.source_tick(tick), &[], |repo| {
             repositories.contains(&repo)
         })
     }
@@ -468,7 +445,7 @@ impl Packing {
         births: &[(usize, u64)],
         repositories: Option<&[usize]>,
     ) -> Option<(Vec<RepositoryRegion>, Vec<Vec2>, Vec<f32>)> {
-        self.sample_rows(tiles, content, births, true, |index| {
+        self.sample_rows(tiles, content, births, |index| {
             repositories.is_none_or(|selected| selected.contains(&index))
         })
     }
@@ -608,23 +585,14 @@ impl Packing {
         tick: u64,
         births: &[(usize, u64)],
 
-        presented: bool,
         selected: impl Fn(usize) -> bool,
     ) -> Option<(Vec<RepositoryRegion>, Vec<Vec2>, Vec<f32>)> {
         let tick = usize::try_from(tick)
             .unwrap_or(usize::MAX)
             .min(self.samples.len().checked_sub(1)?);
         let tiles = usize::try_from(tiles).unwrap_or(usize::MAX);
-        let row =
-            tiles.min(usize::try_from(self.motion_end()).expect("bounded motion tick"));
         let sample = &self.samples[tick];
         let placement = self.fit_rows(tiles, tick, births);
-        let plan = if presented {
-            self.display_aspects.as_ref().unwrap_or(&self.aspects)
-        } else {
-            &self.aspects
-        };
-        let aspect_tick = u64::try_from(row).expect("bounded tile row");
         let mut regions: Vec<_> = self.inputs[tick]
             .iter()
             .zip(self.labels.iter())
@@ -633,28 +601,19 @@ impl Packing {
         let mut origins = Vec::with_capacity(regions.len());
         let mut scales = Vec::with_capacity(regions.len());
         for (i, r) in regions.iter_mut().enumerate() {
-            let stretch = plan.sample(i, aspect_tick);
-            let turn = |p: Vec2| (if self.rotated[i] { p.perp() } else { p }) * stretch;
+            let turn = |p: Vec2| if self.rotated[i] { p.perp() } else { p };
             let tile = placement[i].tile.filter(|_| selected(i));
-            let mut origin = if tile.is_some() {
+            let origin = if tile.is_some() {
                 placement[i].origin
             } else {
                 Vec2::ZERO
             };
-            let mut scale = if tile.is_some() {
+            let scale = if tile.is_some() {
                 placement[i].scale
             } else {
                 0.0
             };
-            let center = placement[i].center * stretch;
-            if stretch != Vec2::ONE
-                && let Some(tile) = tile
-            {
-                let shape: Vec<_> = r.outline.iter().copied().map(turn).collect();
-                scale = scale.min(self.fit_scale(tile, &shape, r.height, center));
-                origin = framing::field_to_world(tile.low.midpoint(tile.high))
-                    - center * scale;
-            }
+            let center = placement[i].center;
             let low = turn(r.low);
             let high = turn(r.high);
             if self.center_jumps.is_empty() {
@@ -677,7 +636,6 @@ impl Packing {
                         birth_presence(elapsed)
                     });
             r.rotated = self.rotated[i];
-            r.stretch = stretch;
             for point in &mut r.outline {
                 *point = turn(*point) * scale + origin;
             }
@@ -813,89 +771,6 @@ impl Packing {
             .collect()
     }
 
-    fn build_aspects(
-        &self,
-        end: u64,
-        checkpoint: Option<&aspect::Plan>,
-        mut rows: impl FnMut(u64) -> (u64, u64, Vec<(usize, u64)>),
-    ) -> aspect::Plan {
-        if self.rotated.len() < 2 || self.inputs.is_empty() {
-            return aspect::Plan::default();
-        }
-        aspect::Plan::build(self.rotated.len(), end, checkpoint, |shown, tracks| {
-            let (tiles, content, births) = rows(shown);
-            let max = self.inputs.len() - 1;
-            let tiles = usize::try_from(tiles)
-                .unwrap_or(usize::MAX)
-                .min(usize::try_from(self.motion_end()).expect("bounded motion tick"));
-            let content = usize::try_from(content).unwrap_or(usize::MAX).min(max);
-            let layout = self.layout_at(tiles, &births);
-            let shared_field = layout.tiles.iter().flatten().nth(1).is_some();
-            for (repo, (track, tile)) in tracks.iter_mut().zip(layout.tiles).enumerate()
-            {
-                track.observe(
-                    u64::try_from(tiles).expect("bounded tile row"),
-                    tile,
-                    // A newly arrived repository can grow abruptly after its first idle gap.
-                    shared_field && self.inputs[0][repo].live,
-                    |tile| self.aspect_target(repo, tile, tiles, content),
-                );
-            }
-        })
-    }
-
-    pub(crate) fn replan_display_aspects(
-        &mut self,
-        end: u64,
-        rows: impl FnMut(u64) -> (u64, u64, Vec<(usize, u64)>),
-    ) {
-        self.display_aspects =
-            Some(self.build_aspects(end, self.aspect_checkpoint.as_ref(), rows));
-    }
-
-    pub(crate) fn checkpoint_display_aspects(
-        &mut self,
-        boundary: u64,
-        rows: impl FnMut(u64) -> (u64, u64, Vec<(usize, u64)>),
-    ) {
-        self.aspect_checkpoint =
-            Some(self.build_aspects(boundary, self.aspect_checkpoint.as_ref(), rows));
-    }
-
-    fn aspect_target(
-        &self,
-        repo: usize,
-        tile: Tile,
-        tiles: usize,
-        content: usize,
-    ) -> Vec2 {
-        let input = &self.inputs[content][repo];
-        let shape = input.shape(self.rotated[repo]);
-        let (low, high) = outline::bounds(&shape);
-        let (tile_low, tile_high) = outline::bounds(&tile.usable().ground());
-        let room = (tile_high - tile_low) / (high - low).max(Vec2::splat(1e-5));
-        let desired = (room / room.min_element()).clamp(Vec2::ONE, Vec2::splat(4.0));
-        let center = self.content_center(content, &shape);
-        let scale = self.content_scales[tiles * self.rotated.len() + repo]
-            .min(self.fit_scale(tile, &shape, input.height, center));
-        let mut expanded = shape.to_vec();
-        let mut fits = 0.0_f32;
-        let mut fails = 1.0;
-        for _ in 0..10 {
-            let mix = fits.midpoint(fails);
-            let stretch = Vec2::ONE.lerp(desired, mix);
-            for (point, &original) in expanded.iter_mut().zip(shape.iter()) {
-                *point = original * stretch;
-            }
-            if self.fit_scale(tile, &expanded, input.height, center * stretch) >= scale
-            {
-                fits = mix;
-            } else {
-                fails = mix;
-            }
-        }
-        Vec2::ONE.lerp(desired, fits)
-    }
     fn plan_center_jumps(&self) -> Arc<[(usize, Vec2)]> {
         // Keep the fit used by shared-gutter travel planning for multi-repository playback.
         if self.rotated.len() != 1 {
@@ -985,7 +860,6 @@ impl Packing {
                         input.height,
                         self.content_center(source, &shape),
                     )
-                    .min(32.0)
                 }));
             }
         }
@@ -994,7 +868,9 @@ impl Packing {
             let (a, b) = (areas[from], areas[to]);
             (a > 0.0 && b > 0.0).then(|| {
                 // A settled tile can recover between changes to its content.
-                if b + 1e-6 >= a {
+                if b > a + 1e-6 {
+                    0.02
+                } else if b + 1e-6 >= a {
                     (scale * 0.005).clamp(0.002, 0.02)
                 } else {
                     0.0
@@ -1051,7 +927,6 @@ mod tests {
                 outline: outline::rectangle(-Vec2::ONE, Vec2::ONE),
                 height: 0.105,
                 rotated: false,
-                stretch: Vec2::ONE,
             })
             .collect()
     }
@@ -1140,14 +1015,7 @@ mod tests {
         for tick in [60, 180, 300] {
             let (regions, _, scales) = packing.sample(tick).unwrap();
             let input = &packing.inputs[usize::try_from(tick).unwrap()][1];
-            let turn = |point: Vec2| {
-                (if packing.rotated[1] {
-                    point.perp()
-                } else {
-                    point
-                }) * regions[1].stretch
-            };
-            let shape: Vec<_> = input.outline.iter().copied().map(turn).collect();
+            let shape = input.shape(packing.rotated[1]);
             let tile = regions[1].tile.unwrap();
             let fit = fit::anchored(
                 tile.usable(),
@@ -1157,10 +1025,9 @@ mod tests {
             );
             assert!(
                 (scales[1] - fit.scale).abs() < 1e-6,
-                "tick {tick}: scale={} fit={} stretch={:?}",
+                "tick {tick}, scale={} fit={}",
                 scales[1],
-                fit.scale,
-                regions[1].stretch
+                fit.scale
             );
         }
     }
@@ -1231,7 +1098,6 @@ mod tests {
                             outline: outline::rectangle(-size, size),
                             height: 0.105,
                             rotated: false,
-                            stretch: Vec2::ONE,
                         }
                     })
                     .collect()

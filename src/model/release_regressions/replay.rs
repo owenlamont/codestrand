@@ -204,7 +204,7 @@ struct Audit {
     report: Replay,
     tile_geometry: crate::tile_planner::PlaybackAudit,
     directory_edges: DirectoryAudit,
-    visible_files: BTreeMap<u64, (usize, Vec2)>,
+    file_positions: BTreeMap<u64, (usize, Option<Vec2>)>,
     files: BTreeMap<u64, u64>,
     contributors: Vec<ContributorFrame>,
     tiles: Vec<Option<Tile>>,
@@ -461,16 +461,34 @@ impl Audit {
         self.report.carried_directory_intervals += carried;
         self.measure_glyphs(sim);
         self.check_tiles(sim)?;
-        let visible_files = layout
+        let files = layout
             .files()
-            .filter(|(_, file)| file.presence > 0.0)
-            .map(|(id, file)| (id, (file.dir, file.local_position())))
+            .map(|(id, file)| {
+                (
+                    id,
+                    (
+                        file.dir,
+                        (file.presence > 0.0).then(|| file.local_position()),
+                    ),
+                )
+            })
             .collect::<BTreeMap<_, _>>();
-        for (&id, &(dir, position)) in &visible_files {
+        for (&id, &(dir, position)) in &files {
             if let Some(&(previous_dir, previous_position)) =
-                self.visible_files.get(&id)
+                self.file_positions.get(&id)
             {
-                self.report.reparented_files += usize::from(dir != previous_dir);
+                if dir != previous_dir {
+                    self.report.reparented_files += 1;
+                    prop_assert!(
+                        position.is_none(),
+                        "tick {tick}: file {id} jumped between directories"
+                    );
+                }
+                let (Some(position), Some(previous_position)) =
+                    (position, previous_position)
+                else {
+                    continue;
+                };
                 let movement = position.distance(previous_position);
                 prop_assert!(
                     movement <= (crate::layout::MAX_SPEED + 0.001) * tick_seconds(),
@@ -478,7 +496,7 @@ impl Audit {
                 );
             }
         }
-        self.visible_files = visible_files;
+        self.file_positions = files;
         let held = self.check_rays(sim, seam, fault)?;
         self.check_contributors(sim, &held, fault)?;
         self.check_circles(sim, seam)?;

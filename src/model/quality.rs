@@ -132,32 +132,25 @@ struct FileClearance {
 impl FileClearance {
     fn measure(layout: &crate::layout::Layout, visible: bool) -> Self {
         let mut result = Self::default();
-        for (_, file) in layout.files().filter(|(_, file)| file.presence > 0.0) {
-            let presence = if visible {
-                file.visible_presence(layout.dir(file.dir))
-            } else {
-                file.presence
-            };
-            if presence <= 0.0 {
+        for (_, file) in layout.files() {
+            let own = layout.dir(file.dir);
+            if own.scale <= 0.0 || (visible && file.presence <= 0.0) {
                 continue;
             }
-            let radius = 0.27 * presence;
-            let own = layout.dir(file.dir);
-            let outside =
-                footprint_distance(file.position - own.position, own.footprint_radii())
-                    + radius;
-            result.outside_own_ticks += u64::from(outside > 0.0001);
-            result.worst_outside_depth = result.worst_outside_depth.max(outside);
-            for (_, dir) in layout.dirs().filter(|(id, _)| *id != file.dir) {
-                let offset = file.position - dir.position;
-                let radii = dir.footprint_radii();
-                if offset.abs().cmpge(radii + radius).any() {
-                    continue;
-                }
-                let depth = radius - footprint_distance(offset, radii);
-                result.foreign_pair_ticks += u64::from(depth > 0.0001);
-                result.worst_foreign_depth = result.worst_foreign_depth.max(depth);
+            let half = 0.24 * file.draw_scale(layout);
+            let mut outside = 0.0_f32;
+            for (_, dir) in layout
+                .dirs()
+                .filter(|(id, d)| *id != file.dir && d.repository == own.repository)
+            {
+                let depth =
+                    penetration(file.position, half, own.position, dir.position);
+                outside = outside.max(depth);
+                result.foreign_pair_ticks += u64::from(depth > 0.0);
             }
+            result.outside_own_ticks += u64::from(outside > 0.0);
+            result.worst_foreign_depth = result.worst_foreign_depth.max(outside);
+            result.worst_outside_depth = result.worst_outside_depth.max(outside);
         }
         result
     }
@@ -225,7 +218,15 @@ fn positions(
             .files()
             .map(|(id, file)| (id, file.position))
             .collect(),
-        layout.dirs().map(|(id, dir)| (id, dir.position)).collect(),
+        layout
+            .dirs()
+            .filter(|(_, dir)| {
+                dir.scale > 0.0
+                    && dir.has_landed_file
+                    && layout.repositories[dir.repository].live
+            })
+            .map(|(id, dir)| (id, dir.position))
+            .collect(),
     )
 }
 /// Writes definitions, per-tick records, and a summary as JSON Lines without GPU startup.
@@ -344,54 +345,11 @@ pub(crate) fn run(
     Ok(())
 }
 
-fn footprint_distance(offset: Vec2, radii: Vec2) -> f32 {
-    use bevy::math::DVec2;
-
-    if radii.x.to_bits() == radii.y.to_bits() {
-        return offset.length() - radii.x;
-    }
-
-    let mut point = offset.abs().as_dvec2();
-    let mut axes = radii.as_dvec2();
-    if axes.x < axes.y {
-        point = DVec2::new(point.y, point.x);
-        axes = DVec2::new(axes.y, axes.x);
-    }
-    let squared = axes * axes;
-    let difference = squared.x - squared.y;
-    let inside = (point / axes).length_squared() < 1.0;
-
-    // The closest point lies in the same quadrant. On the major axis it can
-    // either be the tip or have a nonzero minor coordinate.
-    let closest = if point.y == 0.0 {
-        let u = (axes.x * point.x / difference).min(1.0);
-        axes * DVec2::new(u, (1.0 - u * u).sqrt())
-    } else {
-        // Bisect the monotone ellipse constraint on its positive multiplier.
-        let product = axes * point;
-        let bias = DVec2::new(difference, 0.0);
-        let mut low = product.y;
-        let mut high = product.length();
-        let axis_ratio = product.x / difference;
-        if axis_ratio < 1.0 {
-            high = high.min(product.y / (1.0 - axis_ratio * axis_ratio).sqrt());
-        }
-        for _ in 0..36 {
-            let middle = low.midpoint(high);
-            if (product / (bias + middle)).length_squared() > 1.0 {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        squared * point / (bias + low.midpoint(high))
-    };
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "distance uses world precision"
-    )]
-    let distance = (closest - point).length() as f32;
-    if inside { -distance } else { distance }
+fn penetration(centre: Vec2, half: f32, owner: Vec2, rival: Vec2) -> f32 {
+    let delta = rival - owner;
+    let direction = delta.normalize_or_zero();
+    (centre - owner).dot(direction) + half * direction.abs().element_sum()
+        - 0.5 * delta.length()
 }
 
 #[cfg(test)]
@@ -423,7 +381,7 @@ pub(super) mod tests {
             let directory = layout.dir(file.dir);
             let (position, _, alpha) = simulation.file_effect(id, file);
             assert!(alpha >= 1.0, "the glyph has not settled");
-            let scale = file.draw_scale(directory);
+            let scale = file.draw_scale(layout);
             let points = corners.map(|corner| position + scale * corner);
             sizes[directory.repository]
                 .push(projected_extent(eye, focus, &points).x * 960.0);
@@ -583,25 +541,16 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn clearance_uses_world_distance_to_a_stretched_footprint() {
-        let radii = Vec2::new(4.52, 2.26);
-        let glyph_radius = 0.27;
-        let space = footprint_distance(Vec2::new(4.92, 0.0), radii) - glyph_radius;
-        assert!((space - 0.13).abs() < 1e-5);
-        let vertical = footprint_distance(Vec2::new(0.0, 4.92), Vec2::new(2.26, 4.52));
-        assert!((vertical - 0.4).abs() < 1e-5);
-        let near_boundary = footprint_distance(Vec2::new(4.52015, 0.0), radii);
-        assert!((near_boundary - 0.00015).abs() < 1e-6);
-
-        let radii = Vec2::new(2.0, 1.0);
-        let major = footprint_distance(Vec2::X, radii);
-        assert!((major + (2.0_f32 / 3.0).sqrt()).abs() < 1e-5);
-        let boundary = footprint_distance(Vec2::new(1.2, 0.8), radii);
-        assert!(boundary.abs() < 1e-5);
+    fn a_square_can_reach_past_a_bisector_even_when_its_centre_does_not() {
+        let rival = Vec2::splat(2.0);
+        let centre = Vec2::splat(0.8);
+        assert!(penetration(centre, 0.0, Vec2::ZERO, rival) < 0.0);
+        let depth = penetration(centre, 0.3, Vec2::ZERO, rival);
+        assert!((depth - 0.1 * std::f32::consts::SQRT_2).abs() < 1e-6);
     }
 
     #[test]
-    fn clearance_detects_cross_tree_transit_and_matches_visible_scaling() {
+    fn cross_tree_rename_keeps_ownership_during_the_new_arrival() {
         let mut layout = crate::layout::Layout::planned_paths(&["a/file", "z/file"], 0);
         layout.add("a/file", 0.0, 0);
         layout.add("z/file", 0.0, 0);
@@ -610,9 +559,11 @@ pub(super) mod tests {
         assert_eq!(clear.foreign_pair_ticks, 0);
         assert_eq!(clear.outside_own_ticks, 0);
         layout.rename("a/file", "z/moved", 0);
+        layout.step(1.0 / 60.0);
+
         let transit = FileClearance::measure(&layout, false);
-        assert!(transit.foreign_pair_ticks > 0);
-        assert!(transit.outside_own_ticks > 0);
+        assert_eq!(transit.foreign_pair_ticks, 0);
+        assert_eq!(transit.outside_own_ticks, 0);
         let visible = FileClearance::measure(&layout, true);
         assert_eq!(visible.foreign_pair_ticks, 0);
         assert_eq!(visible.outside_own_ticks, 0);
@@ -815,7 +766,7 @@ fn definitions(writer: &mut impl Write) -> anyhow::Result<()> {
     write_record(
         &mut *writer,
         &serde_json::json!({"definitions": DEFINITIONS,
-            "file_clearance_definitions": "Raw file_clearance uses lifecycle presence > 0 and radius 0.27 * presence. visible_file_clearance uses the rendered boundary-limited presence, excluding hidden transit. Foreign pair-ticks count each file/live-foreign-directory strict intersection with the directory footprint. Outside-own ticks count files whose disc exceeds their own directory footprint. A stretched footprint is an ellipse. Penetrations <= 0.0001 world units are excluded. Worst depths are world units.",
+            "file_clearance_definitions": "file_clearance includes all floor slots. visible_file_clearance excludes files with zero presence. Each competing site counts once per tick when a corner of the file square lies past its perpendicular bisector with the owner. Outside-own ticks count such files once. Depths are in world units.",
             "speed_definitions": "Nearest-rank p95/p99/max over retained-ID per-tick speeds, including stationary observations, separately for files and live directories. World units per playback second (tick distance times 60). Birth/reactivation placement excluded. Fast distance sums the full tick distance when speed strictly exceeds 6 world units/s: 0.1 units per 60 Hz tick, approximately 19% of a full-size file's 0.54-unit diameter per tick. Threshold is world-space, independent of camera zoom."}),
     )?;
     Ok(())

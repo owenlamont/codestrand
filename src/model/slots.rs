@@ -688,7 +688,19 @@ impl Simulation {
         let mut preludes = std::mem::take(&mut self.envelope_preludes);
         preludes.resize(self.events.len(), f32::NAN);
         self.prelude_override.clone_from(&self.walk_in);
-        let mut lingering = std::collections::BTreeMap::new();
+        // A pulse from the preceding window can end on this window's first tick.
+        // Keep its service before the local replay drops it.
+        let mut lingering: std::collections::BTreeMap<_, _> = self
+            .state
+            .pulses
+            .iter()
+            .filter(|p| {
+                until
+                    .get(p.commit)
+                    .is_some_and(|&last| super::tick_time(self.state.tick) < last)
+            })
+            .map(|p| (p.commit, Service::of(p)))
+            .collect();
         for _ in self.state.tick..u64::from(frames) {
             let files = self.file_motion(crate::layout::FileMotion::Glide);
             self.tick_local_layout(files);
