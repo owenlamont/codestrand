@@ -69,13 +69,15 @@ fn tile_pacing_defaults_and_stability_horizon() {
             .to_string()
             .contains("4 × 0 = 0")
     );
+    let tick = 1.0_f64 / 60.0;
     for (seconds, ticks) in [
-        ("0.016666666666", 0),
-        ("0.016666666666666666", 1),
-        ("2", 120),
-        ("86400", 86_400 * 60),
+        (tick.next_down(), 0),
+        (tick, 1),
+        (2.0, 120),
+        (86_400.0, 86_400 * 60),
     ] {
-        let source = preview(&file, &["--max-overdue-tile-pause", seconds]);
+        let source =
+            preview(&file, &["--max-overdue-tile-pause", &seconds.to_string()]);
         assert_eq!(source.tile_motion().unwrap().pause_ticks, ticks);
     }
 }
