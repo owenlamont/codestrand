@@ -512,7 +512,6 @@ fn select_order(
     previous: &Layout,
 ) -> Option<Layout> {
     let result = Layout {
-        minimum_heads: std::sync::Arc::default(),
         tiles: vec![None; counts.len()],
         gutters: vec![None; counts.len()],
         columns: Vec::new(),

@@ -1,4 +1,4 @@
-use super::{Space, Tile, timing};
+use super::{MIN_TILE_SIDE_PX, Space, Tile, timing};
 
 #[path = "reflow/columns.rs"]
 mod columns;
@@ -54,9 +54,6 @@ pub struct Layout {
     pub tiles: Vec<Option<Tile>>,
     pub gutters: Vec<Option<Tile>>,
     pub(crate) columns: Vec<columns::Column>,
-    /// Per-tile head floors a motion sets, such as an insert's combined tile; empty
-    /// means every head keeps the minimum side.
-    pub(crate) minimum_heads: std::sync::Arc<[glam::Vec2]>,
 }
 
 fn aspect_fits(tile: Tile) -> bool {
@@ -84,25 +81,8 @@ impl Layout {
             .all(|(a, b)| a.is_some() == b.is_some())
     }
 
-    fn minimum_head(&self, id: usize) -> glam::Vec2 {
-        self.minimum_heads
-            .get(id)
-            .copied()
-            .unwrap_or_default()
-            .max(glam::Vec2::splat(super::MIN_TILE_SIDE_PX))
-    }
-
-    fn head_fits(&self, id: usize, tile: Tile) -> bool {
-        (tile.pixels() + glam::Vec2::splat(0.001))
-            .cmpge(self.minimum_head(id))
-            .all()
-    }
-
     fn heads_fit(&self) -> bool {
-        self.tiles
-            .iter()
-            .enumerate()
-            .all(|(id, tile)| tile.is_none_or(|tile| self.head_fits(id, tile)))
+        self.tiles.iter().flatten().copied().all(Tile::head_fits)
     }
 
     fn settled_geometry_fits(&self) -> bool {
@@ -128,10 +108,6 @@ impl Layout {
     }
 
     fn retain_members(&mut self, members: &[usize]) {
-        if !self.minimum_heads.is_empty() {
-            self.minimum_heads =
-                members.iter().map(|&id| self.minimum_head(id)).collect();
-        }
         self.tiles = members.iter().map(|&id| self.tiles[id]).collect();
         self.gutters = members.iter().map(|&id| self.gutters[id]).collect();
         self.columns = Vec::new();
@@ -156,7 +132,6 @@ impl Layout {
         buffer_bytes(&self.tiles)
             + buffer_bytes(&self.gutters)
             + buffer_bytes(&self.columns)
-            + (self.minimum_heads.len() * std::mem::size_of::<glam::Vec2>()) as u128
             + self
                 .columns
                 .iter()

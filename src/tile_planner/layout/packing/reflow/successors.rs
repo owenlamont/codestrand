@@ -50,11 +50,7 @@ fn birth(
             .filter(|column| !column.is_empty())
             .count();
         let width = builder.width() / f64::from(u32::try_from(occupied).ok()?);
-        if expected
-            .0
-            .iter()
-            .any(|column| width < builder.minimum_width(column))
-        {
+        if width < builder.minimum() {
             return None;
         }
         let mut left = builder.field.low.x;
@@ -100,14 +96,9 @@ fn reserve_transfer_width(
     slots: &Slots,
     source: usize,
     destination: usize,
-    affected: &[usize],
 ) -> Option<()> {
-    let floor = 4.0 * builder.minimum_width(affected);
-    let selected: Vec<_> = [source, destination]
-        .into_iter()
-        .filter(|&column| !slots.0[column].is_empty())
-        .collect();
-    let per_column = floor / f64::from(u32::try_from(selected.len()).ok()?);
+    let selected = [source, destination];
+    let per_column = 2.0 * builder.minimum();
     let required: f64 = slots
         .0
         .iter()
@@ -116,9 +107,9 @@ fn reserve_transfer_width(
             if members.is_empty() {
                 0.0
             } else if selected.contains(&index) {
-                per_column.max(builder.minimum_width(members))
+                per_column
             } else {
-                builder.minimum_width(members)
+                builder.minimum()
             }
         })
         .sum();
@@ -199,7 +190,7 @@ fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<
         .chain(&slots.0[destination])
         .copied()
         .collect();
-    reserve_transfer_width(builder, &slots, source, destination, &affected)?;
+    reserve_transfer_width(builder, &slots, source, destination)?;
     let bounds = super::geometry::rectangle_bounds(
         &affected
             .iter()
@@ -209,36 +200,18 @@ fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<
     let bounds = Rect::from_tile(bounds);
     let make = |members: &Slots| {
         let span = bounds.high.x - bounds.low.x;
-        let pair = [source.min(destination), source.max(destination)]
-            .map(|column| &members.0[column]);
-        let floors = pair.map(|rows| {
-            if rows.is_empty() {
-                0.0
-            } else {
-                builder.minimum_width(rows)
-            }
-        });
-        if floors[0] + floors[1] > span {
+        if 2.0 * builder.minimum() > span {
             return None;
         }
-        // An even split, moved only as far as a title's width needs.
-        let first = match pair.map(Vec::is_empty) {
-            [_, true] => span,
-            [true, _] => 0.0,
-            _ => (span / 2.0).clamp(floors[0], span - floors[1]),
-        };
         let mut layout = builder.current.clone();
         let mut left = bounds.low.x;
-        for ((column, rows), width) in members
+        for (column, rows) in members
             .0
             .iter()
             .enumerate()
             .skip(source.min(destination))
-            .zip([first, span - first])
+            .take(2)
         {
-            if rows.is_empty() {
-                continue;
-            }
             if f64::from(u32::try_from(rows.len()).ok()?) * builder.minimum()
                 > builder.height()
             {
@@ -256,8 +229,8 @@ fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<
             } else {
                 None
             };
-            builder.column(&mut layout, rows, column, left, left + width, reserve);
-            left += width;
+            builder.column(&mut layout, rows, column, left, left + span / 2.0, reserve);
+            left += span / 2.0;
         }
         layout.columns = members.columns();
         Some(layout)
@@ -454,7 +427,6 @@ mod tests {
     fn a_tall_guest_slides_into_a_column_of_short_tiles() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 6],
             gutters: vec![None; 6],
             columns: Vec::new(),
@@ -502,7 +474,6 @@ mod tests {
     fn empty_end_opening_and_transfer_are_two_separate_actions() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 2],
             gutters: vec![None; 2],
             columns: Vec::new(),

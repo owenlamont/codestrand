@@ -480,7 +480,7 @@ pub(super) fn hoist_alignment(
 }
 
 /// A resize from `from` to the column edges of `after`, then the pivot of `guest` from
-/// there onto `after`; `None` when the hoisted widths leave a title without room.
+/// there onto `after`. Returns `None` when a tile would be too narrow.
 fn widened_pivot(
     from: &Layout,
     after: &Layout,
@@ -544,9 +544,7 @@ fn widened_pivot(
             place(&mut pre, id, (left, right))?;
         }
     }
-    if (0..pre.tiles.len())
-        .any(|id| pre.tiles[id].is_some_and(|tile| !pre.head_fits(id, tile)))
-    {
+    if !pre.heads_fit() {
         return None;
     }
     let pivot = super::swap::Swap::pivot(&pre, after, guest, space, closing)?;

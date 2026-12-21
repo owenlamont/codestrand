@@ -229,15 +229,12 @@ impl Cross {
         heads[5] = slots.iter().map(|&id| target.tiles[id].unwrap()).collect();
         if heads.iter().any(|phase| {
             phase.iter().enumerate().any(|(index, head)| {
-                !(source.head_fits(slots[index], *head)
-                    || index == 0 && cells[0].high.y <= cells[0].low.y)
+                !(head.head_fits() || index == 0 && cells[0].high.y <= cells[0].low.y)
             })
         }) {
             return None;
         }
-        let end_heads = Self::approach_restack(&mut heads, |index, head| {
-            source.head_fits(slots[index], head)
-        });
+        let end_heads = Self::approach_restack(&mut heads);
         let mut motion = Self {
             source: source.clone(),
             target,
@@ -260,10 +257,7 @@ impl Cross {
     /// Moves each head's end of the crossing towards where the restack takes it, as far
     /// as its shifted cell allows, so no edge turns back when the restack starts.
     /// Returns the heads that fill their shifted cells.
-    fn approach_restack(
-        heads: &mut [Vec<Tile>; 6],
-        fits: impl Fn(usize, Tile) -> bool,
-    ) -> Vec<Tile> {
+    fn approach_restack(heads: &mut [Vec<Tile>; 6]) -> Vec<Tile> {
         let filling = heads[4].clone();
         for (index, cell) in filling.iter().enumerate() {
             let restacked = heads[5][index];
@@ -271,7 +265,7 @@ impl Cross {
                 low: restacked.low.clamp(cell.low, cell.high),
                 high: restacked.high.clamp(cell.low, cell.high),
             };
-            if head.high.cmpgt(head.low).all() && fits(index, head) {
+            if head.head_fits() {
                 heads[4][index] = head;
             }
         }

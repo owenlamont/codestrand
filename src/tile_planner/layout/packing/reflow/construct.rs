@@ -331,26 +331,9 @@ impl Builder {
     }
 
     pub fn minimum(&self) -> f64 {
-        self.current
-            .tiles
-            .iter()
-            .enumerate()
-            .filter_map(|(id, tile)| {
-                tile.map(|_| f64::from(self.current.minimum_head(id).y))
-            })
-            .fold(16.0, f64::max)
-            + f64::from(self.space.gap)
-            + 0.001
+        f64::from(super::MIN_TILE_SIDE_PX) + f64::from(self.space.gap) + 0.001
     }
 
-    pub fn minimum_width(&self, members: &[usize]) -> f64 {
-        members
-            .iter()
-            .map(|&id| f64::from(self.current.minimum_head(id).x))
-            .fold(16.0, f64::max)
-            + f64::from(self.space.gap)
-            + 0.001
-    }
     pub fn height(&self) -> f64 {
         self.field.high.y - self.field.low.y
     }
@@ -555,14 +538,16 @@ impl Builder {
                 cell.high.x - cell.low.x
             })
             .collect();
-        let floors: Vec<_> = (0..members.len())
-            .map(|index| {
-                if members[index].is_empty() {
+        let floors: Vec<_> = members
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                if column.is_empty() {
                     0.0
                 } else if selected.contains(&index) {
-                    floor.max(self.minimum_width(&members[index]))
+                    floor.max(self.minimum())
                 } else {
-                    self.minimum_width(&members[index])
+                    self.minimum()
                 }
             })
             .collect();
@@ -613,7 +598,7 @@ impl Builder {
             .expect("second member");
         if a == b {
             let cell = self.cell(first);
-            let required = 2.0 * self.minimum_width(&[first, second]);
+            let required = 2.0 * self.minimum();
             if cell.high.x - cell.low.x < required {
                 if members.iter().any(Vec::is_empty) {
                     return None;
@@ -744,7 +729,6 @@ mod tests {
     fn partial_seam_alignment_takes_one_resize() {
         let space = Space::new(4.0, 1.0);
         let mut source = Layout {
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 4],
             gutters: vec![None; 4],
             ..Layout::default()
