@@ -252,6 +252,7 @@ impl DirectoryAudit {
 
 fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseError> {
     let layout = sim.layout();
+    layout.check_branch_order()?;
     let mut widths = vec![None; layout.repositories.len()];
     let tick = sim.state.tick;
     for (id, file) in layout.files() {
@@ -260,6 +261,7 @@ fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseEr
             continue;
         }
         let width = file.draw_scale(layout) * sim.theme().glyph_transform().scale.x;
+        proptest::prop_assert!(width.is_finite() && width > 0.0);
         let expected = widths[owner.repository].get_or_insert(width);
         proptest::prop_assert_eq!(
             width.to_bits(),

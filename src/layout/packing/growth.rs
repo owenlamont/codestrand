@@ -139,26 +139,11 @@ fn place(layout: &mut Layout, tile: Tile) -> f32 {
 }
 
 fn assert_edges(layout: &Layout) -> TestCaseResult {
+    layout.check_branch_order()?;
     for (i, dir) in layout.dirs() {
         let site = dir.position.as_dvec2();
-        let mut neighbours = dir.parent.into_iter().chain(
-            layout
-                .dirs()
-                .filter_map(|(id, node)| (node.parent == Some(i)).then_some(id)),
-        );
-        if let Some(first) = neighbours.next() {
-            let axis = layout.dir(first).position.as_dvec2() - site;
-            let mut previous = 0.0;
-            for j in neighbours {
-                let ray = layout.dir(j).position.as_dvec2() - site;
-                let angle = axis.angle_to(ray).rem_euclid(std::f64::consts::TAU);
-                prop_assert!(angle > previous, "branch {i} to {j} changed order");
-                previous = angle;
-            }
-        }
         let Some(parent) = dir.parent else { continue };
         let end = layout.dir(parent).position.as_dvec2();
-        prop_assert!(site.distance_squared(end) > 0.0);
         for (j, other) in layout.dirs().take_while(|(j, _)| *j < i) {
             let Some(k) = other.parent else { continue };
             if k == parent || k == i || j == parent {

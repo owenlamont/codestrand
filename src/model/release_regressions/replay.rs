@@ -546,8 +546,10 @@ impl Audit {
             }
             files[repo] += 1;
             if self.settlement[repo].settled() && dir.scale > 0.0 {
-                let width = dir.scale / (eye.y - mesh.translation.y * dir.scale);
-                glyph_area[repo] += width * width;
+                let scale = file.draw_scale(layout);
+                let width = mesh.scale.x * scale
+                    / ((eye.y - mesh.translation.y * scale) * projection);
+                glyph_area[repo] += width * width * 0.25 / aspect;
                 comparable |= *first_repository.get_or_insert(repo) != repo;
                 if width < minimum.0 {
                     minimum = (width, repo);
@@ -557,7 +559,7 @@ impl Audit {
                 }
                 let (low, high) = &mut bounds[repo];
                 for corner in corners {
-                    let world = ground(file.position) + corner * dir.scale;
+                    let world = ground(file.position) + corner * scale;
                     let offset = world.xz() - focus;
                     let point = Vec2::new(offset.x / aspect, -offset.y)
                         / (projection * (eye.y - world.y));

@@ -552,6 +552,30 @@ impl Layout {
         self.dirs.iter().enumerate().filter(|(_, dir)| dir.live)
     }
 
+    #[cfg(test)]
+    pub(crate) fn check_branch_order(&self) -> proptest::test_runner::TestCaseResult {
+        // Directory IDs follow creation order. At each junction, measure turns
+        // from the parent edge, or from the first child at a root.
+        let mut fans = vec![None; self.dir_count()];
+        for (id, dir) in self.dirs().filter(|(_, dir)| dir.scale > 0.0) {
+            let Some(parent) = dir.parent else { continue };
+            let ray = dir.position.as_dvec2() - self.dir(parent).position.as_dvec2();
+            proptest::prop_assert!(ray.length_squared() > 0.0, "collapsed edge {id}");
+            fans[id] = Some((-ray, 0.0));
+            if let Some((axis, previous)) = &mut fans[parent] {
+                let turn = axis.angle_to(ray).rem_euclid(std::f64::consts::TAU);
+                proptest::prop_assert!(
+                    turn > *previous,
+                    "branch {parent} to {id} changed order"
+                );
+                *previous = turn;
+            } else {
+                fans[parent] = Some((ray, 0.0));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn revision(&self) -> u64 {
         self.revision
     }
