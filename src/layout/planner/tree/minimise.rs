@@ -39,7 +39,6 @@ struct Step {
     alpha: f64,
 }
 
-// Limited-memory BFGS. Keep a few changes in the gradient instead of a dense Hessian.
 fn descent(gradient: &Pose, history: &mut VecDeque<Step>) -> Pose {
     let mut direction = gradient.clone();
     for step in history.iter_mut().rev() {
@@ -74,7 +73,7 @@ pub(super) fn minimise(
     for _ in 0..iterations {
         let direction = descent(&gradient, &mut history);
         let slope = direction.dot(&gradient);
-        if slope < 1.0e-15 || deadline.is_some_and(|end| Instant::now() >= end) {
+        if slope < 1.0e-15 || super::expired(deadline) {
             break;
         }
         let mut length = 1.0;

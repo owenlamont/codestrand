@@ -54,12 +54,13 @@ impl RepositoryRegion {
 pub(crate) const MAX_SPEED: f32 = 3.0;
 const MAX_ACCELERATION: f32 = 48.0;
 const GLYPH_SCALE: f32 = 1.25;
+const GLYPH_HALF: f32 = 0.5 * crate::theme::GLYPH_WIDTH * GLYPH_SCALE;
 const NODE_RADIUS: f32 = 0.14;
 const LEAVE_SECONDS: f32 = 1.2;
 
 fn slot_duration(length: f32) -> f32 {
-    // Smoothstep peaks at 1.5 times the average speed. Leave half the motion
-    // budget for the directory carrying the file.
+    // Smoothstep peaks at 1.5 times the average speed, and the directory carrying
+    // the file takes half the motion budget.
     (3.0 * length / MAX_SPEED)
         .max((12.0 * length / MAX_ACCELERATION).sqrt())
         .max(0.2)
@@ -563,8 +564,6 @@ impl Layout {
 
     #[cfg(test)]
     pub(crate) fn check_branch_order(&self) -> proptest::test_runner::TestCaseResult {
-        // Directory IDs follow creation order. At each junction, measure turns
-        // from the parent edge, or from the first child at a root.
         let mut fans = vec![None; self.dir_count()];
         for (id, dir) in self.dirs().filter(|(_, dir)| dir.scale > 0.0) {
             let Some(parent) = dir.parent else { continue };
@@ -748,7 +747,6 @@ impl Layout {
         let file = self.files.get_mut(&id).expect("indexed files exist");
         to.clone_into(&mut file.path);
         if file.dir != dir {
-            // Keep the identity. A glide across the old cell would have the wrong owner.
             file.dir = dir;
             file.slot = slot;
             file.slot_offset = self.dirs[dir].grid.offset(slot);
@@ -836,7 +834,6 @@ impl Layout {
         done(StepPart::Files);
     }
 
-    // The next tick starts from the original spline and logical slot numbers.
     // The displayed pose must never feed back into compaction or a later birth.
     fn restore_refits(&mut self) {
         for (id, point) in self.refitted.drain(..) {

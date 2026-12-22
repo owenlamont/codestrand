@@ -14,8 +14,6 @@ pub(in crate::layout::planner) struct Bands {
     pub(super) lanes: Lanes,
 }
 
-// The two runs of a cyclic fan face opposite ways. Visit one in reverse
-// so neighbours on each side retain their order around the junction.
 fn wings(tree: &Topology<'_>, pivot: usize, start: usize, cut: usize) -> Bands {
     let (_, mut children) = fan::branches(tree, pivot);
     children[pivot].rotate_left(start);
@@ -129,7 +127,7 @@ impl Bands {
             > best.levels.iter().map(Vec::len).max().unwrap_or(0))
             != (aspect > 1.0);
         let mut score = f32::INFINITY;
-        if n == 1 || deadline.is_some_and(|d| Instant::now() >= d) {
+        if n == 1 || super::super::expired(deadline) {
             return best;
         }
         let mut junctions: Vec<_> = (0..n).collect();
@@ -146,7 +144,7 @@ impl Bands {
                 (degree * 2 / 3, degree / 2),
             ];
             for &(start, cut) in &cuts[..if degree > 1 { 4 } else { 1 }] {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
+                if super::super::expired(deadline) {
                     return best;
                 }
                 let mut trial = wings(tree, pivot, start, cut);
@@ -166,8 +164,6 @@ impl Bands {
         for (columns, slope) in [(1, 0.9), (2, 0.6), (1, 1.4)] {
             self.lanes.columns = columns;
             self.slope = slope;
-            // The unit tree only chooses the embedding. Inactive branches
-            // have no files to accommodate when a frame is packed.
             let unit = self.place(work, |_| Some(1));
             let initial = self.place(work, |i| Some(counts[i]));
             for turn in [false, true] {

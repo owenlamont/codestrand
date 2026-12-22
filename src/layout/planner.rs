@@ -11,7 +11,8 @@ use crate::{
 
 mod tree;
 pub(super) use tree::{
-    EDGE_MARGIN, Grid, MAX_SEARCH_FILES, MAX_SEARCH_SITES, edge_normal, refine_current,
+    EDGE_MARGIN, Grid, MAX_SEARCH_FILES, MAX_SEARCH_SITES, edge_normal, expired,
+    refine_current,
 };
 
 const SAMPLE_TICKS: usize = 15;
@@ -33,9 +34,8 @@ impl TileAspect {
         }
     }
 
-    // A held order can elongate a tile beyond the sorted forecast. A fixed fan
-    // cannot change proportions. The geometric mean minimises the worst loss
-    // of uniform scale between the forecast and that orientation's aspect cap.
+    // The geometric mean minimises the worst loss of uniform scale between the
+    // forecast and that orientation's aspect cap.
     pub(super) fn forecast(opening: f32) -> Self {
         let limit = if opening >= 1.0 { 5.0 } else { 0.5 };
         Self {
@@ -399,7 +399,7 @@ fn occupancy(
         let sample =
             usize::try_from(tick).expect("tick count fits usize") / sample_ticks;
         for (index, dir) in shadow.dirs.iter().enumerate() {
-            // Zero denotes an absent node. A live empty directory needs its own cell.
+            // Zero denotes an absent node, so a live empty directory needs a cell.
             let demand = if active[index] {
                 super::slot_count(dir.slots.len().max(dir.shifting) + 1)
             } else {

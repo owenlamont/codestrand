@@ -15,7 +15,7 @@ pub(in crate::layout) use geometry::edge_normal;
 pub(in crate::layout) const MAX_SEARCH_SITES: usize = 192;
 pub(in crate::layout) const MAX_SEARCH_FILES: usize = 8192;
 const PITCH: f32 = 0.69;
-const HALF: f32 = 0.5 * crate::theme::GLYPH_WIDTH * super::super::GLYPH_SCALE;
+const HALF: f32 = super::super::GLYPH_HALF;
 const NODE: f32 = super::super::NODE_RADIUS;
 pub(in crate::layout) const EDGE_MARGIN: f32 = 0.1 * PITCH;
 
@@ -23,6 +23,11 @@ pub(in crate::layout) const EDGE_MARGIN: f32 = 0.1 * PITCH;
 struct Slot {
     offset: Vec2,
     reach: f32,
+    extent: Vec2,
+}
+
+pub(in crate::layout) fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|end| Instant::now() >= end)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -36,12 +41,18 @@ pub(in crate::layout) struct Grid {
 impl Grid {
     fn new(site: DVec2, offsets: &[DVec2]) -> Self {
         let mut reach = NODE;
+        let mut extent = Vec2::ZERO;
         let slots = offsets
             .iter()
             .map(|p| {
                 let offset = p.as_vec2() * PITCH;
                 reach = reach.max((offset.abs() + HALF).length());
-                Slot { offset, reach }
+                extent = extent.max(offset.abs());
+                Slot {
+                    offset,
+                    reach,
+                    extent,
+                }
             })
             .collect();
         Self {
@@ -87,19 +98,34 @@ impl Grid {
             return lanes.extent(files).length();
         }
         self.slots.get(files - 1).map_or_else(
-            || {
-                let side = geometry::count(((files - 1).isqrt() & !1) + 1)
-                    .to_f32()
-                    .expect("grid side");
-                (side * PITCH * 0.5 + HALF) * std::f32::consts::SQRT_2
-            },
+            || (Self::ring(files) + HALF) * std::f32::consts::SQRT_2,
             |s| s.reach,
         )
     }
 
-    fn support(&self, files: usize, normal: Vec2, margin: f32) -> f32 {
+    fn ring(files: usize) -> f32 {
+        let side = geometry::count(((files - 1).isqrt() & !1) + 1)
+            .to_f32()
+            .expect("grid side");
+        side * PITCH * 0.5
+    }
+
+    /// Half-size of a box holding the first `files` slot centres, in constant time.
+    fn extent(&self, files: usize) -> Vec2 {
+        if let Some(lanes) = self.lanes {
+            return lanes.extent(files) - HALF;
+        }
+        self.slots
+            .get(files - 1)
+            .map_or_else(|| Vec2::splat(Self::ring(files)), |s| s.extent)
+    }
+
+    fn support(&self, files: usize, normal: Vec2, margin: f32, exact: bool) -> f32 {
         let mut edge = NODE * normal.length();
         let corner = (HALF + margin) * normal.abs().element_sum();
+        if !exact && files > 0 {
+            return edge.max(self.extent(files).dot(normal.abs()) + corner);
+        }
         for index in 0..files {
             edge = edge.max(self.offset(index).dot(normal) + corner);
         }
@@ -107,10 +133,12 @@ impl Grid {
     }
 }
 
-// The tree moves by translation and positive uniform scale. Both preserve branch
-// order and noncrossing edges. Only occupied prefixes of live cells set the scale.
+// Uniform scale preserves branch order and noncrossing edges, so one factor can
+// separate every occupied cell.
 fn clearance<'a>(active: impl Iterator<Item = (&'a Grid, usize)>) -> f32 {
     let cells: Vec<_> = active.collect();
+    // Past the search cap a box around each cell bounds the work per pair.
+    let exact = cells.iter().map(|c| c.1).sum::<usize>() <= MAX_SEARCH_FILES;
     let mut scale = 0.0_f32;
     for (i, &(grid, files)) in cells.iter().enumerate() {
         let radius = grid.reach(files);
@@ -122,7 +150,8 @@ fn clearance<'a>(active: impl Iterator<Item = (&'a Grid, usize)>) -> f32 {
             let normal = other.site - grid.site;
             let square = normal.length_squared();
             if square * scale * scale < diameter * diameter {
-                scale = scale.max(2.0 * grid.support(files, normal, 0.0) / square);
+                scale =
+                    scale.max(2.0 * grid.support(files, normal, 0.0, exact) / square);
             }
             let Some(parent) = other.parent.filter(|&p| p != grid.site) else {
                 continue;
@@ -138,7 +167,8 @@ fn clearance<'a>(active: impl Iterator<Item = (&'a Grid, usize)>) -> f32 {
             if distance * scale * scale
                 < (radius + margin * std::f32::consts::SQRT_2).powi(2)
             {
-                scale = scale.max(grid.support(files, to_edge, margin) / distance);
+                scale =
+                    scale.max(grid.support(files, to_edge, margin, exact) / distance);
             }
         }
     }
@@ -194,8 +224,6 @@ struct Candidate {
 }
 
 impl Candidate {
-    // Measure the same rounded sites, clearance and occupied slots as playback.
-    // A smaller box in pitch units gives a larger glyph at this aspect.
     fn measure(
         tree: &geometry::Topology<'_>,
         sites: &[DVec2],
@@ -221,8 +249,6 @@ impl Candidate {
     }
 }
 
-// Start the same optimiser from the visible tree. Each pass assigns slots
-// around the previous sites, then adjusts the sites at that assignment.
 pub(in crate::layout) fn refine_current(
     children: &[Vec<usize>],
     counts: &[usize],
@@ -238,7 +264,7 @@ pub(in crate::layout) fn refine_current(
         .map(|p| p.as_dvec2() / f64::from(PITCH))
         .collect();
     for _ in 0..10 {
-        if deadline.is_some_and(|end| Instant::now() >= end) {
+        if expired(deadline) {
             break;
         }
         let Some((next, cells)) =
@@ -288,8 +314,6 @@ fn choose(
         .collect();
     let aspect = DVec2::new(f64::from(target), 1.0);
     let mut best: Option<Candidate> = None;
-    // Swapping a circular seed for a wider one can change which fans open.
-    // Refine all accepted seeds against the tile's own bounding box.
     let landscape = 16.0 / 9.0;
     let opening = f64::from(target).min(landscape);
     let retry = if opening < landscape { landscape } else { 1.0 };
@@ -299,7 +323,7 @@ fn choose(
         (opening, (1.34, 0.68)),
         (opening, (0.8, 0.22)),
     ] {
-        if deadline.is_some_and(|end| Instant::now() >= end) {
+        if expired(deadline) {
             break;
         }
         let seed_aspect = DVec2::new(ratio, 1.0);
@@ -309,7 +333,7 @@ fn choose(
             continue;
         };
         for _ in 0..8 {
-            if deadline.is_some_and(|end| Instant::now() >= end) {
+            if expired(deadline) {
                 break;
             }
             let Some((next, cells)) =
@@ -330,7 +354,7 @@ fn choose(
         }
     }
     let result = best.map(|primary| primary.grids);
-    if deadline.is_some_and(|end| Instant::now() >= end) {
+    if expired(deadline) {
         eprintln!(
             "directory planning limit sites={} files={} baseline={}",
             counts.len(),
@@ -400,8 +424,8 @@ impl Tree {
                         .zip(reserved)
                         .filter_map(|(grid, row)| Some((grid, demand(row[sample])?))),
                 );
-                // With no pair of active nodes there is no separation to
-                // optimise. Keep the last spacing for any outstanding fades.
+                // Without a pair of active nodes, keep the last spacing for
+                // outstanding fades.
                 if required > 0.0 {
                     scale = required;
                 }
@@ -429,8 +453,26 @@ fn an_early_prune_keeps_separation_until_the_last_fade() {
     assert!(samples[1][1].x > 2.0 * HALF);
 }
 
-// A delayed event or a cursor held back by the motion limit can see a different
-// occupancy from the forecast. Reduce the common pitch until the sites catch up.
+#[cfg(test)]
+#[test]
+fn clearance_past_the_file_cap_is_bounded_and_no_tighter_than_the_exact_scale() {
+    let slots: Vec<_> = (0..64).rev().map(cells::lattice).collect();
+    let mut grids = [DVec2::ZERO, DVec2::new(3.0, 1.0), DVec2::new(1.0, 4.0)]
+        .map(|site| Grid::new(site, &slots));
+    grids[2].parent = Some(grids[0].site);
+    for files in [1, 7, 64, 500] {
+        for (i, grid) in grids.iter().enumerate() {
+            let normal = grids[(i + 1) % 3].site - grid.site;
+            assert!(
+                grid.support(files, normal, EDGE_MARGIN, false)
+                    >= grid.support(files, normal, EDGE_MARGIN, true)
+            );
+        }
+    }
+    let huge = usize::try_from(u32::MAX).expect("64-bit count");
+    assert!(clearance(grids.iter().map(|grid| (grid, huge))).is_finite());
+}
+
 pub(super) fn fit(dirs: &mut [Dir], needed: &mut f32) -> f32 {
     let mut changed = false;
     for dir in dirs.iter_mut() {

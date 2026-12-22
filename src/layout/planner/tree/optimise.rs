@@ -247,7 +247,7 @@ pub(super) fn solve(
         minimise(&mut pose, iterations, deadline, |p, g| {
             cost.cost(p, g, 1.0 / penalty)
         });
-        if deadline.is_some_and(|end| Instant::now() >= end) {
+        if super::expired(deadline) {
             break;
         }
     }
@@ -281,12 +281,10 @@ pub(super) fn refine(
         minimise(&mut pose, iterations, deadline, |p, g| {
             cost.cost(p, g, 1.0 / penalty)
         });
-        if deadline.is_some_and(|end| Instant::now() >= end) {
+        if super::expired(deadline) {
             break;
         }
     }
-    // An unconstrained step can exchange branches. Test intermediate steps
-    // against the same hard rules and keep the best uniform fit.
     let mut best = None;
     let mut size = f64::INFINITY;
     for mix in [1.0, 0.75, 0.5, 0.25, 0.0] {

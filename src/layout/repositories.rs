@@ -26,8 +26,6 @@ fn opening_aspects(
         if std::mem::replace(&mut seen[i], true) {
             continue;
         }
-        // Count net additions through the opening preview. Sizing still uses the
-        // actual file and directory counts at each tick, including deletions.
         while starts
             .get(next)
             .is_some_and(|&t| t <= start + super::planner::OPENING_SECONDS)
@@ -379,7 +377,7 @@ impl Layout {
         let slots = self.files().map(|(_, file)| {
             let dir = self.dir(file.dir);
             let local = dir.position + file.offset() * dir.file_scale;
-            (dir.repository, local, 0.30 * dir.file_scale)
+            (dir.repository, local, super::GLYPH_HALF * dir.file_scale)
         });
         for (repo, point, radius) in nodes.chain(slots) {
             let Some((center, half, fraction)) = &mut limits[repo] else {
@@ -478,7 +476,7 @@ mod tests {
         let sample = layout.region_sample(&[true]);
         let target = sample.files[0].position;
         let regions = sample.regions(&["repo".to_owned()], Theme::neon().geometry());
-        assert!(regions[0].high.y >= target.y + 0.30);
+        assert!(regions[0].high.y >= target.y + crate::layout::GLYPH_HALF);
     }
 
     fn snapshot(simulation: &Simulation) -> Vec<(u64, String, Vec2)> {

@@ -1,10 +1,10 @@
 use super::geometry::{Topology, count, edge_normal, support};
 use glam::DVec2;
 
-pub(super) const HALF: f64 = 0.5 / 1.15;
+const PITCH_IN_GLYPHS: f64 = 1.15;
+pub(super) const HALF: f64 = 0.5 / PITCH_IN_GLYPHS;
 const GUARD: f64 = 0.018;
 
-// Each square ring starts and ends on the same side. The empty centre is the node.
 pub(super) fn lattice(slot: usize) -> DVec2 {
     let inner = slot.isqrt() & !1;
     let side = inner + 1;
