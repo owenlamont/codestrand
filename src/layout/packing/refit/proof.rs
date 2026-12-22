@@ -77,18 +77,99 @@ fn shortest_squared([a, b]: Path) -> f64 {
     (a + t * d).length_squared()
 }
 
+fn detours(p: glam::Vec2) -> impl Iterator<Item = glam::Vec2> {
+    let inward = [0.96, 0.9, 0.8, 0.66, 0.5, 0.25, 0.0].map(|scale| p * scale);
+    let radial = [0.04, 0.1, 0.2, 0.4, 0.7, 1.2, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0]
+        .into_iter()
+        .flat_map(move |radius| {
+            (0..16_u8).map(move |j| {
+                let angle = f32::from(j) * std::f32::consts::PI / 8.0;
+                p + glam::Vec2::from_angle(angle) * radius
+            })
+        });
+    inward.into_iter().chain(radial)
+}
+
 impl Pose {
+    // Only change the route of a file that would meet another cell or edge.
+    // The sites still take the same straight path. Both legs must pass the
+    // complete proof again, including every edge incident on a shared node.
+    pub(super) fn waypoint(
+        &self,
+        end: &Self,
+        fraction: f32,
+        deadline: Option<super::Instant>,
+    ) -> Option<Self> {
+        let mut cells = self.cells.clone();
+        for (mid, goal) in cells.iter_mut().zip(&end.cells) {
+            mid.point = mid.point.lerp(goal.point, fraction);
+            for (offset, &to) in mid.offsets.iter_mut().zip(&goal.offsets) {
+                *offset = offset.lerp(to, fraction);
+            }
+        }
+        let mut mid = Self::new(cells, self.scale);
+        let first = self.paths(&mid);
+        let second = mid.paths(end);
+        for (i, cell) in self.cells.iter().enumerate() {
+            if super::search::expired(deadline) {
+                return None;
+            }
+            if cell.offsets.is_empty()
+                || (self.cell_clear(&mid, &first, i) && mid.cell_clear(end, &second, i))
+            {
+                continue;
+            }
+            for (k, &from) in cell.offsets.iter().enumerate() {
+                let to = end.cells[i].offsets[k];
+                let allowed = |p| {
+                    self.slot_clear(&first, i, [from, p])
+                        && self.slot_clear(&second, i, [p, to])
+                };
+                let p = mid.cells[i].offsets[k];
+                if allowed(p) {
+                    continue;
+                }
+                mid.cells[i].offsets[k] = detours(p)
+                    .take_while(|_| !super::search::expired(deadline))
+                    .find(|&q| allowed(q))?;
+            }
+        }
+        let mid = Self::new(mid.cells, self.scale);
+        (self.reaches(&mid, deadline) && mid.reaches(end, deadline)).then_some(mid)
+    }
+
+    fn paths(&self, other: &Self) -> Vec<Path> {
+        self.cells
+            .iter()
+            .zip(&other.cells)
+            .map(|(a, b)| [a.point.as_dvec2(), b.point.as_dvec2()])
+            .collect()
+    }
+
+    fn slot_clear(
+        &self,
+        sites: &[Path],
+        owner: usize,
+        points: [glam::Vec2; 2],
+    ) -> bool {
+        let offsets = points.map(|p| (p * self.scale).as_dvec2());
+        let file = std::array::from_fn(|k| sites[owner][k] + offsets[k]);
+        let half = f64::from(HALF * self.scale);
+        self.cells.iter().enumerate().all(|(j, cell)| {
+            j == owner
+                || (owned(difference(sites[j], sites[owner]), offsets, half, SPLITS)
+                    && cell.parent.is_none_or(|k| {
+                        k == owner || clear(sites[j], sites[k], file, half, SPLITS)
+                    }))
+        })
+    }
+
     pub(super) fn reaches(
         &self,
         other: &Self,
         deadline: Option<super::Instant>,
     ) -> bool {
-        let sites: Vec<_> = self
-            .cells
-            .iter()
-            .zip(&other.cells)
-            .map(|(a, b)| [a.point.as_dvec2(), b.point.as_dvec2()])
-            .collect();
+        let sites = self.paths(other);
         let mut edges = Vec::new();
         for (i, cell) in self.cells.iter().enumerate() {
             if super::search::expired(deadline) {
@@ -165,6 +246,43 @@ impl Pose {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_waypoint_dodges_a_moving_bisector() {
+        use super::super::{Cell, Slots};
+        use glam::Vec2;
+
+        let pose = |x| {
+            Pose::new(
+                Box::new([
+                    Cell {
+                        id: 0,
+                        parent: None,
+                        point: Vec2::ZERO,
+                        slots: Slots::default(),
+                        offsets: Box::new([Vec2::new(0.0, 0.18)]),
+                    },
+                    Cell {
+                        id: 1,
+                        parent: Some(0),
+                        point: Vec2::new(x, 1.0),
+                        slots: Slots::default(),
+                        offsets: Box::default(),
+                    },
+                ]),
+                1.0,
+            )
+        };
+        let start = pose(-1.0);
+        let end = pose(1.0);
+        assert!(!start.reaches(&end, None));
+        let mid = start.waypoint(&end, 0.5, None).unwrap();
+        assert!(mid.cells[0].offsets[0].y < 0.18);
+        for endpoint in [&start, &end] {
+            assert!(endpoint.reaches(&mid, None));
+            assert!(mid.reaches(endpoint, None));
+        }
+    }
 
     #[test]
     fn a_rival_can_take_a_corner_between_legal_endpoints() {

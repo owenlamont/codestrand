@@ -11,7 +11,7 @@ use crate::{
 
 mod tree;
 pub(super) use tree::{
-    EDGE_MARGIN, Grid, MAX_SEARCH_FILES, MAX_SEARCH_SITES, edge_normal,
+    EDGE_MARGIN, Grid, MAX_SEARCH_FILES, MAX_SEARCH_SITES, edge_normal, refine_current,
 };
 
 const SAMPLE_TICKS: usize = 15;

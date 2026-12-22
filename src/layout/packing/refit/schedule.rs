@@ -1,6 +1,7 @@
 use super::{
     Arc, Duration, Instant, Layout, Packing, Pose, Site, Slots, Target, Tile, Vec2,
-    outline, search::Search,
+    outline,
+    search::{Route, Search},
 };
 use crate::layout::planner::{MAX_SEARCH_FILES, MAX_SEARCH_SITES};
 use crate::model::Time;
@@ -206,6 +207,29 @@ struct Move {
 }
 
 impl Move {
+    fn append(
+        output: &mut Vec<Self>,
+        first: usize,
+        start: usize,
+        end: usize,
+        from: Arc<Pose>,
+        to: Arc<Pose>,
+    ) -> usize {
+        if output.len() > first {
+            output.last_mut().expect("previous leg").end = start;
+        }
+        let arrive = start + from.duration(&to);
+        output.push(Self {
+            first,
+            start,
+            arrive,
+            end,
+            from,
+            to,
+        });
+        arrive
+    }
+
     fn progress(&self, tick: usize) -> f32 {
         if tick >= self.arrive {
             return 1.0;
@@ -279,6 +303,9 @@ struct Counts {
     size: usize,
     short: usize,
     longest: usize,
+    warm: usize,
+    improved: usize,
+    staged: usize,
 }
 
 impl Counts {
@@ -294,7 +321,7 @@ impl Counts {
 
     fn report(&self) {
         eprintln!(
-            "directory refits attempts={} accepted={} opening={} resizes={} short={} time_limits={} memory_limits={} size_limits={} longest_ticks={}",
+            "directory refits attempts={} accepted={} opening={} resizes={} short={} time_limits={} memory_limits={} size_limits={} longest_ticks={} warm={} improved={} staged={}",
             self.attempts,
             self.accepted,
             self.opening,
@@ -304,6 +331,9 @@ impl Counts {
             self.storage,
             self.size,
             self.longest,
+            self.warm,
+            self.improved,
+            self.staged,
         );
     }
 }
@@ -360,6 +390,56 @@ struct Allowance {
 }
 
 impl Still {
+    fn choose(
+        &self,
+        search: &Search<'_>,
+        start: usize,
+        last: bool,
+        warm: bool,
+        stats: &mut Counts,
+    ) -> Option<Route> {
+        let available = (self.end - 1 - start).min(ticks(crate::model::WINDOW_SECONDS));
+        let mut short = false;
+        stats.attempts += 1;
+        let (next, _) = search.improve(|candidate| {
+            let travel = search.current.duration(candidate);
+            let back = if last {
+                0
+            } else {
+                candidate.duration(search.base)
+            };
+            let ok = travel + back <= available;
+            short |= !ok;
+            ok
+        });
+        let mut best = next.map(|end| Route { via: None, end });
+        let travel = if last { available } else { available / 2 };
+        if warm
+            && travel >= ticks(crate::layout::slot_duration(0.0))
+            && !super::search::expired(search.deadline)
+        {
+            stats.warm += 1;
+            let score = search
+                .target
+                .score(best.as_ref().map_or(search.current, |r| &r.end));
+            if let Some(route) = search.quiet(score, travel) {
+                stats.improved += 1;
+                stats.staged += usize::from(route.via.is_some());
+                best = Some(route);
+            }
+        }
+        if super::search::expired(search.deadline) {
+            stats.timed += 1;
+            eprintln!(
+                "directory refit planning limit tick={start} sites={} files={}",
+                self.sites.len(),
+                self.sites.iter().map(|s| s.files).sum::<usize>()
+            );
+        }
+        stats.short += usize::from(short && best.is_none());
+        best
+    }
+
     fn plan(
         &self,
         layout: &Layout,
@@ -391,7 +471,7 @@ impl Still {
         let mut current = base.clone();
         let first_move = output.len();
         let mut free = self.start;
-        let horizon = ticks(crate::model::WINDOW_SECONDS);
+        let mut via = None;
         for (index, resize) in targets.iter().enumerate() {
             let start = resize.tick.max(free);
             // Coalesce resizes during an earlier move. Refit its most recent
@@ -409,8 +489,6 @@ impl Still {
             }
             let deadline = budget.duration.and_then(|d| Instant::now().checked_add(d));
             target.tile = resize.tile;
-            let mut short = false;
-            budget.stats.attempts += 1;
             let search = Search {
                 layout,
                 base: &base,
@@ -418,56 +496,61 @@ impl Still {
                 target,
                 deadline,
             };
-            let (next, limited) = search.improve(|candidate| {
-                let travel = current.duration(candidate);
-                let back = if last { 0 } else { candidate.duration(&base) };
-                let ok = travel + back <= horizon && start + travel + back < self.end;
-                short |= !ok;
-                ok
-            });
-            if limited {
-                budget.stats.timed += 1;
-                eprintln!(
-                    "directory refit planning limit tick={start} sites={cells} files={files}"
-                );
+            // A quiet solve starts only from the original settled pose. Later
+            // resizes may replace it with a direct route back to that pose.
+            let mut warm = index == 0 && cells > 1;
+            if warm
+                && scratch + retained * 5 + super::search::warm_bytes(cells, files)
+                    > budget.bytes
+            {
+                budget.stats.storage += 1;
+                warm = false;
             }
-            let Some(next) = next else {
-                budget.stats.short += usize::from(short);
+            let Some(next) = self.choose(&search, start, last, warm, &mut budget.stats)
+            else {
                 continue;
             };
-            let travel = current.duration(&next);
-            if output.len() > first_move {
-                output.last_mut().expect("earlier refit").end = start;
-            } else {
-                budget.bytes -= retained;
-            }
-            budget.bytes -= retained;
-            let to = Arc::new(next);
+            let travel = next.duration(&current);
+            let cost = 1
+                + u128::from(next.via.is_some())
+                + u128::from(output.len() == first_move);
+            budget.bytes -= retained * cost;
+            via = next.via.map(Arc::new);
+            let to = Arc::new(next.end);
             free = start + travel;
-            output.push(Move {
-                first: first_move,
-                start,
-                arrive: free,
-                end: self.end,
-                from: current,
-                to: to.clone(),
-            });
+            let mut at = start;
+            if let Some(mid) = &via {
+                at = Move::append(
+                    output,
+                    first_move,
+                    at,
+                    self.end,
+                    current,
+                    mid.clone(),
+                );
+                current = mid.clone();
+            }
+            Move::append(output, first_move, at, self.end, current, to.clone());
             current = to;
             budget.stats.record(travel, resize.tick <= self.start);
         }
         if !last && output.len() > first_move {
+            let mut at = self.end - 1;
+            if let Some(mid) = via {
+                at -= mid.duration(&base);
+                Move::append(
+                    output,
+                    first_move,
+                    at - current.duration(&mid),
+                    self.end,
+                    current,
+                    mid.clone(),
+                );
+                current = mid;
+            }
             let back = current.duration(&base);
             if back > 0 {
-                let start = self.end - 1 - back;
-                output.last_mut().expect("committed refit").end = start;
-                output.push(Move {
-                    first: first_move,
-                    start,
-                    arrive: self.end - 1,
-                    end: self.end,
-                    from: current,
-                    to: base,
-                });
+                Move::append(output, first_move, at - back, self.end, current, base);
             }
         }
     }
@@ -615,6 +698,38 @@ mod tests {
             low: -size / framing::VIEWPORT,
             high: size / framing::VIEWPORT,
         }
+    }
+
+    #[test]
+    fn a_quiet_interval_can_shorten_an_edge_when_the_trip_fits() {
+        let paths = ["root", "other/file"];
+        let mut layout = Layout::planned_paths(&paths, 0);
+        for path in paths {
+            layout.add(path, 0.0, 0);
+        }
+        layout.settle(1, 1.0 / 60.0);
+        layout.dirs[0].position = Vec2::ZERO;
+        layout.dirs[1].position = Vec2::new(12.0, 0.0);
+        let base = Pose::settled(&layout);
+        let geometry = Theme::neon().geometry();
+        let target = Target::new(
+            box_at(Vec2::new(400.0, 200.0)),
+            false,
+            geometry,
+            geometry.file_max.y,
+        );
+        let search = Search {
+            layout: &layout,
+            base: &base,
+            current: &base,
+            target,
+            deadline: None,
+        };
+        let score = target.score(&base);
+        let route = search.quiet(score, 600).expect("shorter certified branch");
+        assert!(target.score(&route.end) > score);
+        assert!(route.duration(&base) <= 600);
+        assert!(search.quiet(score, 1).is_none());
     }
 
     #[test]

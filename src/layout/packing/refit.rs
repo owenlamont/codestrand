@@ -214,10 +214,16 @@ impl Pose {
             target,
             deadline: Some(Instant::now() + Duration::from_millis(40)),
         };
-        let best = search
+        let mut best = search
             .improve(|_| true)
             .0
             .unwrap_or_else(|| current.clone());
+        if std::ptr::eq(self, current)
+            && self.cells.len() > 1
+            && let Some(route) = search.quiet(target.score(&best), usize::MAX)
+        {
+            best = route.end;
+        }
         current.apply(&best, 1.0, layout);
         best
     }

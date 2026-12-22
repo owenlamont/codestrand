@@ -27,7 +27,7 @@ struct Slot {
 
 #[derive(Clone, Debug, Default)]
 pub(in crate::layout) struct Grid {
-    site: Vec2,
+    pub(in crate::layout) site: Vec2,
     parent: Option<Vec2>,
     slots: Arc<[Slot]>,
     lanes: Option<bands::Lanes>,
@@ -267,6 +267,44 @@ impl Candidate {
         let bounds = extent(&grids, counts.iter().copied().map(Some));
         let size = (bounds / Vec2::new(aspect, 1.0)).max_element();
         size.is_finite().then_some(Self { grids, size })
+    }
+}
+
+// Start the same optimiser from the visible tree. Each pass assigns slots
+// around the previous sites, then adjusts the sites at that assignment.
+pub(in crate::layout) fn refine_current(
+    children: &[Vec<usize>],
+    counts: &[usize],
+    centres: &[Vec2],
+    aspect: f32,
+    deadline: Option<Instant>,
+    mut visit: impl FnMut(&[Grid], f32),
+) {
+    let tree = geometry::Topology::new(children);
+    let room = DVec2::new(f64::from(aspect), 1.0);
+    let mut sites: Vec<_> = centres
+        .iter()
+        .map(|p| p.as_dvec2() / f64::from(PITCH))
+        .collect();
+    for _ in 0..10 {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            break;
+        }
+        let Some((next, cells)) =
+            optimise::refine(&tree, counts, &sites, room, deadline)
+        else {
+            break;
+        };
+        if let Some(candidate) =
+            Candidate::measure(&tree, &next, &cells, counts, aspect)
+        {
+            let factor = clearance(candidate.grids.iter().zip(counts.iter().copied()));
+            visit(&candidate.grids, factor);
+        }
+        if next == sites {
+            break;
+        }
+        sites = next;
     }
 }
 

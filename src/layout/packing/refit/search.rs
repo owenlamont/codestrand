@@ -36,6 +36,14 @@ pub(super) fn working_bytes(cells: usize, files: usize) -> u128 {
     (slots + choices + per_cell * cells + 4 * size_of::<Plane>()) as u128
 }
 
+pub(super) fn warm_bytes(cells: usize, files: usize) -> u128 {
+    // Candidate offsets, scores, assigned grids and the rounded copy.
+    // The optimiser keeps ten pairs of gradients and a turn per incident edge.
+    let slots = (4 * files + 16 * cells) * 8 * size_of::<DVec2>();
+    let sites = 96 * cells * size_of::<DVec2>();
+    (slots + sites) as u128
+}
+
 fn order(a: Vec2, b: Vec2) -> Ordering {
     a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y))
 }
@@ -146,6 +154,7 @@ impl Pose {
     // The nth smallest maximum fits n files. Take the largest over all cells.
     fn refill(
         &self,
+        base: &Self,
         layout: &Layout,
         sites: &[DVec2],
         target: Target,
@@ -153,7 +162,9 @@ impl Pose {
     ) -> Option<Self> {
         let mut rows = Vec::with_capacity(sites.len());
         let mut needed = 0.0_f64;
-        for (i, cell) in self.cells.iter().enumerate() {
+        // Use one complete lattice. A previous warm solve may have chosen
+        // a different one. Mixing their offsets can overlap settled files.
+        for (i, cell) in base.cells.iter().enumerate() {
             let planes = self.planes(sites, i, target)?;
             for plane in &planes {
                 needed = needed.max(plane.normal.length() * f64::from(NODE_RADIUS));
@@ -227,6 +238,111 @@ pub(super) fn expired(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|end| Instant::now() >= end)
 }
 
+pub(super) struct Route {
+    pub(super) via: Option<Pose>,
+    pub(super) end: Pose,
+}
+
+impl Route {
+    pub(super) fn duration(&self, from: &Pose) -> usize {
+        self.via.as_ref().map_or_else(
+            || from.duration(&self.end),
+            |mid| from.duration(mid) + mid.duration(&self.end),
+        )
+    }
+}
+
+impl Pose {
+    fn fit_grids(&self, grids: &[crate::layout::planner::Grid], factor: f32) -> Self {
+        let mut cells = self.cells.clone();
+        for (cell, grid) in cells.iter_mut().zip(grids) {
+            cell.point = grid.site * (factor * self.scale);
+            let slots = (0..cell.offsets.len())
+                .map(|i| Slot {
+                    offset: grid.offset(i),
+                    pressure: 0.0,
+                })
+                .collect();
+            cell.offsets = reuse(&cell.offsets, slots, 0.0);
+        }
+        let mut result = Self::new(cells, self.scale);
+        let shift = self.center() - result.center();
+        for cell in &mut result.cells {
+            cell.point += shift;
+        }
+        result.low += shift;
+        result.high += shift;
+        result
+    }
+}
+
+impl Search<'_> {
+    // Run once on entry to a quiet interval. The return traverses the
+    // same segments in reverse and needs exactly the same number of ticks.
+    pub(super) fn quiet(&self, mut score: f32, travel: usize) -> Option<Route> {
+        let base = self.base;
+        let mut children = vec![Vec::new(); base.cells.len()];
+        let mut counts = Vec::with_capacity(base.cells.len());
+        let mut centres = Vec::with_capacity(base.cells.len());
+        for (i, c) in base.cells.iter().enumerate() {
+            if let Some(parent) = c.parent {
+                children[parent].push(i);
+            }
+            counts.push(c.offsets.len());
+            centres.push((c.point - base.center()) / base.scale);
+        }
+        let size = self.target.size();
+        let mut best = None;
+        crate::layout::planner::refine_current(
+            &children,
+            &counts,
+            &centres,
+            size.x / size.y,
+            self.deadline,
+            |grids, factor| {
+                if expired(self.deadline) {
+                    return;
+                }
+                let end = base.fit_grids(grids, factor);
+                let value = self.target.score(&end);
+                if value <= score || base.duration(&end) > travel {
+                    return;
+                }
+                let via = if base.reaches(&end, self.deadline) {
+                    None
+                } else {
+                    let Some(mid) = self.detour(&end, travel) else {
+                        return;
+                    };
+                    Some(mid)
+                };
+                if !expired(self.deadline) {
+                    score = value;
+                    best = Some(Route { via, end });
+                }
+            },
+        );
+        best
+    }
+
+    fn detour(&self, end: &Pose, travel: usize) -> Option<Pose> {
+        // Try the midpoint first, then favour one side of the path at a time.
+        for fraction in [
+            0.5, 0.35, 0.65, 0.25, 0.75, 0.15, 0.85, 0.1, 0.9, 0.05, 0.95,
+        ] {
+            if expired(self.deadline) {
+                break;
+            }
+            if let Some(mid) = self.base.waypoint(end, fraction, self.deadline)
+                && self.base.duration(&mid) + mid.duration(end) <= travel
+            {
+                return Some(mid);
+            }
+        }
+        None
+    }
+}
+
 pub(super) struct Search<'a> {
     pub(super) layout: &'a Layout,
     pub(super) base: &'a Pose,
@@ -242,7 +358,10 @@ impl Search<'_> {
     ) -> (Option<Pose>, bool) {
         let mut best = None;
         let mut score = self.target.score(self.current);
-        if self.target.score(self.base) > score && fits(self.base) {
+        if self.target.score(self.base) > score
+            && fits(self.base)
+            && self.current.reaches(self.base, self.deadline)
+        {
             score = self.target.score(self.base);
             best = Some(self.base.clone());
         }
@@ -251,10 +370,13 @@ impl Search<'_> {
                 break;
             }
             let sites = self.base.spread(self.target, fraction);
-            let Some(candidate) =
-                self.current
-                    .refill(self.layout, &sites, self.target, self.deadline)
-            else {
+            let Some(candidate) = self.current.refill(
+                self.base,
+                self.layout,
+                &sites,
+                self.target,
+                self.deadline,
+            ) else {
                 continue;
             };
             let next = self.target.score(&candidate);
