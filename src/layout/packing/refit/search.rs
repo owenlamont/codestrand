@@ -1,7 +1,7 @@
 use super::{Cell, HALF, Instant, Layout, Pose, Target};
 use crate::layout::{NODE_RADIUS, planner::EDGE_MARGIN};
 use glam::{DVec2, Vec2};
-use std::cmp::Ordering;
+use std::{cell::OnceCell, cmp::Ordering};
 
 #[derive(Clone, Copy)]
 struct Plane {
@@ -24,10 +24,23 @@ struct Slot {
     pressure: f64,
 }
 
-pub(super) fn working_bytes(cells: usize, files: usize) -> u128 {
+// The lattice and occupied slots belong to the captured pose. Their order is
+// common to all trial spreads and resizes. Pressure depends on the new planes.
+pub(super) type Offsets = OnceCell<Vec<Vec2>>;
+
+fn slot_count(cells: usize, files: usize) -> usize {
     // With k = floor(sqrt(n)) + 3 the paired lattice has 4k²+2k sites.
     // 26 sqrt(n) <= 2n+85. Keep room for old slots beyond the search box.
-    let slots = (7 * files + 127 * cells) * size_of::<Slot>();
+    7 * files + 127 * cells
+}
+
+pub(super) fn cache_bytes(cells: usize, files: usize) -> u128 {
+    (cells * size_of::<Offsets>() + slot_count(cells, files) * size_of::<Vec2>())
+        as u128
+}
+
+pub(super) fn working_bytes(cells: usize, files: usize) -> u128 {
+    let slots = slot_count(cells, files) * size_of::<Slot>();
     let choices = files * (size_of::<usize>() + size_of::<bool>() + size_of::<Vec2>());
     let per_cell = size_of::<Vec<Slot>>()
         + 2 * size_of::<crate::layout::sweep::Edge>()
@@ -152,24 +165,18 @@ impl Pose {
 
     // At fixed sites a slot needs one minimum spacing from each half-plane.
     // The nth smallest maximum fits n files. Take the largest over all cells.
-    fn refill(
-        &self,
-        base: &Self,
-        layout: &Layout,
-        sites: &[DVec2],
-        target: Target,
-        deadline: Option<Instant>,
-    ) -> Option<Self> {
+    fn refill(&self, search: &Search<'_>, sites: &[DVec2]) -> Option<Self> {
+        let base = search.base;
         let mut rows = Vec::with_capacity(sites.len());
         let mut needed = 0.0_f64;
         // Use one complete lattice. A previous warm solve may have chosen
         // a different one. Mixing their offsets can overlap settled files.
         for (i, cell) in base.cells.iter().enumerate() {
-            let planes = self.planes(sites, i, target)?;
+            let planes = self.planes(sites, i, search.target)?;
             for plane in &planes {
                 needed = needed.max(plane.normal.length() * f64::from(NODE_RADIUS));
             }
-            let slots = choices(layout, cell, &planes, &mut needed, deadline)?;
+            let slots = choices(search, i, cell, &planes, &mut needed)?;
             rows.push(slots);
         }
         if !needed.is_finite() || needed <= 0.0 {
@@ -201,20 +208,21 @@ impl Pose {
 }
 
 fn choices(
-    layout: &Layout,
+    search: &Search<'_>,
+    index: usize,
     cell: &Cell,
     planes: &[Plane],
     needed: &mut f64,
-    deadline: Option<Instant>,
 ) -> Option<Vec<Slot>> {
-    let grid = &layout.dir(cell.id).grid;
     let count = cell.offsets.len();
     let mut slots = Vec::new();
     if count > 0 {
-        let lattice = grid.candidates(count);
-        slots.reserve_exact(count + lattice.size_hint().0);
-        for (slot, offset) in lattice.chain(cell.offsets.iter().copied()).enumerate() {
-            if slot.is_multiple_of(128) && expired(deadline) {
+        let cache = search.offsets.get(index);
+        let cached = cache.and_then(Offsets::get);
+        let lattice = search.layout.dir(cell.id).grid.candidates(count);
+        slots.reserve_exact(cached.map_or(count + lattice.size_hint().0, Vec::len));
+        let rank = |(slot, offset): (usize, Vec2)| {
+            if slot.is_multiple_of(128) && expired(search.deadline) {
                 return None;
             }
             let pressure = planes
@@ -222,9 +230,21 @@ fn choices(
                 .map(|plane| offset.as_dvec2().dot(plane.normal) + plane.support)
                 .fold(0.0, f64::max);
             slots.push(Slot { offset, pressure });
+            Some(())
+        };
+        if let Some(offsets) = cached {
+            offsets.iter().copied().enumerate().try_for_each(rank)?;
+        } else {
+            lattice
+                .chain(cell.offsets.iter().copied())
+                .enumerate()
+                .try_for_each(rank)?;
+            slots.sort_unstable_by(|a, b| order(a.offset, b.offset));
+            slots.dedup_by(|a, b| a.offset == b.offset);
+            if let Some(cache) = cache {
+                cache.get_or_init(|| slots.iter().map(|s| s.offset).collect());
+            }
         }
-        slots.sort_unstable_by(|a, b| order(a.offset, b.offset));
-        slots.dedup_by(|a, b| a.offset == b.offset);
         let (_, last, _) = slots.select_nth_unstable_by(count - 1, |a, b| {
             a.pressure.total_cmp(&b.pressure)
         });
@@ -280,6 +300,9 @@ impl Search<'_> {
     // Run once on entry to a quiet interval. The return traverses the
     // same segments in reverse and needs exactly the same number of ticks.
     pub(super) fn quiet(&self, mut score: f32, travel: usize) -> Option<Route> {
+        if score >= self.target.ceiling() {
+            return None;
+        }
         let base = self.base;
         let mut children = vec![Vec::new(); base.cells.len()];
         let mut counts = Vec::with_capacity(base.cells.len());
@@ -345,6 +368,7 @@ impl Search<'_> {
 
 pub(super) struct Search<'a> {
     pub(super) layout: &'a Layout,
+    pub(super) offsets: &'a [Offsets],
     pub(super) base: &'a Pose,
     pub(super) current: &'a Pose,
     pub(super) target: Target,
@@ -365,18 +389,13 @@ impl Search<'_> {
             score = self.target.score(self.base);
             best = Some(self.base.clone());
         }
+        let ceiling = self.target.ceiling();
         for fraction in [0.75, 0.0, 1.0, 0.35, 0.9, 0.55] {
-            if expired(self.deadline) {
+            if score >= ceiling || expired(self.deadline) {
                 break;
             }
             let sites = self.base.spread(self.target, fraction);
-            let Some(candidate) = self.current.refill(
-                self.base,
-                self.layout,
-                &sites,
-                self.target,
-                self.deadline,
-            ) else {
+            let Some(candidate) = self.current.refill(self, &sites) else {
                 continue;
             };
             let next = self.target.score(&candidate);

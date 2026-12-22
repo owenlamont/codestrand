@@ -364,7 +364,7 @@ impl Tracks {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 struct Counts {
     attempts: usize,
     accepted: usize,
@@ -381,6 +381,21 @@ struct Counts {
 }
 
 impl Counts {
+    fn include(&mut self, other: &Self) {
+        self.attempts += other.attempts;
+        self.accepted += other.accepted;
+        self.opening += other.opening;
+        self.resize += other.resize;
+        self.timed += other.timed;
+        self.storage += other.storage;
+        self.size += other.size;
+        self.short += other.short;
+        self.warm += other.warm;
+        self.improved += other.improved;
+        self.staged += other.staged;
+        self.longest = self.longest.max(other.longest);
+    }
+
     fn record(&mut self, travel: usize, opening: bool) {
         self.accepted += 1;
         self.longest = self.longest.max(travel);
@@ -461,7 +476,94 @@ struct Allowance {
     stats: Counts,
 }
 
+// Resizes in a still interval depend on the previous destination. Separate
+// intervals always start at their own captured pose, even within one repository.
+struct Job<'a> {
+    run: Still,
+    targets: &'a [Resize],
+    target: Target,
+    repo: usize,
+    last: bool,
+    exit: usize,
+    moves: Vec<Move>,
+    budget: Allowance,
+    reserved: u128,
+}
+
+impl Job<'_> {
+    fn solve(&mut self, layout: &Layout, ticks: usize) {
+        self.run.plan(
+            layout,
+            self.targets,
+            self.target,
+            &mut self.moves,
+            &mut self.budget,
+            self.last,
+        );
+        if self.last
+            && self.exit < ticks
+            && let Some(last) = self.moves.last_mut()
+            && last.end == self.exit
+        {
+            last.end = ticks;
+        }
+    }
+
+    fn commit(self, rows: &mut [Vec<Move>], budget: &mut Allowance) {
+        budget.bytes -= self.reserved - self.budget.bytes;
+        budget.stats.include(&self.budget.stats);
+        let row = &mut rows[self.repo];
+        let first = row.len();
+        row.extend(self.moves.into_iter().map(|mut m| {
+            m.first += first;
+            m
+        }));
+    }
+}
+
+fn flush(
+    jobs: &mut Vec<Job<'_>>,
+    layout: &Layout,
+    ticks: usize,
+    rows: &mut [Vec<Move>],
+    budget: &mut Allowance,
+) {
+    use rayon::prelude::*;
+    jobs.par_iter_mut().for_each(|job| job.solve(layout, ticks));
+    for job in jobs.drain(..) {
+        job.commit(rows, budget);
+    }
+}
+
 impl Still {
+    fn space(cells: usize, files: usize) -> (u128, u128) {
+        // A retained pose owns one point per file and a slice for every cell.
+        // Search also holds the ranked candidates, indices and swept edges.
+        let retained = (size_of::<Pose>()
+            + 2 * size_of::<usize>()
+            + size_of::<super::Cell>() * cells
+            + size_of::<Vec2>() * files
+            + 2 * size_of::<Move>()) as u128;
+        let scratch = retained * 4 + super::search::working_bytes(cells, files);
+        (retained, scratch)
+    }
+
+    // One destination per resize and at most one opening waypoint. Allow
+    // space for the base, the five-pose warm search and the temporary row.
+    fn reservation(&self, resizes: usize) -> u128 {
+        let cells = self.sites.len();
+        let files = self.sites.iter().map(|s| s.files).sum::<usize>();
+        if cells > MAX_SEARCH_SITES || files > MAX_SEARCH_FILES {
+            return 0;
+        }
+        let (retained, scratch) = Self::space(cells, files);
+        scratch
+            + super::search::cache_bytes(cells, files)
+            + super::search::warm_bytes(cells, files)
+            + (resizes as u128 + 7) * retained
+            + (resizes as u128 + 4) * 2 * size_of::<Move>() as u128
+    }
+
     fn choose(
         &self,
         search: &Search<'_>,
@@ -526,15 +628,8 @@ impl Still {
             budget.stats.size += 1;
             return;
         }
-        // A retained pose owns one point per file and a slice for every cell.
-        // Search also holds the ranked candidates, indices and swept edges.
         let cells = self.sites.len();
-        let retained = (size_of::<Pose>()
-            + 2 * size_of::<usize>()
-            + size_of::<super::Cell>() * cells
-            + size_of::<Vec2>() * files
-            + 2 * size_of::<Move>()) as u128;
-        let scratch = retained * 4 + super::search::working_bytes(cells, files);
+        let (retained, scratch) = Self::space(cells, files);
         if scratch > budget.bytes {
             budget.stats.storage += 1;
             return;
@@ -545,6 +640,11 @@ impl Still {
         let mut free = self.start;
         let mut via = None;
         let mut deadline = None;
+        let offsets = if self.reservation(targets.len()) <= budget.bytes {
+            vec![super::search::Offsets::new(); cells]
+        } else {
+            Vec::new()
+        };
         for (index, resize) in targets.iter().enumerate() {
             let start = resize.tick.max(free);
             // Coalesce resizes during an earlier move. Refit its most recent
@@ -563,6 +663,7 @@ impl Still {
             deadline = budget.duration.and_then(|d| Instant::now().checked_add(d));
             target.tile = resize.tile;
             let search = Search {
+                offsets: &offsets,
                 layout,
                 base: &base,
                 current: &current,
@@ -679,7 +780,40 @@ impl Packing {
             bytes: available,
             stats,
         };
-        for (repo, runs) in survey.runs.into_iter().enumerate() {
+        self.plan_intervals(
+            survey.runs,
+            &targets,
+            layout,
+            geometry,
+            &mut rows,
+            &mut budget,
+        );
+        budget.stats.report();
+        if budget.stats.accepted == 0 {
+            return;
+        }
+        self.reserve_paths(&rows, pad);
+        self.refits = Tracks {
+            rows: rows.into(),
+            bytes: available - budget.bytes + overhead,
+        };
+    }
+
+    fn plan_intervals(
+        &self,
+        runs: Vec<Vec<Still>>,
+        targets: &[Vec<Resize>],
+        layout: &Layout,
+        geometry: crate::theme::Geometry,
+        rows: &mut [Vec<Move>],
+        budget: &mut Allowance,
+    ) {
+        let ticks = self.inputs.len();
+        let capacity = rayon::current_num_threads().saturating_mul(8);
+        let job_bytes = (capacity * size_of::<Job<'_>>()) as u128;
+        let mut jobs = Vec::new();
+        let mut queued = 0;
+        for (repo, runs) in runs.into_iter().enumerate() {
             let resizes = &targets[repo];
             let exit = self
                 .exits
@@ -711,32 +845,47 @@ impl Packing {
                 if last && exit < run.end {
                     run.end = exit;
                 }
-                run.plan(
-                    layout,
-                    &resizes[first..until],
-                    target,
-                    &mut rows[repo],
-                    &mut budget,
-                    last,
-                );
-                if last
-                    && exit < self.inputs.len()
-                    && let Some(last) = rows[repo].last_mut()
-                    && last.end == exit
+                let targets = &resizes[first..until];
+                let reserved = run.reservation(targets.len());
+                if jobs.len() == capacity
+                    || queued + reserved + job_bytes > budget.bytes
                 {
-                    last.end = self.inputs.len();
+                    flush(&mut jobs, layout, ticks, rows, budget);
+                    queued = 0;
                 }
+                let serial = reserved + job_bytes > budget.bytes;
+                let bytes = if serial { budget.bytes } else { reserved };
+                let mut job = Job {
+                    run,
+                    targets,
+                    target,
+                    repo,
+                    last,
+                    exit,
+                    moves: Vec::new(),
+                    budget: Allowance {
+                        duration: budget.duration,
+                        bytes,
+                        stats: Counts::default(),
+                    },
+                    reserved: bytes,
+                };
+                if serial {
+                    // Give one large interval the entire remaining allowance,
+                    // exactly as in serial planning. No worker reserves it twice.
+                    jobs = Vec::new();
+                    job.solve(layout, ticks);
+                    job.commit(rows, budget);
+                    continue;
+                }
+                if jobs.capacity() == 0 {
+                    jobs.reserve_exact(capacity);
+                }
+                jobs.push(job);
+                queued += reserved;
             }
         }
-        budget.stats.report();
-        if budget.stats.accepted == 0 {
-            return;
-        }
-        self.reserve_paths(&rows, pad);
-        self.refits = Tracks {
-            rows: rows.into(),
-            bytes: available - budget.bytes + overhead,
-        };
+        flush(&mut jobs, layout, ticks, rows, budget);
     }
 
     fn reserve_paths(&mut self, rows: &[Vec<Move>], pad: Vec2) {
@@ -856,6 +1005,7 @@ mod tests {
             geometry.file_max.y,
         );
         let search = Search {
+            offsets: &[],
             layout: &layout,
             base: &base,
             current: &base,
@@ -970,6 +1120,77 @@ mod tests {
         layout.dirs[1].live = false;
         tracks.apply(&mut layout, 16);
         assert_eq!(layout.refitted, [] as [(usize, Vec2); 0]);
+    }
+
+    #[test]
+    fn two_intervals_commit_in_order_with_the_serial_budget_and_offsets() {
+        let paths = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let mut layout = Layout::planned_paths(&paths, 0);
+        for path in paths {
+            layout.add(path, 0.0, 0);
+        }
+        layout.settle(1, 1.0 / 60.0);
+        let tile = box_at(Vec2::new(500.0, 100.0));
+        let geometry = Theme::neon().geometry();
+        let target = Target::new(tile, false, geometry, geometry.file_max.y);
+        let targets = [Resize { tick: 0, tile }];
+        let allowance = |bytes| Allowance {
+            duration: None,
+            bytes,
+            stats: Counts::default(),
+        };
+        let mut jobs: Vec<_> = [0, 600]
+            .map(|start| {
+                let run = Still {
+                    start,
+                    end: start + 600,
+                    sites: Box::new([Site {
+                        id: 0,
+                        point: layout.dir(0).position,
+                        files: 8,
+                        slots: Slots::default(),
+                    }]),
+                    scale: layout.dir(0).file_scale,
+                };
+                let reserved = run.reservation(1);
+                Job {
+                    run,
+                    targets: &targets,
+                    target,
+                    repo: 0,
+                    last: false,
+                    exit: 1200,
+                    moves: Vec::new(),
+                    budget: allowance(reserved),
+                    reserved,
+                }
+            })
+            .into();
+        let mut serial = Vec::new();
+        let mut expected = allowance(1 << 20);
+        for job in &jobs {
+            job.run
+                .plan(&layout, &targets, target, &mut serial, &mut expected, false);
+        }
+        let mut rows = [Vec::new()];
+        let mut budget = allowance(1 << 20);
+        flush(&mut jobs, &layout, 1200, &mut rows, &mut budget);
+        assert_eq!(budget.bytes, expected.bytes);
+        assert_eq!(budget.stats, expected.stats);
+        assert_eq!(rows[0].len(), 4);
+        assert_eq!(rows[0].len(), serial.len());
+        for (actual, expected) in rows[0].iter().zip(&serial) {
+            assert_eq!(
+                (actual.first, actual.start, actual.arrive, actual.end),
+                (
+                    expected.first,
+                    expected.start,
+                    expected.arrive,
+                    expected.end
+                )
+            );
+            assert_eq!(actual.to.cells[0].offsets, expected.to.cells[0].offsets);
+        }
     }
 
     #[test]

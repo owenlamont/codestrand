@@ -209,6 +209,7 @@ impl Pose {
         let geometry = crate::theme::Theme::neon().geometry();
         let target = Target::new(tile, false, geometry, geometry.file_max.y);
         let search = search::Search {
+            offsets: &[],
             layout,
             base: self,
             current,
@@ -266,6 +267,10 @@ impl Target {
             size
         }
     }
+    fn ceiling(self) -> f32 {
+        fit::inset(self.tile.usable(), f32::INFINITY)
+    }
+
     fn score(self, pose: &Pose) -> f32 {
         let (a, b) = pose.outline(self.pad);
         let axis = |p: Vec2| if self.rotated { p.perp() } else { p };
