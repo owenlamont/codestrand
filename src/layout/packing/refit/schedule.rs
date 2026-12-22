@@ -16,6 +16,24 @@ struct Observation {
 }
 
 impl Observation {
+    fn slot_bytes(files: usize) -> u128 {
+        ((4 * files + 8) * size_of::<usize>()) as u128
+    }
+
+    fn discard_latest(&mut self, remaining: &mut u128, bytes: &mut u128) {
+        // The survey owns all references until planning starts. A map still
+        // shared with the current pose or a saved interval stays charged.
+        for site in self.latest.drain(..) {
+            if let Some(ids) = site.slots.0
+                && Arc::strong_count(&ids) == 1
+            {
+                let cost = Self::slot_bytes(site.files);
+                *remaining += cost;
+                *bytes -= cost;
+            }
+        }
+    }
+
     fn slots(
         &self,
         id: usize,
@@ -34,7 +52,7 @@ impl Observation {
         }
         // Charge a changed map once. Observations and all poses
         // in a run share its allocation. Include the temporary Vec.
-        let cost = ((4 * dir.files + 8) * size_of::<usize>()) as u128;
+        let cost = Self::slot_bytes(dir.files);
         *remaining = remaining.checked_sub(cost)?;
         *bytes += cost;
         Some(Slots::capture(dir))
@@ -95,7 +113,7 @@ impl Survey {
             return;
         }
         for obs in &mut self.observations {
-            obs.latest.clear();
+            obs.discard_latest(&mut self.remaining, &mut self.bytes);
             obs.busy = false;
         }
         for id in &layout.fading {
@@ -124,7 +142,7 @@ impl Survey {
         }
         for (repo, obs) in self.observations.iter_mut().enumerate() {
             if obs.busy {
-                obs.latest.clear();
+                obs.discard_latest(&mut self.remaining, &mut self.bytes);
             }
             let scale = obs
                 .latest
@@ -588,10 +606,15 @@ impl Packing {
         survey.finish(self.inputs.len());
         let width = self.rotated.len();
         let mut available = memory.saturating_sub(survey.bytes);
-        let mut stats = Counts::default();
         let overhead =
             (width * (size_of::<Vec<Move>>() + size_of::<Vec<Resize>>())) as u128;
-        if survey.limited || overhead > available {
+        // An exhausted survey still has complete intervals. Each one
+        // returns to the base pose before its recorded end.
+        let mut stats = Counts {
+            storage: usize::from(survey.limited),
+            ..Default::default()
+        };
+        if overhead > available {
             stats.storage += 1;
             stats.report();
             return;
@@ -759,6 +782,35 @@ mod tests {
         assert!(target.score(&route.end) > score);
         assert!(route.duration(&base) <= 600);
         assert!(search.quiet(score, 1).is_none());
+    }
+
+    #[test]
+    fn discarded_sparse_samples_do_not_exhaust_the_survey() {
+        let mut layout = Layout::planned_paths(&["a", "b", "c", "other/file"], 0);
+        for path in ["a", "b", "c", "other/file"] {
+            layout.add(path, 0.0, 0);
+        }
+        layout.settle(1, 1.0 / 60.0);
+        layout.remove("b", 0.0, 0);
+        layout.settle(1, 1.0 / 60.0);
+        let geometry = Theme::neon().geometry();
+        layout.repositories = layout
+            .region_sample(&[true])
+            .regions(&["repo".into()], geometry);
+        let mut survey = Survey::new(&layout, 4096, 1024);
+        let available = survey.remaining;
+        layout.dirs[1].shifting = 1;
+        for tick in 0..100 {
+            survey.observe(&layout, tick);
+        }
+        assert_eq!(survey.remaining, available);
+        layout.dirs[1].shifting = 0;
+        survey.observe(&layout, 100);
+        survey.observe(&layout, 101);
+        survey.finish(200);
+        assert!(!survey.limited);
+        assert_eq!(survey.runs[0][0].start, 100);
+        assert!(survey.runs[0][0].sites[0].slots.0.is_some());
     }
 
     #[test]
