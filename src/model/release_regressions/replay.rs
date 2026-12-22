@@ -516,7 +516,9 @@ impl Audit {
                 .iter()
                 .any(|&(birth, ready, _)| birth == repo && tick <= ready)
                 || sim.packing.exchanging(tile_tick, repo);
-            let visible = layout.repositories[repo].tile.is_some();
+            // The closing rectangle outlives the archived repository's last glyph.
+            let visible = layout.repositories[repo].tile.is_some()
+                && sim.repository_effect(repo).1 > 0.0;
             state.sample(tick, visible, placing, &mut self.report);
         }
         let mut minimum = (f32::INFINITY, 0);
@@ -1120,6 +1122,28 @@ fn swept_tile_overlap((a0, a1): (Tile, Tile), (b0, b1): (Tile, Tile)) -> bool {
 fn ground_rect(tile: Tile) -> Rect {
     let corners = tile.ground();
     Rect::from_corners(corners[0], corners[2])
+}
+
+#[test]
+fn an_invisible_archive_does_not_count_towards_glyph_coverage() {
+    let events = vec![
+        write(0, 0, ["departing.rs".into()]),
+        write(1, 0, ["staying.rs".into()]),
+    ];
+    let mut sim = playback(events, [true, false]);
+    let mut audit = Audit::default();
+    let mut closing = 0;
+    for frame in 0..=u32::try_from(sim.end_tick()).unwrap() {
+        sim.advance_to(frame, 60);
+        audit.measure_glyphs(&sim);
+        if sim.layout().repositories[0].tile.is_some()
+            && sim.repository_effect(0).1 == 0.0
+        {
+            closing += 1;
+            assert!(!audit.settlement[0].settled(), "closing frame {frame}");
+        }
+    }
+    assert!(closing > 0);
 }
 
 #[test]
