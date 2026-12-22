@@ -1806,3 +1806,63 @@ fn an_author_left_behind_by_its_seat_catches_up_along_the_gutters() {
     )
     .unwrap();
 }
+
+/// Thirteen repositories trade rank without reorder lag, so playback animates while
+/// commits pause.
+fn replay_changing_ranks(tree: TreeShape) {
+    let history = History {
+        repositories: 13,
+        files_per_repo: 21,
+        skew: Skew::ChangingRank,
+        archive: 2,
+        shared_contributor: false,
+        writes: vec![
+            13, 0, 5, 13, 14, 9, 4, 8, 15, 13, 10, 8, 5, 2, 2, 14, 12, 3, 9, 11, 13, 1,
+            15, 0, 13, 13, 6, 13, 13, 1, 8, 0, 15, 0, 11, 6, 11, 5, 14, 14,
+        ],
+    };
+    let variation = Variation {
+        tree,
+        playback: PlaybackVariation {
+            contributors_per_repo: 12,
+            seconds_per_day: 0.35,
+            max_idle_seconds: 0.75,
+            avatar_max_speed: 480.0,
+            avatar_size: 0.5,
+            gutter: 20.0,
+            fragment_speed: 1.0,
+            bot_travel: BotTravel::Walk,
+            uncapped_walk: false,
+            shared_bot: true,
+        },
+        names: Names {
+            labels: (0..13).map(|i| format!("R{i}")).collect(),
+            segments: (0..6).map(|i| format!("s{i}")).collect(),
+            authors: (0..11).map(|i| format!("A{i}")).collect(),
+        },
+        simultaneous_births: false,
+        window_seconds: Some(8.0),
+        max_reorder_lag: 0,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+    replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
+}
+
+#[test]
+fn a_refit_is_skipped_when_playback_has_not_reached_its_departing_pose() {
+    replay_changing_ranks(TreeShape {
+        branches: 15,
+        max_depth: 5,
+        suffix_offset: 10,
+    });
+}
+
+#[test]
+fn a_tiny_tile_keeps_file_ownership_within_placement_rounding() {
+    replay_changing_ranks(TreeShape {
+        branches: 4,
+        max_depth: 2,
+        suffix_offset: 0,
+    });
+}

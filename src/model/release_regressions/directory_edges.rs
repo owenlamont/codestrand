@@ -193,9 +193,15 @@ fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseEr
                 );
             }
             let delta = other.position.as_dvec2() - own;
-            let reach = (centre - own).dot(delta) + half * delta.abs().element_sum();
+            let span = delta.abs().element_sum();
+            let reach = (centre - own).dot(delta) + half * span;
+            // Single-precision placement moves each point by half an ulp at most.
+            let rounding = 8.0
+                * f64::from(f32::EPSILON)
+                * centre.abs().max(own.abs()).max_element()
+                * span;
             proptest::prop_assert!(
-                2.0 * reach < delta.length_squared(),
+                2.0 * reach < delta.length_squared() + rounding,
                 "tick {}: file {} in {} has a corner outside its cell towards {}",
                 tick,
                 id,

@@ -12,6 +12,8 @@ const CADENCE: f32 = 0.5;
 const HORIZON: f32 = 5.0;
 /// Seconds before a drifting base gets another departure attempt.
 const RETRY: f32 = 2.0;
+/// The largest gap between playback and a departing pose that reads as no jump.
+const SEAM: f32 = 1e-4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Claim {
@@ -378,11 +380,21 @@ impl Tracks {
                 .get(repo + 1)
                 .map_or(layout.dir_count(), |p| p.0);
             let live = layout.dirs[start..end].iter().filter(|d| d.live).count();
+            // Playback animates through commit pauses, so its tile may not have
+            // reached the pose a refit departs from.
+            let departs = moves[motion.first].start == tick;
             // A directory may retire early, and a deleted file may leave late.
             let mut shown = 0;
             if pose.cells.iter().enumerate().all(|(site, cell)| {
                 let dir = layout.dir(cell.id);
                 shown += usize::from(dir.live);
+                if departs
+                    && dir.live
+                    && (dir.position.distance(cell.point) > SEAM
+                        || (dir.file_scale - pose.scale).abs() > SEAM)
+                {
+                    return false;
+                }
                 let files = cell.offsets.len();
                 let covered = |(slot, file): (usize, &Option<u64>)| {
                     file.is_none()
