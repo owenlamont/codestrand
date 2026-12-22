@@ -6,9 +6,6 @@ fn count(n: usize) -> f64 {
     f64::from(u32::try_from(n).expect("bounded refit"))
 }
 
-// Keep the cyclic gaps between siblings, including the gap across the parent,
-// close to a full turn divided equally among the children. The normalised
-// deviations let a crowded fan and a sparse one use the same objective.
 fn spacing(origin: DVec2, a: DVec2, b: DVec2, step: f64) -> (f64, DVec2, DVec2) {
     let u = a - origin;
     let v = b - origin;
@@ -43,8 +40,6 @@ impl Preferences {
         Self { children, area }
     }
 
-    // A subtree's squared radius grows with its area. The same extra unit of
-    // edge length costs more for a small leaf than for a large branch.
     fn cost(&self, sites: &[DVec2], gradient: &mut [DVec2]) -> f64 {
         let mut sum = 0.0;
         for (i, children) in self.children.iter().enumerate() {
@@ -73,8 +68,6 @@ impl Preferences {
     }
 }
 
-// Do not move a point that sets the size of the pose or its padded box.
-// Other points may move only inside those exact same bounds.
 fn pinned(cell: &Cell, pose: &Pose, pad: Vec2, bounds: (Vec2, Vec2)) -> bool {
     let (low, high) = bounds;
     let radius = NODE_RADIUS * pose.scale;
@@ -94,8 +87,6 @@ fn pinned(cell: &Cell, pose: &Pose, pad: Vec2, bounds: (Vec2, Vec2)) -> bool {
 }
 
 impl Pose {
-    // Take a downhill step only after all primary moves have been chosen.
-    // Slots move with their site. The caller checks travel and both swept legs.
     pub(super) fn balanced(
         &self,
         pad: Vec2,

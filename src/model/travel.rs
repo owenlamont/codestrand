@@ -847,8 +847,6 @@ fn capture_poses(capture: &mut Capture, state: &super::State) {
     for (index, avatar) in state.avatars.iter().enumerate() {
         let visible = avatar.slot_presence > 0.0;
         let actual = slots::field_point(avatar.position);
-        // During a cast the ring holds its members even when the tile moves
-        // their nominal slots. They depart from the dock after the cast.
         let seated = avatar.slot.as_ref().is_some_and(|slot| {
             state.casting_ring_seat(index).is_some()
                 || actual.distance(slot.point) < NETWORK_EPSILON
@@ -1938,8 +1936,6 @@ mod tests {
         let slot = sim.state.avatars[1].slot.as_ref().unwrap();
         let normal = slots::world(slot.centre()) - slots::world(slot.point);
         assert!(normal.length() > 0.0);
-        // Leave from the gutter beside the departing member. Routing via the
-        // group's centre would send this walk through the stationary lead.
         let gutter = field_rect(sim.state.layout.repositories[0].gutter.unwrap());
         let source = nearest_gutter_edge(slot.point, gutter);
         let destination =

@@ -81,8 +81,6 @@ pub(super) fn anchored_scale(
     anchored_at(tile, points, height, anchor, low.midpoint(high))
 }
 
-// Allow a one-pixel margin on an equal-area square. Its fractional cost falls
-// as either side grows, even when the other side still limits the uniform fit.
 pub(super) fn inset(tile: Tile, scale: f32) -> f32 {
     let side = tile.pixels().element_product().sqrt();
     scale.min(32.0) * 0.999 * (side / (side + 1.0))

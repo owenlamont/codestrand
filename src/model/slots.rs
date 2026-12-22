@@ -688,8 +688,8 @@ impl Simulation {
         let mut preludes = std::mem::take(&mut self.envelope_preludes);
         preludes.resize(self.events.len(), f32::NAN);
         self.prelude_override.clone_from(&self.walk_in);
-        // A pulse from the preceding window can end on this window's first tick.
-        // Keep its service before the local replay drops it.
+        // A pulse from the preceding window can end on this window's first tick, so
+        // keep its service before the local replay drops it.
         let mut lingering: std::collections::BTreeMap<_, _> = self
             .state
             .pulses

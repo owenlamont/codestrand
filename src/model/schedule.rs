@@ -628,9 +628,6 @@ impl Schedule {
         Self::with_padding(events, rate, idle, |_| 0)
     }
 
-    // Directory reservations must follow the same clock as the commits. Service
-    // padding alone omits waits for earlier rays to land. For a selected range,
-    // preserve the gaps in the unselected prefix and suffix.
     pub(super) fn layout_starts(
         &self,
         events: &[Event],

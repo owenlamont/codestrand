@@ -891,9 +891,6 @@ impl Packing {
     }
 }
 
-// Each entry caps the scale now by the space its future tile can provide,
-// plus the permitted movement between the two. Subtracting the accumulated
-// movement lets one sliding minimum serve the entire preview window.
 fn preview_scales(scales: &mut [f32], areas: &[f32], width: usize, ticks: usize) {
     use num_traits::ToPrimitive;
     use std::collections::VecDeque;
@@ -947,7 +944,6 @@ mod tests {
 
     #[test]
     fn a_burst_only_constrains_the_scale_inside_the_preview() {
-        // Two tiles. The first needs a smaller scale in the last frame.
         let mut scales = [2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 0.5, 1.0];
         preview_scales(&mut scales, &[1.0; 8], 2, 2);
         assert_eq!(scales[0], 2.0);

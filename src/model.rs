@@ -3414,8 +3414,8 @@ impl State {
     ) -> f32 {
         let avatar = &self.avatars[author];
         let gutter = self.layout.repositories[repository].gutter;
-        // The previous cast can keep a walker at its source past the planned
-        // departure. Budget the remaining distance from its actual position.
+        // A previous cast can hold a walker past the planned departure, so budget
+        // the remaining distance from its actual position.
         let returning = avatar.repository == repository;
         if (returning || avatar.travelling)
             && avatar.presence > 0.0

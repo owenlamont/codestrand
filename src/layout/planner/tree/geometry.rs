@@ -90,8 +90,8 @@ fn separate(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
         || c.max(d).cmplt(a.min(b)).any()
 }
 
-// Endpoint cells already protect slots whose site projects beyond a segment.
-// For an interior projection, its perpendicular defines an extra half-plane.
+// Endpoint cells protect slots that project beyond a segment, so only an interior
+// projection adds a half-plane.
 pub(in crate::layout) fn edge_normal(
     site: DVec2,
     from: DVec2,

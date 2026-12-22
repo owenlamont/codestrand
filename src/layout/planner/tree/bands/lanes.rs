@@ -2,8 +2,6 @@ use super::super::{HALF, NODE, PITCH};
 use glam::Vec2;
 use num_traits::ToPrimitive;
 
-// Open paired slots either side of the directory. Each ring adds columns
-// along the depth axis, then a row above and below. The prefix never changes.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::layout::planner::tree) struct Lanes {
     pub(super) columns: usize,
@@ -84,10 +82,8 @@ impl Lanes {
         Vec2::new(Self::offset_x(x), y.to_f32().expect("row") * PITCH) + HALF
     }
 
-    // At any other depth, separation d >= x + hypot(x,y) implies
-    // d² + h² >= 2(dx + |h|y) for every possible lateral offset h.
-    // On the same line the bisector needs twice the half-height. A straight
-    // edge can move at most slope * x toward the square before it clears it.
+    // Separation d >= x + hypot(x,y) implies d² + h² >= 2(dx + |h|y) for every
+    // lateral offset h.
     pub(super) fn gaps(self, count: usize, slope: f32) -> Vec2 {
         let size = self.extent(count);
         let margin = PITCH * 0.1;

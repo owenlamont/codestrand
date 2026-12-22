@@ -193,8 +193,8 @@ impl EdgeRoom {
             if p.y < low.y || p.y > high.y || ends.contains(&owner) {
                 continue;
             }
-            // Grow the square until it meets the segment. The separating axes
-            // are the two sides and the edge normal. Leave room for the halo.
+            // The separating axes are the square's two sides and the edge normal, with
+            // room left for the halo.
             let offset = p - a.midpoint(b);
             let axial = (offset.abs() - extent).max_element();
             let normal = edge.perp_dot(offset).abs() / norm;
