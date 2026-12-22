@@ -73,9 +73,11 @@ When qualities conflict, earlier wins; a later one still counts in a lesser form
    never executes code, writes outside the cache and the chosen output, follows a
    symlink out of them, or grows memory or time without bound. Network access needs
    an explicit opt-in. Analysis that hits a bound stops and reports less.
-2. **Viewing experience.** Playback stays clear and comfortable to watch: glyphs as
-   large as the layout rules allow, readable structure, and motion within the motion
-   budget. Speed never buys a less legible, more distracting or nauseating animation.
+2. **Viewing experience.** Playback stays clear and comfortable to watch, judged by how
+   well exported videos meet the [layout targets](#layout-targets) and
+   [motion budget](#motion-budget): glyphs as large as those rules allow, readable
+   structure and smooth motion. Speed never buys a less legible, more distracting or
+   nauseating animation.
 3. **Runtime speed.** A speed claim names its baseline, workload and run-to-run
    variance on a release build; added code must buy more speed than it adds.
 4. **Low peak memory.** When speed wins, report the memory cost.
