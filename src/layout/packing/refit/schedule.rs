@@ -77,7 +77,8 @@ impl Survey {
         }
         for (id, dir) in layout.dirs() {
             let obs = &mut self.observations[dir.repository];
-            obs.busy |= dir.shifting > 0
+            obs.busy |= (dir.files == 0 && dir.children == 0)
+                || dir.shifting > 0
                 || dir.slots.len() != dir.files
                 || dir.file_scale <= 0.0;
             if !obs.busy {
@@ -164,6 +165,7 @@ impl Survey {
 
 #[derive(Clone, Debug)]
 struct Move {
+    first: usize,
     start: usize,
     arrive: usize,
     end: usize,
@@ -191,20 +193,40 @@ pub(in crate::layout::packing) struct Tracks {
 
 impl Tracks {
     pub(in crate::layout::packing) fn apply(&self, layout: &mut Layout, tick: usize) {
-        for moves in self.rows.iter() {
+        for (repo, moves) in self.rows.iter().enumerate() {
             let index = moves.partition_point(|m| m.end <= tick);
             let Some(motion) = moves.get(index).filter(|m| tick >= m.start) else {
                 continue;
             };
-            // A delayed landing can outlive the occupancy forecast.
-            if motion.from.cells.iter().all(|cell| {
-                let dir = layout.dir(cell.id);
-                dir.live
-                    && dir.shifting == 0
-                    && dir.slots.len() == cell.offsets.len()
-                    && dir.files == dir.slots.len()
-            }) {
+            if layout.skipped_refits.get(repo) == Some(&Some(motion.first)) {
+                continue;
+            }
+            // A delayed landing or retirement can leave an extra site in the
+            // paced tree. Every leg, including the return, shares one proof.
+            // Joining midway would jump when that site finally disappears.
+            let base = &moves[motion.first].from;
+            let start = base.cells[0].id;
+            let end = layout
+                .plan
+                .parts
+                .get(repo + 1)
+                .map_or(layout.dir_count(), |p| p.0);
+            let live = layout.dirs[start..end].iter().filter(|d| d.live).count();
+            if live == base.cells.len()
+                && base.cells.iter().all(|cell| {
+                    let dir = layout.dir(cell.id);
+                    dir.live
+                        && dir.position == cell.point
+                        && dir.file_scale.to_bits() == base.scale.to_bits()
+                        && dir.shifting == 0
+                        && dir.slots.len() == cell.offsets.len()
+                        && dir.files == dir.slots.len()
+                })
+            {
                 motion.from.apply(&motion.to, motion.progress(tick), layout);
+            } else {
+                layout.skipped_refits.resize(self.rows.len(), None);
+                layout.skipped_refits[repo] = Some(motion.first);
             }
         }
     }
@@ -391,6 +413,7 @@ impl Still {
             let to = Arc::new(next);
             free = start + travel;
             output.push(Move {
+                first: first_move,
                 start,
                 arrive: free,
                 end: self.end,
@@ -406,6 +429,7 @@ impl Still {
                 let start = self.end - 1 - back;
                 output.last_mut().expect("committed refit").end = start;
                 output.push(Move {
+                    first: first_move,
                     start,
                     arrive: self.end - 1,
                     end: self.end,
@@ -559,6 +583,36 @@ mod tests {
             low: -size / framing::VIEWPORT,
             high: size / framing::VIEWPORT,
         }
+    }
+
+    #[test]
+    fn a_late_branch_retirement_skips_the_whole_refit() {
+        let mut layout = Layout::planned_paths(&["a", "old/b"], 0);
+        layout.add("a", 0.0, 0);
+        layout.settle(1, 1.0 / 60.0);
+        let base = Pose::settled(&layout);
+        let mut next = base.clone();
+        next.cells[0].point += Vec2::X;
+        let tracks = Tracks {
+            rows: vec![vec![Move {
+                first: 0,
+                start: 1,
+                arrive: 31,
+                end: 32,
+                from: Arc::new(base),
+                to: Arc::new(next),
+            }]]
+            .into(),
+            bytes: 0,
+        };
+
+        // The empty branch is visible for longer than the survey predicted.
+        layout.dirs[1].live = true;
+        tracks.apply(&mut layout, 1);
+        assert_eq!(layout.refitted, [] as [(usize, Vec2); 0]);
+        layout.dirs[1].live = false;
+        tracks.apply(&mut layout, 16);
+        assert_eq!(layout.refitted, [] as [(usize, Vec2); 0]);
     }
 
     #[test]

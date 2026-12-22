@@ -327,6 +327,7 @@ pub(super) struct Layout {
     placed: bool,
     reserve_fixed_points: Vec<Option<u32>>,
     refitted: Vec<(usize, Vec2)>,
+    skipped_refits: Vec<Option<usize>>,
 }
 
 impl Layout {
@@ -342,9 +343,10 @@ impl Layout {
             repositories,
             reserve_fixed_points,
             refitted,
+            skipped_refits,
         ) = retained_fields!(self, Self {
             dirs, dir_index, files, fading, file_index, file_index_capacity, plan,
-            repositories, reserve_fixed_points, refitted; next_id, revision, placed,
+            repositories, reserve_fixed_points, refitted, skipped_refits; next_id, revision, placed,
         });
         buffer_bytes::<Dir>(dirs.capacity())
             + dirs.iter().map(Dir::replay_bytes).sum::<u128>()
@@ -369,6 +371,7 @@ impl Layout {
                 .sum::<u128>()
             + buffer_bytes::<Option<u32>>(reserve_fixed_points.capacity())
             + buffer_bytes::<(usize, Vec2)>(refitted.capacity())
+            + buffer_bytes::<Option<usize>>(skipped_refits.capacity())
     }
 }
 
@@ -451,6 +454,7 @@ impl Layout {
             placed: false,
             reserve_fixed_points: Vec::new(),
             refitted: Vec::new(),
+            skipped_refits: Vec::new(),
         }
     }
 
