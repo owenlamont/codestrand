@@ -138,10 +138,11 @@ growing a cell. Scale uniformly, including during transitions. At equal glyph
 size prefer even sibling angles and shorter edges to smaller subtrees.
 
 When a settled tile grows on either axis, try to fit its tree to the new space.
-Between edits, try one solve from the settled positions. Preserve vacant slot
+Try one solve from the current positions, while commits arrive. Preserve vacant slot
 IDs and allow one waypoint for files that need a detour. Keep the old arrangement
-unless a larger glyph fits. Check every leg and allow time to return before the
-next change to the tree.
+unless a larger glyph fits. Check every leg. Rays follow moving slots. A file that
+arrives during a refit joins its target and flies to its moving slot; a deleted file
+leaves the target. Land before a directory is born or removed.
 
 Settled files must stay distinct. Files in one directory may overlap only while
 repositioning within a tile. Keep their full local width as
