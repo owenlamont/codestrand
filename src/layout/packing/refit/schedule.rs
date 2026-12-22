@@ -1,6 +1,6 @@
 use super::{
-    Arc, Duration, Instant, Layout, Packing, Pose, Site, Target, Tile, Vec2, outline,
-    search::Search,
+    Arc, Duration, Instant, Layout, Packing, Pose, Site, Slots, Target, Tile, Vec2,
+    outline, search::Search,
 };
 use crate::layout::planner::{MAX_SEARCH_FILES, MAX_SEARCH_SITES};
 use crate::model::Time;
@@ -12,6 +12,32 @@ struct Observation {
     first: usize,
     scale: f32,
     busy: bool,
+}
+
+impl Observation {
+    fn slots(
+        &self,
+        id: usize,
+        dir: &super::Dir,
+        remaining: &mut u128,
+        bytes: &mut u128,
+    ) -> Option<Slots> {
+        if dir.slots.len() == dir.files {
+            return Some(Slots::default());
+        }
+        if let Some(old) = self.current.get(self.latest.len())
+            && old.id == id
+            && old.slots.matches(dir)
+        {
+            return Some(old.slots.clone());
+        }
+        // Charge a changed map once. Observations and all poses
+        // in a run share its allocation. Include the temporary Vec.
+        let cost = ((4 * dir.files + 8) * size_of::<usize>()) as u128;
+        *remaining = remaining.checked_sub(cost)?;
+        *bytes += cost;
+        Some(Slots::capture(dir))
+    }
 }
 
 struct Still {
@@ -62,7 +88,7 @@ impl Survey {
     }
 
     // A resize must fit between changes to the live tree. Sample only directory
-    // IDs, centres and slot counts. The grid reconstructs every settled offset.
+    // IDs, centres and occupied slots. The grid reconstructs every settled offset.
     pub(crate) fn observe(&mut self, layout: &Layout, tick: usize) {
         if self.limited {
             return;
@@ -79,15 +105,21 @@ impl Survey {
             let obs = &mut self.observations[dir.repository];
             obs.busy |= (dir.files == 0 && dir.children == 0)
                 || dir.shifting > 0
-                || dir.slots.len() != dir.files
                 || dir.file_scale <= 0.0;
-            if !obs.busy {
-                obs.latest.push(Site {
-                    id,
-                    point: dir.position,
-                    files: dir.files,
-                });
+            if obs.busy {
+                continue;
             }
+            let Some(slots) = obs.slots(id, dir, &mut self.remaining, &mut self.bytes)
+            else {
+                self.limited = true;
+                return;
+            };
+            obs.latest.push(Site {
+                slots,
+                id,
+                point: dir.position,
+                files: dir.files,
+            });
         }
         for (repo, obs) in self.observations.iter_mut().enumerate() {
             if obs.busy {
@@ -219,8 +251,8 @@ impl Tracks {
                         && dir.position == cell.point
                         && dir.file_scale.to_bits() == base.scale.to_bits()
                         && dir.shifting == 0
-                        && dir.slots.len() == cell.offsets.len()
-                        && dir.files == dir.slots.len()
+                        && dir.files == cell.offsets.len()
+                        && cell.slots.matches(dir)
                 })
             {
                 motion.from.apply(&motion.to, motion.progress(tick), layout);
@@ -586,6 +618,50 @@ mod tests {
     }
 
     #[test]
+    fn a_refit_uses_the_occupied_slots_on_both_sides_of_a_gap() {
+        let paths = ["first", "removed", "last"];
+        let mut layout = Layout::planned_paths(&paths, 0);
+        for path in paths {
+            layout.add(path, 0.0, 0);
+        }
+        layout.settle(1, 1.0 / 60.0);
+        layout.remove("removed", 0.0, 0);
+        layout.settle(1, 1.0 / 60.0);
+        let geometry = Theme::neon().geometry();
+        layout.repositories = layout
+            .region_sample(&[true])
+            .regions(&["repo".into()], geometry);
+        let mut survey = Survey::new(&layout, 1 << 20, 1024);
+        survey.observe(&layout, 0);
+        survey.observe(&layout, 1);
+        survey.finish(120);
+        let run = &survey.runs[0][0];
+        let base = Pose::capture(&layout, &run.sites, run.scale);
+        let dir = layout.dir(0);
+        assert_eq!(
+            &*base.cells[0].offsets,
+            &[dir.grid.offset(0), dir.grid.offset(2)]
+        );
+        let mut new = base.clone();
+        new.cells[0].offsets.swap(0, 1);
+        base.apply(&new, 1.0, &mut layout);
+        let last = layout.file_identity("last").unwrap();
+        assert_eq!(
+            layout.file(last).unwrap().slot_offset,
+            base.cells[0].offsets[0]
+        );
+        layout.restore_refits();
+        assert_eq!(layout.file(last).unwrap().slot, 2);
+        assert_eq!(
+            layout.file(last).unwrap().slot_offset,
+            base.cells[0].offsets[1]
+        );
+        let file = layout.add("replacement", 0.0, 0);
+        assert_eq!(layout.file(file).unwrap().slot, 1);
+        assert!(!base.cells[0].slots.matches(layout.dir(0)));
+    }
+
+    #[test]
     fn a_late_branch_retirement_skips_the_whole_refit() {
         let mut layout = Layout::planned_paths(&["a", "old/b"], 0);
         layout.add("a", 0.0, 0);
@@ -630,6 +706,7 @@ mod tests {
                 id: 0,
                 point: layout.dir(0).position,
                 files: 8,
+                slots: Slots::default(),
             }]),
             scale: layout.dir(0).file_scale,
         };

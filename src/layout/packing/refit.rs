@@ -1,7 +1,7 @@
 //! Resize a settled tree without changing ownership, slot identity or branch order.
 use super::{Packing, Tile, fit};
 use crate::layout::{
-    GLYPH_SCALE, Layout, MAX_ACCELERATION, MAX_SPEED, NODE_RADIUS, outline,
+    Dir, GLYPH_SCALE, Layout, MAX_ACCELERATION, MAX_SPEED, NODE_RADIUS, outline,
 };
 use glam::Vec2;
 use std::{
@@ -17,11 +17,47 @@ pub(super) use schedule::Tracks;
 
 const HALF: f32 = crate::theme::GLYPH_WIDTH * GLYPH_SCALE * 0.5;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+// Only sparse cells need a map from occupied positions to logical slots.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Slots(Option<Arc<[usize]>>);
+
+impl Slots {
+    fn matches(&self, dir: &Dir) -> bool {
+        match &self.0 {
+            None => dir.slots.len() == dir.files,
+            Some(ids) => {
+                ids.len() == dir.files
+                    && ids
+                        .iter()
+                        .all(|&id| dir.slots.get(id).is_some_and(Option::is_some))
+            }
+        }
+    }
+
+    fn capture(dir: &Dir) -> Self {
+        if dir.slots.len() == dir.files {
+            return Self::default();
+        }
+        Self(Some(
+            dir.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| slot.map(|_| i))
+                .collect(),
+        ))
+    }
+
+    fn index(&self, i: usize) -> usize {
+        self.0.as_ref().map_or(i, |ids| ids[i])
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct Site {
     id: usize,
     point: Vec2,
     files: usize,
+    slots: Slots,
 }
 
 #[derive(Clone, Debug)]
@@ -29,7 +65,8 @@ struct Cell {
     id: usize,
     parent: Option<usize>,
     point: Vec2,
-    // Indexed by the logical slot, including slots retained after an earlier refit.
+    slots: Slots,
+    // One offset per occupied slot, in logical slot order.
     offsets: Box<[Vec2]>,
 }
 
@@ -56,7 +93,10 @@ impl Pose {
                     id: site.id,
                     parent,
                     point: site.point,
-                    offsets: (0..site.files).map(|k| dir.grid.offset(k)).collect(),
+                    slots: site.slots.clone(),
+                    offsets: (0..site.files)
+                        .map(|k| dir.grid.offset(site.slots.index(k)))
+                        .collect(),
                 }
             })
             .collect();
@@ -116,11 +156,8 @@ impl Pose {
             let dir = &mut layout.dirs[a.id];
             layout.refitted.push((a.id, dir.position));
             dir.position = a.point.lerp(b.point, eased);
-            for (index, &id) in dir.slots.iter().enumerate() {
-                let file = layout
-                    .files
-                    .get_mut(&id.expect("settled slot"))
-                    .expect("live file");
+            for (index, id) in dir.slots.iter().flatten().enumerate() {
+                let file = layout.files.get_mut(id).expect("live file");
                 let from = a.offsets[index];
                 let end = b.offsets[index];
                 file.slot_offset = end;
@@ -154,6 +191,7 @@ impl Pose {
                 id,
                 point: dir.position,
                 files: dir.files,
+                slots: Slots::capture(dir),
             })
             .collect();
         Self::capture(layout, &sites, layout.dir(sites[0].id).file_scale)

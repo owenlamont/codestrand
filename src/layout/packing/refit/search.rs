@@ -172,6 +172,7 @@ impl Pose {
             .zip(rows)
             .map(|((cell, p), row)| Cell {
                 id: cell.id,
+                slots: cell.slots.clone(),
                 parent: cell.parent,
                 point: (*p * factor).as_vec2(),
                 offsets: reuse(&cell.offsets, row, needed),
