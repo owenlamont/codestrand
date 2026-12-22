@@ -315,10 +315,14 @@ Each repository keeps file identity and one uniform scale. Its orientation stays
 fixed, with a possible quarter-turn chosen for its history. Zoom anticipates tree
 growth and changes gradually in the direction of tile motion.
 
-When a tile changes shape, the tree can spread into the extra space to make the
-icons larger. Directories and files move together. Files keep their positions
-within a directory wherever they still fit. If the next change to the tree is
-too close, the tree keeps its arrangement and zoom alone adjusts the icon size.
+When a tile changes shape, its tree can spread into the extra space to make the
+icons larger. The planner also tries a new arrangement when the tree settles.
+It starts from the current directory positions and keeps file positions where
+they still fit. Gaps left by deleted files can stay open for later arrivals.
+
+Directories and files move together. A file can take a detour to stay on its side
+of a moving boundary. The planner leaves time to return before the next change
+to the tree. If there is too little time, zoom alone adjusts the icon size.
 An increase in one dimension can give little extra room when the other dimension
 limits the fit.
 

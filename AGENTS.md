@@ -133,8 +133,10 @@ growing a cell. Scale uniformly, including during transitions. At equal glyph
 size prefer even sibling angles and shorter edges to smaller subtrees.
 
 When a settled tile grows on either axis, try to fit its tree to the new space.
-Keep the old arrangement unless a larger glyph fits. Check the whole move and
-allow time to return before the next change to the tree.
+Between edits, try one solve from the settled positions. Preserve vacant slot
+IDs and allow one waypoint for files that need a detour. Keep the old arrangement
+unless a larger glyph fits. Check every leg and allow time to return before the
+next change to the tree.
 
 Settled files must stay distinct. Files in one directory may overlap only while
 repositioning within a tile. Keep their full local width as
