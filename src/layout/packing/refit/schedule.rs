@@ -663,9 +663,17 @@ struct Cursor {
     tried: Option<(usize, usize, usize)>,
     /// The resize under which a decision last ran out of planning time.
     limited: Option<usize>,
+    /// The resize of the last full solve.
+    solved: Option<usize>,
 }
 
 impl Cursor {
+    /// Records a decision under `resize`: whether it solved in full and ran out of time.
+    fn solve(&mut self, resize: usize, warm: bool, timed: bool) {
+        self.limited = timed.then_some(resize).or(self.limited);
+        self.solved = warm.then_some(resize).or(self.solved);
+    }
+
     fn due(&self) -> usize {
         self.resting
             .as_ref()
@@ -1307,6 +1315,7 @@ impl Chain {
             resting: None,
             tried: None,
             limited: None,
+            solved: None,
         };
         while let Some(moved) = self.seek(targets, &mut cursor, &mut index) {
             if moved {
@@ -1351,9 +1360,11 @@ impl Chain {
                 offsets = vec![super::search::Offsets::new(); cells];
                 cache = count;
             }
-            // A resize alone rarely repays a second solve from a pose already refined,
-            // and a solve that ran out of time waits for the next tile size.
-            let warm = (now >= due || settled.map(|g| g.len()) != Some(ghosts.len()))
+            // Each tile size gets one full solve, and one that ran out of time waits
+            // for the next size.
+            let warm = (now >= due
+                || cursor.solved != Some(resize)
+                || settled.map(|g| g.len()) != Some(ghosts.len()))
                 && cursor.limited != Some(resize)
                 && cells > 1
                 && scratch + retained * 6 + warm_bytes <= budget.bytes;
@@ -1362,7 +1373,7 @@ impl Chain {
             let timed = stats.timed;
             let choice =
                 self.decide(&scene, &offsets, now, &base, route, covered, warm, stats);
-            cursor.limited = (stats.timed > timed).then_some(resize).or(cursor.limited);
+            cursor.solve(resize, warm, stats.timed > timed);
             // A resize can leave a pose with smaller glyphs than the base it left.
             let reached = choice
                 .as_ref()
