@@ -649,6 +649,8 @@ struct Cursor {
     resting: Option<Hold>,
     /// The resize, sample and tick of the last decision that found nothing.
     tried: Option<(usize, usize, usize)>,
+    /// The resize under which a decision last ran out of planning time.
+    limited: Option<usize>,
 }
 
 impl Cursor {
@@ -1251,6 +1253,22 @@ impl Chain {
         (pose, base, held.exit.still)
     }
 
+    /// The bytes one pose keeps and one decision needs, if the chain is small enough
+    /// to search within the budget.
+    fn admitted(&self, budget: &mut Allowance) -> Option<(u128, u128)> {
+        let (cells, files) = self.size();
+        if cells > MAX_SEARCH_SITES || files > MAX_SEARCH_FILES {
+            budget.stats.size += 1;
+            return None;
+        }
+        let (retained, scratch) = Self::space(cells, files);
+        if scratch > budget.bytes {
+            budget.stats.storage += 1;
+            return None;
+        }
+        Some((retained, scratch))
+    }
+
     fn plan(
         &self,
         layout: &Layout,
@@ -1261,15 +1279,9 @@ impl Chain {
         last: bool,
     ) {
         let (cells, files) = self.size();
-        if cells > MAX_SEARCH_SITES || files > MAX_SEARCH_FILES {
-            budget.stats.size += 1;
+        let Some((retained, scratch)) = self.admitted(budget) else {
             return;
-        }
-        let (retained, scratch) = Self::space(cells, files);
-        if scratch > budget.bytes {
-            budget.stats.storage += 1;
-            return;
-        }
+        };
         let cached = self.reservation(targets.len()) <= budget.bytes;
         let warm_bytes = super::search::warm_bytes(cells, files);
         let end = self.stills[self.stills.len() - 1].end;
@@ -1282,6 +1294,7 @@ impl Chain {
             first: output.len(),
             resting: None,
             tried: None,
+            limited: None,
         };
         while let Some(moved) = self.seek(targets, &mut cursor, &mut index) {
             if moved {
@@ -1326,14 +1339,18 @@ impl Chain {
                 offsets = vec![super::search::Offsets::new(); cells];
                 cache = count;
             }
-            // A resize alone rarely repays a second solve from a pose already refined.
+            // A resize alone rarely repays a second solve from a pose already refined,
+            // and a solve that ran out of time waits for the next tile size.
             let warm = (now >= due || settled.map(|g| g.len()) != Some(ghosts.len()))
+                && cursor.limited != Some(resize)
                 && cells > 1
                 && scratch + retained * 6 + warm_bytes <= budget.bytes;
             let route = (&*current, &*ghosts);
             let stats = &mut budget.stats;
+            let timed = stats.timed;
             let choice =
                 self.decide(&scene, &offsets, now, &base, route, covered, warm, stats);
+            cursor.limited = (stats.timed > timed).then_some(resize).or(cursor.limited);
             // A resize can leave a pose with smaller glyphs than the base it left.
             let reached = choice
                 .as_ref()
