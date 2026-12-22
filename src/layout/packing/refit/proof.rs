@@ -5,6 +5,9 @@ use glam::DVec2;
 // A move whose best separating axis changes is certified in halves, to this depth.
 const SPLITS: u8 = 4;
 type Path = [DVec2; 2];
+// Placement rounds positions in `f32`, so a certified glyph stays this much inside
+// its cell.
+const INSET: f64 = 1.0 + 1e-4;
 
 fn split([a, b]: Path) -> [Path; 2] {
     let mid = a.midpoint(b);
@@ -31,7 +34,7 @@ fn support([a, b]: Path, half: f64) -> [f64; 3] {
 fn owned(axis: Path, offset: Path, half: f64, depth: u8) -> bool {
     let lengths = quadratic(axis, axis, DVec2::dot);
     let projections = quadratic(axis, offset, DVec2::dot);
-    let corners = support(axis, half);
+    let corners = support(axis, half * INSET);
     if positive(std::array::from_fn(|i| {
         lengths[i] - 2.0 * (projections[i] + corners[i])
     })) {
@@ -103,7 +106,8 @@ impl Pose {
                 *offset = offset.lerp(to, fraction);
             }
         }
-        let mut mid = Self::new(cells, self.scale);
+        let scale = self.scale + (end.scale - self.scale) * fraction;
+        let mut mid = Self::new(cells, scale);
         let first = self.paths(&mid);
         let second = mid.paths(end);
         for (i, cell) in self.cells.iter().enumerate() {
@@ -118,8 +122,8 @@ impl Pose {
             for (k, &from) in cell.offsets.iter().enumerate() {
                 let to = end.cells[i].offsets[k];
                 let allowed = |p| {
-                    self.slot_clear(&first, i, [from, p])
-                        && self.slot_clear(&second, i, [p, to])
+                    self.slot_clear(&first, i, [from, p], scale)
+                        && mid.slot_clear(&second, i, [p, to], end.scale)
                 };
                 let p = mid.cells[i].offsets[k];
                 if allowed(p) {
@@ -130,8 +134,38 @@ impl Pose {
                     .find(|&q| allowed(q))?;
             }
         }
-        let mid = Self::new(mid.cells, self.scale);
+        let mid = Self::new(mid.cells, scale);
         (self.reaches(&mid, deadline) && mid.reaches(end, deadline)).then_some(mid)
+    }
+
+    /// Whether a file joining cell `owner` at `offset` stays owned and clear of edges
+    /// from `progress` along the move to `to`.
+    pub(super) fn admits(
+        &self,
+        to: &Self,
+        progress: f32,
+        owner: usize,
+        offset: glam::Vec2,
+    ) -> bool {
+        let eased = progress * progress * (3.0 - 2.0 * progress);
+        let sites: Vec<Path> = self
+            .cells
+            .iter()
+            .zip(&to.cells)
+            .map(|(a, b)| [a.point.lerp(b.point, eased).as_dvec2(), b.point.as_dvec2()])
+            .collect();
+        self.slot_clear(&sites, owner, [offset; 2], to.scale)
+    }
+
+    /// Whether a file of cell `owner` sliding between `offsets` stays owned and clear
+    /// of edges along the move to `to`.
+    pub(super) fn carries(
+        &self,
+        to: &Self,
+        owner: usize,
+        offsets: [glam::Vec2; 2],
+    ) -> bool {
+        self.slot_clear(&self.paths(to), owner, offsets, to.scale)
     }
 
     fn paths(&self, other: &Self) -> Vec<Path> {
@@ -142,15 +176,18 @@ impl Pose {
             .collect()
     }
 
+    /// `points` are offsets at this pose's scale and at the scale `after` the move.
     fn slot_clear(
         &self,
         sites: &[Path],
         owner: usize,
         points: [glam::Vec2; 2],
+        after: f32,
     ) -> bool {
-        let offsets = points.map(|p| (p * self.scale).as_dvec2());
+        let offsets =
+            [points[0] * self.scale, points[1] * after].map(glam::Vec2::as_dvec2);
         let file = std::array::from_fn(|k| sites[owner][k] + offsets[k]);
-        let half = f64::from(HALF * self.scale);
+        let half = f64::from(HALF * self.scale.max(after));
         self.cells.iter().enumerate().all(|(j, cell)| {
             j == owner
                 || (owned(difference(sites[j], sites[owner]), offsets, half, SPLITS)
@@ -166,7 +203,8 @@ impl Pose {
         deadline: Option<super::Instant>,
     ) -> bool {
         let sites = self.paths(other);
-        let diameter = f64::from(2.0 * super::NODE_RADIUS * self.scale);
+        let diameter =
+            f64::from(2.0 * super::NODE_RADIUS * self.scale.max(other.scale));
         let mut edges = Vec::new();
         for (i, cell) in self.cells.iter().enumerate() {
             if super::search::expired(deadline) {
@@ -203,14 +241,14 @@ impl Pose {
     }
 
     fn cell_clear(&self, other: &Self, sites: &[Path], i: usize) -> bool {
-        let half = f64::from(HALF * self.scale);
+        let half = f64::from(HALF * self.scale.max(other.scale));
         let cell = &self.cells[i];
         let points = || {
             cell.offsets
                 .iter()
                 .zip(&other.cells[i].offsets)
                 .map(|(&p, &q)| {
-                    [(p * self.scale).as_dvec2(), (q * self.scale).as_dvec2()]
+                    [(p * self.scale).as_dvec2(), (q * other.scale).as_dvec2()]
                 })
         };
         let reach = points()
@@ -296,6 +334,13 @@ mod tests {
         }
         assert!(owned([DVec2::Y; 2], offset, 0.3, SPLITS));
         assert!(!owned(axis, offset, 0.3, SPLITS));
+    }
+
+    #[test]
+    fn a_corner_within_rounding_of_the_bisector_is_not_owned() {
+        let rival = [DVec2::Y; 2];
+        assert!(owned(rival, [DVec2::new(0.0, 0.19); 2], 0.3, SPLITS));
+        assert!(!owned(rival, [DVec2::new(0.0, 0.2 - 1e-9); 2], 0.3, SPLITS));
     }
 
     #[test]

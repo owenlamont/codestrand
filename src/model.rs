@@ -2192,6 +2192,11 @@ impl Simulation {
             state.next_event += 1;
         }
         self.tick_times.laps.end(Phase::TickEvents);
+        // A waiting commit holds the content clock on its own tick before it applies.
+        let due = self.schedule.commit_ticks().nth(state.next_event);
+        let waits = due.is_some_and(|due| self.clock.rows(due).1 <= content);
+        let shown = content - u64::from(waits && content > 0);
+        self.packing.hold_refits(&mut state.layout, shown);
         let dt = tick_seconds();
         state.layout.sample_plan(plan_time, dt);
         let laps = &mut self.tick_times.laps;
@@ -2209,7 +2214,7 @@ impl Simulation {
                 });
             },
         );
-        self.packing.apply_refits(&mut state.layout, content);
+        self.packing.apply_refits(&mut state.layout, shown, files);
     }
 
     fn tick(&mut self) {

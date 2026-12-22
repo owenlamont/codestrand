@@ -525,6 +525,15 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_tile_shrinking_under_a_route_keeps_comparable_file_glyph_sizes() {
+        let counts = [88; 4];
+        let mut simulation =
+            glyph_settling_simulation(counts, [88, 88, 88, 176], false);
+        let violation = incomparable_glyphs(&mut simulation, &counts);
+        assert!(violation.is_none(), "file glyph widths: {violation:?}");
+    }
+
+    #[test]
     fn equal_repositories_recover_glyph_sizes_after_a_threefold_deletion() {
         let counts = [24; 4];
         let mut simulation = glyph_settling_simulation(counts, [24, 24, 72, 24], false);

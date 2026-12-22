@@ -51,6 +51,25 @@ impl Slots {
     fn index(&self, i: usize) -> usize {
         self.0.as_ref().map_or(i, |ids| ids[i])
     }
+
+    /// Where `slot` sits among `files` covered slots, or where it would be inserted.
+    fn position(&self, files: usize, slot: usize) -> Result<usize, usize> {
+        match &self.0 {
+            None if slot < files => Ok(slot),
+            None => Err(files),
+            Some(ids) => ids.binary_search(&slot),
+        }
+    }
+
+    fn with(&self, files: usize, slot: usize) -> Self {
+        if self.0.is_none() && slot == files {
+            return Self(None);
+        }
+        let mut ids: Vec<_> = (0..files).map(|i| self.index(i)).collect();
+        let at = ids.partition_point(|&id| id < slot);
+        ids.insert(at, slot);
+        Self(Some(ids.into()))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +88,16 @@ struct Cell {
     slots: Slots,
     // One offset per occupied slot, in logical slot order.
     offsets: Box<[Vec2]>,
+}
+
+/// A slot its pose gave up, whose file may still wait in playback for its ray. The
+/// file retreats to its directory, where it widens no outline.
+#[derive(Clone, Copy, Debug)]
+struct Ghost {
+    site: usize,
+    slot: usize,
+    from: Vec2,
+    to: Vec2,
 }
 
 #[derive(Clone, Debug)]
@@ -129,15 +158,103 @@ impl Pose {
         self.low.midpoint(self.high)
     }
 
+    /// The base at `sites` and `scale` over this pose's slots, including those since
+    /// emptied.
+    fn rebased(&self, layout: &Layout, sites: &[Site], scale: f32) -> Self {
+        let cells = self
+            .cells
+            .iter()
+            .zip(sites)
+            .map(|(cell, site)| {
+                debug_assert_eq!(cell.id, site.id);
+                let grid = &layout.dir(cell.id).grid;
+                Cell {
+                    id: cell.id,
+                    parent: cell.parent,
+                    point: site.point,
+                    slots: cell.slots.clone(),
+                    offsets: (0..cell.offsets.len())
+                        .map(|k| grid.offset(cell.slots.index(k)))
+                        .collect(),
+                }
+            })
+            .collect();
+        Self::new(cells, scale)
+    }
+
+    /// This pose without the slots `keep` rejects, inside the same outline.
+    fn pruned(
+        &self,
+        mut keep: impl FnMut(usize, usize) -> bool,
+        ghosts: &mut Vec<Ghost>,
+    ) -> Option<Self> {
+        let before = ghosts.len();
+        let cells = self
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(site, cell)| {
+                let files = cell.offsets.len();
+                let (kept, dropped): (Vec<_>, Vec<_>) =
+                    (0..files).partition(|&k| keep(site, cell.slots.index(k)));
+                if dropped.is_empty() {
+                    return cell.clone();
+                }
+                ghosts.extend(dropped.iter().map(|&k| Ghost {
+                    site,
+                    slot: cell.slots.index(k),
+                    from: cell.offsets[k],
+                    to: Vec2::ZERO,
+                }));
+                Cell {
+                    id: cell.id,
+                    parent: cell.parent,
+                    point: cell.point,
+                    slots: Slots(Some(
+                        kept.iter().map(|&k| cell.slots.index(k)).collect(),
+                    )),
+                    offsets: kept.iter().map(|&k| cell.offsets[k]).collect(),
+                }
+            })
+            .collect();
+        (ghosts.len() > before).then_some(Self { cells, ..*self })
+    }
+
+    fn insert(&mut self, site: usize, slot: usize, offset: Vec2) {
+        let cell = &mut self.cells[site];
+        let files = cell.offsets.len();
+        let at = cell
+            .slots
+            .position(files, slot)
+            .expect_err("a slot the pose lacks");
+        let mut offsets = std::mem::take(&mut cell.offsets).into_vec();
+        offsets.insert(at, offset);
+        cell.offsets = offsets.into();
+        cell.slots = cell.slots.with(files, slot);
+        let point = cell.point + offset * self.scale;
+        self.low = self.low.min(point - HALF * self.scale);
+        self.high = self.high.max(point + HALF * self.scale);
+    }
+
     fn duration(&self, other: &Self) -> usize {
+        self.span(other, &[])
+    }
+
+    /// The ticks a move takes when `ghosts` ride along.
+    fn span(&self, other: &Self, ghosts: &[Ghost]) -> usize {
         let mut farthest = 0.0_f32;
-        for (a, b) in self.cells.iter().zip(&other.cells) {
-            let delta = a.point - b.point;
-            farthest = farthest.max(delta.length_squared());
+        let travel = |site: usize, [p, q]: [Vec2; 2]| {
+            let delta = self.cells[site].point - other.cells[site].point;
+            (delta + p * self.scale - q * other.scale).length_squared()
+        };
+        for (site, (a, b)) in self.cells.iter().zip(&other.cells).enumerate() {
+            farthest = farthest.max(travel(site, [Vec2::ZERO; 2]));
             for (&p, &q) in a.offsets.iter().zip(&b.offsets) {
-                farthest =
-                    farthest.max((delta + (p - q) * self.scale).length_squared());
+                farthest = farthest.max(travel(site, [p, q]));
             }
+        }
+        for ghost in ghosts {
+            farthest = farthest.max(travel(ghost.site, [ghost.from, ghost.to]));
         }
         let length = farthest.sqrt();
         if length == 0.0 {
@@ -151,20 +268,51 @@ impl Pose {
             .expect("bounded refit")
     }
 
-    fn apply(&self, to: &Self, progress: f32, layout: &mut Layout) {
+    /// Shows the pose `progress` of the way to `to`; `files` false moves only
+    /// directories, for a replay that holds its files.
+    fn apply(
+        &self,
+        to: &Self,
+        progress: f32,
+        (ghosts, files): (&[Ghost], bool),
+        layout: &mut Layout,
+    ) {
         let eased = progress * progress * (3.0 - 2.0 * progress);
-        for (a, b) in self.cells.iter().zip(&to.cells) {
+        for (site, (a, b)) in self.cells.iter().zip(&to.cells).enumerate() {
             let dir = &mut layout.dirs[a.id];
-            layout.refitted.push((a.id, dir.position));
+            // Fades run on while commits pause, so a directory may retire early.
+            if !dir.live {
+                continue;
+            }
+            layout.refitted.push((a.id, dir.position, dir.file_scale));
             dir.position = a.point.lerp(b.point, eased);
-            for (index, id) in dir.slots.iter().flatten().enumerate() {
-                let file = layout.files.get_mut(id).expect("live file");
-                let from = a.offsets[index];
-                let end = b.offsets[index];
+            // A pose keeps the scale it left with until it returns to its base's.
+            dir.file_scale = self.scale + (to.scale - self.scale) * eased;
+            if !files {
+                continue;
+            }
+            let slots = (0..a.offsets.len()).map(|index| {
+                (a.slots.index(index), a.offsets[index], b.offsets[index])
+            });
+            // A slot that a later file took belongs to the pose again.
+            let ghosts = ghosts
+                .iter()
+                .filter(|ghost| {
+                    ghost.site == site
+                        && a.slots.position(a.offsets.len(), ghost.slot).is_err()
+                })
+                .map(|ghost| (ghost.slot, ghost.from, ghost.to));
+            for (slot, from, end) in slots.chain(ghosts) {
+                let Some(id) = dir.slots.get(slot).copied().flatten() else {
+                    continue;
+                };
+                let file = layout.files.get_mut(&id).expect("live file");
                 file.slot_offset = end;
                 file.previous_slot =
                     (progress < 1.0 && from != end).then_some((from, progress));
-                file.position = dir.position + file.offset() * dir.file_scale;
+                // Certified paths are straight, also where the scale changes.
+                let offset = (from * self.scale).lerp(end * to.scale, eased);
+                file.position = dir.position + offset;
             }
         }
     }
@@ -201,7 +349,7 @@ impl Pose {
     pub(super) fn show(&self, layout: &mut Layout) {
         layout.remove_offsets();
         layout.restore_refits();
-        self.apply(self, 1.0, layout);
+        self.apply(self, 1.0, (&[], true), layout);
     }
 }
 
@@ -243,6 +391,11 @@ impl Target {
     }
     fn ceiling(self) -> f32 {
         fit::inset(self.tile.usable(), f32::INFINITY)
+    }
+
+    /// The size of `pose`'s file glyphs on the tile.
+    fn glyph(self, pose: &Pose) -> f32 {
+        self.score(pose) * pose.scale
     }
 
     fn score(self, pose: &Pose) -> f32 {

@@ -327,8 +327,10 @@ pub(super) struct Layout {
     pub repositories: Vec<RepositoryRegion>,
     placed: bool,
     reserve_fixed_points: Vec<Option<u32>>,
-    refitted: Vec<(usize, Vec2)>,
+    refitted: Vec<(usize, Vec2, f32)>,
     skipped_refits: Vec<Option<usize>>,
+    /// Repositories whose refit is in flight this tick.
+    held_refits: Vec<bool>,
 }
 
 impl Layout {
@@ -345,9 +347,11 @@ impl Layout {
             reserve_fixed_points,
             refitted,
             skipped_refits,
+            held_refits,
         ) = retained_fields!(self, Self {
             dirs, dir_index, files, fading, file_index, file_index_capacity, plan,
-            repositories, reserve_fixed_points, refitted, skipped_refits; next_id, revision, placed,
+            repositories, reserve_fixed_points, refitted, skipped_refits, held_refits;
+            next_id, revision, placed,
         });
         buffer_bytes::<Dir>(dirs.capacity())
             + dirs.iter().map(Dir::replay_bytes).sum::<u128>()
@@ -371,8 +375,9 @@ impl Layout {
                 .map(RepositoryRegion::replay_bytes)
                 .sum::<u128>()
             + buffer_bytes::<Option<u32>>(reserve_fixed_points.capacity())
-            + buffer_bytes::<(usize, Vec2)>(refitted.capacity())
+            + buffer_bytes::<(usize, Vec2, f32)>(refitted.capacity())
             + buffer_bytes::<Option<usize>>(skipped_refits.capacity())
+            + buffer_bytes::<bool>(held_refits.capacity())
     }
 }
 
@@ -456,6 +461,7 @@ impl Layout {
             reserve_fixed_points: Vec::new(),
             refitted: Vec::new(),
             skipped_refits: Vec::new(),
+            held_refits: Vec::new(),
         }
     }
 
@@ -836,9 +842,10 @@ impl Layout {
 
     // The displayed pose must never feed back into compaction or a later birth.
     fn restore_refits(&mut self) {
-        for (id, point) in self.refitted.drain(..) {
+        for (id, point, scale) in self.refitted.drain(..) {
             let dir = &mut self.dirs[id];
             dir.position = point;
+            dir.file_scale = scale;
             for key in dir.slots.iter().flatten() {
                 let file = self.files.get_mut(key).expect("settled slot");
                 file.slot_offset = dir.grid.offset(file.slot);
@@ -975,7 +982,10 @@ impl Layout {
 
     fn compact_slots(&mut self) {
         for dir in &mut self.dirs {
-            if dir.slots.len() <= dir.files.saturating_mul(2) {
+            // A refit in flight is keyed by slot, so its directories pack on landing.
+            if dir.slots.len() <= dir.files.saturating_mul(2)
+                || self.held_refits.get(dir.repository) == Some(&true)
+            {
                 continue;
             }
             dir.shifting = dir.shifting.max(dir.slots.len());

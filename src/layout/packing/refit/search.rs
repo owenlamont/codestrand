@@ -244,11 +244,11 @@ pub(super) struct Route {
 }
 
 impl Route {
-    pub(super) fn duration(&self, from: &Pose) -> usize {
-        self.via.as_ref().map_or_else(
-            || from.duration(&self.end),
-            |mid| from.duration(mid) + mid.duration(&self.end),
-        )
+    pub(super) fn poses<'a>(&'a self, from: &'a Pose) -> Vec<&'a Pose> {
+        std::iter::once(from)
+            .chain(&self.via)
+            .chain(std::iter::once(&self.end))
+            .collect()
     }
 }
 
@@ -280,11 +280,17 @@ impl Pose {
 }
 
 impl Search<'_> {
-    pub(super) fn quiet(&self, mut score: f32, travel: usize) -> Option<Route> {
+    /// The best warm solve of the current pose that `accept` can route and land.
+    pub(super) fn quiet(
+        &self,
+        mut score: f32,
+        travel: usize,
+        mut accept: impl FnMut(&Route) -> bool,
+    ) -> Option<Route> {
         if score >= self.target.ceiling() {
             return None;
         }
-        let base = self.base;
+        let base = self.current;
         let mut children = vec![Vec::new(); base.cells.len()];
         let mut counts = Vec::with_capacity(base.cells.len());
         let mut centres = Vec::with_capacity(base.cells.len());
@@ -315,39 +321,49 @@ impl Search<'_> {
                 let via = if base.reaches(&end, self.deadline) {
                     None
                 } else {
-                    let Some(mid) = self.detour(&end, travel) else {
+                    let Some(mid) =
+                        detour(base, &end, self.target, travel, self.deadline)
+                    else {
                         return;
                     };
                     Some(mid)
                 };
-                if !expired(self.deadline) {
+                let route = Route { via, end };
+                if accept(&route) && !expired(self.deadline) {
                     score = value;
-                    best = Some(Route { via, end });
+                    best = Some(route);
                 }
             },
         );
         best
     }
+}
 
-    fn detour(&self, end: &Pose, travel: usize) -> Option<Pose> {
-        // A waypoint outside both outlines would shrink every glyph on the tile.
-        let floor = self.target.score(self.base).min(self.target.score(end));
-        // Try the midpoint first, then favour one side of the path at a time.
-        for fraction in [
-            0.5, 0.35, 0.65, 0.25, 0.75, 0.15, 0.85, 0.1, 0.9, 0.05, 0.95,
-        ] {
-            if expired(self.deadline) {
-                break;
-            }
-            if let Some(mid) = self.base.waypoint(end, fraction, self.deadline)
-                && self.target.score(&mid) >= floor
-                && self.base.duration(&mid) + mid.duration(end) <= travel
-            {
-                return Some(mid);
-            }
+/// One certified waypoint between two poses that a direct move cannot join.
+pub(super) fn detour(
+    from: &Pose,
+    end: &Pose,
+    target: Target,
+    travel: usize,
+    deadline: Option<Instant>,
+) -> Option<Pose> {
+    // A waypoint outside both outlines would shrink every glyph on the tile.
+    let floor = target.glyph(from).min(target.glyph(end));
+    // Try the midpoint first, then favour one side of the path at a time.
+    for fraction in [
+        0.5, 0.35, 0.65, 0.25, 0.75, 0.15, 0.85, 0.1, 0.9, 0.05, 0.95,
+    ] {
+        if expired(deadline) {
+            break;
         }
-        None
+        if let Some(mid) = from.waypoint(end, fraction, deadline)
+            && target.glyph(&mid) >= floor
+            && from.duration(&mid) + mid.duration(end) <= travel
+        {
+            return Some(mid);
+        }
     }
+    None
 }
 
 pub(super) struct Search<'a> {
@@ -360,15 +376,16 @@ pub(super) struct Search<'a> {
 }
 
 impl Search<'_> {
+    /// The best direct candidate that `accept` can land.
     pub(super) fn improve(
         &self,
-        mut fits: impl FnMut(&Pose) -> bool,
-    ) -> (Option<Pose>, bool) {
+        mut accept: impl FnMut(&Pose) -> bool,
+    ) -> Option<Pose> {
         let mut best = None;
         let mut score = self.target.score(self.current);
         if self.target.score(self.base) > score
-            && fits(self.base)
             && self.current.reaches(self.base, self.deadline)
+            && accept(self.base)
         {
             score = self.target.score(self.base);
             best = Some(self.base.clone());
@@ -384,17 +401,15 @@ impl Search<'_> {
             };
             let next = self.target.score(&candidate);
             if next > score
-                && fits(&candidate)
                 && self.current.reaches(&candidate, self.deadline)
-                && (std::ptr::eq(self.base, self.current)
-                    || self.base.reaches(&candidate, self.deadline))
+                && accept(&candidate)
                 && !expired(self.deadline)
             {
                 best = Some(candidate);
                 score = next;
             }
         }
-        (best, expired(self.deadline))
+        best
     }
 }
 
@@ -430,17 +445,9 @@ fn a_detour_never_needs_a_smaller_scale_than_both_endpoints() {
     };
     let geometry = crate::theme::Theme::neon().geometry();
     let target = Target::new(tile, false, geometry, geometry.file_max.y);
-    let search = Search {
-        layout: &Layout::planned_paths(&["a"], 0),
-        offsets: &[],
-        base: &start,
-        current: &start,
-        target,
-        deadline: None,
-    };
     let floor = target.score(&start).min(target.score(&end));
     let outward = start.waypoint(&end, 0.5, None).unwrap();
     assert!(target.score(&outward) < floor);
-    let mid = search.detour(&end, usize::MAX).unwrap();
+    let mid = detour(&start, &end, target, usize::MAX, None).unwrap();
     assert!(target.score(&mid) >= floor);
 }
