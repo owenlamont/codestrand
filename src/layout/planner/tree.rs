@@ -115,9 +115,13 @@ impl Grid {
         if let Some(lanes) = self.lanes {
             return lanes.extent(files) - HALF;
         }
-        self.slots
-            .get(files - 1)
-            .map_or_else(|| Vec2::splat(Self::ring(files)), |s| s.extent)
+        self.slots.get(files - 1).map_or_else(
+            || {
+                let ring = Vec2::splat(Self::ring(files));
+                self.slots.last().map_or(ring, |s| ring.max(s.extent))
+            },
+            |s| s.extent,
+        )
     }
 
     fn support(&self, files: usize, normal: Vec2, margin: f32, exact: bool) -> f32 {
