@@ -1,5 +1,3 @@
-pub(super) mod balance;
-
 use super::{
     cells::{self, Cell},
     fan,

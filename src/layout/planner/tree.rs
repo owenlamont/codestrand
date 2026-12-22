@@ -145,66 +145,17 @@ fn clearance<'a>(active: impl Iterator<Item = (&'a Grid, usize)>) -> f32 {
     scale * 1.002
 }
 
-struct Preview<'a> {
-    rows: &'a [Vec<f32>],
-    start: usize,
-    end: usize,
-    counts: Vec<usize>,
-}
-
-impl<'a> Preview<'a> {
-    fn new(rows: &'a [Vec<f32>], opening: usize, horizon: usize) -> Self {
-        let start = rows
-            .iter()
-            .skip(1)
-            .filter_map(|row| row.iter().position(|&x| x > 0.0))
-            .min()
-            .unwrap_or(0);
-        let end = (start + horizon).min(rows[0].len() - 1);
-        let initial = (start + opening).min(end);
-        let counts = rows
-            .iter()
-            .map(|row| {
-                row[initial]
-                    .to_usize()
-                    .expect("slot count")
-                    .saturating_sub(1)
-            })
-            .collect();
-        Self {
-            rows,
-            start,
-            end,
-            counts,
-        }
-    }
-
-    // The same opening box can hide a worse fit after a deletion. Test each
-    // different occupied prefix on both axes, since the tile can resize.
-    fn preserves_fit(
-        &self,
-        first: &[Grid],
-        next: &[Grid],
-        deadline: Option<Instant>,
-    ) -> bool {
-        for sample in self.start..=self.end {
-            if sample > self.start && !changed(self.rows, sample) {
-                continue;
-            }
-            let counts: Vec<_> =
-                self.rows.iter().map(|row| demand(row[sample])).collect();
-            if deadline.is_some_and(|end| Instant::now() >= end)
-                || counts.iter().flatten().sum::<usize>() > MAX_SEARCH_FILES
-            {
-                return false;
-            }
-            let size = |grids: &[Grid]| extent(grids, counts.iter().copied());
-            if size(next) != size(first) {
-                return false;
-            }
-        }
-        true
-    }
+fn opening_counts(rows: &[Vec<f32>], opening: usize, horizon: usize) -> Vec<usize> {
+    let start = rows
+        .iter()
+        .skip(1)
+        .filter_map(|row| row.iter().position(|&x| x > 0.0))
+        .min()
+        .unwrap_or(0);
+    let initial = (start + opening.min(horizon)).min(rows[0].len() - 1);
+    rows.iter()
+        .map(|row| demand(row[initial]).unwrap_or(0))
+        .collect()
 }
 
 fn demand(value: f32) -> Option<usize> {
@@ -310,11 +261,10 @@ pub(in crate::layout) fn refine_current(
 
 fn choose(
     tree: &geometry::Topology<'_>,
-    preview: &Preview<'_>,
+    counts: &[usize],
     deadline: Option<Instant>,
     target: f32,
 ) -> Option<Vec<Grid>> {
-    let counts = &preview.counts;
     if counts.len() < 2 {
         return None;
     }
@@ -337,7 +287,7 @@ fn choose(
         })
         .collect();
     let aspect = DVec2::new(f64::from(target), 1.0);
-    let mut best: Option<(Candidate, Vec<DVec2>, Vec<cells::Cell>)> = None;
+    let mut best: Option<Candidate> = None;
     // Swapping a circular seed for a wider one can change which fans open.
     // Refine all accepted seeds against the tile's own bounding box.
     let landscape = 16.0 / 9.0;
@@ -369,11 +319,9 @@ fn choose(
             };
             if let Some(candidate) =
                 Candidate::measure(tree, &next, &cells, counts, target)
-                && best
-                    .as_ref()
-                    .is_none_or(|(old, _, _)| candidate.size < old.size)
+                && best.as_ref().is_none_or(|old| candidate.size < old.size)
             {
-                best = Some((candidate, next.clone(), cells));
+                best = Some(candidate);
             }
             sites = next;
         }
@@ -381,12 +329,7 @@ fn choose(
             break;
         }
     }
-    let result = best.map(|(primary, sites, cells)| {
-        optimise::balance::settle(
-            tree, preview, sites, &cells, target, primary, deadline,
-        )
-        .grids
-    });
+    let result = best.map(|primary| primary.grids);
     if deadline.is_some_and(|end| Instant::now() >= end) {
         eprintln!(
             "directory planning limit sites={} files={} baseline={}",
@@ -412,10 +355,10 @@ impl Tree {
         opening: usize,
         horizon: usize,
     ) -> Self {
-        let preview = Preview::new(required, opening, horizon);
+        let counts = opening_counts(required, opening, horizon);
         let tree = geometry::Topology::new(children);
-        let bands = Bands::new(&tree, &preview.counts, aspect.opening, deadline);
-        if let Some(grids) = choose(&tree, &preview, deadline, aspect.rigid) {
+        let bands = Bands::new(&tree, &counts, aspect.opening, deadline);
+        if let Some(grids) = choose(&tree, &counts, deadline, aspect.rigid) {
             Self { grids, bands: None }
         } else {
             Self {

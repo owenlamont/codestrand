@@ -270,6 +270,38 @@ impl Move {
         }
     }
 
+    // Change only held destinations. The opening, waypoints and mandatory
+    // final return are fixed. Each neighbouring leg keeps its original clock.
+    fn balance(moves: &mut [Self], last: bool, pad: Vec2, deadline: Option<Instant>) {
+        for i in 0..moves.len() {
+            let (upto, later) = moves.split_at_mut(i + 1);
+            let incoming = &mut upto[i];
+            let next = later.first_mut();
+            if super::search::expired(deadline) {
+                break;
+            }
+            if incoming.arrive >= incoming.end || (!last && next.is_none()) {
+                continue;
+            }
+            let fits = |candidate: &Pose| {
+                incoming.from.duration(candidate) <= incoming.arrive - incoming.start
+                    && next
+                        .as_ref()
+                        .is_none_or(|m| candidate.duration(&m.to) <= m.arrive - m.start)
+                    && incoming.from.reaches(candidate, deadline)
+                    && next
+                        .as_ref()
+                        .is_none_or(|m| candidate.reaches(&m.to, deadline))
+            };
+            if let Some(pose) = incoming.to.balanced(pad, deadline, fits) {
+                incoming.to = Arc::new(pose);
+                if let Some(outgoing) = next {
+                    outgoing.from = incoming.to.clone();
+                }
+            }
+        }
+    }
+
     fn progress(&self, tick: usize) -> f32 {
         if tick >= self.arrive {
             return 1.0;
@@ -512,6 +544,7 @@ impl Still {
         let first_move = output.len();
         let mut free = self.start;
         let mut via = None;
+        let mut deadline = None;
         for (index, resize) in targets.iter().enumerate() {
             let start = resize.tick.max(free);
             // Coalesce resizes during an earlier move. Refit its most recent
@@ -527,7 +560,7 @@ impl Still {
                 budget.stats.storage += 1;
                 break;
             }
-            let deadline = budget.duration.and_then(|d| Instant::now().checked_add(d));
+            deadline = budget.duration.and_then(|d| Instant::now().checked_add(d));
             target.tile = resize.tile;
             let search = Search {
                 layout,
@@ -576,6 +609,18 @@ impl Still {
         }
         if !last && output.len() > first_move {
             Move::return_to_base(output, first_move, self.end, current, via, base);
+        }
+        // Only spend time left over from the last search. Secondary choices
+        // must never change the starting geometry of a later primary solve.
+        if cells > 2 && output.len() > first_move && !super::search::expired(deadline) {
+            Move::balance(&mut output[first_move..], last, target.pad, deadline);
+            if super::search::expired(deadline) {
+                budget.stats.timed += 1;
+                eprintln!(
+                    "directory balance planning limit tick={} sites={cells} files={files}",
+                    self.start
+                );
+            }
         }
     }
 }
@@ -726,6 +771,46 @@ mod tests {
         Tile {
             low: -size / framing::VIEWPORT,
             high: size / framing::VIEWPORT,
+        }
+    }
+
+    #[test]
+    fn balancing_a_hold_preserves_both_legs_and_the_final_return() {
+        let cell = |id, point| super::super::Cell {
+            id,
+            point,
+            parent: (id > 0).then_some(0),
+            slots: Slots::default(),
+            offsets: Box::new([Vec2::ZERO]),
+        };
+        let pose = |height| {
+            Arc::new(Pose::new(
+                Box::new([
+                    cell(0, Vec2::new(-4.0, -2.0)),
+                    cell(1, Vec2::new(4.0, 2.0)),
+                    cell(2, Vec2::new(-3.0, height)),
+                ]),
+                1.0,
+            ))
+        };
+        let base = pose(0.0);
+        let target = pose(1.0);
+        let pad = Vec2::splat(0.34);
+        assert!(target.balanced(pad, None, |_| false).is_none());
+        let mut moves = Vec::new();
+        let out = Move::append(&mut moves, 0, 0, 600, base.clone(), target.clone());
+        Move::return_to_base(&mut moves, 0, 600, target.clone(), None, base.clone());
+        Move::balance(&mut moves, false, pad, None);
+        let improved = &moves[0].to;
+        assert!(improved.cells[2].point.y < 1.0);
+        assert_eq!(improved.outline(pad), target.outline(pad));
+        assert_eq!((improved.low, improved.high), (target.low, target.high));
+        assert!(Arc::ptr_eq(improved, &moves[1].from));
+        assert!(Arc::ptr_eq(&base, &moves[1].to));
+        assert_eq!((moves[0].arrive, moves[1].start), (out, 599 - out));
+        for leg in moves {
+            assert!(leg.from.reaches(&leg.to, None));
+            assert!(leg.from.duration(&leg.to) <= leg.arrive - leg.start);
         }
     }
 

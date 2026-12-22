@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod balance;
 mod proof;
 mod schedule;
 mod search;
