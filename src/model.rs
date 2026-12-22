@@ -18,7 +18,6 @@ use crate::{
 pub(crate) mod caption;
 pub(crate) mod framing;
 pub(crate) mod geometric_floor;
-pub(crate) mod glyph_scale;
 mod lifecycle;
 pub(crate) use lifecycle::RepositoryExit;
 #[cfg(test)]
@@ -59,7 +58,7 @@ pub(crate) use trace::Trace;
 use trace::{Phase, Scope};
 pub(crate) mod treemap;
 
-pub(super) const TICK_RATE: u32 = 60;
+pub(super) use crate::tile_planner::TICK_RATE;
 pub(super) const PREVIEW_FPS: u16 = 30;
 const LEAD_IN: f32 = 0.5;
 const TAIL: f32 = 2.5;
@@ -95,14 +94,15 @@ const ARRIVAL_SPACING: f32 = 0.025;
 const MAX_ARRIVAL_OFFSET: f32 = 0.25;
 const FRAGMENT_TARGETS: usize = 24;
 const SETTLE_TICKS: u32 = 1200;
+const TRAVEL_PASSES: u32 = 32;
 /// Ticks of the global replay whose region samples are held before they become inputs.
 const REGION_BATCH: usize = 512;
 const DIR_LABELS: usize = 20;
 
 fn check_travel_pass(pass: u32) -> anyhow::Result<()> {
     anyhow::ensure!(
-        pass <= 32,
-        "avatar travel planning did not converge within 32 passes; shorten the history or reduce the playback times"
+        pass <= TRAVEL_PASSES,
+        "avatar travel planning did not converge within {TRAVEL_PASSES} passes; shorten the history or reduce the playback times"
     );
     Ok(())
 }
@@ -321,6 +321,35 @@ struct Pulse {
     samples: Vec<(u64, crate::diff_samples::Sample)>,
     /// Seconds the author walked in before casting.
     prelude: f32,
+}
+
+// Undocking can retire a pulse before the switch that needs its deadline.
+struct PendingCast {
+    commit: usize,
+    author: usize,
+    free: u64,
+    revisions: std::ops::RangeInclusive<u64>,
+}
+
+impl PendingCast {
+    fn from_pulse(pulse: &Pulse) -> Option<Self> {
+        Some(Self {
+            commit: pulse.commit,
+            author: pulse.author,
+            free: schedule::first_tick(pulse.arrivals_land? + tick_seconds()),
+            revisions: pulse.arrival_revisions.clone(),
+        })
+    }
+
+    fn in_flight(&self, layout: &Layout) -> bool {
+        layout
+            .arriving_files()
+            .any(|(_, file)| self.revisions.contains(&file.arrival_revision))
+            || layout.dirs().any(|(_, dir)| {
+                dir.arrival
+                    .is_some_and(|arrival| self.revisions.contains(&arrival.revision))
+            })
+    }
 }
 
 impl Pulse {
@@ -1112,11 +1141,7 @@ impl Simulation {
             &mut layout_cache,
         )?;
         if let Some(seconds) = options.travel_window_seconds {
-            let elapsed = global_started.elapsed();
-            if trace.on() {
-                eprintln!("global_plan_seconds={}", elapsed.as_secs_f64());
-            }
-            simulation.report_global(0, elapsed);
+            simulation.report_global(0, global_started.elapsed());
             return simulation.plan_windows(events, options, repositories, seconds);
         }
         let mut padding = simulation.travel_padding(options);
@@ -1140,22 +1165,15 @@ impl Simulation {
                 )?;
             }
             simulation.plan_travel(options, &padding);
-            if trace.on() {
-                eprintln!(
-                    "travel_replan pass={} fades={} padding_seconds={}",
-                    pass,
-                    simulation.travel.stats.faded,
-                    simulation.travel.stats.padding_seconds
-                );
-            }
+            simulation.report_travel_pass(pass);
             if walk && simulation.travel.protect_birth_walks(&mut history) {
                 compactions = 0;
                 continue;
             }
             let adjusted = simulation.adjust_travel_padding(options, &padding);
-            let settled = adjusted == padding
-                || (!walk && !simulation.travel.unsettled_relocation() && pass >= 4);
-            if !settled {
+            if adjusted != padding
+                && (walk || pass < 4 || simulation.travel.unsettled_relocation())
+            {
                 padding = adjusted;
                 continue;
             }
@@ -1170,6 +1188,10 @@ impl Simulation {
                     padding = simulation.compact_travel_padding(&padding);
                     continue;
                 }
+                if simulation.protect_arrivals(options, &padding, &mut history, pass)? {
+                    compactions = 0;
+                    continue;
+                }
                 break;
             }
             compactions = 1;
@@ -1178,9 +1200,6 @@ impl Simulation {
         if walk {
             simulation.travel.require_birth_routes(options.bot_travel)?;
         }
-        simulation.align_travel_arrivals();
-        simulation.repair_walk_departures(options, &padding);
-        simulation.measure_cast_end()?;
         simulation.cover_playback_pulses(slots::PULSE_COVER_ROUNDS)?;
         {
             let _phase = trace.phase(Phase::Caption);
@@ -1193,18 +1212,82 @@ impl Simulation {
         Ok(simulation)
     }
 
-    fn measure_cast_end(&mut self) -> anyhow::Result<()> {
+    fn protect_arrivals(
+        &mut self,
+        options: &Options,
+        padding: &[(usize, u32)],
+        history: &mut Schedule,
+        pass: u32,
+    ) -> anyhow::Result<bool> {
+        self.align_travel_arrivals();
+        self.repair_walk_departures(options, padding);
+        let _phase = self.trace.phase(Phase::Reserve);
         self.restart();
+        let begin = self.state.tick;
         self.travel.cast_end = self.state.cast_end;
         let mode = std::mem::replace(&mut self.visuals, Visuals::Seating);
-        let last = self.schedule.starts.last().copied().unwrap_or(Time::ZERO);
-        self.advance_to(u32::try_from(schedule::first_tick(last))?, 60);
+        let mut held = false;
+        // The route capture omits unfrozen trips, which can invent a walk back to cast.
+        let mut pending: Vec<_> = self
+            .state
+            .pulses
+            .iter()
+            .filter_map(PendingCast::from_pulse)
+            .collect();
+        for commit in self.state.next_event..self.events.len() {
+            let tick = self.schedule.commit_tick(commit);
+            let frame = u32::try_from(tick)?;
+            // A one-tick fade can hide the last ray just before its file lands.
+            if tick > self.state.tick {
+                self.advance_to(frame - 1, 60);
+            }
+            pending.retain(|cast| cast.free >= tick && cast.in_flight(self.layout()));
+            self.advance_to(frame, 60);
+            for prior in &pending {
+                if commit < self.travel.frozen
+                    || self.state.avatars[prior.author].commit != commit
+                    || self.events[prior.commit].repository
+                        == self.events[commit].repository
+                {
+                    continue;
+                }
+                let gap = prior.free + 1 - self.schedule.commit_tick(prior.commit);
+                anyhow::ensure!(
+                    pass < TRAVEL_PASSES,
+                    "arrival rays need {gap} ticks between events {} and {} after {pass} travel passes",
+                    self.offset + prior.commit + 1,
+                    self.offset + commit + 1
+                );
+                history.protect_arrivals(commit, prior.commit, gap);
+                held = true;
+            }
+            if let Some(pulse) = self.state.pulses.back()
+                && pulse.commit == commit
+                && let Some(cast) = PendingCast::from_pulse(pulse)
+            {
+                pending.push(cast);
+            }
+        }
+        self.trace.count_replay(self.state.tick - begin);
+        self.trace.add_ticks(&mut self.tick_times);
         self.visuals = mode;
         self.restart();
-        Ok(())
+        Ok(held)
+    }
+
+    fn report_travel_pass(&self, pass: u32) {
+        if self.trace.on() {
+            eprintln!(
+                "travel_replan pass={pass} fades={} padding_seconds={}",
+                self.travel.stats.faded, self.travel.stats.padding_seconds
+            );
+        }
     }
 
     fn report_global(&self, passes: u32, elapsed: Duration) {
+        if passes == 0 && self.trace.on() {
+            eprintln!("global_plan_seconds={}", elapsed.as_secs_f64());
+        }
         self.trace
             .report(Scope::Global, self.events.len(), passes, elapsed);
     }
@@ -1990,6 +2073,19 @@ impl Simulation {
         repository: usize,
     ) -> Option<crate::layout::packing::Tile> {
         self.layout().repositories[repository].tile
+    }
+
+    pub(super) fn tile_counts(&self) -> Vec<crate::layout::packing::TileCount> {
+        let (tiles, content) = self.clock.rows(self.state.tick);
+        // The planner reserves each cast until its landing on the paced layout clock.
+        let landed = tiles
+            .checked_sub(self.service_lifetime_ticks() as u64)
+            .map_or(0, |tick| self.clock.history.applied(tick));
+        let casting = self.events[..self.state.next_event]
+            .iter()
+            .skip(landed)
+            .map(|event| event.repository);
+        self.packing.tile_counts(tiles, content, casting)
     }
 
     pub(super) fn repository_trails(
@@ -4929,6 +5025,37 @@ mod tests {
     }
 
     #[test]
+    fn tile_count_includes_the_root_and_marks_the_cast_until_landing() {
+        let mut event = timeline::synthetic().remove(0);
+        event.changes.truncate(1);
+        event.changes[0].path = "src/file.rs".into();
+        let mut simulation = Simulation::new(
+            vec![event],
+            &Options::default(),
+            &Theme::neon(),
+            &Mappings::default(),
+        );
+        let start = super::frames_for(simulation.schedule.starts[0], 60).unwrap();
+        let landing =
+            start + u32::try_from(simulation.service_lifetime_ticks()).unwrap();
+        simulation.advance_to(start - 1, 60);
+        let opening = simulation.tile_counts();
+        assert_eq!(opening[0].items, 1.0);
+        assert_eq!(opening[0].lock, None);
+        for frame in [start, landing - 1, landing] {
+            simulation.advance_to(frame, 60);
+            let tiles = simulation.tile_counts();
+            assert_eq!(tiles.len(), 1);
+            assert_eq!(tiles[0].items, 3.0);
+            assert_eq!(
+                tiles[0].lock,
+                (frame < landing)
+                    .then_some(crate::layout::packing::TileLock::Contributor)
+            );
+        }
+    }
+
+    #[test]
     fn a_birth_reopens_the_field_after_the_only_tile_archives() {
         let (mut events, labels) = short_repository_history(2);
         events.truncate(2);
@@ -4953,6 +5080,9 @@ mod tests {
             let first = simulation.visible_repository_tile(0);
             let second = simulation.visible_repository_tile(1);
             saw_empty |= first.is_none() && second.is_none();
+            if first.is_none() && second.is_none() {
+                assert!(simulation.tile_counts().is_empty());
+            }
             if let Some(tile) = second {
                 assert!(saw_empty && first.is_none());
                 assert_eq!(tile, opening);
@@ -4961,6 +5091,14 @@ mod tests {
         }
         assert!(saw_opening);
         assert_eq!(simulation.visible_repository_tile(1), Some(opening));
+        assert_eq!(
+            simulation
+                .tile_counts()
+                .iter()
+                .map(|tile| tile.id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
     }
 
     #[test]

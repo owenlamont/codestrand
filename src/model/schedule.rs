@@ -281,11 +281,14 @@ impl Schedule {
         let mut transmitters = std::collections::HashMap::new();
         let mut ring_members = std::collections::HashMap::new();
         let mut latest_arrival = None;
+        let ray_ticks = arrival_ticks() + super::travel::FADE_TICKS;
+        let ring_ticks =
+            u64::from(super::travel::seconds_ticks(super::DISBAND, false)) + 1;
         let ring_settle = options
             .fragment_pace()
             .pulse_end(Time::ZERO)
             .ticks(true)
-            .saturating_sub(arrival_ticks() + super::travel::FADE_TICKS)
+            .saturating_sub(ray_ticks)
             + 2;
         for (index, event) in selected.iter().enumerate() {
             let mut hold = latest_arrival
@@ -306,16 +309,21 @@ impl Schedule {
                 transmitters.insert(&author.key, (event.repository, index));
                 latest_arrival = Some(index);
             }
+            let landing = |earlier: usize, settle| {
+                let prelude =
+                    u64::from(schedule.services[earlier].can_form_ring) * ring_ticks;
+                (index, earlier, ray_ticks + prelude + settle)
+            };
             if let Some(earlier) = hold {
                 let settle = if schedule.birth_starts_after(index, earlier) {
                     BIRTH_TICKS + 1
                 } else {
                     0
                 };
-                schedule.ray_holds.push((index, earlier, settle));
+                schedule.ray_holds.push(landing(earlier, settle));
             }
             if let Some(earlier) = ring_hold {
-                schedule.ray_holds.push((index, earlier, ring_settle));
+                schedule.ray_holds.push(landing(earlier, ring_settle));
             }
         }
         schedule
@@ -389,6 +397,20 @@ impl Schedule {
                 }
                 wait += further;
             }
+        }
+    }
+
+    pub(super) fn protect_arrivals(&mut self, commit: usize, earlier: usize, gap: u64) {
+        // The initial holds are sorted only by destination.
+        let start = self.ray_holds.partition_point(|&(i, ..)| i < commit);
+        let existing = self.ray_holds[start..]
+            .iter_mut()
+            .take_while(|(i, ..)| *i == commit)
+            .find(|(_, j, _)| *j == earlier);
+        if let Some((_, _, ticks)) = existing {
+            *ticks = (*ticks).max(gap);
+        } else {
+            self.ray_holds.insert(start, (commit, earlier, gap));
         }
     }
 
@@ -481,9 +503,6 @@ impl Schedule {
         let mut walks = self.walk_protections.iter().peekable();
         let mut motions = self.motion_protections.iter().peekable();
         let mut rays = self.ray_holds.iter().peekable();
-        let ray_ticks = arrival_ticks() + super::travel::FADE_TICKS;
-        let ring_ticks =
-            u64::from(super::travel::seconds_ticks(super::DISBAND, false)) + 1;
         let mut tile_floor = 0;
         let starts = self.starts[..len]
             .iter()
@@ -517,13 +536,10 @@ impl Schedule {
                     tile_floor = tile_floor.max(end);
                 }
                 let mut ready = tick;
-                while let Some(&(_, earlier, settle)) =
+                while let Some(&(_, earlier, gap)) =
                     rays.next_if(|&&(commit, ..)| commit == index)
                 {
-                    let earlier = &services[earlier];
-                    let prelude = u64::from(earlier.can_form_ring) * ring_ticks;
-                    ready = ready
-                        .max(earlier.tick.saturating_add(ray_ticks + settle + prelude));
+                    ready = ready.max(services[earlier].tick.saturating_add(gap));
                 }
                 extra = extra.saturating_add(ready - tick);
                 tick = ready;
@@ -598,6 +614,10 @@ impl Schedule {
 
     pub(super) fn commit_ticks(&self) -> impl Iterator<Item = u64> + '_ {
         self.services.iter().map(|service| service.tick)
+    }
+
+    pub(super) fn commit_tick(&self, index: usize) -> u64 {
+        self.services[index].tick
     }
 
     pub(super) fn padding(&self, index: usize) -> u32 {

@@ -247,6 +247,10 @@ impl PreviewCamera {
         Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch)
     }
 
+    pub(super) fn is_fit(&self) -> bool {
+        self.mode == Mode::Fit
+    }
+
     pub(super) fn caption(&self) -> String {
         match &self.mode {
             Mode::Fit => "Camera: fit".to_owned(),

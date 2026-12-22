@@ -185,12 +185,13 @@ impl Simulation {
         padding: &mut Vec<(usize, u32)>,
     ) -> anyhow::Result<u32> {
         let trace = &options.trace;
+        let walk = options.travel_cap == TravelCap::None;
         let mut pass = 0;
         let mut compactions = 0;
         let mut planned: Option<Vec<(usize, u32)>> = None;
         loop {
             pass += 1;
-            if pass > 32 {
+            if pass > super::TRAVEL_PASSES {
                 anyhow::bail!(
                     "window travel did not converge at commit {}",
                     self.travel
@@ -241,18 +242,14 @@ impl Simulation {
                 planned = Some(padding.clone());
             }
             self.plan_travel(options, padding);
-            if options.travel_cap == TravelCap::None
-                && self.travel.protect_birth_walks(history)
-            {
+            if walk && self.travel.protect_birth_walks(history) {
                 planned = None;
                 compactions = 0;
                 continue;
             }
             let adjusted = self.adjust_travel_padding(options, padding);
             if adjusted != *padding
-                && (options.travel_cap == TravelCap::None
-                    || self.travel.unsettled_relocation()
-                    || pass < 4)
+                && (walk || pass < 4 || self.travel.unsettled_relocation())
             {
                 *padding = adjusted;
                 continue;
@@ -267,13 +264,16 @@ impl Simulation {
                 *padding = refined;
                 continue;
             }
+            if self.protect_arrivals(options, padding, history, pass)? {
+                planned = None;
+                compactions = 0;
+                continue;
+            }
             break;
         }
-        if options.travel_cap == TravelCap::None {
+        if walk {
             self.travel.require_birth_routes(options.bot_travel)?;
         }
-        self.align_travel_arrivals();
-        self.repair_walk_departures(options, padding);
         Ok(pass)
     }
 

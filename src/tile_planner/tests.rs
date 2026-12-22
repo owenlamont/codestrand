@@ -8,40 +8,6 @@ fn plan(timeline: Timeline<'_>, gutter: f32) -> Result<Planned, super::Error> {
 }
 
 #[test]
-fn title_floor_fallback_preserves_motion_and_recovers() {
-    let mut counts = vec![vec![10.0; 3]; 4000];
-    counts[100..2000].fill(vec![1.0, 10.0, 10.0]);
-    let heads = [908.0, 26.0, 26.0].map(|width| glam::Vec2::new(width, 16.0));
-    for budget in [std::time::Duration::ZERO, std::time::Duration::from_secs(5)] {
-        let plan = super::plan_with_head_sizes(
-            Timeline {
-                live_items: &counts,
-                births: &[(0, 0); 3],
-                archives: &[None; 3],
-            },
-            4.0,
-            128 * 1024 * 1024,
-            Some(budget),
-            super::Services::default(),
-            &heads,
-            super::MotionOptions::default(),
-        )
-        .unwrap()
-        .plan;
-        checks::hard(&plan, plan.field(), 4.0, counts.len()).unwrap();
-        let opening = plan.sample(0);
-        let fallback = plan.sample(plan.layout_tick(1000));
-        let recovered = plan.sample(plan.last_tick());
-        assert!(!opening.allow_title_gap);
-        assert!(fallback.allow_title_gap);
-        assert!(!recovered.allow_title_gap);
-        assert!(fallback.tiles[0].unwrap().pixels().x < heads[0].x);
-        assert!(recovered.tiles[0].unwrap().pixels().x >= heads[0].x);
-        assert_eq!(recovered.minimum_heads.as_ref(), heads);
-    }
-}
-
-#[test]
 fn same_tick_services_keep_their_individual_waits() {
     let mut counts = vec![vec![4.0, 5.0, 6.0, 3.0, 2.0, 1.0]; 400];
     counts[0] = vec![6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
@@ -735,16 +701,9 @@ fn check_changing(
         lifetime: 24,
     };
     let budget = instant.then_some(std::time::Duration::from_nanos(1));
-    let planned = super::plan_with_head_sizes(
-        timeline,
-        4.0,
-        2 << 30,
-        budget,
-        services,
-        &[],
-        motion,
-    )
-    .map_err(|error| TestCaseError::fail(error.to_string()))?;
+    let planned =
+        super::plan_with_options(timeline, 4.0, 2 << 30, budget, services, motion)
+            .map_err(|error| TestCaseError::fail(error.to_string()))?;
     audit_case(&planned, timeline)
         .map_err(|error| TestCaseError::fail(error.to_string()))?;
     let mut previous = planned.plan.sample(0);
@@ -766,7 +725,8 @@ fn check_changing(
 }
 
 /// Two rows for `repositories` tiles plan a certified schedule; up to 16 tiles, the
-/// final layout also keeps every tile, the aspect limits and descending sizes.
+/// final layout also keeps every tile, the aspect limits, columns descending in width and
+/// tiles descending in area within each column.
 fn check_two_rows(counts: &[u16], repositories: usize) -> Result<(), TestCaseError> {
     let rows: Vec<Vec<f32>> = counts
         .chunks(repositories)
@@ -793,11 +753,8 @@ fn check_two_rows(counts: &[u16], repositories: usize) -> Result<(), TestCaseErr
     for tile in last.tiles.iter().flatten() {
         prop_assert!((0.5 - 1e-5..=5.0 + 1e-5).contains(&tile.ground_aspect()));
     }
-    let order: Vec<_> = last
-        .order()
-        .map(|id| last.gutters[id].unwrap().area())
-        .collect();
-    prop_assert!(order.windows(2).all(|pair| pair[0] + 1e-6 >= pair[1]));
+    checks::width_then_area_order(&last)
+        .map_err(|error| TestCaseError::fail(error.to_string()))?;
     Ok(())
 }
 
@@ -945,6 +902,59 @@ fn a_tile_opening_into_an_empty_left_column_lands_there() {
     check_changing(
         &History::changing(&[75, 4, 75], &[(96, 0, 248), (99, 1, 267)]),
         (u32::MAX, 0.25, 30, true),
+    )
+    .unwrap();
+}
+
+#[test]
+/// Repository 1 empties to the smallest tile, then a column closes over it; the close
+/// used to squeeze it below the minimum side.
+fn a_column_close_keeps_a_tiny_neighbour_above_the_minimum_side() {
+    check_changing(
+        &History::changing(
+            &[13, 57, 84, 95, 33, 77, 17, 83],
+            &[
+                (241, 1, 53),
+                (204, 0, 217),
+                (203, 1, 317),
+                (110, 1, 26),
+                (75, 0, 182),
+                (125, 4, 34),
+            ],
+        ),
+        (5, 2.0, 14, false),
+    )
+    .unwrap();
+}
+
+/// Two liquid swaps run at once; each head floats inside its own glass, and the gutter
+/// around it lies under that glass rather than cut off from the field's edge.
+#[test]
+fn concurrent_liquid_swaps_keep_visible_gutters_connected() {
+    let counts = [
+        18, 14, 39, 6, 42, 58, 3, 26, 47, 90, 59, 27, 1, 17, 22, 7, 61, 84, 21, 17, 48,
+        60, 28, 61, 68, 82, 62, 39, 33, 74, 44, 49,
+    ];
+    check_two_rows(&counts, 16).unwrap();
+}
+
+/// An archive and a birth interrupt a reorder; the interrupted layout used to settle a
+/// tile taller than the 2:1 cap.
+#[test]
+fn an_interrupted_reorder_settles_inside_the_aspect_caps() {
+    check_changing(
+        &History::changing(
+            &[38, 15, 59, 50, 4, 17, 9, 38],
+            &[
+                (12, 0, 285),
+                (85, 2, 161),
+                (137, 0, 160),
+                (87, 0, 143),
+                (35, 4, 389),
+                (158, 2, 260),
+            ],
+        ),
+        (u32::MAX, 2.0, 217, false),
     )
     .unwrap();
 }

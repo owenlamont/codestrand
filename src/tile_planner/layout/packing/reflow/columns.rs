@@ -19,6 +19,22 @@ impl Column {
         self.rows.iter().flatten().copied()
     }
 
+    pub(super) fn archive_neighbour(
+        &self,
+        id: usize,
+        present: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let mut members = self.members().filter(|&member| present(member));
+        let mut previous = None;
+        while let Some(member) = members.next() {
+            if member == id {
+                return previous.or_else(|| members.next());
+            }
+            previous = Some(member);
+        }
+        None
+    }
+
     pub(super) fn remove(&mut self, guest: usize) {
         for row in &mut self.rows {
             row.retain(|&id| id != guest);

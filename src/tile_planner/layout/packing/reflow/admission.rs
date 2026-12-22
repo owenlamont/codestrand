@@ -1,13 +1,15 @@
 use super::super::{
     columns::Column,
+    order_bound::Target,
     search::{Budget, Plan, builder_bytes, constructive::held_route},
     successors,
-    topology::Action,
+    topology::{CountRanks, Slots},
 };
 use super::{
     CastPolicy, Event, Layout, Sequence, Space, after_archive_fade, clock::Clock,
     geometry_is_legal,
 };
+use crate::tile_planner::timing::Move;
 
 pub(super) struct Attempt<'a, 'services> {
     pub current: &'a Layout,
@@ -15,19 +17,48 @@ pub(super) struct Attempt<'a, 'services> {
     pub space: Space,
     pub clock: &'a Clock<'services>,
     pub events: &'a [Event],
+    pub archives: &'a [Option<crate::tile_planner::RepositoryExit>],
+    pub horizon: usize,
     pub ready: usize,
     pub arrived: usize,
     pub layout: usize,
     pub remaining: u128,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static LIFECYCLE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EXTRA_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Plans on this thread with births, archives and share changes only, never a
+/// discretionary reorder: the schedule a discretionary move must not delay.
+#[cfg(test)]
+pub(crate) fn lifecycle_only<T>(run: impl FnOnce() -> T) -> T {
+    LIFECYCLE_ONLY.set(true);
+    let result = run();
+    LIFECYCLE_ONLY.set(false);
+    result
+}
+
 pub(super) struct Window {
+    pub fresh: bool,
+    pub hold: bool,
     pub counts_at: usize,
     pub forecast_at: usize,
     pub source_end: usize,
     pub next_layout: Option<usize>,
     pub next_change: Option<usize>,
 }
+
+struct Opportunity {
+    /// A move to schedule now, or just a retry tick if only a later slot fits.
+    step: Option<Event>,
+    retry: usize,
+}
+
+// Bound the work spent looking for an immediate move once a safe retry exists.
+const EXTRA_MOVE_ATTEMPTS: usize = 12;
 
 pub(super) struct Debt {
     pub forecast: super::overdue::Forecast,
@@ -36,6 +67,9 @@ pub(super) struct Debt {
     /// One rejected route for this program, whose space, speed and limits are fixed.
     ranked: Option<Box<Event>>,
     pub search: super::super::search::SearchCost,
+    /// An optional route or retry could have changed a later service time.
+    pub check_starts: bool,
+    optional_retry: Option<usize>,
 }
 
 impl Debt {
@@ -46,6 +80,8 @@ impl Debt {
             settled_at: None,
             ranked: None,
             search: super::super::search::SearchCost::default(),
+            check_starts: false,
+            optional_retry: None,
         }
     }
 
@@ -92,6 +128,15 @@ impl Debt {
             self.settled_at = None;
         }
     }
+
+    /// A retry can truncate a queued event even when it adds no move.
+    pub fn retrying(&mut self, ready: usize, arrived: usize, events: &[Event]) -> bool {
+        let retry = self.optional_retry.take() == Some(ready);
+        self.check_starts |=
+            retry && events.last().is_some_and(|e| e.motion_end() > arrived);
+        retry
+    }
+
     pub(super) fn first_inversion(
         &mut self,
         states: &[(usize, Vec<bool>)],
@@ -106,6 +151,10 @@ impl Debt {
         }
         let ((tick, _), earlier) =
             states.split_last().expect("at least the selected state");
+        // Without a possible deadline only the current inversion matters.
+        if space.motion.max_reorder_lag as usize >= clock.services().len() {
+            return self.observe(current, target, clock.through(*tick));
+        }
         for (tick, active) in earlier {
             let previous_target =
                 super::endpoint::select(space, &counts(*tick), active, current);
@@ -163,21 +212,22 @@ pub(super) fn ranks(
 
 impl Attempt<'_, '_> {
     pub fn schedule(&self, plan: Plan, target: Layout, birth: Option<usize>) -> Event {
-        let mut before = self.current.clone();
-        before.allow_title_gap |= target.allow_title_gap;
-        let sequence = Sequence::grouped(before, target, plan.motions, plan.groups);
-        self.schedule_sequence(sequence, birth, plan.primitives)
+        let sequence =
+            Sequence::grouped(self.current.clone(), target, plan.motions, plan.groups);
+        self.schedule_sequence(sequence, birth, plan.primitives > 0)
     }
 
     fn schedule_sequence(
         &self,
         sequence: Sequence,
         birth: Option<usize>,
-        primitives: usize,
+        reorders: bool,
     ) -> Event {
-        let casts = if self.space.motion.max_reorder_lag != u32::MAX {
+        let lag = self.space.motion.max_reorder_lag;
+        let resize = sequence.resizes_in_place();
+        let casts = if lag != u32::MAX {
             CastPolicy::Reserve
-        } else if sequence.resizes_in_place() {
+        } else if resize {
             CastPolicy::ResizeInPlace
         } else if sequence.closes_in_place() {
             CastPolicy::ArchiveInPlace
@@ -188,14 +238,12 @@ impl Attempt<'_, '_> {
         // A held order can resize while its next exchange is still barred.
         let earliest = previous
             .filter(|event| {
-                casts == CastPolicy::ResizeInPlace && self.layout == event.end
+                lag > 0 && self.layout == event.end && sequence.only_resizes()
             })
-            .map_or(self.layout, |event| {
-                self.arrived.max(event.start + event.sequence.ticks)
-            });
+            .map_or(self.layout, |event| self.arrived.max(event.motion_end()));
         let start = after_archive_fade(
             &sequence,
-            previous,
+            self.events,
             self.clock
                 .drain(&sequence, earliest, casts == CastPolicy::ArchiveInPlace),
         );
@@ -205,7 +253,7 @@ impl Attempt<'_, '_> {
             start,
             sequence,
             birth,
-            primitives,
+            usize::from(reorders) * self.space.motion.order_hold_ticks,
         );
         event.casts = casts;
         if let Some(previous) = previous {
@@ -245,11 +293,7 @@ impl Attempt<'_, '_> {
         {
             return None;
         }
-        Some(self.schedule_sequence(
-            event.sequence,
-            birth,
-            usize::from(event.holds_order),
-        ))
+        Some(self.schedule_sequence(event.sequence, birth, event.holds_order))
     }
 
     fn mandatory(
@@ -267,9 +311,7 @@ impl Attempt<'_, '_> {
             birth_ranks,
         )
         .ok()?;
-        if !geometry_is_legal(&held)
-            || (held.allow_title_gap && !self.target.allow_title_gap)
-        {
+        if !geometry_is_legal(&held) {
             return None;
         }
         Some(self.schedule(plan, held, None))
@@ -289,20 +331,53 @@ impl Attempt<'_, '_> {
             return Ok((self.ranked(debt, birth, memory, budget)?, None));
         }
         let current_counts = counts(window.counts_at);
-        let deadline = since.and_then(|since| self.clock.deadline(since, lag as usize));
-        if since.is_some()
+        // Only u32::MAX uses forecast birth placement since finite lag forces a reorder.
+        let arriving = lag == u32::MAX
+            && self
+                .target
+                .tiles
+                .iter()
+                .zip(&self.current.tiles)
+                .any(|(after, before)| after.is_some() && before.is_none());
+        let ranks = arriving.then(|| counts(window.forecast_at));
+        let mut deadline =
+            since.and_then(|since| self.clock.deadline(since, lag as usize));
+        #[cfg(test)]
+        if LIFECYCLE_ONLY.get() {
+            deadline = None;
+        }
+        let forced = deadline.is_some_and(|due| self.ready >= due);
+        let resize = since.is_none()
+            && lag != u32::MAX
+            && self.clock.next_service(self.arrived).is_some();
+        if resize || (window.hold && !forced) {
+            let cached = debt.ranked.as_ref().map_or(0, |event| event.cache_bytes());
+            if let Some(held) =
+                self.mandatory(&current_counts, cached, ranks.as_deref())
+            {
+                let changed = held.sequence.before != held.sequence.after;
+                // Holding a discretionary move cannot postpone a required one.
+                return Ok((changed.then_some(held), deadline));
+            }
+        }
+        // Retrying inside a batch of count changes can force an extra resize.
+        let coalesce_retry = |retry: Option<usize>, deadline: Option<usize>| {
+            let tick = retry?;
+            if lag != u32::MAX
+                && window.next_change.is_some_and(|change| change <= tick)
+            {
+                deadline.filter(|&due| due > self.ready)
+            } else {
+                Some(tick)
+            }
+        };
+        // A new cut can move survivors even when their snake order already matches.
+        if (since.is_some()
+            || (lag == u32::MAX && !self.current.same_membership(self.target)))
             && deadline.is_none_or(|tick| self.ready < tick)
             && self.ready < window.source_end
             && self.clock.next_service(self.arrived).is_some()
         {
-            let arriving = lag == u32::MAX
-                && self
-                    .target
-                    .tiles
-                    .iter()
-                    .zip(&self.current.tiles)
-                    .any(|(after, before)| after.is_some() && before.is_none());
-            let ranks = arriving.then(|| counts(window.forecast_at));
             let latest = window
                 .next_layout
                 .into_iter()
@@ -315,16 +390,34 @@ impl Attempt<'_, '_> {
                 budget,
                 debt,
             ) {
-                return Ok((
-                    event,
-                    (retry > self.ready)
-                        .then_some(retry.min(window.source_end))
-                        .into_iter()
-                        .chain(deadline)
-                        .min(),
-                ));
+                // Retrying the same counts during a hold can add a needless resize.
+                let event = event.filter(|step| {
+                    lag != u32::MAX
+                        || (window.fresh && self.layout <= self.arrived)
+                        || step.holds_order
+                        || !step.sequence.before.same_membership(&step.sequence.after)
+                        || !step.sequence.only_resizes()
+                });
+                if deadline.is_some()
+                    && let Some(step) = &event
+                    && step.sequence.after.order().eq(self.target.order())
+                {
+                    debt.settled_at = Some(step.start + step.sequence.ticks);
+                    debt.check_starts = true;
+                    deadline = None;
+                }
+                let retry = (retry > self.ready)
+                    .then_some(retry.min(window.source_end))
+                    .into_iter()
+                    .chain(deadline)
+                    .min();
+                let retry = coalesce_retry(retry, deadline);
+                debt.check_starts |= lag == u32::MAX;
+                debt.optional_retry = retry.filter(|&tick| Some(tick) != deadline);
+                return Ok((event, retry));
             }
         }
+        debt.check_starts |= !forced && self.clock.next_service(self.arrived).is_some();
         let mut ranked = self.ranked(debt, birth, memory, budget)?;
         let retry = self.choose(
             &mut ranked,
@@ -334,7 +427,28 @@ impl Attempt<'_, '_> {
             since,
             window.next_change,
         );
-        Ok((ranked, retry))
+        Ok((ranked, coalesce_retry(retry, deadline)))
+    }
+
+    fn whole_route(
+        &self,
+        latest: usize,
+        remaining: u128,
+        debt: &Debt,
+    ) -> Option<Opportunity> {
+        // Improving the route would spend the whole planning budget on each attempt.
+        let plan = super::super::search::constructive_route(
+            self.current,
+            self.target,
+            self.space,
+            remaining,
+        )?;
+        self.admit(
+            self.schedule(plan, self.target.clone(), None),
+            latest,
+            remaining,
+            debt,
+        )
     }
 
     fn independent_move(
@@ -344,14 +458,72 @@ impl Attempt<'_, '_> {
         budget: Budget,
         remaining: u128,
         debt: &Debt,
-    ) -> Option<(Event, bool)> {
-        let order: Vec<_> = self
-            .current
-            .columns
-            .iter()
-            .flat_map(Column::members)
-            .collect();
-        for from in 1..order.len() {
+    ) -> Option<Opportunity> {
+        let unlimited = self.space.motion.max_reorder_lag == u32::MAX;
+        let goal = Slots::from_layout(self.target);
+        let mut present = Slots::from_layout(self.current);
+        let target = goal.rank_distances(counts);
+        let mut route = self.whole_route(latest, remaining, debt);
+        if route
+            .as_ref()
+            .is_some_and(|choice| !unlimited || choice.step.is_some())
+            && target.iter().all(|&distance| distance == 0)
+        {
+            return route;
+        }
+        let mut ranks = CountRanks::new(&present, counts);
+        let before = ranks.distances(&present);
+        let order = Target::new(self.target);
+        let tie_break = |slots: &Slots| {
+            let (outside, within, snake) = order.disorder(slots);
+            if unlimited {
+                (outside, snake, within)
+            } else {
+                (outside, within, snake)
+            }
+        };
+        let disorder = tie_break(&present);
+        let mut candidates = Vec::new();
+        let mut flat = Vec::new();
+        for action in present.discretionary_actions(&goal, self.current) {
+            let undo = present.apply_mut(action, &mut flat);
+            let distances = ranks.distances(&present);
+            if distances <= before {
+                let score = tie_break(&present);
+                if distances < before || score < disorder {
+                    candidates.push((distances, score, Some(action)));
+                }
+            }
+            present.apply_mut(undo, &mut flat);
+        }
+        // A width-constrained endpoint can still miss a count rank.
+        if route.is_some() && target <= before {
+            candidates.push((target, (0, 0, 0), None));
+        }
+        candidates.sort_unstable();
+        let mut deferred = None;
+        let mut extra = 0;
+        for (_, _, action) in candidates {
+            let Some(action) = action else {
+                let choice = route.take().expect("ranked route was admitted");
+                if !unlimited || choice.step.is_some() {
+                    return Some(choice);
+                }
+                deferred.get_or_insert(choice);
+                continue;
+            };
+            if deferred.is_some() {
+                if extra == EXTRA_MOVE_ATTEMPTS {
+                    eprintln!(
+                        "tile pacing event={} decision=retry-independent-move limit=extra-moves attempts={extra}",
+                        self.ready
+                    );
+                    break;
+                }
+                extra += 1;
+                #[cfg(test)]
+                EXTRA_PROBES.set(EXTRA_PROBES.get() + 1);
+            }
             if budget
                 .deadline
                 .is_some_and(|limit| std::time::Instant::now() >= limit)
@@ -362,64 +534,134 @@ impl Attempt<'_, '_> {
                 );
                 break;
             }
-            let guest = order[from];
-            if counts[order[from - 1]] >= counts[guest] {
+            let Some(step) =
+                successors::construct(self.current, self.target, self.space, action)
+            else {
+                continue;
+            };
+            if builder_bytes(&step) > remaining || !geometry_is_legal(&step.current) {
                 continue;
             }
-            let to = order[..from]
-                .iter()
-                .rposition(|&id| counts[id] >= counts[guest])
-                .map_or(0, |position| position + 1);
-            for action in [
-                Action::Insert { from, to },
-                Action::Swap(order[from - 1], guest),
-            ] {
-                let Some(step) = successors::construct(
-                    self.current,
-                    self.target,
-                    self.space,
-                    action,
-                ) else {
-                    continue;
-                };
-                if builder_bytes(&step) > remaining || !geometry_is_legal(&step.current)
-                {
-                    continue;
+            let sequence =
+                Sequence::new(self.current.clone(), step.current, step.moves);
+            let event = self.schedule_sequence(sequence, None, true);
+            if let Some(choice) = self.admit(event, latest, remaining, debt) {
+                if !unlimited || choice.step.is_some() {
+                    return Some(choice);
                 }
-                let sequence =
-                    Sequence::new(self.current.clone(), step.current, step.moves);
-                let mut event = self.schedule_sequence(sequence, None, 1);
-                let can_pause = self.can_pause(&event, debt);
-                let motion_end = event.start + event.sequence.ticks;
-                let idle = self.space.motion.max_reorder_lag != u32::MAX
-                    && motion_end <= latest + (self.arrived - self.ready)
-                    && self
-                        .clock
-                        .next_service(self.arrived)
-                        .is_some_and(|next| motion_end <= next);
-                let start = if can_pause || idle {
-                    event.start
-                } else if let Some(start) =
-                    self.clock
-                        .service_window(event.start, &event.sequence, latest)
-                {
-                    start
-                } else {
-                    continue;
-                };
-                event.end += start - event.start;
-                event.start = start;
-                if event.cache_bytes() > remaining {
-                    continue;
-                }
-                #[cfg(test)]
-                {
-                    event.independent = true;
-                }
-                return Some((event, can_pause));
+                deferred.get_or_insert(choice);
             }
         }
-        None
+        // Only fall back to a worse count rank when no better move or retry fits.
+        deferred.or(route)
+    }
+
+    fn blocks_archive(&self, event: &Event) -> bool {
+        let fade = super::archive_fade_ticks();
+        let sequence = &event.sequence;
+        let closes = self.space.motion.speed.ticks(Move::ArchiveClose);
+        let exit = |id: usize| {
+            self.archives[id].and_then(|exit| usize::try_from(exit.start).ok())
+        };
+        sequence.after.columns.iter().any(|column| {
+            column.members().any(|id| {
+                let Some(tick) = exit(id).filter(|&tick| tick > self.ready) else {
+                    return false;
+                };
+                if sequence.touches(id)
+                    && event.motion_end() + fade
+                        > tick.saturating_add(self.arrived - self.ready)
+                {
+                    return true;
+                }
+                // Closing one gap can leave a different survivor to fill the next.
+                if self.space.motion.max_reorder_lag != u32::MAX
+                    || (tick > self.horizon
+                        && !column.members().any(|other| {
+                            other != id
+                                && exit(other)
+                                    .is_some_and(|at| at.abs_diff(tick) <= fade)
+                        }))
+                {
+                    return false;
+                }
+                let present = |member| exit(member).is_none_or(|at| at >= tick);
+                let Some(other) = column.archive_neighbour(id, present) else {
+                    return false;
+                };
+                self.clock
+                    .busy_during(other, tick, tick.saturating_add(fade + closes))
+                    && sequence
+                        .before
+                        .columns
+                        .iter()
+                        .find_map(|before| before.archive_neighbour(id, present))
+                        != Some(other)
+            })
+        })
+    }
+
+    /// `event` moved to start when it delays no commit, at once or else behind an
+    /// unrelated cast; `None` when no such start fits or its cache would not.
+    fn admit(
+        &self,
+        mut event: Event,
+        latest: usize,
+        remaining: u128,
+        debt: &Debt,
+    ) -> Option<Opportunity> {
+        let can_pause = self.can_pause(&event, debt);
+        let delays = |event: &Event| self.clock.cost(event).0 > 0;
+        let limit = latest + (self.arrived - self.ready);
+        if !can_pause && (delays(&event) || event.motion_end() > limit) {
+            let start =
+                self.clock
+                    .service_window(event.start, &event.sequence, latest)?;
+            event.end += start - event.start;
+            event.start = start;
+            if delays(&event) {
+                return None;
+            }
+        }
+        if self.blocks_archive(&event)
+            || (!can_pause && self.blocks_resize(&event, limit))
+        {
+            return None;
+        }
+        if event.cache_bytes() > remaining {
+            return None;
+        }
+        if event.start != self.arrived && !can_pause {
+            return Some(Opportunity {
+                step: None,
+                retry: event.start,
+            });
+        }
+        #[cfg(test)]
+        {
+            event.independent = true;
+        }
+        Some(Opportunity {
+            retry: event.end,
+            step: Some(event),
+        })
+    }
+
+    fn blocks_resize(&self, event: &Event, limit: usize) -> bool {
+        if self.space.motion.max_reorder_lag == u32::MAX {
+            return false;
+        }
+        if event.end > limit {
+            return true;
+        }
+        // A partial move can leave a share change pending until the retry.
+        let landing = event.start + event.sequence.ticks;
+        let resized = event.end + self.space.motion.speed.ticks(Move::Resize);
+        event.sequence.after != *self.target
+            && self
+                .clock
+                .next_service(landing)
+                .is_some_and(|due| due < resized)
     }
 
     fn can_pause(&self, event: &Event, debt: &Debt) -> bool {
@@ -453,19 +695,24 @@ impl Attempt<'_, '_> {
             (held, retry)
         } else {
             let remaining = self.remaining.saturating_sub(cached + held.cache_bytes());
-            match self.independent_move(counts, latest, budget, remaining, debt) {
-                Some((step, can_pause)) if step.start == self.arrived || can_pause => {
-                    let end = step.end;
-                    (step, end)
-                }
-                Some((step, _)) => (held, step.start),
-                None => {
-                    let retry = debt
-                        .forecast
-                        .next_overdue(self.current, self.clock, self.space.motion)
-                        .map_or(latest, |tick| latest.min(tick));
-                    (held, self.arrived + retry.saturating_sub(self.ready).max(1))
-                }
+            if let Some(choice) =
+                self.independent_move(counts, latest, budget, remaining, debt)
+            {
+                debt.check_starts |= choice.step.is_some();
+                (choice.step.unwrap_or(held), choice.retry)
+            } else {
+                // A move a busy tile blocks can start once that tile's casts land.
+                let released = self
+                    .clock
+                    .visit_released(self.arrived)
+                    .map(|tick| self.ready + tick.saturating_sub(self.arrived));
+                let retry = debt
+                    .forecast
+                    .next_overdue(self.current, self.clock, self.space.motion)
+                    .into_iter()
+                    .chain(released)
+                    .fold(latest, usize::min);
+                (held, self.arrived + retry.saturating_sub(self.ready).max(1))
             }
         };
         let changed = event.sequence.before != event.sequence.after;
@@ -503,12 +750,7 @@ impl Attempt<'_, '_> {
     ) -> Option<usize> {
         debt.settled_at = None;
         let discretionary = event.as_ref().is_some_and(|event| {
-            event.sequence.motions.iter().any(|motion| {
-                !matches!(
-                    motion.motion,
-                    super::super::construct::Motion::Resize { .. }
-                )
-            })
+            !event.sequence.resizes_in_place() && !event.sequence.closes_in_place()
         });
         if since.is_none() && !discretionary {
             return None;
@@ -523,22 +765,27 @@ impl Attempt<'_, '_> {
             Some(ranked) if ranked.sequence.after.columns == self.target.columns => {
                 if deadline.is_some_and(|tick| self.ready >= tick) {
                     Decision::Forced
-                } else if self.can_pause(ranked, debt) {
+                } else if self.can_pause(ranked, debt) && !self.blocks_archive(ranked) {
                     Decision::Routine
                 } else if let Some(mandatory) =
                     self.mandatory(counts, ranked.sequence.heap_bytes(), None)
                 {
-                    retry = self.clock.retry_after_conflict(
-                        self.events,
-                        ranked,
-                        &mandatory,
-                        next,
-                        if self.space.motion.max_reorder_lag == u32::MAX {
-                            ranked.start + ranked.sequence.ticks
-                        } else {
-                            ranked.end
-                        },
-                    );
+                    let blocking_end = if self.space.motion.max_reorder_lag == u32::MAX
+                    {
+                        ranked.motion_end()
+                    } else {
+                        ranked.end
+                    };
+                    retry = self
+                        .clock
+                        .retry_after_conflict(
+                            self.events,
+                            ranked,
+                            &mandatory,
+                            next,
+                            blocking_end,
+                        )
+                        .or_else(|| next.filter(|_| self.blocks_archive(ranked)));
                     if retry.is_some() {
                         self.defer(event, debt, mandatory);
                     }
@@ -596,7 +843,131 @@ impl Decision {
 
 #[cfg(test)]
 mod tests {
-    use super::Decision;
+    use super::super::endpoint;
+    use super::{
+        Attempt, Budget, Clock, Debt, Decision, EXTRA_PROBES, Layout, Opportunity,
+        Space,
+    };
+    use crate::tile_planner::{Service, Services, Timeline};
+
+    fn during_casts<const N: usize>(
+        opening: [f32; N],
+        next: [f32; N],
+        busy: &[usize],
+        latest: usize,
+    ) -> Option<Opportunity> {
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let current = endpoint::select(space, &opening, &[true; N], &Layout::default());
+        let target = endpoint::select(space, &next, &[true; N], &current);
+        let commits: Vec<_> = busy
+            .iter()
+            .map(|&repository| Service {
+                tick: repository + 1,
+                repository,
+            })
+            .collect();
+        let mut clock = Clock::new(
+            Timeline {
+                live_items: &[],
+                births: &[(0, 0); N],
+                archives: &[None; N],
+            },
+            Services {
+                commits: &commits,
+                lifetime: 100,
+                flight: 100,
+            },
+        );
+        let arrived = clock.advance(20, &[]);
+        let attempt = Attempt {
+            current: &current,
+            target: &target,
+            space,
+            clock: &clock,
+            events: &[],
+            archives: &[None; N],
+            horizon: 0,
+            ready: 20,
+            arrived,
+            layout: 20,
+            remaining: 128 << 20,
+        };
+        attempt.independent_move(
+            &next,
+            latest,
+            Budget::default(),
+            attempt.remaining,
+            &Debt::new(N),
+        )
+    }
+
+    #[test]
+    fn six_busy_tiles_bound_the_search_after_a_safe_retry_to_twelve_probes() {
+        let opening = [30.0, 29.0, 28.0, 27.0, 26.0, 25.0, 24.0, 23.0];
+        let mut next = opening;
+        next.reverse();
+        EXTRA_PROBES.set(0);
+        let choice = during_casts(opening, next, &[0, 1, 2, 5, 6, 7], 1000).unwrap();
+        assert_eq!(EXTRA_PROBES.get(), 12);
+        assert!(choice.step.is_none());
+        assert_eq!(choice.retry, 108);
+    }
+
+    const TWO_PAIRS: [f32; 4] = [13.0, 12.0, 11.0, 10.0];
+    const SHIFT_RIGHT: [f32; 4] = [20.0, 1.0, 8.0, 2.0];
+
+    #[test]
+    fn second_place_can_improve_while_first_place_is_busy() {
+        let choice = during_casts(TWO_PAIRS, SHIFT_RIGHT, &[0], 100).unwrap();
+        let after = choice.step.unwrap().sequence.after;
+        assert_eq!(after.order().collect::<Vec<_>>(), [0, 2, 1, 3]);
+    }
+
+    #[test]
+    fn a_lower_pair_cannot_displace_a_correct_higher_rank() {
+        let next = [20.0, 8.0, 1.0, 2.0];
+        assert!(during_casts(TWO_PAIRS, next, &[3], 100).is_none());
+    }
+
+    #[test]
+    fn an_immediate_rank_gain_beats_a_later_column_correction() {
+        let choice = during_casts(TWO_PAIRS, SHIFT_RIGHT, &[0], 1000).unwrap();
+        let event = choice.step.unwrap();
+        assert_eq!(event.start, 20);
+        assert_eq!(
+            event.sequence.after.order().collect::<Vec<_>>(),
+            [0, 2, 1, 3]
+        );
+    }
+
+    #[test]
+    fn the_highest_misplaced_rank_beats_correcting_a_lower_pair() {
+        let next = [13.0, 10.0, 11.0, 12.0];
+        let choice = during_casts(TWO_PAIRS, next, &[0], 100).unwrap();
+        let after = choice.step.unwrap().sequence.after;
+        assert_eq!(after.order().collect::<Vec<_>>(), [0, 1, 3, 2]);
+    }
+
+    #[test]
+    fn touching_heads_swap_across_the_seam_while_the_snake_turn_is_busy() {
+        let next = [12.0, 11.0, 10.0, 13.0];
+        let choice = during_casts(TWO_PAIRS, next, &[1, 2], 100).unwrap();
+        let event = choice.step.unwrap();
+        assert_eq!((event.start, event.sequence.ticks), (20, 80));
+        assert_eq!(
+            event.sequence.after.order().collect::<Vec<_>>(),
+            [3, 1, 2, 0]
+        );
+    }
+
+    #[test]
+    fn an_immediate_row_swap_wins_when_no_column_can_be_fixed() {
+        let next = [2.0, 4.0, 3.0, 5.0];
+        let choice = during_casts(TWO_PAIRS, next, &[0, 1], 230).unwrap();
+        let after = choice.step.unwrap().sequence.after;
+        assert_eq!(after.order().collect::<Vec<_>>(), [0, 1, 3, 2]);
+    }
 
     #[test]
     fn only_forced_and_bounded_search_decisions_have_diagnostics() {

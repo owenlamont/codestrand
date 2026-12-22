@@ -43,6 +43,14 @@ pub(super) enum Action {
 }
 
 impl Action {
+    /// Whether the action only rearranges live tiles, which admission may start at will.
+    pub fn is_discretionary(self) -> bool {
+        !matches!(
+            self,
+            Self::Open | Self::Close | Self::Birth { .. } | Self::Archive { .. }
+        )
+    }
+
     /// The primitives the action stands for: one per flat-adjacent swap it could replace.
     /// A seam-end pair is flat-adjacent; any other pair can cut the order bound by two,
     /// so it counts twice and the bound stays admissible.
@@ -64,7 +72,93 @@ fn batched(rows: u64, row: usize) -> bool {
         .is_some_and(|rest| rest & 1 == 1)
 }
 
+/// The same live tiles can change order many times before their counts change.
+/// Only score permutations of the tiles used to build these ranks.
+pub(super) struct CountRanks {
+    by_id: Vec<std::ops::Range<usize>>,
+    snake: Vec<usize>,
+    next: Vec<usize>,
+}
+
+impl CountRanks {
+    pub fn new(slots: &Slots, counts: &[f32]) -> Self {
+        let mut snake: Vec<_> = slots.0.iter().flatten().copied().collect();
+        snake.sort_unstable_by(|&a, &b| counts[b].total_cmp(&counts[a]));
+        let mut by_id = vec![0..0; counts.len()];
+        let mut first = 0;
+        for tied in snake.chunk_by(|&a, &b| counts[a].to_bits() == counts[b].to_bits())
+        {
+            let end = first + tied.len();
+            for &id in tied {
+                by_id[id] = first..end;
+            }
+            first = end;
+        }
+        Self {
+            by_id,
+            snake,
+            next: Vec::new(),
+        }
+    }
+
+    /// Distances in descending count order, keeping tied tiles in valid slots and
+    /// matching the rest to the vacant ranks in snake order.
+    pub fn distances(&mut self, slots: &Slots) -> Vec<usize> {
+        slots.flatten_into(&mut self.snake);
+        self.next.clear();
+        self.next.extend(0..self.snake.len());
+        let mut distances = vec![0; self.snake.len()];
+        for (at, &id) in self.snake.iter().enumerate() {
+            let ranks = &self.by_id[id];
+            debug_assert!(!ranks.is_empty(), "tile {id} has no count rank");
+            if ranks.contains(&at) {
+                continue;
+            }
+            let vacant = &mut self.next[ranks.start];
+            while self.by_id[self.snake[*vacant]].start == ranks.start {
+                *vacant += 1;
+            }
+            distances[*vacant] = at.abs_diff(at.clamp(ranks.start, ranks.end - 1));
+            *vacant += 1;
+        }
+        distances
+    }
+}
+
 impl Slots {
+    fn flatten_into(&self, flat: &mut Vec<usize>) {
+        flat.clear();
+        for column in &self.0 {
+            flat.extend_from_slice(column);
+        }
+    }
+
+    pub fn rank_distances(&self, counts: &[f32]) -> Vec<usize> {
+        CountRanks::new(self, counts).distances(self)
+    }
+
+    pub fn discretionary_actions(&self, goal: &Self, current: &Layout) -> Vec<Action> {
+        let mut actions = self.actions(goal);
+        actions.retain(|action| action.is_discretionary());
+        for [left, right] in self.0.array_windows() {
+            let pairs = left
+                .iter()
+                .flat_map(|&a| right.iter().map(move |&b| (a, b)));
+            for (a, b) in pairs {
+                if left.last() == Some(&a) && right.first() == Some(&b) {
+                    continue;
+                }
+                if let Some((l, r)) = current.gutters[a].zip(current.gutters[b])
+                    && (l.high.x - r.low.x).abs() < 1e-6
+                    && l.high.y.min(r.high.y) > l.low.y.max(r.low.y)
+                {
+                    actions.push(Action::Swap(a, b));
+                }
+            }
+        }
+        actions
+    }
+
     pub fn from_layout(layout: &Layout) -> Self {
         Self(
             layout
@@ -103,11 +197,11 @@ impl Slots {
 
     pub fn apply(&self, action: Action) -> Self {
         let mut next = self.clone();
-        next.apply_mut(action);
+        next.apply_mut(action, &mut Vec::new());
         next
     }
 
-    pub fn apply_mut(&mut self, action: Action) -> Action {
+    pub fn apply_mut(&mut self, action: Action, flat: &mut Vec<usize>) -> Action {
         match action {
             Action::Swap(a, b) | Action::SettledSwap(a, b) => {
                 for id in self.0.iter_mut().flatten() {
@@ -120,7 +214,7 @@ impl Slots {
                 action
             }
             Action::Insert { from, to } | Action::AlignedInsert { from, to } => {
-                let mut flat: Vec<_> = self.0.iter().flatten().copied().collect();
+                self.flatten_into(flat);
                 let guest = flat.remove(from);
                 flat.insert(to, guest);
                 let mut cursor = 0;
@@ -286,7 +380,43 @@ impl Slots {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Space, endpoint};
     use super::*;
+
+    #[test]
+    fn distinct_counts_measure_displacement_largest_first() {
+        let slots = Slots(vec![vec![2, 0], vec![3, 1]]);
+        assert_eq!(slots.rank_distances(&[1., 4., 2., 3.]), [3, 1, 2, 2]);
+    }
+
+    #[test]
+    fn touching_seam_pairs_extend_the_snake_swaps_without_duplicates() {
+        use Action::Swap;
+
+        let layout = endpoint::select(
+            Space::new(4.0, 1.0),
+            &[1.0; 4],
+            &[true; 4],
+            &Layout::default(),
+        );
+        let slots = Slots::from_layout(&layout);
+        let mut swaps: Vec<_> = slots
+            .discretionary_actions(&slots, &layout)
+            .into_iter()
+            .filter(|action| matches!(action, Swap(..)))
+            .collect();
+        swaps.sort_unstable();
+        assert_eq!(swaps, [Swap(0, 1), Swap(0, 3), Swap(1, 2), Swap(2, 3)]);
+    }
+
+    #[test]
+    fn tied_tiles_keep_their_correct_ranks_and_measure_to_the_nearest_end() {
+        let slots = Slots(vec![vec![6, 2, 4], vec![3, 0, 1, 5]]);
+        let mut ranks = CountRanks::new(&slots, &[8., 5., 9., 5., 3., 2., 5.]);
+        assert_eq!(ranks.distances(&slots), [1, 3, 2, 0, 1, 3, 0]);
+        let swap = slots.apply(Action::Swap(6, 0));
+        assert_eq!(ranks.distances(&swap), [1, 1, 1, 0, 0, 3, 0]);
+    }
 
     #[test]
     fn candidate_edits_restore_every_slot() {
@@ -301,9 +431,10 @@ mod tests {
                 crossed,
             ] {
                 let mut scratch = before.clone();
+                let mut flat = Vec::new();
                 for action in before.actions(&goal) {
-                    let undo = scratch.apply_mut(action);
-                    scratch.apply_mut(undo);
+                    let undo = scratch.apply_mut(action, &mut flat);
+                    scratch.apply_mut(undo, &mut flat);
                     assert_eq!(scratch, before, "{action:?}");
                 }
             }

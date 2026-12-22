@@ -2009,6 +2009,7 @@ dependencies = [
  "image",
  "libc",
  "lyon_tessellation",
+ "num-traits",
  "parley",
  "proptest",
  "rayon",

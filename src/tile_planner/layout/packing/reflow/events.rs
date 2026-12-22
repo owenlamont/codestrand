@@ -9,16 +9,12 @@ impl Builder {
             .iter()
             .position(|members| members.contains(&id))
             .expect("archive member");
-        let position = columns[column]
-            .iter()
-            .position(|&member| member == id)
-            .expect("archive position");
         let departing = self.cell(id);
         let mut after = self.current.clone();
         let mut zero = departing;
-        if columns[column].len() > 1 {
-            let neighbor =
-                columns[column][if position == 0 { 1 } else { position - 1 }];
+        if let Some(neighbor) =
+            self.current.columns[column].archive_neighbour(id, |_| true)
+        {
             let cell = self.cell(neighbor);
             self.put(
                 &mut after,

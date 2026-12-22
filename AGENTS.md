@@ -94,8 +94,7 @@ Explore steady neon glow without strobing; visual effects must preserve readabil
 
 These rules govern tiles, files and directories. Hard rules hold in every frame of the
 whole playback, including transitions, unless an exemption applies. Earlier rows win.
-Assert causes, not post-cap symptoms, and report soft figures without inventing
-thresholds.
+Assert causes and report measurements without inventing thresholds.
 
 | Rank | Rule | Kind |
 | --- | --- | --- |
@@ -103,10 +102,9 @@ thresholds.
 | 2 | Settled tiles at most 5:1 wide or 2:1 tall; every side at least 16 px | Hard |
 | 3 | Crossing-free directory edges that keep their separation geometry | Hard |
 | 4 | Settled area per live file or dir within ±20% of mean, floor-clamped | Target |
-| 5 | Glyph coverage within about 2.5× across tiles above their floor | Hard |
-| 6 | Largest glyphs the tile allows, with bounded look-ahead growth | Target |
-| 7 | Glyph width at most 2× the file-weighted median | Soft |
-| — | Pre-cap spread, mean and median px, cap cost, floor-bound share | Reported |
+| 5 | Largest glyphs the tile allows, with bounded look-ahead growth | Target |
+| — | Glyph coverage spread across settled tiles above their floor | Reported |
+| — | Glyph width spread, mean and median px, floor-bound share | Reported |
 
 In the default overview, background may appear only in tile gutters, or inside an
 archived tile's frozen rectangle while it fades and while the gap closes. An archived
@@ -116,12 +114,20 @@ until a repository or commit arrives. Births and tile motions leave no uncovered
 non-gutter area; whole-playback checks allow only floating-point rounding tolerance.
 Cover counts heads and tails.
 
-Tiles aim for descending area in columns, largest at the top left.
-With positive reorder lag they may hold order while commits run. Shares follow
-live file and directory counts within rank 2 and the title floors; the two-tile solver
-minimises the worst relative deviation. Rank 4 is best effort, never a reason to refuse.
-The generated check of ranks 4 and 5 is currently ignored. Coverage is live files ×
-glyph width² ÷ tile area. Layouts never reserve space for a lifetime peak.
+Columns aim to descend in width from the left and tile areas along the snake, so a tile
+in a later column is smaller than every tile before it. With positive reorder lag tiles
+may hold order while commits run. Shares follow live file and directory counts within
+rank 2, and titles never constrain tile size; the two-tile solver minimises the worst
+relative deviation. Rank 4 is best effort, never a reason to refuse.
+The generated rank 4 check is currently ignored. Report coverage spread across
+settled tiles above their floor. Coverage is the sum of squared live file glyph
+widths divided by tile area. Layouts never reserve space for a lifetime peak.
+
+Size file glyphs to their own tile. Settled files must stay distinct. Files may
+overlap only while repositioning within a tile. Keep their full local width as
+they pass each other. A shared limit once made tiles that stayed too large for
+their contents easy to spot. Tiles now resize soon enough that a dense repository
+need not shrink the files on every other tile.
 
 Every valid count timeline produces a playable schedule. Each layout event builds a
 legal route first, then improves it within `--max-planning-time`. Log each limit hit
@@ -136,9 +142,11 @@ cover, disjoint finite geometry and the minimum side stay hard. No tile appears 
 its displayed birth begins.
 
 Tiles change place only by swap, transfer or insert; births, archives and share changes
-resize them. Every swap lands both tiles directly in each other's cells. Two tiles
-sharing a column seam swap as a liquid: each head shrinks only to pass, crosses into
-its own lane and grows at one aspect into the other cell, so neighbours never move.
+resize them. Every swap lands both tiles directly in their final cells. A share change
+that follows a swap, slide or insert rides along with it: the moving tiles land in
+their resized cells while the other tiles resize alongside. Two tiles sharing a column
+seam swap as a liquid: each head shrinks only to pass, crosses into its own lane and
+grows into the other cell, never shrinking once grown.
 When the shared edge is shorter than both heads plus gutters, the rows align first.
 Crossed rows at one seam swap together. A transfer slides its tile whole across the
 seam; the neighbour behind fills in and the next column's end tile gives way. A column
@@ -150,20 +158,35 @@ commit needing a moving tile waits for it. Rays can land while a tile resizes in
 or another tile is born by resizing. Rays land before a swap, transfer or insert. At
 lower lag settings affected rays also land before an archive fades. At maximum lag, an
 archive reserves its swept area and adjacent tiles while distant survivors can serve
-commits. A settled order holds for at least 3 s. At maximum lag, births and share
-changes can use that hold, and existing tiles can start a cast during an in-place
-resize. A local reorder may run during service to an unaffected repository if the move
-finishes while its rays remain active.
-During motion, content and title stay in a head that keeps the title floor and the
-minimum side; tails are plain tile background.
+commits. A settled order holds for at least `--min-tile-order-hold` seconds (default 3,
+0 disables the hold). With positive lag, births, archive closures and share changes
+can use that hold when they only resize tiles. A discretionary move that touches a
+departing tile must land by the start of its fade. Other tiles can move during the fade.
+At maximum lag, existing tiles can also start a cast during an in-place resize.
+With no pause budget, a discretionary reorder may start at once or during service
+to unaffected repositories only when it delays no commit. A budget of at least
+one tick disables the comparison with the lifecycle-only schedule and bounds only
+the pause per overdue move. At finite lag, check the hold and any resize it
+postpones before admitting the move.
+
+Discretionary moves include swaps across a shared column seam even when the tiles
+are not consecutive along the snake. Compare moves and whole routes by target rank,
+largest count first. At the first difference prefer the shorter distance to the
+range of ranks tied on count. Protect higher ranks already in place. A gain can
+push lower ranks out of their target columns. Break ties by column and inversion
+counts, then action order. At maximum lag try immediate gains before a later retry.
+When column widths prevent exact count order, keep the whole route as a fallback
+if no better move or retry fits.
+
+During motion, content and title stay in a head that keeps the minimum side; tails are
+plain tile background.
 Rank 2's aspect caps apply to settled tiles, and its minimum side is waived only while
 a tile enters or leaves.
 
-A title shows from birth as soon as it fits and keeps at least 4 px of ink. When no
-layout fits every title floor, keep cover and the minimum side, log the shortfall and
-restore the floors at the next layout that fits. Births and moved tiles are exempt from
-ranks 4–5 until a settle time after they finish, with a 10 s backstop. Directories may
-move smoothly within the motion speed limits, but they never jump.
+A title shows from birth whenever its ink is at least 4 px from the current camera and
+hides otherwise. Exclude births and moved tiles from rank 4 and coverage comparisons
+until they settle, with a 10 s backstop. Directories may move smoothly within the
+motion speed limits, but they never jump.
 
 ### Motion budget
 

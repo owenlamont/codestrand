@@ -217,7 +217,19 @@ fn cuboid_faces(center: Vec3, half: Vec3) -> [[Vec3; 4]; 6] {
 }
 
 impl Names {
+    #[cfg(test)]
     pub(super) fn sample(&mut self, simulation: &Simulation, view: &View) {
+        let mut draws = Vec::new();
+        super::glyphs::fit(simulation, &mut draws);
+        self.sample_draws(simulation, view, &draws);
+    }
+
+    pub(super) fn sample_draws(
+        &mut self,
+        simulation: &Simulation,
+        view: &View,
+        draws: &[super::glyphs::Draw],
+    ) {
         let sampled = Sample {
             seconds: simulation.seconds(),
             theme: simulation.theme().name,
@@ -246,12 +258,12 @@ impl Names {
         let theme = simulation.theme();
         let broad = BroadPhase::new(view);
         let glyph = theme.glyph_transform();
-        for (id, file) in layout.files() {
+        for ((id, file), draw) in layout.files().zip(draws) {
             let dir = layout.dir(file.dir);
-            let scale = file.draw_scale(dir);
-            let (point, _, opacity) = simulation.file_effect(id, file);
-            let center = point + glyph.translation * scale;
-            let half = glyph.scale * scale * 0.5;
+            let point = draw.transform.translation;
+            let opacity = draw.alpha;
+            let center = draw.transform.transform_point(glyph.translation);
+            let half = glyph.scale * draw.transform.scale.x * 0.5;
             if opacity <= 0.001 || broad.rejects(center, half.truncate().length()) {
                 continue;
             }

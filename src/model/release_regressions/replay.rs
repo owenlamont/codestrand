@@ -4,6 +4,9 @@ use bevy::math::{Rect, Vec3Swizzles};
 use proptest::{prelude::*, test_runner::TestCaseResult};
 use std::time::Instant;
 
+mod settlement;
+use settlement::Settlement;
+
 #[derive(Clone, Copy, Debug)]
 struct LayoutSample {
     value: f32,
@@ -70,13 +73,14 @@ pub(super) struct Replay {
     pub worst_glyph_at: (u64, usize, usize),
     pub comparable_glyph_frames: usize,
     pub glyph_ratio_p90: (f32, u64, usize, usize),
-    pub out_of_band_glyph_frames: usize,
     pub glyph_settle_ticks: Vec<u64>,
     pub longest_glyph_exemption: u64,
     pub exempt_tile_frames: usize,
     pub live_tile_frames: usize,
     pub settled_tile_frames: usize,
     pub floor_bound_tile_frames: usize,
+    pub longest_out_of_cap: usize,
+    pub out_of_cap_tile_ticks: usize,
     worst_density: Option<LayoutSample>,
     worst_fill: Option<LayoutSample>,
     floor_gap: Option<LayoutSample>,
@@ -85,12 +89,16 @@ pub(super) struct Replay {
 }
 
 impl Replay {
+    pub(super) fn density_error(&self) -> f32 {
+        self.worst_density.map_or(0.0, |sample| sample.value)
+    }
+
     pub(super) fn check_directory_transport(&self) -> TestCaseResult {
         prop_assert!(self.carried_directory_intervals > 0, "{self:?}");
         Ok(())
     }
     pub(super) fn check_glyph_exemptions(&self) -> TestCaseResult {
-        let limit = Time::seconds(glyph_scale::GLYPH_RATIO_MAX_EXEMPT).ticks(true);
+        let limit = settlement::max_exemption();
         prop_assert!(
             self.longest_glyph_exemption <= limit,
             "glyph exemption lasted {} ticks (maximum {limit})",
@@ -99,23 +107,22 @@ impl Replay {
         Ok(())
     }
 
-    pub(super) fn glyph_coverage_spread(&self) -> f32 {
-        self.worst_coverage_spread
-            .map_or(1.0, |sample| sample.value)
+    pub(super) fn glyph_coverage_spread(&self) -> Option<f32> {
+        self.worst_coverage_spread.map(|sample| sample.value)
     }
 
-    pub(super) fn check_layout_quality(&self) -> TestCaseResult {
-        let violations: Vec<_> = [("density error", self.worst_density, 0.20),
-            ("glyph coverage spread", self.worst_coverage_spread, 2.5)]
-            .into_iter()
-            .filter_map(|(metric, sample, limit)| {
-                let LayoutSample { value, tick, repository } = sample?;
-                (value > limit + 1e-5).then(|| {
-                    format!("{metric} {value:.4} exceeds {limit} at tick {tick}, repository {repository}")
-                })
-            })
-            .collect();
-        prop_assert!(violations.is_empty(), "{}", violations.join("; "));
+    pub(super) fn check_density_target(&self) -> TestCaseResult {
+        if let Some(LayoutSample {
+            value,
+            tick,
+            repository,
+        }) = self.worst_density
+        {
+            prop_assert!(
+                value <= 0.20 + 1e-5,
+                "density error {value:.4} exceeds 0.20 at tick {tick}, repository {repository}"
+            );
+        }
         Ok(())
     }
 }
@@ -195,6 +202,7 @@ impl ContributorFrame {
 #[derive(Default)]
 struct Audit {
     report: Replay,
+    tile_geometry: crate::tile_planner::PlaybackAudit,
     directory_edges: DirectoryAudit,
     visible_files: BTreeMap<u64, (usize, Vec2)>,
     files: BTreeMap<u64, u64>,
@@ -205,9 +213,8 @@ struct Audit {
     rings: BTreeMap<usize, f32>,
     arrivals: usize,
     applied: usize,
-    glyph_scale: crate::model::glyph_scale::GlyphScale,
+    settlement: Vec<Settlement>,
     glyph_ratios: Vec<(f32, u64, usize, usize)>,
-    glyph_exemption_ticks: Vec<u64>,
     item_counts: Vec<(usize, u64)>,
     slots: crate::model::slots::tests::SlotAudit,
     treemap: crate::model::treemap::TileAudit,
@@ -392,6 +399,8 @@ impl Audit {
         exits.sort_unstable_by_key(|exit| exit.start);
         self.report.overlapping_exits =
             exits.windows(2).any(|pair| pair[1].start < pair[0].end);
+        self.report.longest_out_of_cap = self.tile_geometry.longest_out_of_cap;
+        self.report.out_of_cap_tile_ticks = self.tile_geometry.out_of_cap_tile_ticks;
         self.glyph_ratios
             .sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         if !self.glyph_ratios.is_empty() {
@@ -408,6 +417,11 @@ impl Audit {
         fault: Fault,
     ) -> TestCaseResult {
         let tick = sim.state.tick;
+        sim.packing
+            .audit_tick(&mut self.tile_geometry, sim.clock.rows(tick).0)
+            .map_err(|error| {
+                TestCaseError::fail(format!("playback tick {tick}: {error}"))
+            })?;
         self.report.ticks = u32::try_from(tick).unwrap();
         self.slots.observe(sim, self.report.ticks);
         self.treemap.observe(sim, self.report.ticks);
@@ -475,22 +489,17 @@ impl Audit {
     fn measure_glyphs(&mut self, sim: &Simulation) {
         let layout = sim.layout();
         let tick = sim.state.tick;
-        self.glyph_scale.sample(sim);
-        self.glyph_exemption_ticks
-            .resize(layout.repositories.len(), 0);
-        for (repo, duration) in self.glyph_exemption_ticks.iter_mut().enumerate() {
+        self.settlement
+            .resize(layout.repositories.len(), Settlement::default());
+        let tile_tick = sim.clock.rows(tick).0;
+        for (repo, state) in self.settlement.iter_mut().enumerate() {
+            let placing = sim
+                .births
+                .iter()
+                .any(|&(birth, ready, _)| birth == repo && tick <= ready)
+                || sim.packing.exchanging(tile_tick, repo);
             let visible = layout.repositories[repo].tile.is_some();
-            self.report.live_tile_frames += usize::from(visible);
-            if visible && !self.glyph_scale.settled(repo) {
-                *duration += 1;
-                self.report.exempt_tile_frames += 1;
-                self.report.longest_glyph_exemption =
-                    self.report.longest_glyph_exemption.max(*duration);
-            } else if *duration > 0 {
-                self.report
-                    .glyph_settle_ticks
-                    .push(std::mem::take(duration));
-            }
+            state.sample(tick, visible, placing, &mut self.report);
         }
         let mut minimum = (f32::INFINITY, 0);
         let mut maximum = (0.0, 0);
@@ -518,8 +527,8 @@ impl Audit {
                 continue;
             }
             files[repo] += 1;
-            if self.glyph_scale.settled(repo) && dir.scale > 0.0 {
-                let width = self.glyph_scale.overview_width(dir.scale);
+            if self.settlement[repo].settled() && dir.scale > 0.0 {
+                let width = dir.scale / (eye.y - mesh.translation.y * dir.scale);
                 glyph_area[repo] += width * width;
                 comparable |= *first_repository.get_or_insert(repo) != repo;
                 if width < minimum.0 {
@@ -542,7 +551,6 @@ impl Audit {
         if comparable {
             let ratio = maximum.0 / minimum.0;
             self.report.comparable_glyph_frames += 1;
-            self.report.out_of_band_glyph_frames += usize::from(ratio > 2.0);
             self.glyph_ratios.push((ratio, tick, minimum.1, maximum.1));
             if ratio > self.report.worst_glyph_ratio {
                 self.report.worst_glyph_ratio = ratio;
@@ -564,7 +572,7 @@ impl Audit {
         glyph_area: &[f32],
     ) {
         let tick = sim.state.tick;
-        let settle = Time::seconds(glyph_scale::GLYPH_RATIO_GRACE).ticks(true);
+        let settle = settlement::grace();
         let regions = &sim.layout().repositories;
         self.item_counts.resize(regions.len(), (0, tick));
         let (area, total_items) = regions
@@ -589,7 +597,9 @@ impl Audit {
                 (*previous, *changed) = (count, tick);
             }
             let Some(tile) = region.tile else { continue };
-            if count == 0 || tick - *changed < settle || !self.glyph_scale.settled(repo)
+            if count == 0
+                || tick - *changed < settle
+                || !self.settlement[repo].settled()
             {
                 continue;
             }

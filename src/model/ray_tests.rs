@@ -555,7 +555,7 @@ fn isolated_swap_history() -> Simulation {
             .collect()
     };
     let mut events = vec![
-        event(0, 0, seed(50)),
+        event(0, 0, seed(80)),
         event(1, 0, seed(30)),
         event(2, 0, seed(20)),
         event(

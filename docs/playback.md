@@ -146,8 +146,10 @@ Export defaults to the overhead perspective camera at explicit frame times;
 [scripted paths](export.md#scripted-camera) can override the view. Default
 framing reserves space for elevated avatars and labels; clearance guarantees apply to
 the fitted view. Free orbit and zoom can crop content. File glyphs lie flat with upright
-artwork in the overhead view. Directory structures, membership rings and activity halos
-remain on the file plane.
+artwork in the overhead view. Each tile sizes its file icons to fit its own directory
+tree. Settled icons stay distinct. Files may overlap briefly while repositioning
+within a tile, keeping their full size as they pass each other.
+Directory structures, membership rings and activity halos remain on the file plane.
 Avatar portraits face the camera. Co-authors seated in a shared circle retain their
 relative positions in the circle as the camera orbits.
 The plane cannot be viewed from underneath; glass and file surfaces use backface culling.
@@ -299,8 +301,8 @@ position or size waits for it to settle; later commits remain in order. Outstand
 rays can keep landing while their repository resizes in place, including when a new
 tile appears by resizing. Rays land before swaps, transfers, inserts and archive fades.
 When the target changes, moves already under
-way finish and unstarted moves are replaced. After a rearrangement settles, its order
-stays for at least three seconds while history continues.
+way finish and unstarted moves are replaced. By default, a new order stays in place
+for at least three seconds after the tiles settle. History continues during the hold.
 
 Each repository keeps file identity,
 local layout and one uniform scale, with a fixed quarter-turn chosen for its history.
@@ -319,13 +321,13 @@ contributors, show their start and end around an ellipsis, in labels and the cap
 logs and errors keep the full name.
 
 The opening shows every repository still active from before the selected range.
-Tiles aim for descending size in columns, with the largest at the top left.
+Columns aim to descend in width from the left, and tiles in size within each column.
 If none are active, the first repository has a lead-in tile.
 New tiles use a nominal 1.5 seconds of lead-in and settle before their first commit.
 Growth can overlap for nearby arrivals. Commits retain their order.
 
 Shared boundaries move to balance area against tile weights. When weights change
-the size order, tiles swap places, transfer between columns or insert into a new
+that order, tiles swap places, transfer between columns or insert into a new
 position. A moving tile keeps its files and title in a rectangular head, and a tail in
 the tile's background colour covers the ground it is leaving. Each kind of move takes
 a fixed time at the default speed, from about a quarter of a second for a resize to
@@ -333,9 +335,34 @@ a fixed time at the default speed, from about a quarter of a second for a resize
 Apart from an ending tile's
 fade and closure, only gutters show the background. Tiles stay disjoint during every move.
 
-`--max-reorder-lag` sets how many displayed commits a tile can wait to regain its
-rank (0 through 4294967295 inclusive, default 100). Set it to 0 for eager reordering
-or to 4294967295 to disable forced deadlines. With positive lag, a local reorder can
+`--tile-labels counts` draws labels over files and directory trees in the default
+overview. The default is `off`. Moving the preview camera hides the labels until
+Space returns to the overview. Exports with `--camera-path` omit count labels.
+
+```sh
+codestrand export frames --repositories-file repositories.toml \
+  --tile-labels counts --frames 60
+```
+
+In `toga 8 ◊ #3→#19`, 8 counts live files and directories, including the root.
+Read ranks from 1 down the first column, up the second and so on. The arrow points
+to the nearest rank in descending count order. Equal counts can share a range of
+ranks. An amber diamond replaces the divider when a tile is outside that range.
+During an archive fade, later tiles show ranks that exclude the fading tile.
+
+A cyan outline and a letter show why a tile has to wait before it can change
+places. If several reasons apply, the first in this list wins.
+
+- `M` means the tile is already moving or resizing.
+- `C` means the planner has reserved the tile for a contributor's cast.
+- `H` means the whole layout is holding its new order.
+
+An unmarked tile may still have to wait. The planner checks whether a proposed
+move would delay a future commit, and that depends on the move.
+
+`--max-reorder-lag` sets how many displayed commits a tile can wait to reach its place
+(0 through 4294967295 inclusive). The default, 4294967295, never forces a reorder.
+Set it to 0 for eager reordering. With positive lag, a local reorder can
 fit in a gap between commits or during a run of commits to an unaffected repository.
 If a reorder would delay a commit, tiles can keep their order while their areas follow
 the tile weights. At a finite deadline, a reorder reserves the tiles it moves.
@@ -344,14 +371,32 @@ in order until a commit needs a moving tile. That commit waits for the move to f
 The deadline is best effort when the planner cannot find a ranked route within its limit.
 At maximum lag, existing tiles can serve commits while they resize in place.
 Once an archive starts fading, its closure keeps its place in the schedule.
-Distant tiles can serve commits during that closure. With a zero pause budget,
-a discretionary reorder must fit within an uninterrupted sequence of casts at another
-repository.
-Births and share changes can use the three-second hold between reorders. A new tile
-can join near its expected rank without changing the order of existing tiles.
+Distant tiles can serve commits during that closure. A new tile can join near its
+expected rank without changing the order of existing tiles.
 
-Use `--max-overdue-tile-pause` to allow a contributor pause per reorder (0 through
+`--min-tile-order-hold` sets the minimum time between one order settling and the
+next reorder starting (0 through 86400 seconds inclusive, default 3). Codestrand
+rounds up to whole ticks of 1/60 second. Set the hold to 0 to allow the next reorder
+to start immediately.
+
+```sh
+codestrand export frames --repositories-file repositories.toml \
+  --min-tile-order-hold 0 --frames 60
+```
+
+With positive lag, a repository can appear or close during the hold if the tiles
+only need to resize. Tile shares can change too. A departing tile stays still for
+its 2.5-second fade. The hold can overlap the fade, and other tiles can still move.
+With a zero pause budget, a discretionary reorder never makes a commit
+wait. It can run during an uninterrupted sequence of casts at another repository.
+At finite lag the planner checks whether the hold would push a resize past the
+next commit.
+
+`--max-overdue-tile-pause` sets a pause budget per overdue tile move (0 through
 86400 seconds inclusive, default 0). Budgets below 1/60 second allow no pause.
+At 1/60 second or more, Codestrand skips the check against the schedule with
+only births, archives and resizes. **A commit can be delayed longer than the budget.**
+
 A tile qualifies after **more than**
 `--overdue-tile-commits` consecutive commits outside the same ideal rank range
 (0 through 4294967295 inclusive, default 1). Repositories tied by weight can
@@ -365,12 +410,12 @@ precedence over the pause budget.
 
 `--tile-motion-speed` scales tile move speed in preview and export (0.25 through 2,
 inclusive, default 1). At 2, every tile move takes half as long. The
-three-second hold between reorders and the archive fade keep their durations.
+hold between reorders and the archive fade keep their durations.
 
 Settled tiles are at most five times as wide as tall and at most twice as tall as wide,
-inclusive, and every side is at least 16 reference pixels. A title keeps at least four
-pixels of letter height, which sets a wider minimum for tiles with long names. If no
-layout fits every title, playback continues and the title returns when it fits.
+inclusive, and every side is at least 16 reference pixels. Titles never change the
+minimum tile size. A title hides when its letters fall below four pixels in the
+current view and returns when it fits.
 `--gutter` sets spacing in 1280Ã—720 reference pixels. The default is `4` and the
 range is `0`â€“`20`, inclusive. Tiles touch at `0`. The camera fits the whole field.
 Contributor names prefer clear space outside the file and directory layout, with a

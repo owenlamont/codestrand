@@ -10,6 +10,44 @@ fn number(value: usize) -> f64 {
     f64::from(u32::try_from(value).expect("bounded column membership"))
 }
 
+/// `weights` scaled to sum to `total`, each at least `floor`: members a plain scale
+/// would push below the floor stay at it and the rest share what is left in proportion.
+fn scaled_above(weights: &[f64], total: f64, floor: f64) -> Option<Vec<f64>> {
+    if number(weights.len()) * floor > total + 1e-9 {
+        return None;
+    }
+    let mut pinned = vec![false; weights.len()];
+    loop {
+        let free: f64 = weights
+            .iter()
+            .zip(&pinned)
+            .filter(|&(_, &pinned)| !pinned)
+            .map(|(weight, _)| weight)
+            .sum();
+        let spare =
+            total - floor * number(pinned.iter().filter(|&&pinned| pinned).count());
+        let scale = spare / free;
+        let mut changed = false;
+        for (weight, pinned) in weights.iter().zip(&mut pinned) {
+            if !*pinned && weight * scale < floor {
+                *pinned = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Some(
+                weights
+                    .iter()
+                    .zip(&pinned)
+                    .map(
+                        |(weight, &pinned)| if pinned { floor } else { weight * scale },
+                    )
+                    .collect(),
+            );
+        }
+    }
+}
+
 impl Builder {
     /// Lays `members` out in column `index` between `left` and `right`, each as tall as
     /// its entry in `heights`, in the column's snake direction.
@@ -40,8 +78,9 @@ impl Builder {
         }
     }
 
-    /// Each member's height scaled so the members fill `total`.
-    fn stretched(&self, members: &[usize], total: f64) -> Vec<f64> {
+    /// Each member's height scaled so the members fill `total`, none below the minimum
+    /// side; `None` when `total` cannot hold every member at the minimum.
+    fn stretched(&self, members: &[usize], total: f64) -> Option<Vec<f64>> {
         let heights: Vec<_> = members
             .iter()
             .map(|&id| {
@@ -49,8 +88,7 @@ impl Builder {
                 cell.high.y - cell.low.y
             })
             .collect();
-        let sum: f64 = heights.iter().sum();
-        heights.iter().map(|height| height * total / sum).collect()
+        scaled_above(&heights, total, self.minimum())
     }
 
     /// `guest`'s column opened at `at`, beside column `index`: the guest stands alone at
@@ -67,8 +105,8 @@ impl Builder {
         let (left, right) = (cell.low.x, cell.high.x);
         columns[index].retain(|&id| id != guest);
         let rest = columns[index].clone();
-        let lowest = self.minimum_width(&[guest]);
-        let highest = right - left - self.minimum_width(&rest);
+        let lowest = self.minimum();
+        let highest = right - left - lowest;
         if lowest > highest {
             return None;
         }
@@ -88,7 +126,7 @@ impl Builder {
         }
         let donor = index + usize::from(at == index && !filling);
         let mut after = self.current.clone();
-        let heights = self.stretched(&rest, self.height());
+        let heights = self.stretched(&rest, self.height())?;
         let (guest_span, donor_span) = if guest_left {
             ((left, cut), (cut, right))
         } else {
@@ -114,12 +152,7 @@ impl Builder {
 
     /// Widens column `index` until its rest and `guest` both fit side by side.
     pub fn prepare_opening(&mut self, index: usize, guest: usize) -> Option<()> {
-        let rest: Vec<_> = self.members()[index]
-            .iter()
-            .copied()
-            .filter(|&id| id != guest)
-            .collect();
-        let required = self.minimum_width(&rest) + self.minimum_width(&[guest]) + 0.01;
+        let required = 2.0 * self.minimum() + 0.01;
         let cell = self.cell(guest);
         if cell.high.x - cell.low.x < required {
             self.widen(&[index], required)?;
@@ -148,7 +181,7 @@ impl Builder {
         }
         let height =
             (self.height() * width / (right - left)).clamp(self.minimum(), room);
-        let heights = self.stretched(&rest, self.height() - height);
+        let heights = self.stretched(&rest, self.height() - height)?;
         if source < destination {
             columns[destination].insert(0, guest);
         } else {
@@ -219,7 +252,7 @@ impl Builder {
     /// the cuts between the pairs' rows don't line up, each row before the last pair's
     /// first takes the mean of its two heights, and the other rows share what is left of
     /// each column; the last pair can then flow past each other from one shared cut.
-    /// `None` when the aligned rows leave a title or the minimum side without room.
+    /// Returns `None` if the aligned rows leave a head below its minimum size.
     pub fn seam_swap(&mut self, seam: usize, pairs: &[[usize; 2]]) -> Option<()> {
         if let Some(motion) = Swap::landing(&self.current, pairs, self.space) {
             self.exchange(motion);
@@ -245,7 +278,7 @@ impl Builder {
         for (index, from_end) in [(seam - 1, &left), (seam, right)] {
             let rest = &from_end[rows..];
             let mut heights = aligned.clone();
-            heights.extend(self.stretched(rest, self.height() - shared));
+            heights.extend(self.stretched(rest, self.height() - shared)?);
             if index == seam - 1 {
                 heights.reverse();
             }
@@ -260,7 +293,7 @@ impl Builder {
         }
         let floor = self.minimum();
         if members[seam - 1..=seam].iter().flatten().any(|&id| {
-            layout.tiles[id].is_none_or(|tile| !layout.head_fits(id, tile))
+            layout.tiles[id].is_none_or(|tile| !tile.head_fits())
                 || layout.gutters[id].is_none_or(|cell| {
                     Rect::from_tile(cell).high.y - Rect::from_tile(cell).low.y
                         < floor - 1e-6
@@ -275,10 +308,13 @@ impl Builder {
     }
 
     /// Slides the end tile of column `source` into the matching end of the adjacent
-    /// column `destination`, after evening the two columns' widths: the guest keeps its
+    /// column `destination`, evening the two columns' widths first only when the seam
+    /// leaves either below its minimum width: the guest keeps its
     /// rectangle, its source neighbour takes the band it leaves and the destination's
-    /// end tile gives that band up. `None`, leaving the builder untouched, when either
-    /// column's titles or the shortened end tile would not fit.
+    /// end tile gives that band up. When the end tile is too short for that, the
+    /// destination's members first take their heights after the slide, in proportion to
+    /// their current heights, so the guest never shrinks. `None`, leaving the builder
+    /// untouched, when either column or the shortened end tile would be too small.
     pub fn slide_member(&mut self, source: usize, destination: usize) -> Option<()> {
         let columns = self.members();
         if columns[source].len() < 2
@@ -312,41 +348,67 @@ impl Builder {
         let right_column = source.max(destination);
         let left = self.cell(columns[left_column][0]).low.x;
         let right = self.cell(columns[right_column][0]).high.x;
-        let cut = f64::midpoint(left, right);
-        let floor =
-            [left_column, right_column]
-                .into_iter()
-                .fold(0.0_f64, |floor, index| {
-                    floor
-                        .max(self.minimum_width(&columns[index]))
-                        .max(self.minimum_width(&target_columns[index]))
-                });
-        let band = self.cell(guest);
-        let shortened = self.cell(yielder);
-        let remaining = shortened.high.y - shortened.low.y - (band.high.y - band.low.y);
-        if cut - left < floor || remaining < self.minimum() {
-            return None;
-        }
-        let span = |index: usize| {
-            if index == left_column {
-                (left, cut)
-            } else {
-                (cut, right)
+        let floor = self.minimum();
+        // Keep the seam where it stands when both columns fit, so a slide straight after
+        // another move never drags the seam back; otherwise even the widths.
+        let seam = self.cell(columns[left_column][0]).high.x;
+        let slide_at = |cut: f64| {
+            if cut - left < floor || right - cut < floor {
+                return None;
             }
+            let span = |index: usize| {
+                if index == left_column {
+                    (left, cut)
+                } else {
+                    (cut, right)
+                }
+            };
+            let mut aligned = self.current.clone();
+            for index in [left_column, right_column] {
+                let (low, high) = span(index);
+                for &id in &columns[index] {
+                    let mut cell = self.cell(id);
+                    (cell.low.x, cell.high.x) = (low, high);
+                    self.put(&mut aligned, id, cell);
+                }
+            }
+            self.make_room_for_band(
+                &mut aligned,
+                destination,
+                span(destination),
+                [guest, yielder],
+            )?;
+            let after = self.slid(
+                &aligned,
+                span(destination),
+                [guest, filler, yielder],
+                &target_columns,
+            )?;
+            Swap::slide(&aligned, &after, guest, self.space)
+                .map(|motion| (aligned, motion))
         };
-        let mut aligned = self.current.clone();
-        for index in [left_column, right_column] {
-            let (low, high) = span(index);
-            for &id in &columns[index] {
-                let mut cell = self.cell(id);
-                (cell.low.x, cell.high.x) = (low, high);
-                self.put(&mut aligned, id, cell);
-            }
-        }
+        let (aligned, motion) = [seam, f64::midpoint(left, right)]
+            .into_iter()
+            .find_map(slide_at)?;
+        self.resize(aligned);
+        self.exchange(motion);
+        Some(())
+    }
+
+    /// `aligned` after `guest` slides into the column span `span` of its destination:
+    /// `filler` takes the band behind it and `yielder` gives the band up. `None` when a
+    /// head no longer fits.
+    fn slid(
+        &self,
+        aligned: &Layout,
+        span: (f64, f64),
+        [guest, filler, yielder]: [usize; 3],
+        target_columns: &[Vec<usize>],
+    ) -> Option<Layout> {
         let cell =
             |id: usize| Rect::from_tile(aligned.gutters[id].expect("aligned member"));
         let mut after = aligned.clone();
-        let (low, high) = span(destination);
+        let (low, high) = span;
         let mut slid = cell(guest);
         (slid.low.x, slid.high.x) = (low, high);
         self.put(&mut after, guest, slid);
@@ -361,17 +423,43 @@ impl Builder {
             given.low.y = slid.high.y;
         }
         self.put(&mut after, yielder, given);
-        Self::columns(&mut after, &target_columns);
+        Self::columns(&mut after, target_columns);
         if [guest, filler, yielder]
             .into_iter()
-            .any(|id| !after.head_fits(id, after.tiles[id].expect("slid member")))
+            .any(|id| !after.tiles[id].expect("slid member").head_fits())
         {
             return None;
         }
-        let motion = Swap::slide(&aligned, &after, guest, self.space)?;
-        self.resize(aligned);
-        self.exchange(motion);
-        Some(())
+        Some(after)
+    }
+
+    /// When `yielder` is too short to give up `guest`'s band and keep the minimum side,
+    /// stacks column `index` at the heights it will have once the band is gone, with the
+    /// band still added to `yielder`, so a slide can take it whole. `None` when a
+    /// member's head would be too small.
+    fn make_room_for_band(
+        &self,
+        layout: &mut Layout,
+        index: usize,
+        span: (f64, f64),
+        [guest, yielder]: [usize; 2],
+    ) -> Option<()> {
+        let height = |id: usize| {
+            let cell = self.cell(id);
+            cell.high.y - cell.low.y
+        };
+        let band = height(guest);
+        if height(yielder) - band >= self.minimum() {
+            return Some(());
+        }
+        let members = &self.members()[index];
+        let mut heights = self.stretched(members, self.height() - band)?;
+        heights[members.iter().position(|&id| id == yielder)?] += band;
+        self.stack(layout, members, index, span, &heights);
+        members
+            .iter()
+            .all(|&id| layout.tiles[id].expect("recut member").head_fits())
+            .then_some(())
     }
 
     pub fn transfer_adjacent(
@@ -577,8 +665,6 @@ mod tests {
         }
         let total = if opening { count } else { 2 * count - 1 };
         let mut layout = Layout {
-            allow_title_gap: false,
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; total],
             gutters: vec![None; total],
             columns: Vec::new(),
@@ -686,7 +772,7 @@ mod tests {
         let space = Space::new(4.0, 1.0);
         let before = super::super::endpoint::select(
             space,
-            &[10.0, 8.0, 6.0, 4.0],
+            &[10.0, 9.0, 5.0, 4.0],
             &[true; 4],
             &Layout::default(),
         );
@@ -710,8 +796,6 @@ mod tests {
     fn a_stack_of_three_opens_by_pivoting_its_end_tile() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            allow_title_gap: false,
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 3],
             gutters: vec![None; 3],
             columns: Vec::new(),
@@ -796,8 +880,6 @@ mod tests {
     fn a_column_open_takes_the_next_widths_and_leaves_its_row_cut_for_after() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            allow_title_gap: false,
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 3],
             gutters: vec![None; 3],
             columns: Vec::new(),
@@ -888,7 +970,7 @@ mod tests {
         let space = Space::new(4.0, 1.0);
         let before = super::super::endpoint::select(
             space,
-            &[10.0, 12.0, 4.0, 2.0, 2.0],
+            &[10.0, 16.0, 4.0, 3.0, 3.0],
             &[true; 5],
             &Layout::default(),
         );

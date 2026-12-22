@@ -245,7 +245,7 @@ impl Scheduled {
     }
 
     #[cfg(test)]
-    fn lifecycle(&self, local: usize) -> (bool, bool) {
+    pub(super) fn lifecycle(&self, local: usize) -> (bool, bool) {
         let absent = |tile: Option<Tile>| {
             tile.is_none_or(|tile| !tile.high.cmpgt(tile.low).all())
         };
@@ -329,7 +329,7 @@ fn audit_visible(
         if !tile.low.is_finite() || !tile.high.is_finite() {
             return Err(format!("non-finite at {tick}, tile {id}"));
         }
-        if !lifecycle && !layout.head_fits(id, tile) {
+        if !lifecycle && !tile.head_fits() {
             return Err(format!("minimum at {tick}, tile {id}"));
         }
     }
@@ -412,7 +412,7 @@ impl Sequence {
         departing && self.only_resizes()
     }
 
-    fn only_resizes(&self) -> bool {
+    pub(super) fn only_resizes(&self) -> bool {
         self.motions
             .iter()
             .all(|motion| matches!(motion.motion, Motion::Resize { .. }))
@@ -543,15 +543,16 @@ impl Sequence {
         if tick >= self.ticks {
             return self.after.clone();
         }
-        self.sample_geometry(tick)
+        self.sample_geometry(tick, self.groups.len())
     }
 
-    fn sample_geometry(&self, tick: usize) -> Layout {
+    fn sample_geometry(&self, tick: usize, groups: usize) -> Layout {
         let mut result = self.before.clone();
         let mut active = Vec::new();
         for (id, track) in self.tracks.iter().enumerate() {
-            let next =
-                track.partition_point(|&index| self.motions[index].start <= tick);
+            let next = track.partition_point(|&index| {
+                self.motions[index].group < groups && self.motions[index].start <= tick
+            });
             let Some(previous) = next.checked_sub(1) else {
                 continue;
             };
@@ -584,7 +585,7 @@ impl Sequence {
         result
     }
 
-    pub fn finish_started(&mut self, changed_at: usize) {
+    pub fn finish_started(&mut self, changed_at: usize) -> bool {
         let mut started = vec![false; self.groups.len()];
         for motion in &self.motions {
             started[motion.group] |= motion.start < changed_at;
@@ -611,10 +612,26 @@ impl Sequence {
             }
         }
         // Each group's column change is recorded against the group before it.
-        if let Some(last) = started.iter().rposition(|&started| started) {
-            started[..last].fill(true);
+        let keep = started
+            .iter()
+            .rposition(|&started| started)
+            .map_or(0, |i| i + 1);
+        let ticks = self
+            .motions
+            .iter()
+            .filter(|motion| motion.group < keep)
+            .map(|motion| motion.end)
+            .max()
+            .unwrap_or(0);
+        let mut after = self.sample_geometry(ticks, keep);
+        for group in &self.groups[..keep] {
+            group.apply(&mut after);
         }
-        self.motions.retain(|motion| started[motion.group]);
+        if !after.settled_geometry_fits() {
+            return false;
+        }
+        self.motions.retain(|motion| motion.group < keep);
+        self.groups.truncate(keep);
         for track in &mut self.tracks {
             track.clear();
         }
@@ -623,21 +640,12 @@ impl Sequence {
                 self.tracks[member].push(index);
             }
         }
-        self.ticks = self
-            .motions
-            .iter()
-            .map(|motion| motion.end)
-            .max()
-            .unwrap_or(0);
-        self.after = self.sample_geometry(self.ticks);
-        for (group, started) in self.groups.iter().zip(started) {
-            if started {
-                group.apply(&mut self.after);
-            }
-        }
+        self.ticks = ticks;
+        self.after = after;
+        true
     }
 
-    fn active(&self, tick: usize) -> Vec<usize> {
+    pub(super) fn active(&self, tick: usize) -> Vec<usize> {
         let mut active: Vec<_> = self
             .tracks
             .iter()
@@ -676,14 +684,6 @@ impl Sequence {
                 let (birth, archive) = scheduled.lifecycle(local);
                 birth || archive
             })
-        })
-    }
-
-    #[cfg(test)]
-    pub fn closing_at(&self, tick: usize) -> bool {
-        self.active(tick).into_iter().any(|index| {
-            let scheduled = &self.motions[index];
-            (0..scheduled.members.len()).any(|local| scheduled.lifecycle(local).1)
         })
     }
 
@@ -961,8 +961,6 @@ mod tests {
     fn seam_swap_restores_column_width_before_unequal_heights() {
         let space = Space::new(4.0, 1.0);
         let mut before = Layout {
-            allow_title_gap: false,
-            minimum_heads: std::sync::Arc::default(),
             tiles: vec![None; 4],
             gutters: vec![None; 4],
             columns: Vec::new(),

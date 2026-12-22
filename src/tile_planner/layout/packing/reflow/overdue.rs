@@ -131,7 +131,11 @@ impl Forecast {
             let event = index.checked_sub(1).map(|i| &events[i]);
             let mut order: Vec<_> = event.map_or_else(
                 || opening.order().collect(),
-                |event| self.displayed_order(commit, tick, event),
+                |event| {
+                    event.displayed_order(tick, |id| {
+                        self.tiles[id].last_reset = commit + 1;
+                    })
+                },
             );
             order.retain(|&id| self.tiles[id].at(commit).is_some());
             for (rank, id) in order.into_iter().enumerate() {
@@ -140,35 +144,6 @@ impl Forecast {
                 }
             }
         }
-    }
-
-    fn displayed_order(
-        &mut self,
-        commit: usize,
-        tick: usize,
-        event: &super::Event,
-    ) -> Vec<usize> {
-        let seq = &event.sequence;
-        if tick >= event.start + seq.ticks {
-            return seq.after.order().collect();
-        }
-        let mut order: Vec<_> = seq.before.order().collect();
-        for (id, _, end) in event
-            .birth_intervals()
-            .filter(|&(_, start, _)| start <= tick)
-        {
-            if tick < end {
-                self.tiles[id].last_reset = commit + 1;
-            }
-            let position = seq
-                .after
-                .order()
-                .skip_while(|&next| next != id)
-                .find_map(|next| order.iter().position(|&present| present == next))
-                .unwrap_or(order.len());
-            order.insert(position, id);
-        }
-        order
     }
 
     fn live_order<'a>(

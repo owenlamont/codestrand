@@ -9,23 +9,100 @@ fn added(path: &str) -> FileChange {
 }
 
 fn fixture(events: Vec<Event>) -> (World, Palette, Pools, Simulation) {
-    let theme = Theme::neon();
-    let mut simulation = Simulation::new(
+    file_scene(Simulation::new(
         events,
         &model::Options::default(),
-        &theme,
+        &Theme::neon(),
         &crate::contributors::Mappings::default(),
-    );
+    ))
+}
+
+fn file_scene(mut simulation: Simulation) -> (World, Palette, Pools, Simulation) {
     simulation.advance_to(18, 30);
     let mut world = World::new();
     world.init_resource::<Assets<Mesh>>();
     world.init_resource::<Assets<Image>>();
     world.init_resource::<Assets<StandardMaterial>>();
-    let palette = Palette::new(&mut world, &theme);
+    let palette = Palette::new(&mut world, simulation.theme());
     let mut pools = Pools::default();
-    sync_names(&mut world, &mut pools, &simulation);
     sync_files(&mut world, &palette, &mut pools, &simulation);
     (world, palette, pools, simulation)
+}
+
+#[test]
+fn a_dense_neighbour_does_not_shrink_a_lone_file() {
+    let mut events = vec![
+        Event::at(0, vec![added("leaf.rs")]),
+        Event::at(
+            86_400,
+            (0..16).map(|i| added(&format!("{i}/leaf.rs"))).collect(),
+        ),
+    ];
+    crate::repositories::namespace(&mut events[..1], 0);
+    crate::repositories::namespace(&mut events[1..], 1);
+    let simulation = Simulation::with_repositories(
+        events,
+        &model::Options::default(),
+        &Theme::neon(),
+        &crate::contributors::Mappings::default(),
+        &["flat".into(), "nested".into()],
+    );
+    let (mut world, palette, mut pools, mut simulation) = file_scene(simulation);
+    for second in [4, 12] {
+        simulation.advance_to(second, 1);
+        sync_files(&mut world, &palette, &mut pools, &simulation);
+    }
+    let layout = simulation.layout();
+    let file = layout.file(0).unwrap();
+    let local = file.draw_scale(layout.dir(file.dir));
+    assert_eq!(layout.files().count(), 17);
+    assert_eq!(
+        world.get::<Transform>(pools.files[&0]).unwrap().scale,
+        Vec3::splat(local)
+    );
+}
+
+#[test]
+fn crossing_files_keep_full_width_while_repositioning() {
+    let mut files: Vec<_> = (0..6).map(|i| added(&format!("{i}.rs"))).collect();
+    let start = Event::at(0, files.clone());
+    files.truncate(4);
+    for file in &mut files {
+        file.kind = Kind::Deleted;
+    }
+    let (mut world, palette, mut pools, mut simulation) =
+        fixture(vec![start, Event::at(86_400, files)]);
+    let glyph = simulation.theme().glyph_transform();
+    let mut crossed = false;
+    let mut distinct = false;
+    for frame in 36..simulation.frames(60).unwrap() {
+        simulation.advance_to(frame, 60);
+        let layout = simulation.layout();
+        if layout.files().count() != 2 {
+            continue;
+        }
+        sync_files(&mut world, &palette, &mut pools, &simulation);
+        let (focus, distance) = simulation.planner_view();
+        let [a, b] = [4, 5].map(|id| {
+            let transform = world.get::<Transform>(pools.files[&id]).unwrap();
+            let file = layout.file(id).unwrap();
+            let scale = file.draw_scale(layout.dir(file.dir));
+            assert_eq!(
+                transform.scale,
+                Vec3::splat(scale),
+                "file {id}, frame {frame}"
+            );
+            let centre = transform.transform_point(glyph.translation) - focus;
+            let depth = distance - centre.y;
+            let width = glyph.scale.x * transform.scale.x / depth;
+            Rect::from_center_size(centre.xz() / depth, Vec2::splat(width))
+        });
+        let overlap = a.intersect(b).size().min_element() > 0.0;
+        crossed |= overlap;
+        distinct = !overlap && a.width() > 0.0 && b.width() > 0.0;
+    }
+    assert!(crossed);
+    assert!(distinct, "the survivors must settle in separate slots");
 }
 
 #[test]

@@ -16,6 +16,8 @@ pub(crate) mod diagnostics;
 
 pub use layout::packing::reflow::Layout;
 #[cfg(test)]
+pub(crate) use layout::packing::reflow::motion_checks::PlaybackAudit;
+#[cfg(test)]
 pub(crate) use layout::packing::reflow::motion_checks::verify as verify_cover;
 pub use layout::packing::reflow::paced::Program as MotionPlan;
 #[cfg(test)]
@@ -24,6 +26,7 @@ pub use layout::packing::{Space, Tile};
 pub use model::RepositoryExit;
 pub use pacing::Pacing;
 
+pub(crate) const TICK_RATE: u32 = 60;
 pub const REPOSITORY_FADE_TICKS: u64 = 150;
 
 /// Proptest settings for an invariant property: `default_cases` generated cases, or
@@ -118,20 +121,36 @@ impl MotionSpeed {
 
     /// Reference pixels no edge moves in one tick unless it jumps: twice the viewport's
     /// width over the shortest move in the duration table.
-    #[cfg(test)]
     pub(crate) fn jump_px(self) -> f32 {
         2.0 * model::framing::VIEWPORT.x
             / model::count(self.ticks(timing::Move::Resize))
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+pub const DEFAULT_ORDER_HOLD_SECONDS: u16 = 3;
+
+#[derive(Clone, Copy, Debug)]
 pub struct MotionOptions {
     pub speed: MotionSpeed,
     pub max_reorder_lag: u32,
+    pub order_hold_ticks: usize,
     pub overdue_commits: usize,
     pub stable_commits: u64,
     pub pause_ticks: usize,
+}
+
+impl Default for MotionOptions {
+    fn default() -> Self {
+        Self {
+            speed: MotionSpeed::default(),
+            max_reorder_lag: 0,
+            order_hold_ticks: usize::from(DEFAULT_ORDER_HOLD_SECONDS)
+                * TICK_RATE as usize,
+            overdue_commits: 0,
+            stable_commits: 0,
+            pause_ticks: 0,
+        }
+    }
 }
 
 pub struct Planned {
@@ -195,24 +214,22 @@ pub fn plan_with_services(
     planning_time: Option<std::time::Duration>,
     services: Services<'_>,
 ) -> Result<Planned, Error> {
-    plan_with_head_sizes(
+    plan_with_options(
         timeline,
         gutter,
         memory_limit,
         planning_time,
         services,
-        &[],
         MotionOptions::default(),
     )
 }
 
-pub fn plan_with_head_sizes(
+pub fn plan_with_options(
     timeline: Timeline<'_>,
     gutter: f32,
     memory_limit: u128,
     planning_time: Option<std::time::Duration>,
     services: Services<'_>,
-    minimum_heads: &[glam::Vec2],
     motion: MotionOptions,
 ) -> Result<Planned, Error> {
     #[cfg(test)]
@@ -225,7 +242,6 @@ pub fn plan_with_head_sizes(
         memory_limit,
         planning_time,
         services,
-        minimum_heads,
         motion,
     )
 }

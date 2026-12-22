@@ -92,9 +92,7 @@ mod terminal_tests {
     }
 }
 
-#[cfg(test)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, Parser, Subcommand};
 use progress::{Progress, Stage};
@@ -109,6 +107,21 @@ struct Cli {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum TestInput {
     Synthetic,
+}
+
+#[derive(clap::Args)]
+struct LabelOptions {
+    /// Show live item counts, snake ranks and move locks over files and directory trees in the default overview.
+    #[arg(long, value_enum, default_value = "off")]
+    tile_labels: scene::TileLabels,
+}
+
+impl LabelOptions {
+    fn insert_for_export(self, app: &mut bevy::app::App, camera_path: Option<&Path>) {
+        if camera_path.is_none() {
+            app.insert_resource(self.tile_labels);
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -137,6 +150,8 @@ enum Command {
         #[arg(long, value_enum, default_value = "neon")]
         theme: theme::ThemeName,
         #[command(flatten)]
+        labels: LabelOptions,
+        #[command(flatten)]
         source: Source,
     },
     /// Write PNG frames or video as planning progresses, with a manifest in a new directory.
@@ -150,6 +165,8 @@ enum Command {
         /// TOML camera keyframes, with semantic targets resolved at every frame.
         #[arg(long)]
         camera_path: Option<PathBuf>,
+        #[command(flatten)]
+        labels: LabelOptions,
         #[command(flatten)]
         source: Source,
         /// Frames to write; defaults to the whole playback.
@@ -270,13 +287,20 @@ struct Source {
     gutter: f32,
 
     /// Maximum displayed commits to defer a tile reorder (0–4294967295, both inclusive).
-    /// Zero reorders eagerly. At 4294967295 there is no forced deadline. At a finite deadline, commits to moving tiles wait while in-flight rays
+    /// Zero reorders eagerly. At 4294967295, the default, there is no forced deadline. At a finite deadline, commits to moving tiles wait while in-flight rays
     /// land and the tiles move. Other tiles can still serve commits in order.
     /// The deadline is best effort when the planning limit prevents a ranked route.
-    #[arg(long, default_value_t = 100, value_name = "COMMITS")]
+    #[arg(long, default_value_t = u32::MAX, value_name = "COMMITS")]
     max_reorder_lag: u32,
-    /// Maximum contributor pause per overdue tile move, in seconds (0–86400 inclusive). Below 1/60 s no pause is allowed.
-    #[arg(long, default_value_t = 0.0, value_parser = reorder_pause, value_name = "SECONDS")]
+    /// Minimum time to keep a settled tile order (0–86400 seconds inclusive).
+    /// Zero allows another reorder immediately. Fractions round up to the next 1/60 s.
+    #[arg(long, default_value_t = f64::from(tile_planner::DEFAULT_ORDER_HOLD_SECONDS), value_parser = tile_seconds, value_name = "SECONDS")]
+    #[serde(skip_serializing_if = "default_order_hold")]
+    min_tile_order_hold: f64,
+    /// Pause budget per overdue tile move in seconds (0–86400 inclusive).
+    /// Below 1/60 s no pause is allowed. At 1/60 s or more, Codestrand skips
+    /// the no-wait check and a commit can be delayed longer than the budget.
+    #[arg(long, default_value_t = 0.0, value_parser = tile_seconds, value_name = "SECONDS")]
     max_overdue_tile_pause: f64,
     /// A tile becomes overdue after more than this many commits outside one ideal rank range (0–4294967295 inclusive).
     #[arg(long, default_value_t = 1, value_name = "COMMITS", value_parser = clap::value_parser!(u64).range(0..=4_294_967_295))]
@@ -299,6 +323,8 @@ struct Source {
 
 impl Source {
     fn tile_motion(&self) -> anyhow::Result<tile_planner::MotionOptions> {
+        use num_traits::ToPrimitive as _;
+
         let overdue = self.overdue_tile_commits;
         let stable = self.min_stable_rank_commits.unwrap_or(4 * overdue);
         if self.min_stable_rank_commits.is_none() && overdue == 0 {
@@ -310,18 +336,19 @@ impl Source {
             stable > overdue,
             "--min-stable-rank-commits {stable} must exceed --overdue-tile-commits {overdue}"
         );
+        let rate = f64::from(model::TICK_RATE);
+        // Check the remainder in seconds since 4.15 × 60 rounds just above 249.
+        let whole_hold_ticks = (self.min_tile_order_hold * rate).floor();
+        let ticks = |whole: f64| whole.to_usize().expect("bounded tile duration");
         Ok(tile_planner::MotionOptions {
             stable_commits: stable,
             speed: tile_planner::MotionSpeed(self.tile_motion_speed),
             max_reorder_lag: self.max_reorder_lag,
             overdue_commits: usize::try_from(overdue)
                 .expect("bounded commit threshold"),
-            pause_ticks: std::time::Duration::from_secs_f64(
-                (self.max_overdue_tile_pause * 60.0).floor(),
-            )
-            .as_secs()
-            .try_into()
-            .expect("bounded pause"),
+            order_hold_ticks: ticks(whole_hold_ticks)
+                + usize::from(self.min_tile_order_hold > whole_hold_ticks / rate),
+            pause_ticks: ticks((self.max_overdue_tile_pause * rate).floor()),
         })
     }
 
@@ -951,7 +978,15 @@ mod single_source_tests {
     }
 }
 
-fn reorder_pause(value: &str) -> Result<f64, String> {
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference to skip_serializing_if"
+)]
+fn default_order_hold(seconds: &f64) -> bool {
+    seconds.to_bits() == f64::from(tile_planner::DEFAULT_ORDER_HOLD_SECONDS).to_bits()
+}
+
+fn tile_seconds(value: &str) -> Result<f64, String> {
     value
         .parse::<f64>()
         .ok()
@@ -1029,6 +1064,7 @@ fn termination(result: anyhow::Result<()>) -> std::process::ExitCode {
 fn preview(
     mut source: Source,
     theme: theme::ThemeName,
+    tile_labels: scene::TileLabels,
     launched: Instant,
 ) -> anyhow::Result<()> {
     // Outside a repository, fail before a window opens.
@@ -1042,7 +1078,10 @@ fn preview(
         simulation.set_theme(theme);
         Ok((simulation, title))
     });
-    scene::preview(scene::Loading::new(updates, selections, worker, launched))
+    scene::preview(
+        scene::Loading::new(updates, selections, worker, launched),
+        tile_labels,
+    )
 }
 
 fn run() -> anyhow::Result<()> {
@@ -1085,7 +1124,8 @@ fn dispatch(cli: Cli, launched: Instant) -> anyhow::Result<()> {
             )?;
             std::io::Write::write_all(&mut writer, b"\n")?;
             if treemap {
-                model::treemap::run(&mut simulation, &mut writer)?;
+                let hold_ticks = source.tile_motion()?.order_hold_ticks;
+                model::treemap::run(&mut simulation, &mut writer, hold_ticks)?;
             } else {
                 model::quality::run(&mut simulation, &mut writer)?;
             }
@@ -1103,19 +1143,26 @@ fn dispatch(cli: Cli, launched: Instant) -> anyhow::Result<()> {
             let history = history::import_all(&repo, tip)?;
             serde_json::to_writer_pretty(std::io::stdout().lock(), &history)?;
         }
-        Some(Command::Preview { source, theme }) => preview(source, theme, launched)?,
+        Some(Command::Preview {
+            source,
+            theme,
+            labels,
+        }) => {
+            preview(source, theme, labels.tile_labels, launched)?;
+        }
         Some(Command::Export {
             theme,
             directory,
+            labels,
             source,
             frames,
             fps,
             encoding,
             resolution,
-            camera_path,
+            camera_path: camera_file,
         }) => {
             export::check(&directory)?;
-            let camera_path = camera_path
+            let camera_path = camera_file
                 .as_deref()
                 .map(camera_path::CameraPath::read)
                 .transpose()?;
@@ -1138,7 +1185,8 @@ fn dispatch(cli: Cli, launched: Instant) -> anyhow::Result<()> {
             }
             let encoder = encoding.start(fps, resolution)?;
             export::prepare(&directory)?;
-            let (app, target) = scene::headless(simulation, title, fps, resolution);
+            let (mut app, target) = scene::headless(simulation, title, fps, resolution);
+            labels.insert_for_export(&mut app, camera_file.as_deref());
             export::render(
                 &directory,
                 (app, target),
@@ -1176,6 +1224,7 @@ mod tests {
         let Some(Command::Export {
             theme,
             directory,
+            labels,
             source,
             frames,
             fps,
@@ -1202,7 +1251,8 @@ mod tests {
         simulation.set_theme(theme.build());
         let encoder = encoding.start(fps, resolution)?;
         export::prepare(&directory)?;
-        let (app, target) = scene::headless(simulation, title, fps, resolution);
+        let (mut app, target) = scene::headless(simulation, title, fps, resolution);
+        labels.insert_for_export(&mut app, camera_path.as_deref());
         export::render(&directory, (app, target), frames, fps, encoder, None)
     }
 
@@ -1260,6 +1310,46 @@ mod tests {
         layout::packing::capture(Path::new(&specification), || {
             dispatch(cli, Instant::now())
         })
+    }
+
+    #[test]
+    fn export_inserts_count_labels_only_without_a_camera_path() {
+        let args = ["codestrand", "export", "frames", "--tile-labels=counts"];
+        for (path, expected) in [
+            (None, Some(scene::TileLabels::Counts)),
+            (Some("--camera-path=camera.toml"), None),
+        ] {
+            let cli = Cli::try_parse_from(args.into_iter().chain(path)).unwrap();
+            let Some(Command::Export {
+                labels,
+                camera_path,
+                ..
+            }) = cli.command
+            else {
+                panic!("export")
+            };
+            let mut app = bevy::app::App::new();
+            labels.insert_for_export(&mut app, camera_path.as_deref());
+            assert_eq!(
+                app.world().get_resource::<scene::TileLabels>(),
+                expected.as_ref()
+            );
+        }
+    }
+
+    #[test]
+    fn layout_quality_rejects_tile_labels() {
+        let error = Cli::try_parse_from([
+            "codestrand",
+            "layout-quality",
+            "quality.jsonl",
+            "--tile-labels",
+            "counts",
+        ])
+        .err()
+        .expect("tile labels require a renderer");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        assert!(error.to_string().contains("--tile-labels"));
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub(crate) use acceptance::drawn_geometry;
 mod environment;
 #[cfg(test)]
 mod file_sync_tests;
+mod glyphs;
 mod loading;
 #[cfg(test)]
 mod name_tests;
@@ -47,10 +48,16 @@ mod settings;
 #[cfg(test)]
 mod static_tests;
 mod styling;
+mod tile_labels;
 mod titles;
-pub(crate) use titles::minimum_sizes as minimum_title_sizes;
 
 pub(super) use loading::{Loading, Selection};
+
+#[derive(Resource, Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub(super) enum TileLabels {
+    Off,
+    Counts,
+}
 
 #[derive(Resource)]
 pub(super) struct Frame {
@@ -93,6 +100,9 @@ struct DiffSample;
 
 #[derive(Component)]
 struct Caption;
+
+#[derive(Component)]
+struct OverlayText;
 
 #[derive(Component)]
 struct PortraitDisc;
@@ -347,9 +357,9 @@ impl DirectoryHues {
 
 #[derive(Resource, Default)]
 struct Pools {
-    glyph_scale: model::glyph_scale::GlyphScale,
     sync_stamp: Option<SyncStamp>,
     names: names::Names,
+    draws: Vec<glyphs::Draw>,
     files: HashMap<u64, Entity>,
     beams: Vec<Entity>,
     directory_arrival_beams: Vec<model::Beam>,
@@ -364,9 +374,9 @@ struct Pools {
 pub(super) fn reset_scene_pools(world: &mut World) {
     if let Some(pools) = world.remove_resource::<Pools>() {
         let Pools {
-            glyph_scale: _,
             sync_stamp: _,
             names: _,
+            draws: _,
             hues: _,
             files,
             beams,
@@ -593,11 +603,12 @@ struct Title(String);
 
 /// Opens the preview window at once and shows planning progress until `loading`
 /// delivers the simulation; a planning error closes the window and is returned.
-pub(super) fn preview(loading: Loading) -> anyhow::Result<()> {
+pub(super) fn preview(loading: Loading, tile_labels: TileLabels) -> anyhow::Result<()> {
     let failure = loading::Failure::default();
     let mut app = App::new();
     add_scene_systems(&mut app);
     app.insert_resource(loading)
+        .insert_resource(tile_labels)
         .insert_resource(failure.clone())
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
@@ -963,6 +974,7 @@ fn setup(world: &mut World) {
         ));
     }
     setup_caption(world, camera, repository_labels);
+    tile_labels::setup(world, camera, repository_labels);
     world.init_resource::<Assets<Font>>();
     styling::setup(world, &theme);
 }
@@ -1378,6 +1390,7 @@ fn recolor_text(world: &mut World, theme: &Theme) {
     for mut color in world
         .query_filtered::<&mut TextColor, (
             Without<Label>,
+            Without<OverlayText>,
             Without<DiffSample>,
             Without<settings::SettingsText>,
         )>()
@@ -1489,17 +1502,17 @@ fn sync_frame(
     simulation: &Simulation,
     restored: bool,
 ) {
-    sync_names(world, pools, simulation);
     if restored
-        || !pools
+        || pools
             .sync_stamp
             .as_ref()
-            .is_some_and(|stamp| stamp.matches(simulation))
+            .is_none_or(|stamp| !stamp.matches(simulation))
     {
         sync_files(world, palette, pools, simulation);
         sync_structure(world, palette, pools, simulation);
         pools.sync_stamp = Some(SyncStamp::new(simulation));
     }
+    sync_names(world, pools, simulation);
     sync_activity(world, palette, pools, simulation);
     sync_repository_regions(world, simulation);
     environment::place_tile_floor(world, simulation);
@@ -1517,7 +1530,7 @@ fn sync_names(world: &mut World, pools: &mut Pools, simulation: &Simulation) {
                 * simulation.field_space().transform().to_matrix(),
             viewport: reference_viewport(camera),
         };
-        pools.names.sample(simulation, &view);
+        pools.names.sample_draws(simulation, &view, &pools.draws);
     }
 }
 
@@ -1571,28 +1584,20 @@ fn sync_files(
     simulation: &Simulation,
 ) {
     let layout = simulation.layout();
-    pools.glyph_scale.sample(simulation);
     pools.hues.sync(layout);
-    let mut seen = 0;
-    for (id, file) in layout.files() {
+    glyphs::fit(simulation, &mut pools.draws);
+    for ((id, file), draw) in layout.files().zip(&pools.draws) {
+        let glyphs::Draw {
+            transform,
+            grey,
+            alpha,
+        } = *draw;
         let entity = *pools.files.entry(id).or_insert_with(|| {
             spawn_file(world, palette, simulation.theme(), file.name())
         });
-        seen += 1;
-        let (position, grey, alpha) = simulation.file_effect(id, file);
         set_visible(world, entity, alpha > 0.0);
-        if let Some(mut transform) = world.get_mut::<Transform>(entity) {
-            let dir = layout.dir(file.dir);
-            let nominal = pools.glyph_scale.scale(dir.repository, dir.scale);
-            let ratio = if dir.scale > 0.0 {
-                nominal / dir.scale
-            } else {
-                1.0
-            };
-            transform.set_if_neq(
-                Transform::from_translation(position)
-                    .with_scale(Vec3::splat(file.draw_scale(dir) * ratio)),
-            );
+        if let Some(mut current) = world.get_mut::<Transform>(entity) {
+            current.set_if_neq(transform);
         }
         let visual = world
             .get::<FileVisual>(entity)
@@ -1650,7 +1655,7 @@ fn sync_files(
             fade(world, entity, grey, alpha);
         }
     }
-    if seen != pools.files.len() {
+    if pools.draws.len() != pools.files.len() {
         let mut removed: Vec<_> = pools
             .files
             .keys()
@@ -1848,7 +1853,6 @@ fn sync_directory_edges(
         .iter()
         .map(|region| neon::nominal_width(region, field_scale))
         .collect();
-    pools.glyph_scale.sample(simulation);
     let edges: Vec<_> = layout
         .dirs()
         .filter_map(|(index, dir)| {
@@ -1861,12 +1865,7 @@ fn sync_directory_edges(
             let height = palette.directory_edge_height(slot, dir.depth);
             let from = ground(parent.position) + Vec3::Y * (height - 0.05);
             let to = ground(dir.position) + Vec3::Y * (height - 0.05);
-            let width = pools.glyph_scale.edge_width(
-                dir.repository,
-                dir.scale,
-                glyph_diameter,
-                tile_widths[dir.repository],
-            );
+            let width = tile_widths[dir.repository].min(glyph_diameter * dir.scale);
             let color = if theme.glowing_edges() {
                 theme.repository_tint(dir.repository)
             } else {
@@ -2737,12 +2736,6 @@ fn projected_panes(
     camera: &Camera,
     transform: &GlobalTransform,
 ) -> Vec<Option<names::ProjectedQuad>> {
-    if !matches!(
-        simulation.repository_boundary,
-        crate::repositories::Boundary::Glass
-    ) {
-        return Vec::new();
-    }
     let Some(viewport) = camera.logical_viewport_size() else {
         return Vec::new();
     };
@@ -2782,74 +2775,87 @@ fn label_camera(world: &mut World) -> Option<(Camera, GlobalTransform)> {
     ))
 }
 
+fn label_candidates(world: &World) -> impl Iterator<Item = model::Label> {
+    let simulation = &world.resource::<Playback>().0;
+    let names = &world.resource::<Pools>().names;
+    simulation
+        .labels_with_names(&names.targets)
+        .into_iter()
+        .chain(names.labels.iter().cloned())
+}
+
 fn labels(world: &mut World) {
     let Some((camera, transform)) = label_camera(world) else {
         return;
     };
     diff_samples(world, &camera, &transform);
+    let counts = tile_labels::showing(world);
     let playback = world.resource::<Playback>();
     let geometry = playback.0.theme();
-    let panes = projected_panes(&playback.0, &camera, &transform);
+    let panes = if counts
+        || matches!(
+            playback.0.repository_boundary,
+            crate::repositories::Boundary::Glass
+        ) {
+        projected_panes(&playback.0, &camera, &transform)
+    } else {
+        Vec::new()
+    };
     let mut avatars = playback
         .0
         .avatars()
         .iter()
         .enumerate()
         .filter(|(_, avatar)| avatar.presence > 0.0);
-    let wanted = playback
-        .0
-        .labels_with_names(&world.resource::<Pools>().names.targets)
-        .into_iter()
-        .chain(world.resource::<Pools>().names.labels.iter().cloned())
-        .filter_map(|mut label| {
-            let physical_height = camera
-                .physical_viewport_size()
-                .map_or(720.0, |size| model::count_u32(size.y));
-            let pixels_per_ui_unit = physical_height / reference_viewport(&camera).y;
-            label.scale = label.kind.font_scale() / pixels_per_ui_unit;
-            let (point, anchor) = if label.kind == model::LabelKind::Avatar {
-                let (index, avatar) = avatars.next()?;
-                if avatar.display_presence() <= 0.0 {
-                    return None;
-                }
-                label.opacity *= avatar.display_presence() / avatar.presence;
-                let position = world
-                    .resource::<Pools>()
-                    .avatars
-                    .get(index)
-                    .and_then(|&entity| world.get::<Transform>(entity))
-                    .map_or(avatar.position, |pose| pose.translation);
-                (
-                    project_avatar_name(
-                        &camera,
-                        &transform,
-                        &playback.0,
-                        avatar,
-                        position,
-                        &label,
-                    )?,
-                    position,
-                )
-            } else {
-                (
-                    project_point(&camera, &transform, label.position)?,
-                    label.position,
-                )
-            };
-            if let Some(pane) = label.repository.and_then(|index| panes.get(index)) {
-                let rect = model::label_rect(
-                    point,
-                    &label.text,
-                    label.scale,
-                    geometry.label_height,
-                );
-                if !label_fits_pane(rect, pane.as_ref()?) {
-                    return None;
-                }
+    let wanted = label_candidates(world).filter_map(|mut label| {
+        let physical_height = camera
+            .physical_viewport_size()
+            .map_or(720.0, |size| model::count_u32(size.y));
+        let pixels_per_ui_unit = physical_height / reference_viewport(&camera).y;
+        label.scale = label.kind.font_scale() / pixels_per_ui_unit;
+        let (point, anchor) = if label.kind == model::LabelKind::Avatar {
+            let (index, avatar) = avatars.next()?;
+            if avatar.display_presence() <= 0.0 {
+                return None;
             }
-            let distance = transform.translation().distance_squared(anchor);
-            Some((label, point, distance))
-        });
+            label.opacity *= avatar.display_presence() / avatar.presence;
+            let position = world
+                .resource::<Pools>()
+                .avatars
+                .get(index)
+                .and_then(|&entity| world.get::<Transform>(entity))
+                .map_or(avatar.position, |pose| pose.translation);
+            (
+                project_avatar_name(
+                    &camera,
+                    &transform,
+                    &playback.0,
+                    avatar,
+                    position,
+                    &label,
+                )?,
+                position,
+            )
+        } else {
+            (
+                project_point(&camera, &transform, label.position)?,
+                label.position,
+            )
+        };
+        if let Some(pane) = label.repository.and_then(|index| panes.get(index)) {
+            let rect = model::label_rect(
+                point,
+                &label.text,
+                label.scale,
+                geometry.label_height,
+            );
+            if !label_fits_pane(rect, pane.as_ref()?) {
+                return None;
+            }
+        }
+        let distance = transform.translation().distance_squared(anchor);
+        Some((label, point, distance))
+    });
     let chosen = place_labels(
         wanted.collect(),
         geometry.label_height,
@@ -2869,6 +2875,7 @@ fn labels(world: &mut World) {
     }
     grow_labels(world, chosen.len(), &theme, camera_entity);
     sync_labels(world, chosen, &theme);
+    tile_labels::sync(world, &panes, counts, reference_viewport(&camera).x);
     caption::update(world);
 }
 
@@ -4021,6 +4028,75 @@ mod tests {
             .resource_mut::<Time<Real>>()
             .update_with_duration(std::time::Duration::ZERO);
         world
+    }
+
+    #[test]
+    fn count_labels_overlay_the_graph_only_in_the_preview_overview() {
+        use crate::camera::Input;
+
+        let mut world = rewind_preview_world(Simulation::two_synthetic_repositories());
+        let camera = world
+            .query_filtered::<Entity, With<SceneCamera>>()
+            .single(&world)
+            .unwrap();
+        world.insert_resource(TileLabels::Counts);
+        tile_labels::setup(&mut world, camera, 2);
+        world.get_mut::<Camera>(camera).unwrap().computed =
+            bevy::camera::ComputedCameraValues {
+                clip_from_view: world
+                    .get::<Projection>(camera)
+                    .unwrap()
+                    .get_clip_from_view(),
+                target_info: Some(bevy::camera::RenderTargetInfo {
+                    physical_size: UVec2::new(WIDTH, HEIGHT),
+                    scale_factor: 1.0,
+                }),
+                ..default()
+            };
+        let mut badges = world
+            .query_filtered::<&Visibility, (With<OverlayText>, With<UiTargetCamera>)>();
+        world.resource_mut::<Frame>().index = 240;
+        animate(&mut world);
+
+        let view = world.resource::<Playback>().0.world_view();
+        let mut check = |input, elapsed, counts: bool| {
+            world
+                .resource_mut::<PreviewCamera>()
+                .update(&input, view, &[], elapsed);
+            animate(&mut world);
+            *world.get_mut::<GlobalTransform>(camera).unwrap() =
+                GlobalTransform::from(*world.get::<Transform>(camera).unwrap());
+            labels(&mut world);
+            assert_eq!(tile_labels::showing(&world), counts);
+            let expected = if counts {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+            assert_eq!(
+                badges.iter(&world).copied().collect::<Vec<_>>(),
+                [expected; 2]
+            );
+            let pools = world.resource::<Pools>();
+            let visible = |entity: &Entity| {
+                world.get::<Visibility>(*entity) == Some(&Visibility::Inherited)
+            };
+            assert!(pools.files.values().any(visible));
+            assert!(pools.edges.iter().any(visible));
+        };
+        let zoom = || Input {
+            zoom: 1.0,
+            ..default()
+        };
+        let reset = Input {
+            reset: true,
+            ..default()
+        };
+        check(Input::default(), 0.0, true);
+        check(zoom(), 0.1, false);
+        check(reset, 0.1, false);
+        check(Input::default(), 0.5, true);
+        check(zoom(), 0.1, false);
     }
 
     #[test]
