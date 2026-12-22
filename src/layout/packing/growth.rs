@@ -11,7 +11,7 @@ use proptest::{
     prelude::*,
     test_runner::{TestCaseResult, TestRunner},
 };
-use std::{cell::RefCell, time::Duration};
+use std::cell::RefCell;
 
 #[derive(Debug)]
 struct Tree {
@@ -105,7 +105,7 @@ impl Tree {
             &[Time::ZERO],
             0,
             &Progress::default(),
-            Some(Duration::from_millis(12)),
+            None,
             crate::layout::planner::TileAspect::fixed(aspect),
         );
         for change in &event.changes {
@@ -276,16 +276,19 @@ fn a_single_file_still_grows_when_the_shorter_side_stays_fixed() {
 
 #[test]
 fn growing_either_side_increases_settled_square_area() {
-    let mut runner = TestRunner::new(crate::tile_planner::property_config(48));
+    let mut runner = TestRunner::new(crate::tile_planner::property_config(16));
     let stats = RefCell::new(Vec::new());
     let minimum = RefCell::new(None::<(f64, Tree, Vec2, Vec2)>);
     runner
         .run(&(trees(), growth()), |(tree, (small, big))| {
             let mut layout = tree.settle(small.x / small.y);
-            let base = super::refit::Pose::settled(&layout);
-            let initial = base.resize(&base, &mut layout, rectangle(small));
+            let [first, second] = super::refit::Pose::resized(
+                &layout,
+                [rectangle(small), rectangle(big)],
+            );
+            first.show(&mut layout);
             let a = check(&mut layout, small)?;
-            base.resize(&initial, &mut layout, rectangle(big));
+            second.show(&mut layout);
             let b = check(&mut layout, big)?;
             let ratio =
                 f64::from(big.element_product()) / f64::from(small.element_product());

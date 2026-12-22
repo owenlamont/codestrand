@@ -21,8 +21,6 @@ impl Observation {
     }
 
     fn discard_latest(&mut self, remaining: &mut u128, bytes: &mut u128) {
-        // The survey owns all references until planning starts. A map still
-        // shared with the current pose or a saved interval stays charged.
         for site in self.latest.drain(..) {
             if let Some(ids) = site.slots.0
                 && Arc::strong_count(&ids) == 1
@@ -50,8 +48,6 @@ impl Observation {
         {
             return Some(old.slots.clone());
         }
-        // Charge a changed map once. Observations and all poses
-        // in a run share its allocation. Include the temporary Vec.
         let cost = Self::slot_bytes(dir.files);
         *remaining = remaining.checked_sub(cost)?;
         *bytes += cost;
@@ -81,14 +77,10 @@ fn ticks(seconds: f32) -> usize {
 
 impl Survey {
     pub(crate) fn new(layout: &Layout, memory: u128, batch_ticks: usize) -> Self {
-        // Tile planning can use its entire allowance. Keep the observations
-        // it inherits within the storage released by the final region batch.
         let batch =
             batch_ticks * crate::layout::RegionSample::bytes(layout.dir_count(), 0);
         let memory = memory.min(batch as u128);
         let repositories = layout.repositories.len();
-        // Each directory occurs once per buffer. Include room for Vec growth
-        // and the first allocation of small per-repository buffers.
         let bytes = (repositories
             * (size_of::<Observation>()
                 + size_of::<Vec<Still>>()
@@ -106,8 +98,6 @@ impl Survey {
         }
     }
 
-    // A resize must fit between changes to the live tree. Sample only directory
-    // IDs, centres and occupied slots. The grid reconstructs every settled offset.
     pub(crate) fn observe(&mut self, layout: &Layout, tick: usize) {
         if self.limited {
             return;
@@ -270,8 +260,6 @@ impl Move {
         }
     }
 
-    // Change only held destinations. The opening, waypoints and mandatory
-    // final return are fixed. Each neighbouring leg keeps its original clock.
     fn balance(moves: &mut [Self], last: bool, pad: Vec2, deadline: Option<Instant>) {
         for i in 0..moves.len() {
             let (upto, later) = moves.split_at_mut(i + 1);
@@ -329,9 +317,8 @@ impl Tracks {
             if layout.skipped_refits.get(repo) == Some(&Some(motion.first)) {
                 continue;
             }
-            // A delayed landing or retirement can leave an extra site in the
-            // paced tree. Every leg, including the return, shares one proof.
-            // Joining midway would jump when that site finally disappears.
+            // Every leg shares one proof, so joining midway would jump once a
+            // late site disappears.
             let base = &moves[motion.first].from;
             let start = base.cells[0].id;
             let end = layout
@@ -476,8 +463,6 @@ struct Allowance {
     stats: Counts,
 }
 
-// Resizes in a still interval depend on the previous destination. Separate
-// intervals always start at their own captured pose, even within one repository.
 struct Job<'a> {
     run: Still,
     targets: &'a [Resize],
@@ -537,8 +522,6 @@ fn flush(
 
 impl Still {
     fn space(cells: usize, files: usize) -> (u128, u128) {
-        // A retained pose owns one point per file and a slice for every cell.
-        // Search also holds the ranked candidates, indices and swept edges.
         let retained = (size_of::<Pose>()
             + 2 * size_of::<usize>()
             + size_of::<super::Cell>() * cells
@@ -548,8 +531,6 @@ impl Still {
         (retained, scratch)
     }
 
-    // One destination per resize and at most one opening waypoint. Allow
-    // space for the base, the five-pose warm search and the temporary row.
     fn reservation(&self, resizes: usize) -> u128 {
         let cells = self.sites.len();
         let files = self.sites.iter().map(|s| s.files).sum::<usize>();
@@ -647,8 +628,6 @@ impl Still {
         };
         for (index, resize) in targets.iter().enumerate() {
             let start = resize.tick.max(free);
-            // Coalesce resizes during an earlier move. Refit its most recent
-            // destination once the shared motion clock is free.
             if start >= self.end
                 || targets
                     .get(index + 1)
@@ -670,8 +649,6 @@ impl Still {
                 target,
                 deadline,
             };
-            // A quiet solve starts only from the original settled pose. Later
-            // resizes may replace it with a direct route back to that pose.
             let mut warm = index == 0 && cells > 1;
             if warm
                 && scratch + retained * 5 + super::search::warm_bytes(cells, files)
@@ -711,8 +688,8 @@ impl Still {
         if !last && output.len() > first_move {
             Move::return_to_base(output, first_move, self.end, current, via, base);
         }
-        // Only spend time left over from the last search. Secondary choices
-        // must never change the starting geometry of a later primary solve.
+        // Secondary choices spend only leftover time, so they never move the start
+        // of a later primary solve.
         if cells > 2 && output.len() > first_move && !super::search::expired(deadline) {
             Move::balance(&mut output[first_move..], last, target.pad, deadline);
             if super::search::expired(deadline) {
@@ -754,8 +731,6 @@ impl Packing {
         let mut available = memory.saturating_sub(survey.bytes);
         let overhead =
             (width * (size_of::<Vec<Move>>() + size_of::<Vec<Resize>>())) as u128;
-        // An exhausted survey still has complete intervals. Each one
-        // returns to the base pose before its recorded end.
         let mut stats = Counts {
             storage: usize::from(survey.limited),
             ..Default::default()
@@ -871,8 +846,6 @@ impl Packing {
                     reserved: bytes,
                 };
                 if serial {
-                    // Give one large interval the entire remaining allowance,
-                    // exactly as in serial planning. No worker reserves it twice.
                     jobs = Vec::new();
                     job.solve(layout, ticks);
                     job.commit(rows, budget);
@@ -898,8 +871,8 @@ impl Packing {
                 for (dt, row) in inputs[m.start..m.end].iter_mut().enumerate() {
                     let t = m.progress(m.start + dt);
                     let eased = t * t * (3.0 - 2.0 * t);
-                    // Support of a set of linearly moving corners is convex. The
-                    // interpolation of its endpoint bounds encloses every sample.
+                    // Support of linearly moving corners is convex, so interpolated
+                    // endpoint bounds enclose every sample.
                     let input = &mut row[repo];
                     input.low = low.lerp(next_low, eased);
                     input.high = high.lerp(next_high, eased);
@@ -908,6 +881,55 @@ impl Packing {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl Pose {
+    /// The poses one quiet interval settles into after a resize to each tile in turn,
+    /// planned without a time limit.
+    pub(in crate::layout::packing) fn resized(
+        layout: &Layout,
+        tiles: [Tile; 2],
+    ) -> [Arc<Self>; 2] {
+        let sites: Box<[_]> = layout
+            .dirs()
+            .map(|(id, dir)| Site {
+                id,
+                point: dir.position,
+                files: dir.files,
+                slots: Slots::capture(dir),
+            })
+            .collect();
+        let window = ticks(crate::model::WINDOW_SECONDS);
+        let still = Still {
+            start: 0,
+            end: 2 * window + 1,
+            scale: layout.dir(sites[0].id).file_scale,
+            sites,
+        };
+        let resizes = [0, window].map(|tick| Resize {
+            tick,
+            tile: tiles[usize::from(tick > 0)],
+        });
+        let geometry = crate::theme::Theme::neon().geometry();
+        let target = Target::new(tiles[0], false, geometry, geometry.file_max.y);
+        let mut moves = Vec::new();
+        let mut budget = Allowance {
+            duration: None,
+            bytes: u128::MAX,
+            stats: Counts::default(),
+        };
+        still.plan(layout, &resizes, target, &mut moves, &mut budget, true);
+        let base = Arc::new(Self::capture(layout, &still.sites, still.scale));
+        let settled = |until: usize| {
+            moves
+                .iter()
+                .rev()
+                .find(|m| m.start < until)
+                .map_or_else(|| base.clone(), |m| m.to.clone())
+        };
+        [settled(window), settled(usize::MAX)]
     }
 }
 

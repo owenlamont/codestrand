@@ -198,36 +198,10 @@ impl Pose {
         Self::capture(layout, &sites, layout.dir(sites[0].id).file_scale)
     }
 
-    pub(super) fn resize(
-        &self,
-        current: &Self,
-        layout: &mut Layout,
-        tile: Tile,
-    ) -> Self {
+    pub(super) fn show(&self, layout: &mut Layout) {
         layout.remove_offsets();
         layout.restore_refits();
-        let geometry = crate::theme::Theme::neon().geometry();
-        let target = Target::new(tile, false, geometry, geometry.file_max.y);
-        let search = search::Search {
-            offsets: &[],
-            layout,
-            base: self,
-            current,
-            target,
-            deadline: Some(Instant::now() + Duration::from_millis(40)),
-        };
-        let mut best = search
-            .improve(|_| true)
-            .0
-            .unwrap_or_else(|| current.clone());
-        if std::ptr::eq(self, current)
-            && self.cells.len() > 1
-            && let Some(route) = search.quiet(target.score(&best), usize::MAX)
-        {
-            best = route.end;
-        }
-        current.apply(&best, 1.0, layout);
-        best
+        self.apply(self, 1.0, layout);
     }
 }
 
