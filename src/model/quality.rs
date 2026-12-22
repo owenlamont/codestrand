@@ -491,7 +491,9 @@ pub(super) mod tests {
         let widths = representative_glyph_widths(&simulation, &counts);
         let neighbours = widths[2].midpoint(widths[3]);
         assert!(
-            (0.75 * neighbours..=1.25 * neighbours).contains(&widths[1]),
+            // A successful refit can beat both unchanged neighbours. The
+            // regression is staying small after the old files have faded.
+            widths[1] >= 0.75 * neighbours,
             "projected file glyph widths after the deletion: {widths:?}"
         );
     }

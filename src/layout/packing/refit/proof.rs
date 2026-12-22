@@ -170,9 +170,17 @@ impl Pose {
         deadline: Option<super::Instant>,
     ) -> bool {
         let sites = self.paths(other);
+        let diameter = f64::from(2.0 * super::NODE_RADIUS * self.scale);
         let mut edges = Vec::new();
         for (i, cell) in self.cells.iter().enumerate() {
             if super::search::expired(deadline) {
+                return false;
+            }
+            // A branch without files still has a visible node. Ownership
+            // alone cannot separate the two markers as the branch folds.
+            if sites[..i].iter().any(|&rival| {
+                shortest_squared(difference(sites[i], rival)) < diameter * diameter
+            }) {
                 return false;
             }
             let Some(parent) = cell.parent else { continue };

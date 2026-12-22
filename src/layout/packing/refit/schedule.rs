@@ -216,7 +216,9 @@ impl Move {
         to: Arc<Pose>,
     ) -> usize {
         if output.len() > first {
-            output.last_mut().expect("previous leg").end = start;
+            let prior = output.last_mut().expect("previous leg");
+            debug_assert!(prior.arrive <= start);
+            prior.end = start;
         }
         let arrive = start + from.duration(&to);
         output.push(Self {
@@ -228,6 +230,26 @@ impl Move {
             to,
         });
         arrive
+    }
+
+    fn return_to_base(
+        output: &mut Vec<Self>,
+        first: usize,
+        end: usize,
+        mut current: Arc<Pose>,
+        via: Option<Arc<Pose>>,
+        base: Arc<Pose>,
+    ) {
+        let arrive = end - 1;
+        if let Some(mid) = via {
+            let depart = arrive - mid.duration(&base) - current.duration(&mid);
+            Self::append(output, first, depart, end, current, mid.clone());
+            current = mid;
+        }
+        let back = current.duration(&base);
+        if back > 0 {
+            Self::append(output, first, arrive - back, end, current, base);
+        }
     }
 
     fn progress(&self, tick: usize) -> f32 {
@@ -535,23 +557,7 @@ impl Still {
             budget.stats.record(travel, resize.tick <= self.start);
         }
         if !last && output.len() > first_move {
-            let mut at = self.end - 1;
-            if let Some(mid) = via {
-                at -= mid.duration(&base);
-                Move::append(
-                    output,
-                    first_move,
-                    at - current.duration(&mid),
-                    self.end,
-                    current,
-                    mid.clone(),
-                );
-                current = mid;
-            }
-            let back = current.duration(&base);
-            if back > 0 {
-                Move::append(output, first_move, at - back, self.end, current, base);
-            }
+            Move::return_to_base(output, first_move, self.end, current, via, base);
         }
     }
 }
@@ -698,6 +704,29 @@ mod tests {
             low: -size / framing::VIEWPORT,
             high: size / framing::VIEWPORT,
         }
+    }
+
+    #[test]
+    fn a_two_leg_return_reaches_its_waypoint_before_turning() {
+        let mut layout = Layout::planned_paths(&["a"], 0);
+        layout.add("a", 0.0, 0);
+        layout.settle(1, 1.0 / 60.0);
+        let pose = |point| {
+            let mut p = Pose::settled(&layout);
+            p.cells[0].point = point;
+            Arc::new(p)
+        };
+        let mut moves = Vec::new();
+        Move::return_to_base(
+            &mut moves,
+            0,
+            600,
+            pose(Vec2::Y),
+            Some(pose(Vec2::X)),
+            pose(Vec2::ZERO),
+        );
+        assert_eq!(moves[0].arrive, moves[1].start);
+        assert_eq!(moves[1].arrive, 599);
     }
 
     #[test]
