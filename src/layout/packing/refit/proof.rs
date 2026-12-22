@@ -2,8 +2,7 @@ use super::{HALF, Pose};
 use crate::layout::sweep::{Edge, quadratic};
 use glam::DVec2;
 
-// Retain a separating axis for the entire move. If the best axis changes,
-// certify both halves separately. Exhausting the split budget rejects the move.
+// A move whose best separating axis changes is certified in halves, to this depth.
 const SPLITS: u8 = 4;
 type Path = [DVec2; 2];
 
@@ -16,15 +15,15 @@ fn difference(a: Path, b: Path) -> Path {
     [a[0] - b[0], a[1] - b[1]]
 }
 
-// A Bernstein polynomial with positive endpoints can have a negative middle
-// coefficient. Completing the square gives the exact remaining test.
+// A middle Bernstein coefficient may be negative between positive endpoints, where
+// completing the square is the exact test.
 fn positive([a, b, c]: [f64; 3]) -> bool {
     a > 0.0 && c > 0.0 && (b >= 0.0 || b * b < a * c)
 }
 
 fn support([a, b]: Path, half: f64) -> [f64; 3] {
-    // Absolute support is convex. Its chord bounds it even when a component
-    // changes sign between samples. Taking the norm after averaging would not.
+    // The chord bounds absolute support, which is convex, even where a component
+    // changes sign.
     let [from, to] = [a, b].map(|n| half * n.abs().element_sum());
     [from, from.midpoint(to), to]
 }
@@ -91,9 +90,6 @@ fn detours(p: glam::Vec2) -> impl Iterator<Item = glam::Vec2> {
 }
 
 impl Pose {
-    // Only change the route of a file that would meet another cell or edge.
-    // The sites still take the same straight path. Both legs must pass the
-    // complete proof again, including every edge incident on a shared node.
     pub(super) fn waypoint(
         &self,
         end: &Self,
@@ -176,8 +172,7 @@ impl Pose {
             if super::search::expired(deadline) {
                 return false;
             }
-            // A branch without files still has a visible node. Ownership
-            // alone cannot separate the two markers as the branch folds.
+            // Ownership proofs cover files only, so sites need their own separation.
             if sites[..i].iter().any(|&rival| {
                 shortest_squared(difference(sites[i], rival)) < diameter * diameter
             }) {
@@ -299,8 +294,6 @@ mod tests {
         for p in axis {
             assert!(owned([p; 2], offset, 0.3, SPLITS));
         }
-        // The centre sample passes too. A top corner is beyond the
-        // bisector when the rival is at (0.3, 1).
         assert!(owned([DVec2::Y; 2], offset, 0.3, SPLITS));
         assert!(!owned(axis, offset, 0.3, SPLITS));
     }

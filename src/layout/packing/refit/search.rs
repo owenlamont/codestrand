@@ -1,4 +1,5 @@
 use super::{Cell, HALF, Instant, Layout, Pose, Target};
+pub(super) use crate::layout::planner::expired;
 use crate::layout::{NODE_RADIUS, planner::EDGE_MARGIN};
 use glam::{DVec2, Vec2};
 use std::{cell::OnceCell, cmp::Ordering};
@@ -24,13 +25,11 @@ struct Slot {
     pressure: f64,
 }
 
-// The lattice and occupied slots belong to the captured pose. Their order is
-// common to all trial spreads and resizes. Pressure depends on the new planes.
 pub(super) type Offsets = OnceCell<Vec<Vec2>>;
 
 fn slot_count(cells: usize, files: usize) -> usize {
-    // With k = floor(sqrt(n)) + 3 the paired lattice has 4k²+2k sites.
-    // 26 sqrt(n) <= 2n+85. Keep room for old slots beyond the search box.
+    // Covers the paired lattice of 4k²+2k sites at k = floor(sqrt(n)) + 3 and old
+    // slots beyond the search box.
     7 * files + 127 * cells
 }
 
@@ -50,8 +49,7 @@ pub(super) fn working_bytes(cells: usize, files: usize) -> u128 {
 }
 
 pub(super) fn warm_bytes(cells: usize, files: usize) -> u128 {
-    // Candidate offsets, scores, assigned grids and the rounded copy.
-    // The optimiser keeps ten pairs of gradients and a turn per incident edge.
+    // Ten gradient pairs and a turn per incident edge bound the optimiser's share.
     let slots = (4 * files + 16 * cells) * 8 * size_of::<DVec2>();
     let sites = 96 * cells * size_of::<DVec2>();
     (slots + sites) as u128
@@ -61,8 +59,6 @@ fn order(a: Vec2, b: Vec2) -> Ordering {
     a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y))
 }
 
-// Retain every old slot that still fits at the common pitch. Pair the
-// remaining files and holes in spatial order, independently in each cell.
 fn reuse(old: &[Vec2], mut choices: Vec<Slot>, limit: f64) -> Box<[Vec2]> {
     if old.is_empty() {
         return Box::default();
@@ -97,8 +93,6 @@ fn reuse(old: &[Vec2], mut choices: Vec<Slot>, limit: f64) -> Box<[Vec2]> {
 }
 
 impl Pose {
-    // Share free space among adjacent projected sites. Short gaps receive a
-    // little more per unit length. Neither slots nor glyphs change shape.
     fn spread(&self, target: Target, share: f64) -> Vec<DVec2> {
         let room = target.size().as_dvec2();
         let (low, high) = self.outline(target.pad);
@@ -163,14 +157,11 @@ impl Pose {
         Some(planes)
     }
 
-    // At fixed sites a slot needs one minimum spacing from each half-plane.
-    // The nth smallest maximum fits n files. Take the largest over all cells.
     fn refill(&self, search: &Search<'_>, sites: &[DVec2]) -> Option<Self> {
         let base = search.base;
         let mut rows = Vec::with_capacity(sites.len());
         let mut needed = 0.0_f64;
-        // Use one complete lattice. A previous warm solve may have chosen
-        // a different one. Mixing their offsets can overlap settled files.
+        // Mixing in a previous warm solve's lattice could overlap settled files.
         for (i, cell) in base.cells.iter().enumerate() {
             let planes = self.planes(sites, i, search.target)?;
             for plane in &planes {
@@ -196,14 +187,7 @@ impl Pose {
                 offsets: reuse(&cell.offsets, row, needed),
             })
             .collect();
-        let mut pose = Self::new(cells, self.scale);
-        let shift = self.center() - pose.center();
-        for cell in &mut pose.cells {
-            cell.point += shift;
-        }
-        pose.low += shift;
-        pose.high += shift;
-        Some(pose)
+        Some(Self::new(cells, self.scale).centred_on(self))
     }
 }
 
@@ -254,10 +238,6 @@ fn choices(
     Some(slots)
 }
 
-pub(super) fn expired(deadline: Option<Instant>) -> bool {
-    deadline.is_some_and(|end| Instant::now() >= end)
-}
-
 pub(super) struct Route {
     pub(super) via: Option<Pose>,
     pub(super) end: Pose,
@@ -285,20 +265,21 @@ impl Pose {
                 .collect();
             cell.offsets = reuse(&cell.offsets, slots, 0.0);
         }
-        let mut result = Self::new(cells, self.scale);
-        let shift = self.center() - result.center();
-        for cell in &mut result.cells {
+        Self::new(cells, self.scale).centred_on(self)
+    }
+
+    fn centred_on(mut self, other: &Self) -> Self {
+        let shift = other.center() - self.center();
+        for cell in &mut self.cells {
             cell.point += shift;
         }
-        result.low += shift;
-        result.high += shift;
-        result
+        self.low += shift;
+        self.high += shift;
+        self
     }
 }
 
 impl Search<'_> {
-    // Run once on entry to a quiet interval. The return traverses the
-    // same segments in reverse and needs exactly the same number of ticks.
     pub(super) fn quiet(&self, mut score: f32, travel: usize) -> Option<Route> {
         if score >= self.target.ceiling() {
             return None;
@@ -349,6 +330,8 @@ impl Search<'_> {
     }
 
     fn detour(&self, end: &Pose, travel: usize) -> Option<Pose> {
+        // A waypoint outside both outlines would shrink every glyph on the tile.
+        let floor = self.target.score(self.base).min(self.target.score(end));
         // Try the midpoint first, then favour one side of the path at a time.
         for fraction in [
             0.5, 0.35, 0.65, 0.25, 0.75, 0.15, 0.85, 0.1, 0.9, 0.05, 0.95,
@@ -357,6 +340,7 @@ impl Search<'_> {
                 break;
             }
             if let Some(mid) = self.base.waypoint(end, fraction, self.deadline)
+                && self.target.score(&mid) >= floor
                 && self.base.duration(&mid) + mid.duration(end) <= travel
             {
                 return Some(mid);
@@ -412,4 +396,51 @@ impl Search<'_> {
         }
         (best, expired(self.deadline))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_detour_never_needs_a_smaller_scale_than_both_endpoints() {
+    use super::{Slots, Tile};
+    use crate::model::framing::VIEWPORT;
+
+    let cell = |id: usize, point, offsets| Cell {
+        id,
+        parent: id.checked_sub(1),
+        point,
+        slots: Slots::default(),
+        offsets,
+    };
+    let pose = |branch, leaf| {
+        Pose::new(
+            Box::new([
+                cell(0, Vec2::ZERO, Box::new([Vec2::new(-1.0, 0.625)])),
+                cell(1, branch, Box::default()),
+                cell(2, leaf, Box::default()),
+            ]),
+            1.0,
+        )
+    };
+    let start = pose(Vec2::new(0.5, 0.0), Vec2::new(2.5, 3.0));
+    let end = pose(Vec2::new(0.0, 2.5), Vec2::new(2.0, -2.0));
+    let size = Vec2::new(200.0, 800.0);
+    let tile = Tile {
+        low: -size / VIEWPORT,
+        high: size / VIEWPORT,
+    };
+    let geometry = crate::theme::Theme::neon().geometry();
+    let target = Target::new(tile, false, geometry, geometry.file_max.y);
+    let search = Search {
+        layout: &Layout::planned_paths(&["a"], 0),
+        offsets: &[],
+        base: &start,
+        current: &start,
+        target,
+        deadline: None,
+    };
+    let floor = target.score(&start).min(target.score(&end));
+    let outward = start.waypoint(&end, 0.5, None).unwrap();
+    assert!(target.score(&outward) < floor);
+    let mid = search.detour(&end, usize::MAX).unwrap();
+    assert!(target.score(&mid) >= floor);
 }
