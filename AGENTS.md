@@ -142,7 +142,9 @@ Try one solve from the current positions, while commits arrive. Preserve vacant 
 IDs and allow one waypoint for files that need a detour. Keep the old arrangement
 unless a larger glyph fits. Check every leg. Rays follow moving slots. A file that
 arrives during a refit joins its target and flies to its moving slot; a deleted file
-leaves the target. Land before a directory is born or removed.
+leaves the target. A new directory takes a certified site in the held arrangement in
+its parent's branch order, and a removed one leaves it. Land first only when no such
+site exists, or when a deletion makes a directory repack its slots.
 
 Settled files must stay distinct. Files in one directory may overlap only while
 repositioning within a tile. Keep their full local width as

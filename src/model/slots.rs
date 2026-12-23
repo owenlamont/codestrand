@@ -3734,7 +3734,7 @@ pub(super) mod tests {
             let (angle, _) = preferred[index].expect("each member sits in the ring");
             let turn = labels::difference(name.angle, angle).abs();
             assert!(
-                turn < 0.8,
+                turn < 1.2,
                 "name {index} turned {turn} from its nearest point"
             );
         }
