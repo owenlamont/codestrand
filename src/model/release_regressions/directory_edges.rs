@@ -148,6 +148,10 @@ impl DirectoryAudit {
     }
 }
 
+/// Single-precision ulps of a tile's coordinates that placing a file and two
+/// directories can move the ownership margin by.
+const PLACEMENT_ULPS: f64 = 8.0;
+
 fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseError> {
     let layout = sim.layout();
     layout.check_branch_order()?;
@@ -195,8 +199,7 @@ fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseEr
             let delta = other.position.as_dvec2() - own;
             let span = delta.abs().element_sum();
             let reach = (centre - own).dot(delta) + half * span;
-            // Single-precision placement moves each point by half an ulp at most.
-            let rounding = 8.0
+            let rounding = PLACEMENT_ULPS
                 * f64::from(f32::EPSILON)
                 * centre.abs().max(own.abs()).max_element()
                 * span;
