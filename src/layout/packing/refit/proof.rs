@@ -24,17 +24,25 @@ fn positive([a, b, c]: [f64; 3]) -> bool {
     a > 0.0 && c > 0.0 && (b >= 0.0 || b * b < a * c)
 }
 
-fn support([a, b]: Path, half: f64) -> [f64; 3] {
-    // The chord bounds absolute support, which is convex, even where a component
-    // changes sign.
-    let [from, to] = [a, b].map(|n| half * n.abs().element_sum());
-    [from, from.midpoint(to), to]
+/// A glyph's half width at each end of a move, between which it changes evenly.
+type Halves = [f64; 2];
+
+fn halve([from, to]: Halves) -> [Halves; 2] {
+    let mid = from.midpoint(to);
+    [[from, mid], [mid, to]]
 }
 
-fn owned(axis: Path, offset: Path, half: f64, depth: u8) -> bool {
+fn support([a, b]: Path, [h, k]: Halves) -> [f64; 3] {
+    // The chord bounds absolute support, which is convex, even where a component
+    // changes sign, and the half width scales it evenly.
+    let [from, to] = [a, b].map(|n| n.abs().element_sum());
+    [h * from, (h * to).midpoint(k * from), k * to]
+}
+
+fn owned(axis: Path, offset: Path, half: Halves, depth: u8) -> bool {
     let lengths = quadratic(axis, axis, DVec2::dot);
     let projections = quadratic(axis, offset, DVec2::dot);
-    let corners = support(axis, half * INSET);
+    let corners = support(axis, half.map(|h| h * INSET));
     if positive(std::array::from_fn(|i| {
         lengths[i] - 2.0 * (projections[i] + corners[i])
     })) {
@@ -44,12 +52,13 @@ fn owned(axis: Path, offset: Path, half: f64, depth: u8) -> bool {
         && split(axis)
             .into_iter()
             .zip(split(offset))
-            .all(|(n, p)| owned(n, p, half, depth - 1))
+            .zip(halve(half))
+            .all(|((n, p), half)| owned(n, p, half, depth - 1))
 }
 
-fn clear(a: Path, b: Path, p: Path, half: f64, depth: u8) -> bool {
-    let lower = |i: usize| a[i].max(b[i]).cmplt(p[i] - half);
-    let upper = |i: usize| a[i].min(b[i]).cmpgt(p[i] + half);
+fn clear(a: Path, b: Path, p: Path, half: Halves, depth: u8) -> bool {
+    let lower = |i: usize| a[i].max(b[i]).cmplt(p[i] - half[i]);
+    let upper = |i: usize| a[i].min(b[i]).cmpgt(p[i] + half[i]);
     if ((lower(0) & lower(1)) | (upper(0) & upper(1))).any() {
         return true;
     }
@@ -67,7 +76,8 @@ fn clear(a: Path, b: Path, p: Path, half: f64, depth: u8) -> bool {
             .into_iter()
             .zip(split(b))
             .zip(split(p))
-            .all(|((a, b), p)| clear(a, b, p, half, depth - 1))
+            .zip(halve(half))
+            .all(|(((a, b), p), half)| clear(a, b, p, half, depth - 1))
 }
 
 fn shortest_squared([a, b]: Path) -> f64 {
@@ -157,17 +167,6 @@ impl Pose {
         self.slot_clear(&sites, owner, [offset; 2], to.scale)
     }
 
-    /// Whether a file of cell `owner` sliding between `offsets` stays owned and clear
-    /// of edges along the move to `to`.
-    pub(super) fn carries(
-        &self,
-        to: &Self,
-        owner: usize,
-        offsets: [glam::Vec2; 2],
-    ) -> bool {
-        self.slot_clear(&self.paths(to), owner, offsets, to.scale)
-    }
-
     fn paths(&self, other: &Self) -> Vec<Path> {
         self.cells
             .iter()
@@ -187,7 +186,7 @@ impl Pose {
         let offsets =
             [points[0] * self.scale, points[1] * after].map(glam::Vec2::as_dvec2);
         let file = std::array::from_fn(|k| sites[owner][k] + offsets[k]);
-        let half = f64::from(HALF * self.scale.max(after));
+        let half = [self.scale, after].map(|scale| f64::from(HALF * scale));
         self.cells.iter().enumerate().all(|(j, cell)| {
             j == owner
                 || (owned(difference(sites[j], sites[owner]), offsets, half, SPLITS)
@@ -246,7 +245,7 @@ impl Pose {
     pub(super) fn seats(&self, new: usize, seated: &[bool]) -> bool {
         let paths = self.paths(self);
         let sites = &paths;
-        let half = f64::from(HALF * self.scale);
+        let half = [f64::from(HALF * self.scale); 2];
         let diameter = f64::from(2.0 * super::NODE_RADIUS * self.scale);
         let Some(parent) = self.cells[new].parent else {
             return false;
@@ -313,7 +312,7 @@ impl Pose {
     }
 
     fn cell_clear(&self, other: &Self, sites: &[Path], i: usize) -> bool {
-        let half = f64::from(HALF * self.scale.max(other.scale));
+        let half = [self.scale, other.scale].map(|scale| f64::from(HALF * scale));
         let cell = &self.cells[i];
         let points = || {
             cell.offsets
@@ -328,7 +327,7 @@ impl Pose {
             .map(DVec2::length_squared)
             .fold(0.0, f64::max)
             .sqrt()
-            + half * std::f64::consts::SQRT_2;
+            + half[0].max(half[1]) * std::f64::consts::SQRT_2;
         for (j, rival) in self.cells.iter().enumerate() {
             if i == j {
                 continue;
@@ -342,7 +341,7 @@ impl Pose {
             let Some(parent) = rival.parent.filter(|&k| k != i) else {
                 continue;
             };
-            if clear(sites[j], sites[parent], sites[i], reach, 0) {
+            if clear(sites[j], sites[parent], sites[i], [reach; 2], 0) {
                 continue;
             }
             for p in points() {
@@ -402,17 +401,22 @@ mod tests {
         let axis = [DVec2::new(-1.0, 1.0), DVec2::new(1.0, 1.0)];
         let offset = [DVec2::new(0.0, 0.18); 2];
         for p in axis {
-            assert!(owned([p; 2], offset, 0.3, SPLITS));
+            assert!(owned([p; 2], offset, [0.3; 2], SPLITS));
         }
-        assert!(owned([DVec2::Y; 2], offset, 0.3, SPLITS));
-        assert!(!owned(axis, offset, 0.3, SPLITS));
+        assert!(owned([DVec2::Y; 2], offset, [0.3; 2], SPLITS));
+        assert!(!owned(axis, offset, [0.3; 2], SPLITS));
     }
 
     #[test]
     fn a_corner_within_rounding_of_the_bisector_is_not_owned() {
         let rival = [DVec2::Y; 2];
-        assert!(owned(rival, [DVec2::new(0.0, 0.19); 2], 0.3, SPLITS));
-        assert!(!owned(rival, [DVec2::new(0.0, 0.2 - 1e-9); 2], 0.3, SPLITS));
+        assert!(owned(rival, [DVec2::new(0.0, 0.19); 2], [0.3; 2], SPLITS));
+        assert!(!owned(
+            rival,
+            [DVec2::new(0.0, 0.2 - 1e-9); 2],
+            [0.3; 2],
+            SPLITS
+        ));
     }
 
     #[test]
@@ -420,7 +424,13 @@ mod tests {
         let a = [DVec2::NEG_X; 2];
         let b = [DVec2::X; 2];
         let slot = [DVec2::NEG_Y, DVec2::Y];
-        assert!(!clear(a, b, slot, 0.3, SPLITS));
-        assert!(clear(a, b, slot.map(|p| p + 2.0 * DVec2::X), 0.3, SPLITS));
+        assert!(!clear(a, b, slot, [0.3; 2], SPLITS));
+        assert!(clear(
+            a,
+            b,
+            slot.map(|p| p + 2.0 * DVec2::X),
+            [0.3; 2],
+            SPLITS
+        ));
     }
 }

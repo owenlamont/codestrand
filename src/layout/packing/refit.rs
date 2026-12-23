@@ -90,16 +90,6 @@ struct Cell {
     offsets: Box<[Vec2]>,
 }
 
-/// A slot its pose gave up, whose file may still wait in playback for its ray. The
-/// file retreats to its directory, where it widens no outline.
-#[derive(Clone, Copy, Debug)]
-struct Ghost {
-    site: usize,
-    slot: usize,
-    from: Vec2,
-    to: Vec2,
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct Pose {
     cells: Box<[Cell]>,
@@ -154,6 +144,11 @@ impl Pose {
         }
     }
 
+    /// The same sites with files `factor` times smaller.
+    fn shrunk(&self, factor: f32) -> Self {
+        Self::new(self.cells.clone(), self.scale / factor)
+    }
+
     fn center(&self) -> Vec2 {
         self.low.midpoint(self.high)
     }
@@ -182,30 +177,44 @@ impl Pose {
         Self::new(cells, scale)
     }
 
+    /// These sites holding the slots of `other`: each file at its offset here, or
+    /// at `other`'s where this pose has no such slot.
+    fn like(&self, other: &Self) -> Self {
+        let cells = self.cells.iter().zip(&other.cells).map(|(cell, wanted)| {
+            debug_assert_eq!(cell.id, wanted.id);
+            let offset = |k: usize| {
+                let held = cell
+                    .slots
+                    .position(cell.offsets.len(), wanted.slots.index(k));
+                held.map_or(wanted.offsets[k], |index| cell.offsets[index])
+            };
+            Cell {
+                id: cell.id,
+                parent: cell.parent,
+                point: cell.point,
+                slots: wanted.slots.clone(),
+                offsets: (0..wanted.offsets.len()).map(offset).collect(),
+            }
+        });
+        Self::new(cells.collect(), self.scale)
+    }
+
     /// This pose without the slots `keep` rejects, inside the same outline.
-    fn pruned(
-        &self,
-        mut keep: impl FnMut(usize, usize) -> bool,
-        ghosts: &mut Vec<Ghost>,
-    ) -> Option<Self> {
-        let before = ghosts.len();
+    fn pruned(&self, mut keep: impl FnMut(usize, usize) -> bool) -> Option<Self> {
+        let mut changed = false;
         let cells = self
             .cells
             .iter()
             .enumerate()
             .map(|(site, cell)| {
                 let files = cell.offsets.len();
-                let (kept, dropped): (Vec<_>, Vec<_>) =
-                    (0..files).partition(|&k| keep(site, cell.slots.index(k)));
-                if dropped.is_empty() {
+                let kept: Vec<_> = (0..files)
+                    .filter(|&k| keep(site, cell.slots.index(k)))
+                    .collect();
+                if kept.len() == files {
                     return cell.clone();
                 }
-                ghosts.extend(dropped.iter().map(|&k| Ghost {
-                    site,
-                    slot: cell.slots.index(k),
-                    from: cell.offsets[k],
-                    to: Vec2::ZERO,
-                }));
+                changed = true;
                 Cell {
                     id: cell.id,
                     parent: cell.parent,
@@ -217,7 +226,7 @@ impl Pose {
                 }
             })
             .collect();
-        (ghosts.len() > before).then_some(Self { cells, ..*self })
+        changed.then_some(Self { cells, ..*self })
     }
 
     fn insert(&mut self, site: usize, slot: usize, offset: Vec2) {
@@ -236,12 +245,8 @@ impl Pose {
         self.high = self.high.max(point + HALF * self.scale);
     }
 
-    fn duration(&self, other: &Self) -> usize {
-        self.span(other, &[])
-    }
-
-    /// The ticks a move takes when `ghosts` ride along.
-    fn span(&self, other: &Self, ghosts: &[Ghost]) -> usize {
+    /// The ticks a move to `other` takes.
+    fn span(&self, other: &Self) -> usize {
         let mut farthest = 0.0_f32;
         let travel = |site: usize, [p, q]: [Vec2; 2]| {
             let delta = self.cells[site].point - other.cells[site].point;
@@ -252,9 +257,6 @@ impl Pose {
             for (&p, &q) in a.offsets.iter().zip(&b.offsets) {
                 farthest = farthest.max(travel(site, [p, q]));
             }
-        }
-        for ghost in ghosts {
-            farthest = farthest.max(travel(ghost.site, [ghost.from, ghost.to]));
         }
         let length = farthest.sqrt();
         if length == 0.0 {
@@ -270,17 +272,11 @@ impl Pose {
 
     /// Shows the pose `progress` of the way to `to`; `files` false moves only
     /// directories, for a replay that holds its files.
-    fn apply(
-        &self,
-        to: &Self,
-        progress: f32,
-        (ghosts, files): (&[Ghost], bool),
-        layout: &mut Layout,
-    ) {
+    fn apply(&self, to: &Self, progress: f32, files: bool, layout: &mut Layout) {
         let eased = progress * progress * (3.0 - 2.0 * progress);
-        for (site, (a, b)) in self.cells.iter().zip(&to.cells).enumerate() {
+        for (a, b) in self.cells.iter().zip(&to.cells) {
             let dir = &mut layout.dirs[a.id];
-            // Fades run on while commits pause, so a directory may retire early.
+            // A directory can retire on the tick its pose gives it up.
             if !dir.live {
                 continue;
             }
@@ -291,22 +287,13 @@ impl Pose {
             if !files {
                 continue;
             }
-            let slots = (0..a.offsets.len()).map(|index| {
-                (a.slots.index(index), a.offsets[index], b.offsets[index])
-            });
-            // A slot that a later file took belongs to the pose again.
-            let ghosts = ghosts
-                .iter()
-                .filter(|ghost| {
-                    ghost.site == site
-                        && a.slots.position(a.offsets.len(), ghost.slot).is_err()
-                })
-                .map(|ghost| (ghost.slot, ghost.from, ghost.to));
-            for (slot, from, end) in slots.chain(ghosts) {
-                let Some(id) = dir.slots.get(slot).copied().flatten() else {
-                    continue;
-                };
-                let file = layout.files.get_mut(&id).expect("live file");
+            for (slot, id) in dir.slots.iter().enumerate() {
+                let Some(id) = id else { continue };
+                let index = a.slots.position(a.offsets.len(), slot);
+                debug_assert!(index.is_ok(), "directory {} slot {slot}", a.id);
+                let Ok(index) = index else { continue };
+                let (from, end) = (a.offsets[index], b.offsets[index]);
+                let file = layout.files.get_mut(id).expect("live file");
                 file.slot_offset = end;
                 file.previous_slot =
                     (progress < 1.0 && from != end).then_some((from, progress));
@@ -348,8 +335,8 @@ impl Pose {
 
     pub(super) fn show(&self, layout: &mut Layout) {
         layout.remove_offsets();
-        layout.restore_refits();
-        self.apply(self, 1.0, (&[], true), layout);
+        layout.restore_refits(false);
+        self.apply(self, 1.0, true, layout);
     }
 }
 

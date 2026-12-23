@@ -91,6 +91,11 @@ impl Plan {
                 layout.ensure_dir(parent_path(&change.path[skip..]), None);
             }
         }
+        if layout.dir_count() <= tree::MAX_SEARCH_SITES {
+            for dir in &mut layout.dirs {
+                dir.keeps_slots = true;
+            }
+        }
         let (required, step) = occupancy(layout, events, starts, skip, progress);
         let mut children = vec![Vec::new(); layout.dir_count()];
         for (index, dir) in layout.dirs.iter().enumerate() {

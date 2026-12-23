@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::model::checkpoint_memory::{
     buffer_bytes, hash_table_bytes, retained_fields, tree_bytes,
@@ -94,6 +95,8 @@ pub(super) struct File {
     pub arrival_revision: u64,
     pub flight: Option<DirectoryFlight>,
     pub arrival_cancelled: bool,
+    // Whether the file fades on where it stood after its slot was released.
+    detached: bool,
 }
 
 impl File {
@@ -106,7 +109,7 @@ impl File {
         let (path,) = retained_fields!(self, Self {
             path; local_position, dir, slot, slot_offset, previous_slot, position,
             presence, state, delay, heat, activity, author, arrival_author,
-            arrival_revision, flight, arrival_cancelled,
+            arrival_revision, flight, arrival_cancelled, detached,
         });
         path.capacity() as u128
     }
@@ -209,6 +212,8 @@ pub(super) struct Dir {
     pub depth: u16,
     pub position: Vec2,
     slots: Vec<Option<u64>>,
+    // A refit pose is keyed by slot for the directory's whole life.
+    keeps_slots: bool,
     grid: planner::Grid,
     occupied: Option<usize>,
     shifting: usize,
@@ -240,6 +245,7 @@ impl Dir {
         let (path, slots) = retained_fields!(self, Self {
             path, slots; local_position, scale, repository, parent, depth, position, files,
             children, live, reserve, arrival, has_landed_file, grid, occupied, shifting, shift_time, file_scale,
+            keeps_slots,
         });
         path.capacity() as u128 + buffer_bytes::<Option<u64>>(slots.capacity())
     }
@@ -254,6 +260,7 @@ impl Dir {
             depth,
             position: Vec2::ZERO,
             slots: Vec::new(),
+            keeps_slots: false,
             grid: planner::Grid::default(),
             occupied: None,
             shifting: 0,
@@ -329,8 +336,23 @@ pub(super) struct Layout {
     reserve_fixed_points: Vec<Option<u32>>,
     refitted: Vec<(usize, Vec2, f32)>,
     skipped_refits: Vec<Option<usize>>,
-    /// Repositories whose refit is in flight this tick.
-    held_refits: Vec<bool>,
+    // The slots and directories given up since the last call to `take_releases`.
+    released: Option<Vec<Release>>,
+    script: Option<Script>,
+}
+
+/// A slot or a directory that the layout gave up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Release {
+    File(u64),
+    Dir(usize),
+}
+
+/// The releases of a recorded replay, each with the tick it happened in.
+#[derive(Clone, Debug)]
+struct Script {
+    releases: Arc<[(u64, Release)]>,
+    next: usize,
 }
 
 impl Layout {
@@ -347,11 +369,11 @@ impl Layout {
             reserve_fixed_points,
             refitted,
             skipped_refits,
-            held_refits,
+            released,
         ) = retained_fields!(self, Self {
             dirs, dir_index, files, fading, file_index, file_index_capacity, plan,
-            repositories, reserve_fixed_points, refitted, skipped_refits, held_refits;
-            next_id, revision, placed,
+            repositories, reserve_fixed_points, refitted, skipped_refits, released;
+            next_id, revision, placed, script,
         });
         buffer_bytes::<Dir>(dirs.capacity())
             + dirs.iter().map(Dir::replay_bytes).sum::<u128>()
@@ -377,7 +399,7 @@ impl Layout {
             + buffer_bytes::<Option<u32>>(reserve_fixed_points.capacity())
             + buffer_bytes::<(usize, Vec2, f32)>(refitted.capacity())
             + buffer_bytes::<Option<usize>>(skipped_refits.capacity())
-            + buffer_bytes::<bool>(held_refits.capacity())
+            + buffer_bytes::<Release>(released.as_ref().map_or(0, Vec::capacity))
     }
 }
 
@@ -461,7 +483,8 @@ impl Layout {
             reserve_fixed_points: Vec::new(),
             refitted: Vec::new(),
             skipped_refits: Vec::new(),
-            held_refits: Vec::new(),
+            released: None,
+            script: None,
         }
     }
 
@@ -620,6 +643,9 @@ impl Layout {
     /// Where a file is heading, which differs from its position while it glides.
     pub(super) fn target(&self, id: u64) -> Option<Vec2> {
         let file = self.files.get(&id)?;
+        if file.detached {
+            return Some(file.position);
+        }
         let dir = &self.dirs[file.dir];
         Some(dir.position + file.slot_offset * dir.file_scale)
     }
@@ -665,6 +691,7 @@ impl Layout {
                 arrival_revision: self.revision,
                 flight: None,
                 arrival_cancelled: false,
+                detached: false,
             },
         );
         self.index_file(path, id);
@@ -827,7 +854,7 @@ impl Layout {
             done(StepPart::Files);
             return;
         }
-        for file in self.files.values_mut() {
+        for file in self.files.values_mut().filter(|file| !file.detached) {
             if let Some((from, progress)) = &mut file.previous_slot {
                 *progress += dt / slot_duration(from.distance(file.slot_offset));
                 if *progress >= 1.0 {
@@ -841,7 +868,9 @@ impl Layout {
     }
 
     // The displayed pose must never feed back into compaction or a later birth.
-    fn restore_refits(&mut self) {
+    /// Undoes the displayed pose; `shown` leaves each file where the pose showed it
+    /// until the step places it, so one released meanwhile fades in that place.
+    fn restore_refits(&mut self, shown: bool) {
         for (id, point, scale) in self.refitted.drain(..) {
             let dir = &mut self.dirs[id];
             dir.position = point;
@@ -850,7 +879,9 @@ impl Layout {
                 let file = self.files.get_mut(key).expect("settled slot");
                 file.slot_offset = dir.grid.offset(file.slot);
                 file.previous_slot = None;
-                file.position = point + file.slot_offset * dir.file_scale;
+                if !shown {
+                    file.position = point + file.slot_offset * dir.file_scale;
+                }
             }
         }
     }
@@ -870,7 +901,7 @@ impl Layout {
                 dir.scale = 1.0;
             }
         }
-        self.restore_refits();
+        self.restore_refits(files != FileMotion::Hold);
         match files {
             FileMotion::Hold => return,
             FileMotion::Glide => {
@@ -936,6 +967,7 @@ impl Layout {
             );
         }
         let mut gone = Vec::new();
+        let scripted = self.script.is_some();
         let files = &mut self.files;
         let dirs = &mut self.dirs;
         self.fading.retain(|id| {
@@ -957,8 +989,10 @@ impl Layout {
                 Presence::Leaving => {
                     file.presence = (file.presence - dt / LEAVE_SECONDS).max(0.0);
                     if file.presence <= 0.0 {
-                        gone.push(*id);
-                        return false;
+                        // A scripted slot stays taken until its release is due.
+                        let held = scripted && !file.detached;
+                        gone.extend((!held).then_some(*id));
+                        return held;
                     }
                 }
                 Presence::Present => {}
@@ -966,11 +1000,75 @@ impl Layout {
             file.state != Presence::Present || file.delay > 0.0
         });
         for id in gone {
-            let file = self.files.remove(&id).expect("faded files exist");
-            if self.file_index.get(&file.path) == Some(&id) {
-                self.file_index.remove(&file.path);
+            if self.files[&id].detached {
+                self.files.remove(&id);
+                continue;
             }
-            self.free_slot(file.dir, file.slot);
+            self.vacate(id);
+            self.files.remove(&id);
+            if let Some(released) = &mut self.released {
+                released.push(Release::File(id));
+            }
+        }
+    }
+
+    /// Frees the slot and the path of file `id`.
+    fn vacate(&mut self, id: u64) {
+        let file = &self.files[&id];
+        let (dir, slot) = (file.dir, file.slot);
+        if self.file_index.get(&file.path) == Some(&id) {
+            self.file_index.remove(&file.path);
+        }
+        self.free_slot(dir, slot);
+    }
+
+    /// Starts logging each release, as a replay that others will follow does.
+    pub(crate) fn record_releases(&mut self) {
+        self.script = None;
+        self.released = Some(Vec::new());
+    }
+
+    /// The releases logged since the last call.
+    pub(crate) fn take_releases(&mut self) -> Vec<Release> {
+        self.released.as_mut().map_or_else(Vec::new, std::mem::take)
+    }
+
+    /// Gives up slots and directories at the ticks `releases` names from now on,
+    /// instead of when this playback's own fades end.
+    pub(crate) fn follow_releases(&mut self, releases: Arc<[(u64, Release)]>) {
+        self.released = None;
+        self.script = Some(Script { releases, next: 0 });
+    }
+
+    /// Applies the scripted releases due by `tick`. A file still fading keeps
+    /// fading where it stands, and one already faded has held its slot unseen.
+    pub(crate) fn release_through(&mut self, tick: u64) {
+        let Some(script) = &mut self.script else {
+            return;
+        };
+        let due = script.releases[script.next..].partition_point(|&(at, _)| at <= tick);
+        let releases = script.releases.clone();
+        let range = script.next..script.next + due;
+        script.next = range.end;
+        for &(_, release) in &releases[range] {
+            match release {
+                Release::File(id) => {
+                    self.vacate(id);
+                    let file = self.files.get_mut(&id).expect("scripted file");
+                    if file.presence <= 0.0 && file.state == Presence::Leaving {
+                        self.files.remove(&id);
+                        self.fading.remove(&id);
+                    } else {
+                        file.detached = true;
+                    }
+                }
+                Release::Dir(dir) => {
+                    self.dirs[dir].live = false;
+                    if let Some(parent) = self.dirs[dir].parent {
+                        self.dirs[parent].children -= 1;
+                    }
+                }
+            }
         }
     }
 
@@ -982,10 +1080,7 @@ impl Layout {
 
     fn compact_slots(&mut self) {
         for dir in &mut self.dirs {
-            // A refit in flight is keyed by slot, so its directories pack on landing.
-            if dir.slots.len() <= dir.files.saturating_mul(2)
-                || self.held_refits.get(dir.repository) == Some(&true)
-            {
+            if dir.keeps_slots || dir.slots.len() <= dir.files.saturating_mul(2) {
                 continue;
             }
             dir.shifting = dir.shifting.max(dir.slots.len());
@@ -1016,6 +1111,9 @@ impl Layout {
     /// Retires empty directories once per step, never mid-mutation, so a directory
     /// emptied and refilled within one commit keeps its place.
     fn prune_empty(&mut self) {
+        if self.script.is_some() {
+            return;
+        }
         for index in 1..self.dirs.len() {
             let dir = &self.dirs[index];
             if dir.live && dir.files == 0 && dir.children == 0 {
@@ -1031,6 +1129,9 @@ impl Layout {
             && self.dirs[dir].reserve < planner::RELEASE_RADIUS
         {
             self.dirs[dir].live = false;
+            if let Some(released) = &mut self.released {
+                released.push(Release::Dir(dir));
+            }
             let Some(parent) = self.dirs[dir].parent else {
                 break;
             };
@@ -1151,6 +1252,10 @@ mod tests {
     #[test]
     fn slot_offsets_follow_compaction_and_cross_directory_renames() {
         let mut layout = Layout::planned_paths(&["source/4", "target/occupied"], 0);
+        // Only a repository too large to refit packs its slots.
+        for dir in &mut layout.dirs {
+            dir.keeps_slots = false;
+        }
         for index in 0..5 {
             layout.add(&format!("source/{index}"), 0.0, 0);
         }

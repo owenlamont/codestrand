@@ -64,10 +64,12 @@ fn a_dense_neighbour_does_not_shrink_a_lone_file() {
 
 #[test]
 fn crossing_files_keep_full_width_while_repositioning() {
-    let files: Vec<_> = (0..6).map(|i| added(&format!("{i}.rs"))).collect();
-    let start = Event::at(0, files.clone());
-    let mut files = files.into_iter().take(3).collect::<Vec<_>>();
-    files.push(added("4.rs"));
+    const DIRS: usize = 192;
+    let files: Vec<_> = (0..6).map(|i| added(&format!("src/{i}.rs"))).collect();
+    // Only a repository with too many directories to refit packs its slots.
+    let dirs = (0..DIRS).map(|i| added(&format!("z{i}/a.rs")));
+    let start = Event::at(0, files.iter().cloned().chain(dirs).collect());
+    let mut files: Vec<_> = [1, 2, 3, 5].map(|i| files[i].clone()).into();
     for file in &mut files {
         file.kind = Kind::Deleted;
     }
@@ -79,12 +81,12 @@ fn crossing_files_keep_full_width_while_repositioning() {
     for frame in 36..simulation.frames(60).unwrap() {
         simulation.advance_to(frame, 60);
         let layout = simulation.layout();
-        if layout.files().count() != 2 {
+        if layout.files().count() != 2 + DIRS {
             continue;
         }
         sync_files(&mut world, &palette, &mut pools, &simulation);
         let (focus, distance) = simulation.planner_view();
-        let [a, b] = [3, 5].map(|id| {
+        let [a, b] = [0, 4].map(|id| {
             let transform = world.get::<Transform>(pools.files[&id]).unwrap();
             let file = layout.file(id).unwrap();
             let scale = file.draw_scale(layout);

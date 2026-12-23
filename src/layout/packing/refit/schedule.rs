@@ -1,6 +1,6 @@
 use super::{
-    Arc, Duration, Ghost, Instant, Layout, Packing, Pose, Site, Slots, Target, Tile,
-    Vec2, outline,
+    Arc, Duration, Instant, Layout, Packing, Pose, Site, Slots, Target, Tile, Vec2,
+    outline,
     search::{Route, Search},
 };
 use crate::layout::planner::{MAX_SEARCH_FILES, MAX_SEARCH_SITES};
@@ -8,8 +8,12 @@ use crate::model::Time;
 
 /// Seconds between retained samples of a drifting base.
 const CADENCE: f32 = 0.5;
-/// Seconds a landing may lie beyond the earliest one that fits.
-const HORIZON: f32 = 5.0;
+/// Factors a pose's files shrink by, in turn, until a newcomer finds room.
+const SHRINKS: [f32; 8] = [1.5, 2.0, 3.0, 4.0, 8.0, 16.0, 32.0, 64.0];
+/// The sampled bases, latest first, that a pose tries to return to.
+const LANDINGS: usize = 3;
+/// The poses a resting pose remembers of its way from the base.
+const TRAIL: usize = 6;
 /// Seconds before a drifting base gets another departure attempt.
 const RETRY: f32 = 2.0;
 /// The largest gap between playback and a departing pose that reads as no jump.
@@ -30,14 +34,18 @@ struct Observation {
     first: usize,
     kept: usize,
     scale: f32,
+    // The file scale of the latest sample.
+    sampled: f32,
     busy: bool,
+    // Whether any tick of the run being observed was busy.
+    restless: bool,
     link: Link,
 }
 
 /// How the run being observed follows the last kept one.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Link {
-    /// A different tree, or one seen after a busy spell.
+    /// A different tree.
     #[default]
     Fresh,
     /// The same tree across a directory birth or retirement.
@@ -131,7 +139,17 @@ struct Still {
     // Whether an unlinked sample follows the previous one at once, its directories
     // born or retired between them; its claims then cover the survivors.
     graft: bool,
+    // Whether the base is unfit to leave: a directory waits for its first file, or
+    // the files have no size yet.
+    busy: bool,
     claims: Box<[Claim]>,
+}
+
+impl Still {
+    /// The tick its first new file arrives, which may precede a sparse sample.
+    fn due(&self) -> usize {
+        self.claims.first().map_or(self.start, |claim| claim.tick)
+    }
 }
 
 pub(crate) struct Survey {
@@ -171,6 +189,12 @@ impl Survey {
     }
 
     pub(crate) fn observe(&mut self, layout: &Layout, tick: usize) {
+        self.sample(layout);
+        self.mark(tick);
+    }
+
+    /// Reads the layout, replacing a sample that `mark` gave no tick.
+    pub(crate) fn sample(&mut self, layout: &Layout) {
         if self.limited {
             return;
         }
@@ -183,9 +207,6 @@ impl Survey {
             obs.busy |= (dir.files == 0 && dir.children == 0)
                 || dir.shifting > 0
                 || dir.file_scale <= 0.0;
-            if obs.busy {
-                continue;
-            }
             let Some(slots) = obs.slots(id, dir, &mut self.remaining, &mut self.bytes)
             else {
                 self.limited = true;
@@ -198,15 +219,21 @@ impl Survey {
                 files: dir.files,
             });
         }
+        for obs in &mut self.observations {
+            let root = obs.latest.first();
+            obs.sampled = root.map_or(1.0, |site| layout.dir(site.id).file_scale);
+        }
+    }
+
+    /// Records the last sample as the layout at `tick`.
+    pub(crate) fn mark(&mut self, tick: usize) {
+        if self.limited {
+            return;
+        }
         for (repo, obs) in self.observations.iter_mut().enumerate() {
-            if obs.busy {
-                obs.discard_latest(&mut self.remaining, &mut self.bytes);
-            }
-            let scale = obs
-                .latest
-                .first()
-                .map_or(1.0, |site| layout.dir(site.id).file_scale);
+            let scale = obs.sampled;
             if scale.to_bits() == obs.scale.to_bits() && obs.latest == obs.current {
+                obs.restless |= obs.busy;
                 continue;
             }
             let same = !obs.latest.is_empty()
@@ -245,6 +272,7 @@ impl Survey {
             }
             obs.first = tick;
             obs.scale = scale;
+            obs.restless = obs.busy;
             std::mem::swap(&mut obs.current, &mut obs.latest);
         }
     }
@@ -261,6 +289,7 @@ impl Survey {
     ) -> bool {
         // A grafted run starts where the pose changes hands, so it is kept.
         if !obs.current.iter().any(|s| s.files > 0)
+            || obs.first >= end
             || !(forced
                 || obs.link == Link::Graft
                 || obs.first + minimum < end
@@ -282,6 +311,7 @@ impl Survey {
             scale: obs.scale,
             linked: obs.link == Link::Linked,
             graft: obs.link == Link::Graft,
+            busy: obs.restless,
             claims: std::mem::take(&mut obs.claims).into(),
         });
         obs.link = Link::Linked;
@@ -315,7 +345,6 @@ struct Move {
     end: usize,
     from: Arc<Pose>,
     to: Arc<Pose>,
-    ghosts: Arc<[Ghost]>,
 }
 
 impl Move {
@@ -325,14 +354,13 @@ impl Move {
         start: usize,
         end: usize,
         [from, to]: [Arc<Pose>; 2],
-        ghosts: Arc<[Ghost]>,
     ) -> usize {
         if output.len() > first {
             let prior = output.last_mut().expect("previous leg");
             debug_assert!(prior.arrive <= start);
             prior.end = start;
         }
-        let arrive = start + from.span(&to, &ghosts);
+        let arrive = start + from.span(&to);
         output.push(Self {
             first,
             start,
@@ -340,34 +368,8 @@ impl Move {
             end,
             from,
             to,
-            ghosts,
         });
         arrive
-    }
-
-    /// Lands on `base` one tick before `end`, each ghost riding to its `home` slot.
-    fn return_to_base(
-        output: &mut Vec<Self>,
-        first: usize,
-        end: usize,
-        [mut current, base]: [Arc<Pose>; 2],
-        via: Option<Arc<Pose>>,
-        [ghosts, home]: [Arc<[Ghost]>; 2],
-    ) {
-        let arrive = end - 1;
-        if let Some(mid) = via {
-            let depart = arrive - mid.span(&base, &home) - current.span(&mid, &ghosts);
-            Self::append(output, first, depart, end, [current, mid.clone()], ghosts);
-            current = mid;
-        }
-        let back = current.span(&base, &home);
-        if back > 0 {
-            Self::append(output, first, arrive - back, end, [current, base], home);
-        }
-        // A pose already on its base has no leg to end it.
-        if let Some(rest) = output[first..].last_mut() {
-            rest.end = end;
-        }
     }
 
     fn progress(&self, tick: usize) -> f32 {
@@ -405,65 +407,34 @@ impl Tracks {
             // Every leg since the base shares one proof, so joining midway would
             // jump once a late site disappears.
             let pose = &motion.from;
-            let ghosts = &motion.ghosts;
-            let start = pose.cells[0].id;
-            let end = layout
-                .plan
-                .parts
-                .get(repo + 1)
-                .map_or(layout.dir_count(), |p| p.0);
-            let live = layout.dirs[start..end].iter().filter(|d| d.live).count();
             // Playback animates through commit pauses, so its tile may not have
             // reached the pose a refit departs from.
             let departs = moves[motion.first].start == tick;
-            // A directory may retire early, and a deleted file may leave late.
-            let mut shown = 0;
-            if pose.cells.iter().enumerate().all(|(site, cell)| {
-                let dir = layout.dir(cell.id);
-                shown += usize::from(dir.live);
-                if departs
-                    && dir.live
-                    && (dir.position.distance(cell.point) > SEAM
-                        || (dir.file_scale - pose.scale).abs() > SEAM)
-                {
-                    return false;
-                }
-                let files = cell.offsets.len();
-                let covered = |(slot, file): (usize, &Option<u64>)| {
-                    file.is_none()
-                        || cell.slots.position(files, slot).is_ok()
-                        || ghosts.iter().any(|g| (g.site, g.slot) == (site, slot))
-                };
-                !dir.live
-                    || (dir.shifting == 0 && dir.slots.iter().enumerate().all(covered))
-            }) && shown == live
+            if departs
+                && pose.cells.iter().any(|cell| {
+                    let dir = layout.dir(cell.id);
+                    dir.live
+                        && (dir.position.distance(cell.point) > SEAM
+                            || (dir.file_scale - pose.scale).abs() > SEAM)
+                })
             {
-                let progress = motion.progress(tick);
-                motion.from.apply(
-                    &motion.to,
-                    progress,
-                    (&motion.ghosts, files),
-                    layout,
-                );
-            } else {
                 layout.skipped_refits.resize(self.rows.len(), None);
                 layout.skipped_refits[repo] = Some(motion.first);
+                continue;
             }
+            // A directory the pose just gave up fades where the pose held it.
+            let ended = moves[..index].iter().rev().take_while(|m| m.end == tick);
+            let held =
+                ended.flat_map(|m| m.to.cells.iter().map(|cell| (cell, m.to.scale)));
+            for (cell, scale) in held {
+                let dir = &mut layout.dirs[cell.id];
+                if !dir.live {
+                    (dir.position, dir.file_scale) = (cell.point, scale);
+                }
+            }
+            let progress = motion.progress(tick);
+            motion.from.apply(&motion.to, progress, files, layout);
         }
-    }
-
-    /// Marks the repositories whose refit is in flight at `tick`.
-    fn hold(&self, layout: &mut Layout, tick: usize) {
-        layout.held_refits.clear();
-        layout
-            .held_refits
-            .extend(self.rows.iter().enumerate().map(|(repo, moves)| {
-                let index = moves.partition_point(|m| m.end <= tick);
-                moves.get(index).is_some_and(|m| {
-                    tick >= m.start
-                        && layout.skipped_refits.get(repo) != Some(&Some(m.first))
-                })
-            }));
     }
 
     pub(in crate::layout::packing) fn is_empty(&self) -> bool {
@@ -485,10 +456,11 @@ struct Counts {
     warm: usize,
     improved: usize,
     staged: usize,
-    renewed: usize,
     placed: usize,
-    returned: usize,
     carried: usize,
+    shrunk: usize,
+    returned: usize,
+    dropped: usize,
 }
 
 impl Counts {
@@ -504,10 +476,11 @@ impl Counts {
         self.warm += other.warm;
         self.improved += other.improved;
         self.staged += other.staged;
-        self.renewed += other.renewed;
         self.placed += other.placed;
-        self.returned += other.returned;
         self.carried += other.carried;
+        self.shrunk += other.shrunk;
+        self.returned += other.returned;
+        self.dropped += other.dropped;
         self.longest = self.longest.max(other.longest);
     }
 
@@ -523,7 +496,7 @@ impl Counts {
 
     fn report(&self) {
         eprintln!(
-            "directory refits attempts={} accepted={} opening={} resizes={} short={} time_limits={} memory_limits={} size_limits={} longest_ticks={} warm={} improved={} staged={} renewed={} placed={} returned={} carried={}",
+            "directory refits attempts={} accepted={} opening={} resizes={} short={} time_limits={} memory_limits={} size_limits={} longest_ticks={} warm={} improved={} staged={} placed={} carried={} shrunk={} returned={} dropped={}",
             self.attempts,
             self.accepted,
             self.opening,
@@ -536,10 +509,11 @@ impl Counts {
             self.warm,
             self.improved,
             self.staged,
-            self.renewed,
             self.placed,
-            self.returned,
             self.carried,
+            self.shrunk,
+            self.returned,
+            self.dropped,
         );
     }
 }
@@ -603,7 +577,7 @@ struct Leg<'a> {
     last: bool,
 }
 
-/// Chains of one repository that follow each other at once, so a pose may pass from
+/// Chains of one repository that follow each other at once, so a pose passes from
 /// each to the next.
 struct Job<'a> {
     legs: Vec<Leg<'a>>,
@@ -615,23 +589,108 @@ struct Job<'a> {
 }
 
 impl Leg<'_> {
+    /// The leg's tile at `tick`, for work that no planning time limit cuts short.
+    fn scene<'a>(&'a self, layout: &'a Layout, tick: usize) -> Scene<'a> {
+        let resize = self.targets.partition_point(|r| r.tick <= tick);
+        let tile = self.targets[resize.saturating_sub(1)].tile;
+        Scene {
+            layout,
+            targets: self.targets,
+            target: Target {
+                tile,
+                ..self.target
+            },
+            deadline: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Leg<'_> {
     fn plan(
         &self,
         layout: &Layout,
         output: &mut Vec<Move>,
         budget: &mut Allowance,
-        relay: (Option<Carry>, Option<&Leg<'_>>),
+        entry: Option<Carry>,
     ) -> Option<Carry> {
-        self.chain.plan(layout, self, output, budget, relay)
+        let legs = std::slice::from_ref(self);
+        self.chain.plan(layout, legs, output, budget, entry)
     }
+}
+
+/// Whether `pose` has a future with no jump: it takes each newcomer as it stands
+/// until a gap in which it has a proven return to the base, or until playback ends.
+/// It came from the base by way of `trail`, last changed at `since` and covers sample
+/// `covered` of the first leg. A pose that must take its `next` newcomer first finds
+/// no return before that one.
+fn secure(
+    layout: &Layout,
+    legs: &[Leg<'_>],
+    (pose, mut trail): (&Pose, &[&Pose]),
+    (unit, mut since, mut covered): (f32, usize, usize),
+    next: bool,
+) -> bool {
+    let mut pose = std::borrow::Cow::Borrowed(pose);
+    let mut gap = !next;
+    for (index, leg) in legs.iter().enumerate() {
+        let chain = &leg.chain;
+        if index > 0 {
+            let start = chain.stills[0].start;
+            let before = &legs[index - 1];
+            let scene = before.scene(layout, start);
+            let route = (&*pose, trail);
+            let landing = before.chain.landing(&scene, route, covered, (since, start));
+            if gap && landing.is_some() {
+                return true;
+            }
+            let seated = chain
+                .receives(leg.targets)
+                .then(|| chain.seat(&leg.scene(layout, start), &pose, unit));
+            let Some(seated) = seated.flatten() else {
+                return false;
+            };
+            (pose, since, covered) = (std::borrow::Cow::Owned(seated), start, 0);
+            (gap, trail) = (true, &[]);
+        }
+        let Some(newcomer) = chain.stills.get(covered + 1) else {
+            continue;
+        };
+        let at = newcomer.due();
+        let scene = leg.scene(layout, at);
+        let lands = |pose: &Pose, covered, gap| {
+            chain.landing(&scene, (pose, trail), covered, gap).is_some()
+        };
+        if gap && lands(&pose, covered, (since, at)) {
+            return true;
+        }
+        let Some(mut choice) = chain.cover(&scene, &[&*pose], at, covered, &mut 0)
+        else {
+            return false;
+        };
+        let filled = choice.poses.pop().expect("held pose");
+        let claimed = (covered + 1..=choice.covered)
+            .rev()
+            .find(|&still| !chain.stills[still].claims.is_empty());
+        since = claimed.map_or(at, |still| chain.stills[still].start.max(at));
+        (pose, covered) = (std::borrow::Cow::Owned(filled), choice.covered);
+        gap = true;
+        if let Some(blocked) = chain.stills.get(covered + 1) {
+            return lands(&pose, covered, (since, blocked.due()));
+        }
+    }
+    true
 }
 
 impl Job<'_> {
     fn solve(&mut self, layout: &Layout, ticks: usize) {
         let mut carry = None;
-        for (index, leg) in self.legs.iter().enumerate() {
-            let relay = (carry.take(), self.legs.get(index + 1));
-            carry = leg.plan(layout, &mut self.moves, &mut self.budget, relay);
+        for index in 0..self.legs.len() {
+            let legs = &self.legs[index..];
+            let (moves, budget) = (&mut self.moves, &mut self.budget);
+            carry = legs[0]
+                .chain
+                .plan(layout, legs, moves, budget, carry.take());
         }
         if self.legs[self.legs.len() - 1].last
             && self.exit < ticks
@@ -668,19 +727,6 @@ fn flush(
     }
 }
 
-/// Each ghost's way back from its directory centre to the slot it left.
-fn homes(layout: &Layout, pose: &Pose, ghosts: &[Ghost]) -> Vec<Ghost> {
-    let grid = |ghost: &Ghost| &layout.dir(pose.cells[ghost.site].id).grid;
-    ghosts
-        .iter()
-        .map(|ghost| Ghost {
-            from: ghost.to,
-            to: grid(ghost).offset(ghost.slot),
-            ..*ghost
-        })
-        .collect()
-}
-
 /// Reaches from a parent to try for a new directory whose base ray is `ray`, shortest
 /// first and then nearest its base direction.
 fn fan(ray: Vec2) -> impl Iterator<Item = Vec2> {
@@ -694,6 +740,64 @@ fn fan(ray: Vec2) -> impl Iterator<Item = Vec2> {
             .clone()
             .map(move |turn| Vec2::from_angle(turn).rotate(ray) * length)
     })
+}
+
+/// Reaches from cell `around` for the unseated cell `new`, between the branches
+/// `settled` there in the turn it holds in `base`. The first keep its base share of
+/// that gap at `reach` and multiples of it, so cells born together keep the room the
+/// base gave them; the rest split the gap at lengths that follow the nearest branch.
+fn sector(
+    pose: &Pose,
+    base: &Pose,
+    (around, new): (usize, usize),
+    settled: &[bool],
+    reach: f32,
+) -> Vec<Vec2> {
+    use std::f32::consts::TAU;
+    const SHARES: [f32; 7] = [0.5, 0.25, 0.75, 0.125, 0.875, 0.375, 0.625];
+    const NEAR: [f32; 6] = [1.0, 1.5, 2.0, 0.75, 3.0, 0.5];
+    const FAR: [f32; 8] = [0.5, 0.25, 0.75, 1.0, 0.125, 1.5, 2.0, 3.0];
+    let angle = |pose: &Pose, i: usize| {
+        let ray = pose.cells[i].point - pose.cells[around].point;
+        ray.y.atan2(ray.x)
+    };
+    let turn = angle(base, new);
+    let after = |i: usize| (angle(base, i) - turn).rem_euclid(TAU);
+    let branches = || {
+        let children = (0..pose.cells.len())
+            .filter(|&i| settled[i] && pose.cells[i].parent == Some(around));
+        pose.cells[around].parent.into_iter().chain(children)
+    };
+    let next = branches().min_by(|&a, &b| after(a).total_cmp(&after(b)));
+    let previous = branches().max_by(|&a, &b| after(a).total_cmp(&after(b)));
+    let (from, width, share) = match (previous, next) {
+        (Some(previous), Some(next)) if previous != next => {
+            let gap = |pose: &Pose| {
+                (angle(pose, next) - angle(pose, previous)).rem_euclid(TAU)
+            };
+            let share = (turn - angle(base, previous)).rem_euclid(TAU) / gap(base);
+            (angle(pose, previous), gap(pose), share)
+        }
+        (Some(only), _) => {
+            let share = (turn - angle(base, only)).rem_euclid(TAU) / TAU;
+            (angle(pose, only), TAU, share)
+        }
+        _ => (turn, TAU, 0.0),
+    };
+    let nearest = branches()
+        .map(|i| pose.cells[i].point.distance(pose.cells[around].point))
+        .min_by(f32::total_cmp)
+        .unwrap_or(reach);
+    let kept = Vec2::from_angle(from + share.clamp(0.0, 1.0) * width) * reach;
+    let split = FAR.into_iter().flat_map(|length| {
+        SHARES
+            .into_iter()
+            .map(move |share| Vec2::from_angle(from + share * width) * nearest * length)
+    });
+    NEAR.into_iter()
+        .map(|length| kept * length)
+        .chain(split)
+        .collect()
 }
 
 /// `route` with each placed file on every pose.
@@ -752,59 +856,81 @@ impl Cursor {
         }
     }
 
-    fn due(&self) -> usize {
-        self.resting
-            .as_ref()
-            .map_or(0, |h| h.exit.tick.saturating_sub(h.exit.back))
-    }
-
-    /// Rests in the pose `carry` hands over from the chain before, from `start`.
+    /// Rests from `start` in `pose`, seated from the one the chain before handed over.
     fn enter(
         &mut self,
         output: &mut Vec<Move>,
-        carry: Carry,
+        carry: &Carry,
+        pose: Pose,
         (start, end): (usize, usize),
     ) {
-        let Relay { mut choice, ghosts } = *carry.relay;
-        let pose = Arc::new(choice.poses.pop().expect("carried pose"));
-        let ghosts: Arc<[Ghost]> = ghosts.into();
+        let pose = Arc::new(pose);
         let rest = [pose.clone(), pose.clone()];
-        Move::append(output, carry.first, start, end, rest, ghosts.clone());
+        Move::append(output, carry.first, start, end, rest);
         self.first = carry.first;
         self.now = start;
         self.resting = Some(Hold {
             pose,
             arrive: start,
             wake: start,
-            exit: choice.exit,
-            ghosts,
+            covered: 0,
+            unit: carry.unit,
+            since: start,
+            ahead: None,
+            trail: Vec::new(),
         });
     }
 
-    /// Ends the chain: a pose still due to land does so, and one certified for the
-    /// next chain passes to it.
-    fn leave(
-        mut self,
-        layout: &Layout,
-        output: &mut Vec<Move>,
-        stats: &mut Counts,
-    ) -> Option<Carry> {
-        if self.resting.as_ref()?.exit.base.is_some() {
-            self.land(layout, output, stats);
-            return None;
-        }
-        let relay = self.resting?.exit.relay?;
+    /// Ends the chain, passing a resting pose to the next one.
+    fn leave(self) -> Option<Carry> {
+        let held = self.resting?;
         Some(Carry {
             first: self.first,
-            relay,
+            pose: held.pose,
+            unit: held.unit,
         })
     }
 
-    /// Returns the resting pose to its base and resumes after the landing.
-    fn land(&mut self, layout: &Layout, output: &mut Vec<Move>, stats: &mut Counts) {
+    /// Returns the resting pose to the base along `route`; the base shows from
+    /// `shown`.
+    fn land(
+        &mut self,
+        output: &mut Vec<Move>,
+        shown: usize,
+        route: Vec<Arc<Pose>>,
+        stats: &mut Counts,
+    ) {
         let held = self.resting.take().expect("resting pose");
-        self.now = held.exit.tick + 1;
-        Chain::land(layout, output, self.first, held, stats);
+        eprintln!(
+            "directory refit return tick={} sites={}",
+            self.now,
+            held.pose.cells.len()
+        );
+        let mut from = held.pose;
+        let mut arrive = self.now;
+        for to in route {
+            let leg = [from, to.clone()];
+            arrive = Move::append(output, self.first, arrive, shown, leg);
+            from = to;
+        }
+        debug_assert!(arrive < shown);
+        stats.returned += 1;
+        self.tried = None;
+        self.now = shown;
+    }
+
+    /// Gives up a pose that nothing could keep legal: the base jumps in at `now`.
+    fn drop_pose(&mut self, output: &mut [Move], stats: &mut Counts, cause: &str) {
+        let held = self.resting.take().expect("resting pose");
+        if let Some(last) = output.last_mut() {
+            last.end = last.end.min(self.now.max(last.start + 1));
+        }
+        stats.dropped += 1;
+        eprintln!(
+            "directory refit limit tick={} sites={} reason={cause}",
+            self.now,
+            held.pose.cells.len()
+        );
         self.tried = None;
     }
 
@@ -814,33 +940,30 @@ impl Cursor {
         &mut self,
         output: &mut Vec<Move>,
         choice: Choice,
-        ghosts: Vec<Ghost>,
         (wake, end): (usize, usize),
     ) -> usize {
         let mut poses = choice.poses.into_iter().map(Arc::new);
         let mut from = poses.next().expect("route start");
         let mut arrive = self.now;
-        let mut ghosts: Arc<[Ghost]> = ghosts.into();
+        let mut trail = self.resting.take().map_or_else(Vec::new, |held| held.trail);
         for to in poses {
-            let leg = [from, to.clone()];
-            arrive = Move::append(output, self.first, arrive, end, leg, ghosts.clone());
-            // A ghost rests at its directory centre after the first leg.
-            ghosts = ghosts
-                .iter()
-                .map(|ghost| Ghost {
-                    from: ghost.to,
-                    ..*ghost
-                })
-                .collect();
+            let leg = [from.clone(), to.clone()];
+            arrive = Move::append(output, self.first, arrive, end, leg);
+            trail.push(from);
             from = to;
         }
+        let kept = trail.len().saturating_sub(TRAIL);
+        trail.drain(..kept);
         let travel = arrive - self.now;
         self.resting = Some(Hold {
+            unit: from.scale,
             pose: from,
             arrive,
             wake,
-            exit: choice.exit,
-            ghosts,
+            covered: choice.covered,
+            since: arrive,
+            ahead: None,
+            trail,
         });
         self.tried = None;
         self.now = arrive;
@@ -848,49 +971,18 @@ impl Cursor {
     }
 }
 
-/// Where a pose away from its base is certified to return.
-struct Exit {
-    still: usize,
-    tick: usize,
-    back: usize,
-    via: Option<Arc<Pose>>,
-    // A pose that outlives its chain never lands.
-    base: Option<Arc<Pose>>,
-    // Where the next chain takes the pose over.
-    relay: Option<Box<Relay>>,
-}
-
-impl Exit {
-    /// The exit of a pose that rests past the end of its chain from sample `still`.
-    fn outliving(still: usize) -> Self {
-        Self {
-            still,
-            tick: usize::MAX,
-            back: 0,
-            via: None,
-            base: None,
-            relay: None,
-        }
-    }
-}
-
-/// A pose over the next chain's directories, with its ghosts and its certified exit
-/// there.
-struct Relay {
-    choice: Choice,
-    ghosts: Vec<Ghost>,
-}
-
 /// A resting pose handed to the next chain, in the group that starts at `first`.
 struct Carry {
     first: usize,
-    relay: Box<Relay>,
+    pose: Arc<Pose>,
+    unit: f32,
 }
 
-/// A route over every slot filled before its landing, and that landing.
+/// A route, the tick it rests and the last sample whose files all have a slot on it.
 struct Choice {
     poses: Vec<Pose>,
-    exit: Exit,
+    rest: usize,
+    covered: usize,
 }
 
 struct Hold {
@@ -898,9 +990,24 @@ struct Hold {
     arrive: usize,
     // When to look for a better pose again.
     wake: usize,
-    exit: Exit,
-    // Resting at their directories.
-    ghosts: Arc<[Ghost]>,
+    // The last sample whose files all have a slot.
+    covered: usize,
+    // The file size that seats are measured in: the pose's when it last travelled.
+    unit: f32,
+    // The tick the pose last changed.
+    since: usize,
+    // The start of the move that makes way for the next newcomer.
+    ahead: Option<(usize, Ahead)>,
+    // The poses it came by since its directories last changed, the base first.
+    trail: Vec<Arc<Pose>>,
+}
+
+/// What a resting pose does before a newcomer it has no room for.
+enum Ahead {
+    /// Its files shrink by this factor, ending as the newcomer arrives.
+    Shrink(f32),
+    /// It returns to the base along this route, and the base shows from this tick.
+    Land(usize, Vec<Arc<Pose>>),
 }
 
 /// Samples of one repository's base between which only files come and go.
@@ -913,8 +1020,6 @@ struct Scene<'a> {
     targets: &'a [Resize],
     target: Target,
     deadline: Option<Instant>,
-    last: bool,
-    next: Option<&'a Leg<'a>>,
 }
 
 impl Chain {
@@ -942,13 +1047,7 @@ impl Chain {
 
     /// `pose` without the slots emptied by sample `index` that no later file takes
     /// before sample `until`.
-    fn pruned(
-        &self,
-        pose: &Pose,
-        index: usize,
-        until: usize,
-        ghosts: &mut Vec<Ghost>,
-    ) -> Option<Pose> {
+    fn pruned(&self, pose: &Pose, index: usize, until: usize) -> Option<Pose> {
         let still = &self.stills[index];
         let later = || {
             self.stills[index + 1..=until]
@@ -960,7 +1059,7 @@ impl Chain {
             live.slots.position(live.files, slot).is_ok()
                 || later().any(|claim| (claim.site, claim.slot) == (site, slot))
         };
-        pose.pruned(keep, ghosts)
+        pose.pruned(keep)
     }
 
     fn space(cells: usize, files: usize) -> (u128, u128) {
@@ -1073,34 +1172,25 @@ impl Chain {
         true
     }
 
-    /// The latest certified landing for a route that leaves at `start`, after tick
-    /// `after`, with every slot filled on the way placed.
-    fn exit(
+    /// `route`, leaving at `start` from a pose that covers sample `covered`, with a
+    /// slot for every file that arrives before it rests and for as many later ones
+    /// as find one. A route still moving when its chain ends has none.
+    fn cover(
         &self,
         scene: &Scene<'_>,
-        (route, ghosts): (&[&Pose], &[Ghost]),
+        route: &[&Pose],
         start: usize,
         covered: usize,
-        after: usize,
         placed: &mut usize,
     ) -> Option<Choice> {
-        // Each ghost reaches its directory on the first leg and rests there.
-        let carried = route.windows(2).enumerate().all(|(leg, pair)| {
-            ghosts.iter().all(|ghost| {
-                let from = if leg == 0 { ghost.from } else { ghost.to };
-                pair[0].carries(pair[1], ghost.site, [from, ghost.to])
-            })
-        });
-        if !carried {
-            return None;
-        }
-        let home = homes(scene.layout, route[0], ghosts);
         let mut times = vec![start];
         for (leg, pair) in route.windows(2).enumerate() {
-            let riding = if leg == 0 { ghosts } else { &[] };
-            times.push(times[leg] + pair[0].span(pair[1], riding));
+            times.push(times[leg] + pair[0].span(pair[1]));
         }
         let rest = times[times.len() - 1];
+        if rest >= self.stills[self.stills.len() - 1].end {
+            return None;
+        }
         // A tile that resizes before the route ends must not leave it worse off.
         let arrival = scene.targets.partition_point(|r| r.tick <= rest) - 1;
         let ahead = Target {
@@ -1112,129 +1202,37 @@ impl Chain {
         }
         let mut poses = filled(route, &[]);
         let mut claims = Vec::new();
-        let mut landings = Vec::new();
-        let mut earliest = None;
-        // Whether every later sample's files found a slot.
-        let mut whole = false;
-        for (index, still) in self.stills.iter().enumerate().skip(covered) {
+        let mut reached = covered;
+        for (index, still) in self.stills.iter().enumerate().skip(covered + 1) {
             if super::search::expired(scene.deadline) {
                 return None;
             }
-            if index > covered
-                && !Self::join(scene, still, &mut poses, &times, &mut claims)
-            {
+            if !Self::join(scene, still, &mut poses, &times, &mut claims) {
+                if still.due() <= rest {
+                    return None;
+                }
                 break;
             }
-            whole = index + 1 == self.stills.len();
-            if scene.last && index + 1 == self.stills.len() && rest < still.end {
-                *placed += claims.len();
-                let exit = Exit::outliving(index);
-                return Some(Choice { poses, exit });
-            }
-            let end = &poses[poses.len() - 1];
-            let tick = still.end - 1;
-            if tick <= after {
-                continue;
-            }
-            let base = end.rebased(scene.layout, &still.sites, still.scale);
-            if rest + end.span(&base, &home) <= tick {
-                landings.push((index, claims.len()));
-                earliest.get_or_insert(still.start);
-            }
-            if earliest.is_some_and(|tick| still.end > tick + ticks(HORIZON)) {
-                break;
-            }
+            reached = index;
         }
-        for &(index, count) in landings.iter().rev().take(3) {
-            let still = &self.stills[index];
-            let poses = filled(route, &claims[..count]);
-            let end = &poses[poses.len() - 1];
-            let base = end.rebased(scene.layout, &still.sites, still.scale);
-            if scene.target.glyph(end) < scene.target.glyph(&base) {
-                continue;
-            }
-            let tick = still.end - 1;
-            let Some((via, back)) =
-                Self::landing(scene, [end, &base], &home, tick - rest)
-            else {
-                continue;
-            };
-            if super::search::expired(scene.deadline) {
-                return None;
-            }
-            *placed += count;
-            let exit = Exit {
-                still: index,
-                tick,
-                back,
-                via,
-                base: Some(Arc::new(base)),
-                relay: None,
-            };
-            return Some(Choice { poses, exit });
-        }
-        // No landing fits, so the pose may only pass to the next chain.
-        let last = self.stills.len() - 1;
-        let next = scene
-            .next
-            .filter(|_| whole && rest < self.stills[last].end)?;
-        let relay = Self::relay(scene, next, &poses[poses.len() - 1], ghosts)?;
         *placed += claims.len();
-        let exit = Exit {
-            relay: Some(Box::new(relay)),
-            ..Exit::outliving(last)
-        };
-        Some(Choice { poses, exit })
-    }
-
-    /// `end` over the directories of the chain in `next`, with a certified exit there.
-    fn relay(
-        scene: &Scene<'_>,
-        next: &Leg<'_>,
-        end: &Pose,
-        ghosts: &[Ghost],
-    ) -> Option<Relay> {
-        let first = &next.chain.stills[0];
-        let (cells, files) = next.chain.size();
-        if cells > MAX_SEARCH_SITES
-            || files > MAX_SEARCH_FILES
-            || next.targets[0].tick > first.start
-        {
-            return None;
-        }
-        let arrival = next.targets.partition_point(|r| r.tick <= first.start) - 1;
-        let scene = Scene {
-            layout: scene.layout,
-            targets: next.targets,
-            target: Target {
-                tile: next.targets[arrival].tile,
-                ..next.target
-            },
-            deadline: scene.deadline,
-            last: next.last,
-            next: None,
-        };
-        // The tightest seats come first; roomier ones keep the way back to base simple.
-        [true, false].into_iter().find_map(|tight| {
-            let (pose, ghosts) = Self::graft(&scene, end, first, ghosts, tight)?;
-            let route = (&[&pose][..], &*ghosts);
-            let choice = next.chain.exit(&scene, route, first.start, 0, 0, &mut 0)?;
-            Some(Relay { choice, ghosts })
+        Some(Choice {
+            poses,
+            rest,
+            covered: reached,
         })
     }
 
     /// `pose` over the directories of `first`: each survivor where it stands, each
     /// new directory at a certified site in its parent's branch order, and each file
-    /// that arrived with them in a free slot. Ghosts rest at their directories. A
-    /// `tight` seat is where the tree fits its tile best; otherwise it is the nearest
+    /// that arrived with them in a free slot. A `tight` seat is where the tree fits its tile best; otherwise it is the nearest
     /// to the base direction that leaves the base's room.
     fn graft(
         scene: &Scene<'_>,
         pose: &Pose,
         first: &Still,
-        ghosts: &[Ghost],
-        tight: bool,
-    ) -> Option<(Pose, Vec<Ghost>)> {
+        (tight, unit): (bool, f32),
+    ) -> Option<Pose> {
         let base = Pose::capture(scene.layout, &first.sites, first.scale);
         let mut cells = base.cells.to_vec();
         let mut seated = vec![false; cells.len()];
@@ -1254,11 +1252,19 @@ impl Chain {
             seated[seat] = true;
         }
         let mut grafted = Pose::new(cells.into(), pose.scale);
-        let room = if tight || first.scale <= 0.0 {
-            1.0
+        let settled = seated.clone();
+        // The base spreads its sites for its own file size, so a seat is measured
+        // in files of size `unit`, which stays as the pose's files shrink.
+        let scaled = if first.scale > 0.0 {
+            unit / first.scale
         } else {
-            2.0 * (pose.scale / first.scale).max(1.0)
+            unit
         };
+        let reach = |cell: &super::Cell| {
+            let files = cell.offsets.iter().map(|o| o.length());
+            files.fold(super::NODE_RADIUS, f32::max) + super::HALF
+        };
+        let room = if tight { 1.0 } else { 2.0 };
         // A parent takes its seat before its children.
         while let Some(new) = (0..seated.len())
             .find(|&i| !seated[i] && grafted.cells[i].parent.is_some_and(|p| seated[p]))
@@ -1267,14 +1273,18 @@ impl Chain {
                 return None;
             }
             let parent = grafted.cells[new].parent?;
-            let ray = (base.cells[new].point - base.cells[parent].point) * room;
+            let towards = base.cells[new].point - base.cells[parent].point;
+            let span = reach(&grafted.cells[new]) + reach(&grafted.cells[parent]);
+            let ray = towards.normalize_or(Vec2::X) * span * unit * room;
             let origin = grafted.cells[parent].point;
             seated[new] = true;
             let mut best: Option<(f32, Vec2)> = None;
-            for reach in fan(ray) {
+            let kept = towards.length() * scaled * room;
+            let turns = sector(&grafted, &base, (parent, new), &settled, kept);
+            for reach in turns.into_iter().chain(fan(ray)) {
                 grafted.cells[new].point = origin + reach;
-                if !(grafted.seats(new, &seated)
-                    && grafted.ordered(&base, parent, &seated))
+                if !grafted.seats(new, &seated)
+                    || !grafted.ordered(&base, parent, &seated)
                 {
                     continue;
                 }
@@ -1308,92 +1318,10 @@ impl Chain {
             let offset = Self::place(scene, poses, &start, claim.tick, claim.site)?;
             grafted.insert(claim.site, claim.slot, offset);
         }
-        let ghosts = ghosts
-            .iter()
-            .filter_map(|ghost| {
-                Some(Ghost {
-                    site: seats[ghost.site]?,
-                    from: ghost.to,
-                    ..*ghost
-                })
-            })
-            .collect();
-        grafted
-            .reaches(&grafted, scene.deadline)
-            .then_some((grafted, ghosts))
+        grafted.reaches(&grafted, scene.deadline).then_some(grafted)
     }
 
-    /// A certified return from `end` to `base` within `travel` ticks, each ghost riding
-    /// `home`: its waypoint, if it needs one, and its ticks.
-    fn landing(
-        scene: &Scene<'_>,
-        [end, base]: [&Pose; 2],
-        home: &[Ghost],
-        travel: usize,
-    ) -> Option<(Option<Arc<Pose>>, usize)> {
-        let (via, back) = if end.reaches(base, scene.deadline) {
-            (None, end.span(base, home))
-        } else {
-            let mid =
-                super::search::detour(end, base, scene.target, travel, scene.deadline)?;
-            let back = end.duration(&mid) + mid.span(base, home);
-            (Some(Arc::new(mid)), back)
-        };
-        let last = via.as_deref().unwrap_or(end);
-        let returns = home.iter().all(|ghost| {
-            via.as_ref()
-                .is_none_or(|mid| end.carries(mid, ghost.site, [ghost.from; 2]))
-                && last.carries(base, ghost.site, [ghost.from, ghost.to])
-        });
-        (returns && back <= travel).then_some((via, back))
-    }
-
-    /// The earliest certified return of a resting `held` pose, from `now`, to a base
-    /// whose glyphs are larger than `reached`.
-    fn rebase(
-        &self,
-        scene: &Scene<'_>,
-        held: &Hold,
-        index: usize,
-        now: usize,
-        reached: f32,
-    ) -> Option<Exit> {
-        let pose = &*held.pose;
-        let home = homes(scene.layout, pose, &held.ghosts);
-        let mut tries = 0;
-        for (index, still) in self.stills.iter().enumerate().skip(index) {
-            let last = still.end - 1;
-            if last < now {
-                continue;
-            }
-            let base = pose.rebased(scene.layout, &still.sites, still.scale);
-            if tries == 3
-                || super::search::expired(scene.deadline)
-                || scene.target.glyph(&base) <= reached
-            {
-                break;
-            }
-            if now + pose.span(&base, &home) > last {
-                continue;
-            }
-            tries += 1;
-            if let Some((via, back)) =
-                Self::landing(scene, [pose, &base], &home, last - now)
-            {
-                return Some(Exit {
-                    still: index,
-                    tick: (now + back).max(still.start),
-                    back,
-                    via,
-                    base: Some(Arc::new(base)),
-                    relay: None,
-                });
-            }
-        }
-        None
-    }
-
-    /// The best certified route from `current` at tick `at`, with its landing.
+    /// The best certified route from `current` at tick `at`.
     #[expect(clippy::too_many_arguments, reason = "one decision's whole context")]
     fn decide(
         &self,
@@ -1401,8 +1329,8 @@ impl Chain {
         offsets: &[super::search::Offsets],
         at: usize,
         base: &Pose,
-        (current, ghosts): (&Pose, &[Ghost]),
-        covered: usize,
+        current: &Pose,
+        (covered, secured): (usize, &dyn Fn(&Choice) -> bool),
         warm: bool,
         stats: &mut Counts,
     ) -> Option<Choice> {
@@ -1418,7 +1346,10 @@ impl Chain {
         let mut placed = 0;
         let mut accept = |route: &[&Pose]| {
             let mut count = 0;
-            let found = self.exit(scene, (route, ghosts), at, covered, 0, &mut count);
+            // A pose that could not take its next newcomers is no place to rest.
+            let found = self
+                .cover(scene, route, at, covered, &mut count)
+                .filter(|choice| secured(choice));
             let fits = found.is_some();
             if fits {
                 choice = found;
@@ -1452,10 +1383,10 @@ impl Chain {
             let poses = route.poses(current);
             let lead = &poses[..poses.len() - 1];
             let from = lead[lead.len() - 1];
-            let travel = from.duration(&route.end);
+            let travel = from.span(&route.end);
             // An accepted pose replaces the choice, whether or not the clock then ends.
             let balance = |pose: &Pose| {
-                from.duration(pose) <= travel
+                from.span(pose) <= travel
                     && from.reaches(pose, scene.deadline)
                     && accept(&[lead, &[pose]].concat())
             };
@@ -1492,8 +1423,11 @@ impl Chain {
         let later = self.stills.get(*index + 1).map(|s| s.start);
         let resize = targets.partition_point(|r| r.tick <= now) - 1;
         let next = if let Some(held) = &cursor.resting {
-            // Nothing changes for a resting pose until it wakes or returns.
-            let next = held.wake.min(cursor.due());
+            // Nothing changes for a resting pose until it wakes or a file needs a slot.
+            let uncovered = self.stills.get(held.covered + 1);
+            let next = held.wake.min(uncovered.map_or(usize::MAX, Still::due));
+            let next =
+                next.min(held.ahead.as_ref().map_or(usize::MAX, |(start, _)| *start));
             if now >= next {
                 return Some(false);
             }
@@ -1513,8 +1447,9 @@ impl Chain {
         Some(true)
     }
 
-    /// Extends a resting pose's stay past its due return; true when it stays.
-    fn renew(
+    /// Gives the files of the next samples a slot on the resting pose; false when
+    /// the first of them finds none.
+    fn extend(
         &self,
         scene: &Scene<'_>,
         cursor: &mut Cursor,
@@ -1526,52 +1461,245 @@ impl Chain {
         let Some(held) = cursor.resting.as_mut() else {
             return false;
         };
-        let route = (&[&*held.pose][..], &*held.ghosts);
-        let (covered, after) = (held.exit.still, held.exit.tick);
-        // With no later landing left, the pose may still pass to the next chain.
-        let Some(mut choice) = self
-            .exit(scene, route, now, covered, after, &mut budget.stats.placed)
-            .or_else(|| {
-                let placed = &mut budget.stats.placed;
-                self.exit(scene, route, now, covered, usize::MAX, placed)
-            })
+        let mut placed = 0;
+        let route = [&*held.pose];
+        let Some(mut choice) =
+            self.cover(scene, &route, now, held.covered, &mut placed)
         else {
             return false;
         };
-        budget.stats.renewed += 1;
-        let pose = choice.poses.pop().expect("held pose");
-        let grew =
-            |(a, b): (&super::Cell, &super::Cell)| a.offsets.len() != b.offsets.len();
-        if pose.cells.iter().zip(&held.pose.cells).any(grew) {
-            let pose = Arc::new(pose);
-            budget.bytes -= retained;
-            let rest = [pose.clone(), pose.clone()];
-            Move::append(output, first, now, end, rest, held.ghosts.clone());
-            held.pose = pose;
+        held.covered = choice.covered;
+        if placed == 0 {
+            return true;
         }
-        held.exit = choice.exit;
+        budget.stats.placed += placed;
+        budget.bytes = budget.bytes.saturating_sub(retained);
+        let pose = Arc::new(choice.poses.pop().expect("held pose"));
+        Move::append(output, first, now, end, [pose.clone(), pose.clone()]);
+        held.pose = pose;
+        held.since = now;
         true
     }
 
-    /// The pose a decision at sample `index` starts from, the base under it and the
-    /// last sample the pose already covers; slots emptied since join `ghosts`.
+    /// `pose` seated on this chain's first sample, in files of size `unit`.
+    fn seat(&self, scene: &Scene<'_>, pose: &Pose, unit: f32) -> Option<Pose> {
+        // The tightest seats come first; roomier ones leave space to grow.
+        [true, false]
+            .into_iter()
+            .find_map(|tight| Self::graft(scene, pose, &self.stills[0], (tight, unit)))
+    }
+
+    /// Whether a pose can enter this chain: it is small enough to prove, and its
+    /// tile exists by the first sample.
+    fn receives(&self, targets: &[Resize]) -> bool {
+        let (cells, files) = self.size();
+        cells <= MAX_SEARCH_SITES
+            && files <= MAX_SEARCH_FILES
+            && targets[0].tick <= self.stills[0].start
+    }
+
+    /// Schedules what the resting pose does before a newcomer it cannot take as it
+    /// stands: a shrink of its files, or else its return to the base.
+    fn prepare(&self, layout: &Layout, legs: &[Leg<'_>], held: &mut Hold, now: usize) {
+        held.ahead = None;
+        let next = self.stills.get(held.covered + 1).map(Still::due);
+        let handover = legs.get(1).map(|leg| leg.chain.stills[0].start);
+        let Some(at) = next.or(handover) else {
+            return;
+        };
+        let trail: Vec<&Pose> = held.trail.iter().map(|pose| &**pose).collect();
+        let state = (held.unit, held.since, held.covered);
+        if secure(layout, legs, (&held.pose, &trail), state, true) {
+            return;
+        }
+        let from = now.max(held.arrive);
+        let shrink = SHRINKS.into_iter().find_map(|factor| {
+            let smaller = held.pose.shrunk(factor);
+            let start = at.checked_sub(held.pose.span(&smaller))?;
+            let state = (held.unit, at, held.covered);
+            let proven = start >= from
+                && smaller.reaches(&smaller, None)
+                && held.pose.reaches(&smaller, None)
+                && secure(layout, legs, (&smaller, &trail), state, true);
+            proven.then_some((start, Ahead::Shrink(factor)))
+        });
+        let scene = legs[0].scene(layout, at);
+        let route = (&*held.pose, &trail[..]);
+        let land = || self.landing(&scene, route, held.covered, (from, at));
+        held.ahead = shrink.or_else(|| {
+            let (start, shown, route) = land()?;
+            Some((start, Ahead::Land(shown, route)))
+        });
+        if held.ahead.is_none() {
+            eprintln!(
+                "directory refit limit tick={at} sites={} reason=spread",
+                held.pose.cells.len()
+            );
+        }
+    }
+
+    /// A proven return of `pose` to a sampled base, leaving at `from` or later and
+    /// landing before tick `at`: when it leaves, the tick the base shows from and
+    /// the route. The latest samples come first, then the earliest. A pose that
+    /// cannot move straight back retraces `trail`, the poses it came by from the
+    /// base, or else takes one new waypoint.
+    fn landing(
+        &self,
+        scene: &Scene<'_>,
+        (pose, trail): (&Pose, &[&Pose]),
+        covered: usize,
+        (from, at): (usize, usize),
+    ) -> Option<(usize, usize, Vec<Arc<Pose>>)> {
+        let gap = |still: &&Still| still.end <= at && still.end > from;
+        let stills: Vec<_> = self.stills[..=covered].iter().filter(gap).collect();
+        let latest = stills.iter().rev().take(LANDINGS);
+        let earliest = stills.first().filter(|_| stills.len() > LANDINGS);
+        latest.chain(earliest).find_map(|still| {
+            let travel = still.end - 1 - from;
+            let base = pose.rebased(scene.layout, &still.sites, still.scale);
+            if pose.span(&base) > travel {
+                return None;
+            }
+            let mut route = if pose.reaches(&base, None) {
+                Vec::new()
+            } else {
+                Self::retraced(pose, trail, &base).or_else(|| {
+                    let target = scene.target;
+                    let mid = super::search::detour(pose, &base, target, travel, None);
+                    Some(vec![mid?])
+                })?
+            };
+            route.push(base);
+            let mut back = 0;
+            let mut last = pose;
+            for stop in &route {
+                back += last.span(stop);
+                last = stop;
+            }
+            let start = (still.end - 1).checked_sub(back).filter(|&s| s >= from)?;
+            Some((start, still.end, route.into_iter().map(Arc::new).collect()))
+        })
+    }
+
+    /// The waypoints of `trail`, last first and holding the slots of `pose`, when
+    /// each leg from `pose` through them to `base` is proven.
+    fn retraced(pose: &Pose, trail: &[&Pose], base: &Pose) -> Option<Vec<Pose>> {
+        let mut route: Vec<Pose> = Vec::with_capacity(trail.len());
+        for stop in trail.iter().rev().map(|stop| stop.like(pose)) {
+            let last = route.last().unwrap_or(pose);
+            if last.span(&stop) == 0 {
+                continue;
+            }
+            if !last.reaches(&stop, None) {
+                return None;
+            }
+            route.push(stop);
+        }
+        let last = route.last()?;
+        (last.span(base) == 0 || last.reaches(base, None)).then_some(route)
+    }
+
+    /// Seats the pose the chain before handed over, or logs that it found no seat.
+    fn receive(
+        &self,
+        layout: &Layout,
+        legs: &[Leg<'_>],
+        cursor: &mut Cursor,
+        output: &mut Vec<Move>,
+        carry: &Carry,
+        budget: &mut Allowance,
+    ) {
+        let (leg, start) = (&legs[0], cursor.now);
+        let (cells, files) = self.size();
+        let seated = self
+            .receives(leg.targets)
+            .then(|| self.seat(&leg.scene(layout, start), &carry.pose, carry.unit));
+        let Some(pose) = seated.flatten() else {
+            budget.stats.dropped += 1;
+            eprintln!("directory refit limit tick={start} sites={cells} reason=seat");
+            return;
+        };
+        let end = self.stills[self.stills.len() - 1].end;
+        cursor.enter(output, carry, pose, (start, end));
+        budget.stats.carried += 1;
+        budget.bytes = budget.bytes.saturating_sub(Self::space(cells, files).0);
+        let held = cursor.resting.as_mut().expect("entered pose");
+        self.prepare(layout, legs, held, start);
+    }
+
+    /// Runs what the resting pose has due at the cursor's tick: the move scheduled
+    /// ahead of a newcomer, or the newcomer itself. False when nothing is due.
+    fn serve(
+        &self,
+        layout: &Layout,
+        legs: &[Leg<'_>],
+        cursor: &mut Cursor,
+        output: &mut Vec<Move>,
+        openings: &[usize],
+        budget: &mut Allowance,
+    ) -> bool {
+        let (now, first, leg) = (cursor.now, cursor.first, &legs[0]);
+        let end = self.stills[self.stills.len() - 1].end;
+        let (cells, files) = self.size();
+        let retained = Self::space(cells, files).0;
+        let Some(held) = cursor.resting.as_mut() else {
+            return false;
+        };
+        match held.ahead.take_if(|(start, _)| *start <= now) {
+            Some((_, Ahead::Shrink(factor))) => {
+                // The files shrink before the newcomers land, never under them.
+                let smaller = Arc::new(held.pose.shrunk(factor));
+                let shrink = [held.pose.clone(), smaller.clone()];
+                let arrive = Move::append(output, first, now, end, shrink);
+                held.pose = smaller;
+                (held.arrive, held.since) = (arrive, arrive);
+                held.wake = wake(leg.targets, openings, arrive);
+                cursor.now = arrive;
+                budget.stats.shrunk += 1;
+                budget.bytes = budget.bytes.saturating_sub(retained);
+                return true;
+            }
+            Some((_, Ahead::Land(shown, route))) => {
+                let bytes = retained * route.len() as u128;
+                budget.bytes = budget.bytes.saturating_sub(bytes);
+                cursor.land(output, shown, route, &mut budget.stats);
+                return true;
+            }
+            None => {}
+        }
+        let next = self.stills.get(held.covered + 1);
+        if next.is_none_or(|still| still.due() > now) {
+            return false;
+        }
+        let scene = leg.scene(layout, now);
+        if !self.extend(&scene, cursor, output, (end, retained), budget) {
+            cursor.drop_pose(output, &mut budget.stats, "slot");
+            return true;
+        }
+        let held = cursor.resting.as_mut().expect("extended pose");
+        self.prepare(layout, legs, held, now);
+        true
+    }
+
+    /// The pose a decision at sample `index` starts from, the base under it, the
+    /// last sample the pose already covers and whether it shed emptied slots.
     fn origin(
         &self,
         layout: &Layout,
         resting: Option<&Hold>,
         index: usize,
-        ghosts: &mut Vec<Ghost>,
-    ) -> (Arc<Pose>, Arc<Pose>, usize) {
+    ) -> (Arc<Pose>, Arc<Pose>, usize, bool) {
         let still = &self.stills[index];
         let Some(held) = resting else {
             let base = Arc::new(Pose::capture(layout, &still.sites, still.scale));
-            return (base.clone(), base, index);
+            return (base.clone(), base, index, false);
         };
-        let until = held.exit.still.max(index);
-        let pruned = self.pruned(&held.pose, index, until, ghosts);
+        let until = held.covered.max(index);
+        let pruned = self.pruned(&held.pose, index, until);
+        let shed = pruned.is_some();
         let pose = pruned.map_or_else(|| held.pose.clone(), Arc::new);
         let base = Arc::new(pose.rebased(layout, &still.sites, pose.scale));
-        (pose, base, held.exit.still)
+        (pose, base, held.covered, shed)
     }
 
     /// The bytes one pose keeps and one decision needs, if the chain is small enough
@@ -1590,34 +1718,32 @@ impl Chain {
         Some((retained, scratch))
     }
 
-    /// Plans this chain's moves from the pose `entry` carries in, if any, and returns
-    /// the pose it hands to `next`.
+    /// Plans the moves of this chain, the first of `legs`, from the pose `entry`
+    /// carries in, if any, and returns the pose it hands on.
     fn plan(
         &self,
         layout: &Layout,
-        leg: &Leg<'_>,
+        legs: &[Leg<'_>],
         output: &mut Vec<Move>,
         budget: &mut Allowance,
-        (entry, next): (Option<Carry>, Option<&Leg<'_>>),
+        entry: Option<Carry>,
     ) -> Option<Carry> {
-        let Leg {
-            targets,
-            mut target,
-            last,
-            ..
-        } = *leg;
+        let leg = &legs[0];
+        let (targets, mut target) = (leg.targets, leg.target);
         let (cells, files) = self.size();
         let end = self.stills[self.stills.len() - 1].end;
         let start = self.stills[0].start.max(targets[0].tick);
         let mut cursor = Cursor::new(start, output.len());
+        let limit = budget.duration;
+        let (retained, scratch) = Self::space(cells, files);
         if let Some(carry) = entry {
-            cursor.enter(output, carry, (self.stills[0].start, end));
-            budget.stats.carried += 1;
-            budget.bytes = budget.bytes.saturating_sub(Self::space(cells, files).0);
+            self.receive(layout, legs, &mut cursor, output, &carry, budget);
         }
-        let Some((retained, scratch)) = self.admitted(budget) else {
-            return cursor.leave(layout, output, &mut budget.stats);
-        };
+        // Without memory to search, a resting pose still takes each newcomer.
+        let mut searching = self.admitted(budget).is_some();
+        if !searching && cursor.resting.is_none() {
+            return None;
+        }
         let cached = self.reservation(targets.len()) <= budget.bytes;
         let warm_bytes = super::search::warm_bytes(cells, files);
         let mut offsets = Vec::new();
@@ -1631,28 +1757,29 @@ impl Chain {
             let now = cursor.now;
             let resize = targets.partition_point(|r| r.tick <= now) - 1;
             target.tile = targets[resize].tile;
-            let due = cursor.due();
-            if scratch + retained * 6 > budget.bytes {
+            if self.serve(layout, legs, &mut cursor, output, &openings, budget) {
+                continue;
+            }
+            if searching && scratch + retained * 6 > budget.bytes {
                 budget.stats.storage += 1;
-                break;
+                searching = false;
+            }
+            if !searching || (cursor.resting.is_none() && self.stills[index].busy) {
+                match &mut cursor.resting {
+                    Some(held) => held.wake = usize::MAX,
+                    None if searching => cursor.tried = Some((resize, index, now)),
+                    None => break,
+                }
+                continue;
             }
             let scene = Scene {
                 layout,
                 targets,
                 target,
-                deadline: budget.duration.and_then(|d| Instant::now().checked_add(d)),
-                last,
-                next,
+                deadline: limit.and_then(|d| Instant::now().checked_add(d)),
             };
-            if now >= due
-                && self.renew(&scene, &mut cursor, output, (end, retained), budget)
-            {
-                continue;
-            }
-            let settled = cursor.resting.as_ref().map(|held| held.ghosts.to_vec());
-            let mut ghosts = settled.clone().unwrap_or_default();
-            let (current, base, covered) =
-                self.origin(layout, cursor.resting.as_ref(), index, &mut ghosts);
+            let (current, base, covered, shed) =
+                self.origin(layout, cursor.resting.as_ref(), index);
             if cursor.resting.is_none() {
                 cursor.first = output.len();
             }
@@ -1663,81 +1790,46 @@ impl Chain {
             }
             // Each tile size gets one full solve, and one that ran out of time waits
             // for the next size.
-            let warm = (now >= due
-                || cursor.solved != Some(resize)
-                || settled.map(|g| g.len()) != Some(ghosts.len()))
+            let warm = (cursor.solved != Some(resize) || shed)
                 && cursor.limited != Some(resize)
                 && cells > 1
                 && scratch + retained * 6 + warm_bytes <= budget.bytes;
-            let route = (&*current, &*ghosts);
+            let held = cursor.resting.as_ref();
+            let held = held.map_or_else(Vec::new, |held| held.trail.clone());
+            let secured = |choice: &Choice| {
+                let (end, way) = choice.poses.split_last().expect("route end");
+                let trail: Vec<&Pose> = held.iter().map(|p| &**p).chain(way).collect();
+                let state = (end.scale, choice.rest, choice.covered);
+                secure(layout, legs, (end, &trail), state, false)
+            };
             let stats = &mut budget.stats;
             let timed = stats.timed;
-            let choice =
-                self.decide(&scene, &offsets, now, &base, route, covered, warm, stats);
+            let future = (covered, &secured as &dyn Fn(&Choice) -> bool);
+            let choice = self
+                .decide(&scene, &offsets, now, &base, &current, future, warm, stats);
             cursor.solve(resize, warm, stats.timed > timed);
-            // A resize can leave a pose with smaller glyphs than the base it left.
-            let reached = choice
-                .as_ref()
-                .map_or(&*current, |c| &c.poses[c.poses.len() - 1]);
-            let reached = target.glyph(reached);
-            if let Some(held) = &mut cursor.resting
-                && let Some(exit) = self.rebase(&scene, held, index, now, reached)
-            {
-                held.exit = exit;
-                cursor.land(layout, output, stats);
-                continue;
-            }
             let Some(choice) = choice else {
                 match &mut cursor.resting {
-                    Some(_) if now >= due => cursor.land(layout, output, stats),
                     Some(held) => held.wake = wake(targets, &openings, now),
                     None => cursor.tried = Some((resize, index, now)),
                 }
                 continue;
             };
-            // Each leg keeps its own copy of the ghosts.
-            let carried = size_of::<Ghost>() * ghosts.len() * choice.poses.len();
             budget.bytes -= retained * choice.poses.len() as u128;
-            budget.bytes = budget.bytes.saturating_sub(carried as u128);
             let rest = (wake(targets, &openings, now), end);
-            let travel = cursor.depart(output, choice, ghosts, rest);
+            let travel = cursor.depart(output, choice, rest);
+            let arrived = cursor.now;
+            let held = cursor.resting.as_mut().expect("departed pose");
+            self.prepare(layout, legs, held, arrived);
             budget.stats.record(travel, now <= self.stills[0].start);
         }
-        cursor.leave(layout, output, &mut budget.stats)
-    }
-
-    fn land(
-        layout: &Layout,
-        output: &mut Vec<Move>,
-        first: usize,
-        held: Hold,
-        stats: &mut Counts,
-    ) {
-        let base = held.exit.base.expect("landing base");
-        stats.returned += 1;
-        let home = homes(layout, &base, &held.ghosts).into();
-        Move::return_to_base(
-            output,
-            first,
-            held.exit.tick + 1,
-            [held.pose, base],
-            held.exit.via,
-            [held.ghosts, home],
-        );
+        cursor.leave()
     }
 }
 
 impl Packing {
     pub(crate) fn has_refits(&self) -> bool {
         !self.refits.is_empty()
-    }
-
-    /// Keeps the directories of each refit in flight at `tick` from repacking slots.
-    pub(crate) fn hold_refits(&self, layout: &mut Layout, tick: u64) {
-        if self.has_refits() {
-            let tick = usize::try_from(tick).expect("bounded source tick");
-            self.refits.hold(layout, tick.min(self.inputs.len() - 1));
-        }
     }
 
     pub(crate) fn apply_refits(
@@ -1938,18 +2030,10 @@ impl Packing {
         for (repo, moves) in rows.iter().enumerate() {
             let mut shown = 0;
             let ramp = ticks(crate::layout::slot_duration(0.0));
-            for (index, m) in moves.iter().enumerate() {
+            for m in moves {
                 let start = m.start.max(shown);
                 shown = m.end;
-                // Slots emptied while away widen a returning pose beyond its base.
-                let lands = m.arrive + 1 == m.end
-                    && moves
-                        .get(index + 1)
-                        .is_none_or(|next| next.first != m.first);
-                let (next_low, next_high) = match inputs.get(m.end) {
-                    Some(base) if lands => (base[repo].low, base[repo].high),
-                    _ => m.to.outline(pad),
-                };
+                let (next_low, next_high) = m.to.outline(pad);
                 // A pose that gains or sheds slots where it rests still eases its outline,
                 // and a base that grew since the tick before is already at full size.
                 let (mut low, mut high) = m.from.outline(pad);
@@ -2007,6 +2091,7 @@ impl Pose {
             sites,
             linked: false,
             graft: false,
+            busy: false,
             claims: Box::default(),
         };
         let resizes = [0, window].map(|tick| Resize {
@@ -2030,7 +2115,7 @@ impl Pose {
             target,
             last: true,
         };
-        leg.plan(layout, &mut moves, &mut budget, (None, None));
+        leg.plan(layout, &mut moves, &mut budget, None);
         let still = &leg.chain.stills[0];
         let base = Arc::new(Self::capture(layout, &still.sites, still.scale));
         let settled = |until: usize| {
@@ -2055,29 +2140,6 @@ mod tests {
             low: -size / framing::VIEWPORT,
             high: size / framing::VIEWPORT,
         }
-    }
-
-    #[test]
-    fn a_two_leg_return_reaches_its_waypoint_before_turning() {
-        let mut layout = Layout::planned_paths(&["a"], 0);
-        layout.add("a", 0.0, 0);
-        layout.settle(1, 1.0 / 60.0);
-        let pose = |point| {
-            let mut p = Pose::settled(&layout);
-            p.cells[0].point = point;
-            Arc::new(p)
-        };
-        let mut moves = Vec::new();
-        Move::return_to_base(
-            &mut moves,
-            0,
-            600,
-            [pose(Vec2::Y), pose(Vec2::ZERO)],
-            Some(pose(Vec2::X)),
-            [Arc::default(), Arc::default()],
-        );
-        assert_eq!(moves[0].arrive, moves[1].start);
-        assert_eq!(moves[1].arrive, 599);
     }
 
     #[test]
@@ -2111,13 +2173,13 @@ mod tests {
             .quiet(score, 600, |_| true)
             .expect("shorter certified branch");
         assert!(target.score(&route.end) > score);
-        let travel = |pair: &[&Pose]| pair[0].duration(pair[1]);
+        let travel = |pair: &[&Pose]| pair[0].span(pair[1]);
         assert!(route.poses(&base).windows(2).map(travel).sum::<usize>() <= 600);
         assert!(search.quiet(score, 1, |_| true).is_none());
     }
 
     #[test]
-    fn discarded_sparse_samples_do_not_exhaust_the_survey() {
+    fn repeated_sparse_samples_do_not_exhaust_the_survey() {
         let mut layout = Layout::planned_paths(&["a", "b", "c", "other/file"], 0);
         for path in ["a", "b", "c", "other/file"] {
             layout.add(path, 0.0, 0);
@@ -2130,19 +2192,18 @@ mod tests {
             .region_sample(&[true])
             .regions(&["repo".into()], geometry);
         let mut survey = Survey::new(&layout, 4096, 1024);
-        let available = survey.remaining;
         layout.dirs[1].shifting = 1;
-        for tick in 0..100 {
+        survey.observe(&layout, 0);
+        let available = survey.remaining;
+        for tick in 1..100 {
             survey.observe(&layout, tick);
         }
         assert_eq!(survey.remaining, available);
-        layout.dirs[1].shifting = 0;
-        survey.observe(&layout, 100);
-        survey.observe(&layout, 101);
         survey.finish(200);
         assert!(!survey.limited);
-        assert_eq!(survey.runs[0][0].start, 100);
-        assert!(survey.runs[0][0].sites[0].slots.0.is_some());
+        let run = &survey.runs[0][0];
+        assert_eq!((run.start, run.busy), (0, true));
+        assert!(run.sites[0].slots.0.is_some());
     }
 
     #[test]
@@ -2172,13 +2233,13 @@ mod tests {
         );
         let mut new = base.clone();
         new.cells[0].offsets.swap(0, 1);
-        base.apply(&new, 1.0, (&[], true), &mut layout);
+        base.apply(&new, 1.0, true, &mut layout);
         let last = layout.file_identity("last").unwrap();
         assert_eq!(
             layout.file(last).unwrap().slot_offset,
             base.cells[0].offsets[0]
         );
-        layout.restore_refits();
+        layout.restore_refits(false);
         assert_eq!(layout.file(last).unwrap().slot, 2);
         assert_eq!(
             layout.file(last).unwrap().slot_offset,
@@ -2190,34 +2251,33 @@ mod tests {
     }
 
     #[test]
-    fn a_late_branch_retirement_skips_the_whole_refit() {
+    fn a_directory_retired_as_a_move_ends_stays_where_the_pose_held_it() {
         let mut layout = Layout::planned_paths(&["a", "old/b"], 0);
         layout.add("a", 0.0, 0);
         layout.settle(1, 1.0 / 60.0);
-        let base = Pose::settled(&layout);
-        let mut next = base.clone();
-        next.cells[0].point += Vec2::X;
+        let kept = Arc::new(Pose::settled(&layout));
+        layout.add("old/b", 0.0, 0);
+        layout.settle(1, 1.0 / 60.0);
+        let mut both = Pose::settled(&layout);
+        both.cells[1].point += Vec2::X;
+        let held = both.cells[1].point;
+        let both = Arc::new(both);
+        let step = |start, end, pose: &Arc<Pose>| Move {
+            first: 0,
+            start,
+            arrive: end,
+            end,
+            from: pose.clone(),
+            to: pose.clone(),
+        };
         let tracks = Tracks {
-            rows: vec![vec![Move {
-                first: 0,
-                start: 1,
-                arrive: 31,
-                end: 32,
-                from: Arc::new(base),
-                to: Arc::new(next),
-                ghosts: Arc::default(),
-            }]]
-            .into(),
+            rows: vec![vec![step(1, 9, &both), step(9, 20, &kept)]].into(),
             bytes: 0,
         };
 
-        // The empty branch is visible for longer than the survey predicted.
-        layout.dirs[1].live = true;
-        tracks.apply(&mut layout, 1, true);
-        assert_eq!(layout.refitted, [] as [(usize, Vec2, f32); 0]);
         layout.dirs[1].live = false;
-        tracks.apply(&mut layout, 16, true);
-        assert_eq!(layout.refitted, [] as [(usize, Vec2, f32); 0]);
+        tracks.apply(&mut layout, 9, true);
+        assert_eq!(layout.dir(1).position, held);
     }
 
     #[test]
@@ -2252,6 +2312,7 @@ mod tests {
                         scale: layout.dir(0).file_scale,
                         linked: false,
                         graft: false,
+                        busy: false,
                         claims: Box::default(),
                     }],
                 };
@@ -2274,14 +2335,14 @@ mod tests {
         let mut serial = Vec::new();
         let mut expected = allowance(1 << 20);
         for job in &jobs {
-            job.legs[0].plan(&layout, &mut serial, &mut expected, (None, None));
+            job.legs[0].plan(&layout, &mut serial, &mut expected, None);
         }
         let mut rows = [Vec::new()];
         let mut budget = allowance(1 << 20);
         flush(&mut jobs, &layout, 1200, &mut rows, &mut budget);
         assert_eq!(budget.bytes, expected.bytes);
         assert_eq!(budget.stats, expected.stats);
-        assert_eq!(rows[0].len(), 4);
+        assert_eq!(rows[0].len(), 2);
         assert_eq!(rows[0].len(), serial.len());
         for (actual, expected) in rows[0].iter().zip(&serial) {
             assert_eq!(
@@ -2325,6 +2386,7 @@ mod tests {
             scale,
             linked: start > 0,
             graft: false,
+            busy: false,
             claims: claims.into(),
         };
         let born = 5;
@@ -2355,25 +2417,25 @@ mod tests {
             target,
             last: false,
         };
-        leg.plan(&layout, &mut output, &mut budget, (None, None));
-        let [outward, back] = output.as_slice() else {
-            panic!("expected outward and return moves")
+        leg.plan(&layout, &mut output, &mut budget, None);
+        let [outward] = output.as_slice() else {
+            panic!("expected one move that holds its pose")
         };
         assert!(outward.start < born && born < outward.arrive);
-        assert_eq!((budget.stats.placed, back.arrive), (1, 599));
+        assert_eq!((budget.stats.placed, outward.end), (1, 600));
         assert_eq!(outward.to.cells[0].offsets.len(), 9);
         let tracks = Tracks {
             rows: vec![output].into(),
             bytes: 0,
         };
         let mut previous = BTreeMap::new();
-        for tick in 0..=600 {
-            layout.restore_refits();
+        for tick in 0..600 {
+            layout.restore_refits(false);
             if tick == born {
                 layout.add("late", 0.0, 0);
             }
             tracks.apply(&mut layout, tick, true);
-            assert_eq!(layout.refitted.is_empty(), tick == 600);
+            assert_ne!(layout.refitted.len(), 0);
             for (id, file) in layout.files() {
                 let before =
                     previous.insert(id, file.position).unwrap_or(file.position);
@@ -2389,6 +2451,7 @@ mod tests {
                 }
             }
         }
+        layout.restore_refits(false);
         for (_, file) in layout.files() {
             assert_eq!(
                 file.slot_offset,
@@ -2414,13 +2477,13 @@ mod tests {
     }
 
     /// Surveys `layout` while `change` edits it at tick `at`, plans the samples for
-    /// a wide tile, and plays the plan back. Returns the moves, how many poses passed
-    /// between chains, and the ticks a pose was shown.
+    /// a wide tile, and plays the plan back. Returns the moves, the planning counts
+    /// and the ticks a pose was shown.
     fn carried_across(
         layout: &Layout,
         at: usize,
         change: impl Fn(&mut Layout),
-    ) -> (Vec<Move>, usize, Vec<usize>) {
+    ) -> (Vec<Move>, Counts, Vec<usize>) {
         const TICKS: usize = 1200;
         let mut replay = layout.clone();
         let mut survey = Survey::new(&replay, 1 << 20, 1024);
@@ -2468,7 +2531,7 @@ mod tests {
         let mut previous = BTreeMap::new();
         let mut shown = Vec::new();
         for tick in 0..TICKS {
-            played.restore_refits();
+            played.restore_refits(false);
             if tick == at {
                 change(&mut played);
             }
@@ -2487,17 +2550,17 @@ mod tests {
                 );
             }
         }
-        (job.moves, job.budget.stats.carried, shown)
+        (job.moves, job.budget.stats, shown)
     }
 
     #[test]
     fn a_directory_born_mid_refit_takes_a_site_in_the_held_layout() {
         let layout = tree("new/late", false);
         let born = 600;
-        let (moves, carried, shown) = carried_across(&layout, born, |layout| {
+        let (moves, counts, shown) = carried_across(&layout, born, |layout| {
             layout.add("new/late", 0.0, 0);
         });
-        assert_eq!(carried, 1);
+        assert_eq!((counts.carried, counts.dropped), (1, 0));
         let (first, last) = (shown[0], shown[shown.len() - 1]);
         assert!(first < born && born < last);
         assert_eq!(shown.len(), last - first + 1, "the pose returned to base");
@@ -2506,13 +2569,105 @@ mod tests {
     }
 
     #[test]
+    fn glyphs_hold_while_file_counts_hold() {
+        let layout = tree("new/late", false);
+        let born = 600;
+        let (moves, counts, shown) = carried_across(&layout, born, |layout| {
+            layout.add("new/late", 0.0, 0);
+        });
+        assert_eq!((counts.shrunk, counts.dropped), (0, 0));
+        assert_eq!(shown.last(), Some(&1199), "the pose left before the end");
+        let settled = moves[0].to.scale;
+        for motion in &moves {
+            assert!(
+                motion.to.scale >= settled,
+                "files shrank at {}",
+                motion.start
+            );
+        }
+    }
+
+    #[test]
+    fn files_with_no_free_slot_shrink_the_held_pose() {
+        const BORN: usize = 300;
+        let ring = ["r", "a/f", "a/wall/f", "b/f", "b/wall/f", "d/f", "d/wall/f"];
+        let late = ["l0", "l1", "l2", "l3", "l4", "l5"];
+        let mut layout = Layout::planned_paths(&[&ring[..], &late[..]].concat(), 0);
+        for path in ring {
+            layout.add(path, 0.0, 0);
+        }
+        layout.settle(1, 1.0 / 60.0);
+        let geometry = Theme::neon().geometry();
+        layout.repositories = layout
+            .region_sample(&[true])
+            .regions(&["repo".into()], geometry);
+        let mut survey = Survey::new(&layout, 1 << 20, 1024);
+        for tick in 0..2 * BORN {
+            if tick == BORN {
+                for path in late {
+                    layout.add(path, 0.0, 0);
+                }
+            }
+            layout.step(1.0 / 60.0);
+            survey.observe(&layout, tick);
+        }
+        survey.finish(2 * BORN);
+        let stills = std::mem::take(&mut survey.runs[0]);
+        let base = Pose::capture(&layout, &stills[0].sites, stills[0].scale);
+
+        // Six neighbours ring the root as closely as its one file allows.
+        let radius = 7.0 * super::super::HALF * base.scale;
+        let mut cells = base.cells.to_vec();
+        let mut turn = 0.0_f32;
+        for neighbour in &mut cells[1..] {
+            neighbour.point = Vec2::from_angle(turn.to_radians()) * radius;
+            turn += 60.0;
+        }
+        let pose = Arc::new(Pose::new(cells.into(), base.scale));
+        assert!(pose.reaches(&pose, None));
+
+        let tile = box_at(Vec2::new(500.0, 100.0));
+        let targets = [Resize { tick: 0, tile }];
+        let leg = Leg {
+            chain: Chain { stills },
+            targets: &targets,
+            target: Target::new(tile, false, geometry, geometry.file_max.y),
+            last: false,
+        };
+        let (cells, files) = leg.chain.size();
+        // Too little memory to search, so the pose that entered is the one that rests.
+        let mut budget = Allowance {
+            duration: None,
+            bytes: Chain::space(cells, files).1,
+            stats: Counts::default(),
+        };
+        let carry = Carry {
+            first: 0,
+            unit: pose.scale,
+            pose,
+        };
+        let mut output = Vec::new();
+        leg.plan(&layout, &mut output, &mut budget, Some(carry));
+        let [before, shrink, after] = output.as_slice() else {
+            panic!("expected a rest, the shrink and a rest with the new files")
+        };
+        assert_eq!((before.to.scale, before.end), (base.scale, shrink.start));
+        assert_eq!((shrink.arrive, shrink.end, after.start), (BORN, BORN, BORN));
+        assert!(after.to.scale < base.scale);
+        assert_eq!(after.to.scale, shrink.to.scale);
+        assert_eq!(after.to.cells[0].offsets.len(), 1 + late.len());
+        let stats = budget.stats;
+        assert_eq!((stats.placed, stats.shrunk, stats.dropped), (6, 1, 0));
+    }
+
+    #[test]
     fn a_directory_retired_mid_refit_leaves_the_held_layout() {
         let layout = tree("old/gone", true);
         let emptied = 600;
-        let (moves, carried, shown) = carried_across(&layout, emptied, |layout| {
+        let (moves, counts, shown) = carried_across(&layout, emptied, |layout| {
             layout.remove("old/gone", 0.0, 0);
         });
-        assert_eq!(carried, 1);
+        assert_eq!((counts.carried, counts.dropped), (1, 0));
         let (first, last) = (shown[0], shown[shown.len() - 1]);
         assert!(first < emptied && emptied < last);
         assert_eq!(shown.len(), last - first + 1, "the pose returned to base");
@@ -2554,7 +2709,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wider_tile_refills_the_grid_and_returns_before_the_next_birth() {
+    fn a_wider_tile_refills_the_grid_and_holds_the_pose() {
         let paths = ["a", "b", "c", "d", "e", "f", "g", "h"];
         let mut layout = Layout::planned_paths(&paths, 0);
         for path in paths {
@@ -2574,6 +2729,7 @@ mod tests {
                 scale: layout.dir(0).file_scale,
                 linked: false,
                 graft: false,
+                busy: false,
                 claims: Box::default(),
             }],
         };
@@ -2595,23 +2751,22 @@ mod tests {
             bytes: 1 << 20,
             stats: Counts::default(),
         };
-        leg.plan(&layout, &mut output, &mut budget, (None, None));
+        leg.plan(&layout, &mut output, &mut budget, None);
         assert_eq!(budget.stats.resize, 1);
-        let [outward, back] = output.as_slice() else {
-            panic!("expected outward and return moves")
+        let [outward] = output.as_slice() else {
+            panic!("expected one move that holds its pose")
         };
-        assert_eq!(outward.start, 60);
-        assert!(outward.arrive <= back.start);
-        assert_eq!(back.arrive, still.end - 1);
+        assert_eq!((outward.start, outward.end), (60, still.end));
         assert!(target.score(&outward.to) > target.score(&base));
         let tracks = Tracks {
             rows: vec![output].into(),
             bytes: 0,
         };
         let mut previous: Vec<_> = layout.files().map(|(_, f)| f.position).collect();
-        for tick in 0..=still.end {
-            layout.restore_refits();
+        for tick in 0..still.end {
+            layout.restore_refits(false);
             tracks.apply(&mut layout, tick, true);
+            assert_eq!(layout.refitted.is_empty(), tick < 60);
             for (before, (_, file)) in previous.iter_mut().zip(layout.files()) {
                 assert!(
                     before.distance(file.position)
@@ -2620,7 +2775,7 @@ mod tests {
                 *before = file.position;
             }
         }
-        assert_eq!(layout.refitted, [] as [(usize, Vec2, f32); 0]);
+        layout.restore_refits(false);
         for (_, file) in layout.files() {
             assert_eq!(
                 file.slot_offset,
@@ -2629,11 +2784,11 @@ mod tests {
         }
         budget.duration = Some(Duration::ZERO);
         let mut fallback = Vec::new();
-        leg.plan(&layout, &mut fallback, &mut budget, (None, None));
+        leg.plan(&layout, &mut fallback, &mut budget, None);
         assert!(fallback.is_empty());
         assert_eq!(budget.stats.timed, 1);
         budget.bytes = 0;
-        leg.plan(&layout, &mut fallback, &mut budget, (None, None));
+        leg.plan(&layout, &mut fallback, &mut budget, None);
         assert!(fallback.is_empty());
         assert_eq!(budget.stats.storage, 1);
     }

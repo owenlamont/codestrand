@@ -1626,40 +1626,50 @@ impl Simulation {
             tick_time(self.end_tick()),
             0,
         )?;
-        let mut survey = crate::layout::packing::Survey::new(
-            self.layout(),
-            motion_memory,
-            REGION_BATCH,
-        );
-        survey.observe(self.layout(), 0);
         let mut pending = vec![self.layout().region_sample(&active)];
-        let files = self.file_motion(FileMotion::Glide);
-        for tick in 0..ticks {
-            self.progress
-                .report(Stage::Layout, tick.into(), ticks.into());
-            self.tick_layout_with_files(files);
-            survey.observe(
-                self.layout(),
-                usize::try_from(tick).expect("bounded packing tick") + 1,
-            );
-            for event in &self.events[sampled_events..self.state.next_event] {
-                active[event.repository] = true;
-            }
-            sampled_events = self.state.next_event;
-            pending.push(self.layout().region_sample(&active));
-            if pending.len() >= REGION_BATCH {
-                self.push_regions(&mut samples, &mut pending, &labels, threads);
-            }
-            if let Some(snapshots) = &mut snapshots {
-                snapshots.capture(&self.state);
-            }
-        }
+        let (mut survey, mut releases) =
+            self.survey_replay(ticks, motion_memory, true, |sim, tick| {
+                sim.progress
+                    .report(Stage::Layout, tick.into(), ticks.into());
+                for event in &sim.events[sampled_events..sim.state.next_event] {
+                    active[event.repository] = true;
+                }
+                sampled_events = sim.state.next_event;
+                pending.push(sim.layout().region_sample(&active));
+                if pending.len() >= REGION_BATCH {
+                    sim.push_regions(&mut samples, &mut pending, &labels, threads);
+                }
+                if let Some(snapshots) = &mut snapshots {
+                    snapshots.capture(&sim.state);
+                }
+            });
         self.push_regions(&mut samples, &mut pending, &labels, threads);
         self.trace.add_ticks(&mut self.tick_times);
         self.progress.report(Stage::Tiles, 0, 1);
         self.packing = self.compile_packing(samples, motion_memory, options)?;
         let pacing = self.packing.pacing();
-        self.schedule = self.schedule.paced(&pacing);
+        let paced = self.schedule.paced(&pacing);
+        let moved = pacing.has_pauses()
+            || !paced.commit_ticks().eq(self.schedule.commit_ticks());
+        self.schedule = paced;
+        self.clock = schedule::Clock::new(self.schedule.clone(), self.schedule.clone());
+        self.clock.set_pacing(pacing, self.packing.rebalances());
+        self.departures = self
+            .departures
+            .iter()
+            .map(|&time| self.clock.present(time))
+            .collect();
+        self.finals =
+            lifecycle::finals(&self.events, &self.schedule.starts, &self.departures);
+        if moved {
+            // Pacing moves commits on the content clock, so the survey is taken
+            // again from the replay that playback runs.
+            self.state = SharedState(self.initial.clone());
+            let ticks = frames_for_ticks(self.end_tick(), 60)
+                .expect("paced playback fits the supported frame range");
+            (survey, releases) =
+                self.survey_replay(ticks, motion_memory, false, |_, _| {});
+        }
         let remaining = planning_memory::check(
             &self.events,
             options,
@@ -1682,18 +1692,54 @@ impl Simulation {
         if self.packing.has_refits() {
             snapshots = None;
         }
-        self.clock = schedule::Clock::new(self.schedule.clone(), self.schedule.clone());
-        self.clock.set_pacing(pacing, self.packing.rebalances());
-        self.departures = self
-            .departures
-            .iter()
-            .map(|&time| self.clock.present(time))
-            .collect();
-        self.finals =
-            lifecycle::finals(&self.events, &self.schedule.starts, &self.departures);
         self.progress.report(Stage::Tiles, 1, 1);
         self.reset_placement(options);
+        // Playback keeps the structure this replay surveyed, whatever its own clock.
+        self.state.layout.follow_releases(releases.into());
+        self.initial = self.state.0.clone();
         Ok(snapshots)
+    }
+
+    /// Replays `ticks` of layout, running `each` after every tick. Returns the survey
+    /// of the layout as each content tick last showed it, and the content tick at
+    /// which each file gave up its slot and each directory retired.
+    fn survey_replay(
+        &mut self,
+        ticks: u32,
+        memory: u128,
+        placed: bool,
+        mut each: impl FnMut(&mut Self, u32),
+    ) -> (
+        crate::layout::packing::Survey,
+        Vec<(u64, crate::layout::Release)>,
+    ) {
+        let mut survey =
+            crate::layout::packing::Survey::new(self.layout(), memory, REGION_BATCH);
+        survey.observe(self.layout(), 0);
+        let files = self.file_motion(FileMotion::Glide);
+        let mut releases = Vec::new();
+        self.state.layout.record_releases();
+        // A commit pause shows one content tick for many frames; its last counts.
+        let mut sampled = None;
+        for tick in 0..ticks {
+            let shown = if placed {
+                self.tick_layout_with_files(files)
+            } else {
+                self.tick_local_layout(files)
+            };
+            if let Some(before) = sampled.filter(|&before| before != shown) {
+                survey.mark(usize::try_from(before).expect("bounded content tick"));
+            }
+            sampled = Some(shown);
+            survey.sample(self.layout());
+            let due = self.state.layout.take_releases();
+            releases.extend(due.into_iter().map(|release| (shown, release)));
+            each(self, tick);
+        }
+        if let Some(last) = sampled {
+            survey.mark(usize::try_from(last).expect("bounded content tick"));
+        }
+        (survey, releases)
     }
 
     fn reset_placement(&mut self, options: &Options) {
@@ -2100,9 +2146,9 @@ impl Simulation {
         self.tick_layout_with_files(files);
     }
 
-    fn tick_layout_with_files(&mut self, files: FileMotion) {
+    fn tick_layout_with_files(&mut self, files: FileMotion) -> u64 {
         self.tick_times.laps.begin(&self.trace);
-        self.tick_local_layout(files);
+        let shown = self.tick_local_layout(files);
         self.tick_times.laps.begin(&self.trace);
         let placement = self.packing_sample(self.state.tick, None);
         self.tick_times.laps.end(Phase::TickPacking);
@@ -2114,9 +2160,11 @@ impl Simulation {
                 .place_regions(regions, &offsets, &scales, files);
         }
         self.tick_times.laps.end(Phase::TickPlace);
+        shown
     }
 
-    fn tick_local_layout(&mut self, files: FileMotion) {
+    /// Advances the layout one tick and returns the content tick it then shows.
+    fn tick_local_layout(&mut self, files: FileMotion) -> u64 {
         self.tick_times.laps.begin(&self.trace);
         let canonical = self.state.tick + 1;
         let content = self.clock.rows(canonical).1;
@@ -2177,8 +2225,8 @@ impl Simulation {
         let due = self.schedule.commit_ticks().nth(state.next_event);
         let waits = due.is_some_and(|due| self.clock.rows(due).1 <= content);
         let shown = content - u64::from(waits && content > 0);
-        self.packing.hold_refits(&mut state.layout, shown);
         let dt = tick_seconds();
+        state.layout.release_through(shown);
         state.layout.sample_plan(plan_time, dt);
         let laps = &mut self.tick_times.laps;
         state.layout.step_observed(
@@ -2196,6 +2244,7 @@ impl Simulation {
             },
         );
         self.packing.apply_refits(&mut state.layout, shown, files);
+        shown
     }
 
     fn tick(&mut self) {
@@ -5547,10 +5596,12 @@ mod tests {
         let file = simulation.layout().file(id).unwrap();
         let after_deletion = simulation.file_effect(id, file).2;
         simulation.state.layout.step(1.0 / 60.0);
-        assert!(simulation.layout().file(id).is_none());
+        // Its slot stays taken, unseen, until the release that planning surveyed.
+        let file = simulation.layout().file(id).unwrap();
+        let held = simulation.file_effect(id, file).2;
         assert!(
-            before_deletion <= 0.0 && after_deletion <= 0.0,
-            "file alpha before deletion: {before_deletion}, after: {after_deletion}"
+            before_deletion <= 0.0 && after_deletion <= 0.0 && held <= 0.0,
+            "file alpha before deletion: {before_deletion}, after: {after_deletion}, held: {held}"
         );
     }
 

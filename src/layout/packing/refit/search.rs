@@ -315,7 +315,7 @@ impl Search<'_> {
                 }
                 let end = base.fit_grids(grids, factor);
                 let value = self.target.score(&end);
-                if value <= score || base.duration(&end) > travel {
+                if value <= score || base.span(&end) > travel {
                     return;
                 }
                 let via = if base.reaches(&end, self.deadline) {
@@ -358,7 +358,7 @@ pub(super) fn detour(
         }
         if let Some(mid) = from.waypoint(end, fraction, deadline)
             && target.glyph(&mid) >= floor
-            && from.duration(&mid) + mid.duration(end) <= travel
+            && from.span(&mid) + mid.span(end) <= travel
         {
             return Some(mid);
         }
