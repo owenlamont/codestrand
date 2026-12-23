@@ -3733,8 +3733,9 @@ pub(super) mod tests {
         for (index, name) in names.iter().enumerate() {
             let (angle, _) = preferred[index].expect("each member sits in the ring");
             let turn = labels::difference(name.angle, angle).abs();
+            // Tile outlines may push a name two of the 32 candidate angles further on.
             assert!(
-                turn < 1.2,
+                turn < 0.8 + 2.0 * std::f32::consts::TAU / 32.0,
                 "name {index} turned {turn} from its nearest point"
             );
         }

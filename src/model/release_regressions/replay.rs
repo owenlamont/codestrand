@@ -127,14 +127,6 @@ impl Replay {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Carry {
-    Casting,
-    None,
-    Parked,
-    Ring,
-}
-
 #[derive(Clone, Copy)]
 struct ContributorFrame {
     repository: usize,
@@ -144,7 +136,6 @@ struct ContributorFrame {
     /// Whether the contributor sits on its dock rather than casting away from it.
     docked: bool,
     gutter: Option<crate::layout::packing::Tile>,
-    carry: Carry,
     travelling: bool,
     fading_lifecycle: bool,
 }
@@ -172,26 +163,6 @@ impl ContributorFrame {
                     avatar.position.distance_squared(slot.world()) < 1e-8
                 }),
             gutter,
-            carry: if ring_dock.is_some() {
-                Carry::Ring
-            } else if avatar.transmitting
-                && !avatar.travelling
-                && avatar.dock_walk.is_none()
-                && avatar.settle.is_none()
-            {
-                Carry::Casting
-            } else if !avatar.travelling
-                && avatar.dock_walk.is_none()
-                && avatar.settle.is_none()
-                && avatar.slot.as_ref().is_some_and(|slot| {
-                    avatar.transmitting
-                        || avatar.position.distance_squared(slot.world()) < 1e-8
-                })
-            {
-                Carry::Parked
-            } else {
-                Carry::None
-            },
             travelling: avatar.travelling
                 || sim.travel.travelling(author, sim.state.tick),
             fading_lifecycle: avatar.dismissed || sim.seconds() >= avatar.expires,
@@ -901,25 +872,19 @@ impl Audit {
                 let cap = sim.state.avatar_max_speed
                     * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
                     * tick_seconds();
-                let mut carried = before
+                let carried = before
                     .dock
                     .zip(sim.layout().repositories[before.repository].gutter)
                     .filter(|_| {
                         before.repository == after.repository
-                            && before.carry != Carry::None
                             && !sim.travel.travelling(author, tick)
                     })
                     .map_or(Vec3::ZERO, |((dock, anchor), tile)| match before.gutter {
-                        Some(old)
-                            if before.carry == Carry::Casting && !before.docked =>
-                        {
+                        Some(old) if !before.docked => {
                             slots::spot_carry(before.position, old, tile)
                         }
                         _ => slots::world(dock.on_network(tile)) - anchor,
                     });
-                if before.carry == Carry::Parked && carried.length() > cap {
-                    carried = Vec3::ZERO;
-                }
                 self.report.max_carried_step =
                     self.report.max_carried_step.max(carried.length());
                 let relative_step =

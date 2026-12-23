@@ -1750,9 +1750,9 @@ fn a_pulse_shown_past_the_plan_duration_is_sampled_until_it_ends() {
 }
 
 /// From tick 3690, author 0's seat moves with its tile faster than the author may walk;
-/// left behind, the author must catch up along the gutters, not straight across tile 1.
+/// the author rides the seat and never crosses tile 1.
 #[test]
-fn an_author_left_behind_by_its_seat_catches_up_along_the_gutters() {
+fn an_author_keeps_a_seat_that_moves_faster_than_it_may_walk() {
     let history = History {
         repositories: 8,
         files_per_repo: 1,
@@ -1865,4 +1865,50 @@ fn a_tiny_tile_keeps_file_ownership_within_placement_rounding() {
         max_depth: 2,
         suffix_offset: 0,
     });
+}
+
+/// At tick 2540 tile 0 grows towards the bot seated on its top edge by 10 px a tick,
+/// faster than the bot may walk.
+#[test]
+fn a_seated_avatar_rides_a_tile_edge_that_outruns_its_walking_speed() {
+    let history = History {
+        repositories: 15,
+        files_per_repo: 5,
+        skew: Skew::Balanced,
+        archive: 2,
+        shared_contributor: true,
+        writes: vec![
+            6, 11, 2, 7, 9, 13, 14, 10, 7, 7, 11, 5, 12, 3, 13, 1, 6, 0, 14,
+        ],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 5,
+            max_depth: 11,
+            suffix_offset: 0,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 9,
+            seconds_per_day: 0.35,
+            max_idle_seconds: 0.5,
+            avatar_max_speed: 480.0,
+            avatar_size: 2.0,
+            gutter: 12.0,
+            fragment_speed: 0.75,
+            bot_travel: BotTravel::Fade,
+            uncapped_walk: true,
+            shared_bot: true,
+        },
+        names: Names {
+            labels: (0..40).map(|i| format!("R{i}")).collect(),
+            segments: (0..13).map(|i| format!("s{i}")).collect(),
+            authors: (0..13).map(|i| format!("A{i}")).collect(),
+        },
+        simultaneous_births: false,
+        window_seconds: None,
+        max_reorder_lag: 2,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+    replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
 }

@@ -545,25 +545,6 @@ impl Avatar {
             })
     }
 
-    fn follow_dock(
-        &mut self,
-        translation: Vec3,
-        maximum: f32,
-        ring_seat: Option<Vec3>,
-    ) {
-        if let Some(seat) = ring_seat {
-            self.position = seat;
-        } else {
-            let destination = self.position + translation;
-            if self.transmitting
-                || (translation.length() <= maximum
-                    && self.position.distance(destination) <= maximum)
-            {
-                self.position = destination;
-            }
-        }
-    }
-
     fn hold_for_rays(&mut self) {
         self.dock_walk = None;
         self.gutter_entry = None;
@@ -2963,9 +2944,6 @@ impl State {
             };
             if before.low == after.low && before.high == after.high
                 || avatar.presence <= 0.0
-                || avatar.travelling
-                || carried_seat.is_none()
-                    && (avatar.dock_walk.is_some() || avatar.settle.is_some())
                 || travel.travelling(index, self.tick)
             {
                 continue;
@@ -2977,16 +2955,17 @@ impl State {
             let to = slot.dock.on_network(after);
             let docked = avatar.position.distance_squared(slot.world()) < 1e-8;
             slot.point += to - from;
-            if docked || avatar.transmitting || carried_seat.is_some() {
-                let maximum = self.avatar_max_speed
-                    * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
-                    * tick_seconds();
-                let translation = if docked || carried_seat.is_some() {
-                    slots::world(to) - slots::world(from)
-                } else {
-                    slots::spot_carry(avatar.position, before, after)
-                };
-                avatar.follow_dock(translation, maximum, carried_seat);
+            // Off a planned trip an avatar rides its tile edge at the edge's own speed;
+            // the speed limit governs only its walk along that edge.
+            if let Some(seat) = carried_seat {
+                avatar.position = seat;
+            } else if docked {
+                avatar.position = slot.world();
+            } else {
+                avatar.position += slots::spot_carry(avatar.position, before, after);
+            }
+            if let Some((from, _)) = avatar.settle.as_mut() {
+                *from += slots::spot_carry(*from, before, after);
             }
         }
     }
@@ -4819,24 +4798,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parked_author_rejects_a_dock_step_just_over_its_speed() {
-        let mut sim = Simulation::two_synthetic_repositories();
-        sim.advance_to(75, 60);
-        let avatar = &mut sim.state.avatars[0];
-        avatar.transmitting = false;
-        avatar.position = 16.0 * Vec3::X;
-        // Adding the offset first would round this step down to exactly one.
-        avatar.follow_dock(1.0_f32.next_up() * Vec3::X, 1.0, None);
-        assert_eq!(avatar.position, 16.0 * Vec3::X);
-        let below = 1.0_f32.next_down();
-        avatar.follow_dock(below * Vec3::X, below, None);
-        assert_eq!(avatar.position, 16.0 * Vec3::X);
-        avatar.follow_dock(Vec3::X, 1.0, None);
-        assert_eq!(avatar.position, 17.0 * Vec3::X);
-    }
-
-    #[test]
-    fn parked_avatars_follow_berths_without_exceeding_their_speed() {
+    fn parked_avatars_follow_berths_at_the_speed_of_the_tile_edge() {
         let mut simulation = Simulation::two_synthetic_repositories();
         simulation.advance_to(75, 60);
         for (translation, length_scale) in [
@@ -4885,17 +4847,10 @@ mod tests {
 
             assert_ne!(expected, previous);
             assert!(state.avatars[author].position.distance(expected) < 1e-5);
-            let maximum = state.avatar_max_speed
-                * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
-                * tick_seconds();
             let parked = &state.avatars[parked_id];
             assert!(parked.slot.as_ref().unwrap().world().distance(expected) < 1e-5);
-            if previous.distance(expected) <= maximum {
-                assert!(parked.position.distance(expected) < 1e-5);
-            } else {
-                assert_eq!(parked.position, previous);
-            }
-            assert_eq!(state.avatars[parked_id + 1].position, previous);
+            assert!(parked.position.distance(expected) < 1e-5);
+            assert!(state.avatars[parked_id + 1].position.distance(expected) < 1e-5);
             state.layout.repositories.clone_from(&regions);
             let repository = state.avatars[parked_id].repository;
             let gutter = regions[repository].gutter.as_mut().unwrap();
