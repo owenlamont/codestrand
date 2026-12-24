@@ -1916,7 +1916,7 @@ fn a_seated_avatar_rides_a_tile_edge_that_outruns_its_walking_speed() {
 /// Windowed planning starts each window from files that the window before left
 /// waiting on a release.
 #[test]
-fn a_later_window_frees_the_slots_the_window_before_held() {
+fn a_window_holds_the_shown_tick_below_a_commit_past_its_boundary() {
     let history = History {
         repositories: 13,
         files_per_repo: 11,
