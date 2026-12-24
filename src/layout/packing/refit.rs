@@ -10,9 +10,13 @@ use std::{
 };
 
 mod balance;
+#[cfg_attr(not(test), expect(dead_code, reason = "the epoch planner takes over"))]
+mod history;
 mod proof;
 mod schedule;
 mod search;
+#[cfg_attr(not(test), expect(dead_code, reason = "the epoch planner takes over"))]
+mod track;
 pub(crate) use schedule::Survey;
 pub(super) use schedule::Tracks;
 
@@ -46,6 +50,12 @@ impl Slots {
                 .filter_map(|(i, slot)| slot.map(|_| i))
                 .collect(),
         ))
+    }
+
+    /// The slots `ids`, in order.
+    fn listed(ids: &[usize]) -> Self {
+        let sparse = ids.last().is_some_and(|&last| last + 1 != ids.len());
+        Self(sparse.then(|| ids.into()))
     }
 
     fn index(&self, i: usize) -> usize {
@@ -99,6 +109,35 @@ pub(super) struct Pose {
 }
 
 impl Pose {
+    /// The directories and slots `roster` names, all of which this pose holds.
+    fn restricted(&self, roster: &history::Roster) -> Self {
+        let place = |dir: usize| {
+            roster
+                .0
+                .binary_search_by_key(&dir, |row| row.0)
+                .expect("a shown directory's parent")
+        };
+        let cells = roster.0.iter().map(|(dir, slots)| {
+            let index = self
+                .cells
+                .binary_search_by_key(dir, |cell| cell.id)
+                .expect("a pose holds every directory it shows");
+            let cell = &self.cells[index];
+            let offset = |&slot: &usize| {
+                let at = cell.slots.position(cell.offsets.len(), slot);
+                cell.offsets[at.expect("a pose holds every slot it shows")]
+            };
+            Cell {
+                id: cell.id,
+                parent: cell.parent.map(|parent| place(self.cells[parent].id)),
+                point: cell.point,
+                slots: Slots::listed(slots),
+                offsets: slots.iter().map(offset).collect(),
+            }
+        });
+        Self::new(cells.collect(), self.scale)
+    }
+
     fn capture(layout: &Layout, sites: &[Site], scale: f32) -> Self {
         let cells = sites
             .iter()
@@ -275,11 +314,9 @@ impl Pose {
     fn apply(&self, to: &Self, progress: f32, files: bool, layout: &mut Layout) {
         let eased = progress * progress * (3.0 - 2.0 * progress);
         for (a, b) in self.cells.iter().zip(&to.cells) {
+            // A directory's last frame sweeps to the tick that releases it, so its pose
+            // still places it then.
             let dir = &mut layout.dirs[a.id];
-            // A directory can retire on the tick its pose gives it up.
-            if !dir.live {
-                continue;
-            }
             layout.refitted.push((a.id, dir.position, dir.file_scale));
             dir.position = a.point.lerp(b.point, eased);
             // A pose keeps the scale it left with until it returns to its base's.
