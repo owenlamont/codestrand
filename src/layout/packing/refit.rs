@@ -13,7 +13,11 @@ mod balance;
 #[cfg_attr(not(test), expect(dead_code, reason = "the epoch planner takes over"))]
 mod history;
 mod proof;
+#[cfg_attr(not(test), expect(dead_code, reason = "the epoch planner takes over"))]
+mod route;
 mod schedule;
+#[cfg(test)]
+pub(crate) mod script;
 mod search;
 #[cfg_attr(not(test), expect(dead_code, reason = "the epoch planner takes over"))]
 mod track;

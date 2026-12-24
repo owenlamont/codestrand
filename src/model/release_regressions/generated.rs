@@ -1849,6 +1849,55 @@ fn replay_changing_ranks(tree: TreeShape) {
     replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
 }
 
+/// Files land one at a time and in a group while their repository turns half round,
+/// its files shrinking to pass, in several legs, as its tile gives way to a neighbour.
+#[test]
+fn arrivals_keep_their_rays_while_a_turning_repository_shrinks_its_files() {
+    use crate::layout::packing::refit::script::{Turn, turn_next};
+    let files = |dir: &'static str, range: std::ops::Range<usize>| {
+        range.map(move |i| format!("{dir}/{i}.rs"))
+    };
+    let tree = ["root.rs".to_owned()].into_iter();
+    let tree = tree.chain(files("a", 0..4)).chain(files("b", 0..4));
+    let events = vec![
+        write(0, 0, tree.chain(files("b/c", 0..4))),
+        write(1, 0, files("near", 0..30)),
+        write(0, 20, files("a", 4..5)),
+        write(1, 20, files("near", 30..90)),
+        write(0, 40, files("b/c", 4..29)),
+        write(1, 40, files("near", 90..200)),
+        write(0, 60, ["root.rs".into()]),
+    ];
+    turn_next(&[
+        Turn {
+            commit: 2,
+            lead: 140,
+            angle: 2.5,
+            scale: 0.5,
+        },
+        Turn {
+            commit: 4,
+            lead: 110,
+            angle: 0.0,
+            scale: 0.8,
+        },
+    ]);
+    let options = Options {
+        seconds_per_day: 0.5,
+        max_idle_seconds: 20.0,
+        ..Options::default()
+    };
+    let labels = ["turning".into(), "near".into()];
+    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+    let report = replay_checked(events, &labels, &options, limit, |sim| {
+        let root = sim.layout().dir(0);
+        let file_scale = root.radius() / (root.scale * crate::layout::NODE_RADIUS);
+        prop_assert!((file_scale - 0.8).abs() < 1e-3, "the script was not shown");
+        Ok(())
+    });
+    assert!(report.unwrap().rays_on_resizing_tiles > 0);
+}
+
 #[test]
 fn a_refit_is_skipped_when_playback_has_not_reached_its_departing_pose() {
     replay_changing_ranks(TreeShape {

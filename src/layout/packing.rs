@@ -10,7 +10,7 @@ use crate::model::{BIRTH_TICKS, framing};
 pub(crate) use crate::tile_planner::{MIN_TILE_SIDE_PX, minimum_tile_span};
 
 mod fit;
-mod refit;
+pub(crate) mod refit;
 pub(crate) use refit::Survey;
 #[cfg(test)]
 mod growth;

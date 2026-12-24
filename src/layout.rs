@@ -56,7 +56,7 @@ pub(crate) const MAX_SPEED: f32 = 3.0;
 const MAX_ACCELERATION: f32 = 48.0;
 const GLYPH_SCALE: f32 = 1.25;
 const GLYPH_HALF: f32 = 0.5 * crate::theme::GLYPH_WIDTH * GLYPH_SCALE;
-const NODE_RADIUS: f32 = 0.14;
+pub(crate) const NODE_RADIUS: f32 = 0.14;
 const LEAVE_SECONDS: f32 = 1.2;
 
 fn slot_duration(length: f32) -> f32 {

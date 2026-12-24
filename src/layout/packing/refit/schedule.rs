@@ -338,13 +338,27 @@ impl Survey {
 }
 
 #[derive(Clone, Debug)]
-struct Move {
+pub(super) struct Move {
     first: usize,
     start: usize,
     arrive: usize,
     end: usize,
     from: Arc<Pose>,
     to: Arc<Pose>,
+}
+
+#[cfg(test)]
+impl From<&super::track::Leg> for Move {
+    fn from(leg: &super::track::Leg) -> Self {
+        Self {
+            first: 0,
+            start: leg.start,
+            arrive: leg.arrive,
+            end: leg.end,
+            from: leg.from.clone(),
+            to: leg.to.clone(),
+        }
+    }
 }
 
 impl Move {
@@ -1887,6 +1901,13 @@ impl Packing {
         };
         let pad = Target::padding(geometry);
         let mut rows = vec![Vec::new(); width];
+        #[cfg(test)]
+        if let Some(moves) = self.scripted(layout, pad) {
+            rows[0] = moves;
+            self.reserve_paths(&rows, pad);
+            self.refits.rows = rows.into();
+            return;
+        }
         let mut budget = Allowance {
             duration: limit,
             bytes: available,
