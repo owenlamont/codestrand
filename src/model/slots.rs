@@ -1105,7 +1105,7 @@ impl State {
             let held = avatar.slot.as_ref().and_then(|slot| {
                 choice.held_dock(
                     slot.dock,
-                    avatar.transmitting,
+                    self.casts_from(&party, slot.dock),
                     choosing && plan.has_dock_rejection(commit, index),
                 )
             });
@@ -1132,6 +1132,14 @@ impl State {
             }
         }
         self.capacities = self.compute_capacities();
+    }
+
+    /// Whether a member of `party` still casts from `dock`, which holds the party there.
+    fn casts_from(&self, party: &[usize], dock: Dock) -> bool {
+        party.iter().any(|&member| {
+            let member = &self.avatars[member];
+            member.transmitting && member.slot.as_ref().is_some_and(|s| s.dock == dock)
+        })
     }
 
     /// Re-projects idle avatars onto their moving tiles and returns the space they hold.

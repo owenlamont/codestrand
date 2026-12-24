@@ -1960,3 +1960,48 @@ fn a_later_window_frees_the_slots_the_window_before_held() {
     let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
     replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
 }
+
+#[test]
+fn a_party_keeps_the_dock_a_member_still_casts_from() {
+    let history = History {
+        repositories: 16,
+        files_per_repo: 6,
+        skew: Skew::Dominant,
+        archive: 3,
+        shared_contributor: true,
+        writes: vec![
+            10, 8, 4, 14, 0, 3, 12, 7, 13, 5, 10, 5, 8, 8, 2, 7, 7, 2, 14, 11, 1, 4, 0,
+            15, 4, 9, 14,
+        ],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 6,
+            max_depth: 10,
+            suffix_offset: 4,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 2,
+            seconds_per_day: 0.35,
+            max_idle_seconds: 0.25,
+            avatar_max_speed: 360.0,
+            avatar_size: 0.5,
+            gutter: 0.0,
+            fragment_speed: 1.5,
+            bot_travel: BotTravel::Walk,
+            uncapped_walk: true,
+            shared_bot: true,
+        },
+        names: Names {
+            labels: (0..40).map(|i| format!("R{i}")).collect(),
+            segments: (0..16).map(|i| format!("s{i}")).collect(),
+            authors: (0..15).map(|i| format!("A{i}")).collect(),
+        },
+        simultaneous_births: true,
+        window_seconds: Some(3.5),
+        max_reorder_lag: u32::MAX,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+    replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
+}
