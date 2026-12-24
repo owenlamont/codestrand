@@ -1530,12 +1530,6 @@ impl Chain {
             let (start, shown, route) = land()?;
             Some((start, Ahead::Land(shown, route)))
         });
-        if held.ahead.is_none() {
-            eprintln!(
-                "directory refit limit tick={at} sites={} reason=spread",
-                held.pose.cells.len()
-            );
-        }
     }
 
     /// A proven return of `pose` to a sampled base, leaving at `from` or later and
