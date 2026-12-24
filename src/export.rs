@@ -939,13 +939,13 @@ mod tests {
             )
         };
         let corner = |directory: &Path, index: u32| {
-            *image::open(directory.join(format!("frame-{index:05}.png")))
+            let image = image::open(directory.join(format!("frame-{index:05}.png")))
                 .unwrap()
-                .to_rgb8()
-                .get_pixel(0, 0)
+                .to_rgb8();
+            *image.get_pixel(image.width() - 1, 0)
         };
-        // The corner shows each theme's ground, so a theme rendered from the start
-        // is the reference for the frames switched to it.
+        // No file's glow reaches the top right corner, so a theme rendered from the
+        // start is the reference for the frames switched to it.
         let references: Vec<_> = ThemeName::ALL
             .into_iter()
             .map(|name| {
@@ -972,12 +972,10 @@ mod tests {
         render(&output, (app, target), Some(70), 5, None, None).unwrap();
         for index in 0..70 {
             let theme = usize::try_from(index / 10).unwrap();
-            let (shown, ground) = (corner(&output, index), references[theme]);
-            // Glow from files standing near the corner may reach it.
-            assert!(
-                (0..3).all(|c| shown[c].abs_diff(ground[c]) <= 2),
-                "{} must replace the previous camera target at frame {index}: \
-                 {shown:?} against {ground:?}",
+            assert_eq!(
+                corner(&output, index),
+                references[theme],
+                "{} must replace the previous camera target at frame {index}",
                 ThemeName::ALL[theme].title()
             );
         }

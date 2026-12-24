@@ -2,7 +2,7 @@ mod arrange;
 mod bands;
 mod cells;
 pub(in crate::layout) use arrange::{
-    Arrangement, Branches, Effort, Trail, beside, crowding, seated,
+    Arrangement, Branches, Effort, STALLED, Trail, beside, crowding, seated,
 };
 pub(super) use bands::Bands;
 mod fan;
@@ -13,7 +13,7 @@ mod optimise;
 use super::super::Dir;
 use glam::{DVec2, Vec2};
 use num_traits::ToPrimitive;
-use std::{sync::Arc, time::Instant};
+use std::{ops::ControlFlow, sync::Arc, time::Instant};
 
 pub(in crate::layout) const MAX_SEARCH_SITES: usize = 192;
 pub(in crate::layout) const MAX_SEARCH_FILES: usize = 8192;
@@ -244,7 +244,7 @@ pub(in crate::layout) fn refine_current(
     centres: &[Vec2],
     aspect: f32,
     deadline: Option<Instant>,
-    mut visit: impl FnMut(&[Grid], f32),
+    mut visit: impl FnMut(&[Grid], f32) -> ControlFlow<()>,
 ) {
     let tree = geometry::Topology::new(children);
     let room = DVec2::new(f64::from(aspect), 1.0);
@@ -265,7 +265,9 @@ pub(in crate::layout) fn refine_current(
             Candidate::measure(&tree, &next, &cells, counts, aspect)
         {
             let factor = clearance(candidate.grids.iter().zip(counts.iter().copied()));
-            visit(&candidate.grids, factor);
+            if visit(&candidate.grids, factor).is_break() {
+                break;
+            }
         }
         if next == sites {
             break;
@@ -281,6 +283,11 @@ fn radius(files: usize) -> f64 {
     } else {
         0.56 * geometry::count(files).sqrt() + 0.77
     }
+}
+
+/// The files whose disc has `radius`.
+fn files_within(radius: f64) -> f64 {
+    ((radius - 0.77).max(0.0) / 0.56).powi(2)
 }
 
 fn choose(

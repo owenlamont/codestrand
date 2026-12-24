@@ -5,7 +5,7 @@ use num_traits::ToPrimitive;
 use std::f32::consts::{PI, TAU};
 
 /// How small files may go on the way, as shares of the size the ends imply.
-const DIPS: [f32; 7] = [1.0, 0.8, 0.65, 0.5, 0.35, 0.25, 0.15];
+const DIPS: [f32; 9] = [1.0, 0.8, 0.65, 0.5, 0.35, 0.25, 0.15, 0.07, 0.03];
 /// Straight parts a turn is cut into.
 const TURNS: [u16; 4] = [1, 2, 4, 8];
 
@@ -42,6 +42,17 @@ fn extent(sites: &[Vec2]) -> (Vec2, f32) {
 }
 
 impl Pose {
+    /// This pose `factor` times the size about the mean of its sites.
+    pub(super) fn about_middle(&self, factor: f32) -> Self {
+        let sites: Vec<_> = self.cells.iter().map(|cell| cell.point).collect();
+        let (middle, _) = extent(&sites);
+        let mut cells = self.cells.clone();
+        for cell in &mut cells {
+            cell.point = middle + (cell.point - middle) * factor;
+        }
+        Self::new(cells, self.scale * factor)
+    }
+
     /// These sites with files at `scale`.
     fn sized(&self, scale: f32) -> Self {
         Self::new(self.cells.clone(), scale)

@@ -16,7 +16,7 @@ use crate::layout::{
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -28,11 +28,17 @@ const LONGEST: usize = 3_600;
 const GAIN: f32 = 1.03;
 /// A burst seated below this share of the best solve asks for more work.
 const SEATED: f32 = 0.8;
+/// The change in a tile's aspect, or in what is shown, that asks for a new solve.
+const CHANGE: f32 = 1.1;
 /// Shrinking files on the way costs as much as showing them that small for this many
 /// ticks.
 const DIP: usize = 600;
 /// Candidates routed, best first.
 const ROUTED: usize = 48;
+/// Earlier epochs a badly seated burst may still take in past the time limit.
+const JOINED: usize = 3;
+/// Those routed past the time limit when files still need a good seat.
+const LATE: usize = 8;
 
 /// Why a repository keeps its base layout for the whole playback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +103,11 @@ pub(super) struct Planner<'a> {
     pub(super) end: usize,
     /// The tick from which nothing may move.
     pub(super) exit: usize,
+    /// The time each epoch may take, once it holds `turn`.
     pub(super) limit: Option<Duration>,
+    /// Held while solving, which uses every core, so that no other repository's work
+    /// counts towards the limit.
+    pub(super) turn: &'a Mutex<()>,
     pub(super) bytes: u128,
 }
 
@@ -108,6 +118,24 @@ struct Epoch {
     stop: usize,
     /// The first tick the solve need not hold.
     until: usize,
+}
+
+/// What a solve depends on, for telling when another would find much the same.
+#[derive(Clone, Copy)]
+struct Demand {
+    aspect: f32,
+    dirs: usize,
+    files: usize,
+}
+
+impl Demand {
+    fn near(&self, other: &Self) -> bool {
+        let near = |a: f32, b: f32| a.max(b) <= CHANGE * a.min(b);
+        let count = |n: usize| n.to_f32().expect("a bounded count");
+        near(self.aspect, other.aspect)
+            && near(count(self.dirs), count(other.dirs))
+            && near(count(self.files), count(other.files))
+    }
 }
 
 enum Step {
@@ -168,6 +196,14 @@ struct Scene {
 }
 
 impl Scene {
+    fn demand(&self) -> Demand {
+        Demand {
+            aspect: self.aspect(),
+            dirs: self.counts.len(),
+            files: self.counts.iter().sum(),
+        }
+    }
+
     fn aspect(&self) -> f32 {
         let size = self.target.size();
         size.x / size.y
@@ -203,6 +239,12 @@ impl Scene {
             Some(&pose.cells[index])
         };
         self.roster.0.iter().map(cell).collect()
+    }
+
+    /// Whether something has no seat in `held`, or files there are far smaller than the
+    /// solve it came from allowed.
+    fn owed(&self, held: Option<&Pose>) -> bool {
+        held.is_some_and(|pose| pose.scale < SEATED || self.newborn(pose))
     }
 
     fn newborn(&self, pose: &Pose) -> bool {
@@ -328,11 +370,27 @@ impl<'a> Planner<'a> {
         let mut track: Option<Track<'a>> = None;
         // Each epoch's start and the track before it, for a later one to take it in.
         let mut past: Vec<(usize, Option<Mark>)> = Vec::new();
+        // What the last solve that seated everything well stood for.
+        let mut solved: Option<Demand> = None;
         while start < self.exit {
-            let deadline = self.limit.map(|limit| Instant::now() + limit);
             let epoch = self.epoch(start, self.stop(start));
+            if let (Some(current), Some(last)) = (&mut track, &solved) {
+                let begin = self.begin(start, current.landed, 0);
+                let scene = self.scene(begin, epoch)?;
+                if scene.demand().near(last) && current.pose.holds(&scene.roster) {
+                    past.push((start, Some(current.mark())));
+                    let held = current.pose.restricted(&scene.roster);
+                    current.take(Step::Hold(held), epoch, stats);
+                    start = epoch.stop;
+                    continue;
+                }
+            }
+            let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+            let deadline = self.limit.map(|limit| Instant::now() + limit);
             if let Some(current) = &mut track {
-                self.enter(current, &mut past, epoch, deadline, stats)?;
+                let seated = self.enter(current, &mut past, epoch, deadline, stats)?;
+                let demand = self.scene(epoch.start, epoch)?.demand();
+                solved = seated.then_some(demand);
                 if current.bytes() > self.bytes {
                     return Err(Cause::Memory);
                 }
@@ -340,6 +398,7 @@ impl<'a> Planner<'a> {
                 track = Some(self.open(epoch, deadline, stats)?);
                 past.push((start, None));
             }
+            drop(turn);
             start = epoch.stop;
         }
         let mut track = track.expect("an opening pose");
@@ -452,6 +511,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Moves `current` into `epoch`, with the epochs before it where that is too short.
+    /// Returns whether it is seated about as well as any solve found.
     fn enter(
         &self,
         current: &mut Track<'a>,
@@ -459,20 +519,15 @@ impl<'a> Planner<'a> {
         epoch: Epoch,
         deadline: Option<Instant>,
         stats: &mut Stats,
-    ) -> Result<(), Cause> {
+    ) -> Result<bool, Cause> {
         let mut chosen = Chosen::default();
-        for effort in [
-            (Effort::Usual, deadline),
-            (Effort::Most, deadline),
-            // A legal way in comes before the time limit, so the last try has none.
-            (Effort::Least, None),
-        ] {
+        for effort in [(Effort::Usual, deadline), (Effort::Most, deadline)] {
             let next = self.decide(current, epoch, effort, stats)?;
             if chosen.decision.is_none() || next.glyph() > chosen.glyph() {
                 chosen = next;
             }
             // Only what a pose has no room for is worth more than that.
-            if chosen.seated() || !chosen.forced && effort.0 == Effort::Most {
+            if chosen.seated() || !chosen.forced && expired(deadline) {
                 break;
             }
             if chosen.forced
@@ -482,13 +537,17 @@ impl<'a> Planner<'a> {
             {
                 past.truncate(index + 1);
                 *current = joined;
-                return Ok(());
+                return Ok(true);
+            }
+            if expired(deadline) {
+                break;
             }
         }
+        let seated = chosen.seated();
         let decision = chosen.decision.ok_or(Cause::Unseated(epoch.start))?;
         past.push((epoch.start, Some(current.mark())));
         current.take(decision.step, epoch, stats);
-        Ok(())
+        Ok(seated)
     }
 
     /// Takes in as few earlier epochs as let `epoch` seat its newcomers, for more time
@@ -501,8 +560,10 @@ impl<'a> Planner<'a> {
         effort: (Effort, Option<Instant>),
         stats: &mut Stats,
     ) -> Result<Option<(usize, Track<'a>)>, Cause> {
+        let mut late = 0;
         for (index, (start, mark)) in past.iter().enumerate().rev() {
-            if epoch.stop - start > LONGEST || expired(effort.1) {
+            late += usize::from(expired(effort.1));
+            if epoch.stop - start > LONGEST || late > JOINED {
                 break;
             }
             let joined = self.epoch(*start, epoch.stop);
@@ -544,7 +605,12 @@ impl<'a> Planner<'a> {
             .collect();
         begins.dedup();
         let mut chosen = Chosen::default();
+        let first = begins[begins.len() - 1];
         for begin in begins {
+            // Out of time, only the one that leaves the most time to move is worth it.
+            if chosen.decision.is_some() && expired(deadline) && begin != first {
+                continue;
+            }
             let scene = self.scene(begin, epoch)?;
             let next = weigh(track, &scene, begin, epoch, (effort, deadline));
             stats.solves += 1;
@@ -554,7 +620,7 @@ impl<'a> Planner<'a> {
             if chosen.decision.is_none() || next.glyph() > chosen.glyph() {
                 chosen.decision = next.decision;
             }
-            if chosen.seated() || expired(deadline) {
+            if chosen.seated() || expired(deadline) && !chosen.forced {
                 break;
             }
         }
@@ -583,6 +649,7 @@ impl Scene {
             counts: &self.counts,
             aspect: self.aspect(),
             deadline,
+            owed: self.owed(held),
         };
         let measured = |pose: Pose, trail| Goal {
             glyph: self.target.glyph(&pose),
@@ -620,6 +687,12 @@ impl Scene {
             .collect();
         goals.extend(polished);
         largest(&mut goals);
+        let best = goals.first().map_or(0.0, |goal| goal.glyph);
+        for goal in &mut goals {
+            // Files that must stand far apart look the same as smaller ones that do
+            // not, which have less far to go.
+            goal.pose = goal.pose.about_middle(goal.glyph / best);
+        }
         goals
     }
 }
@@ -697,8 +770,13 @@ fn weigh(
                 spans.follow(route, *glyph)
             }),
     };
-    let goal =
-        spans.choose(goals, least, |goal| way(&goal.pose, &goal.trail, deadline));
+    let all: Vec<_> = goals.iter().collect();
+    let mut goal =
+        spans.choose(&all, least, |goal| way(&goal.pose, &goal.trail, deadline));
+    if expired(deadline) && (rest.is_none() || scene.owed(Some(&track.pose))) {
+        let late = |goal: &Goal| way(&goal.pose, &goal.trail, None);
+        goal = spans.late(&all, least, late, goal);
+    }
     let decision = match (rest, goal, crowded) {
         (Some(held), Some((glyph, route, to)), _) => Some(Decision {
             glyph,
@@ -773,15 +851,33 @@ impl Spans {
             + Self::sum(glyph, self.stop.saturating_sub(depart + route.ticks))
     }
 
+    /// `found`, or a goal with larger files from the few best that may have a way there,
+    /// which are a fixed amount of work.
+    fn late(
+        &self,
+        goals: &[&Goal],
+        least: f32,
+        way: impl Fn(&Goal) -> Option<Route> + Sync,
+        found: Option<(f32, Route, Pose)>,
+    ) -> Option<(f32, Route, Pose)> {
+        let known = goals.iter().copied().filter(|goal| !goal.trail.is_empty());
+        let few: Vec<_> = known.take(LATE).collect();
+        let glyph = |goal: &(f32, Route, Pose)| goal.0;
+        let shown = found.as_ref().map_or(0.0, glyph);
+        self.choose(&few, least, way)
+            .filter(|goal| glyph(goal) > shown)
+            .or(found)
+    }
+
     /// The goal that shows the largest files, above `least`, by the route from `way`.
     fn choose(
         &self,
-        goals: Vec<Goal>,
+        goals: &[&Goal],
         mut least: f32,
         way: impl Fn(&Goal) -> Option<Route> + Sync,
     ) -> Option<(f32, Route, Pose)> {
         let mut best = None;
-        let goals: Vec<_> = goals.into_iter().take(ROUTED).collect();
+        let goals = &goals[..goals.len().min(ROUTED)];
         for batch in goals.chunks(rayon::current_num_threads().clamp(1, 8)) {
             // No route shows more than both of its ends throughout.
             let most = batch[0].glyph.max(self.held);
@@ -872,6 +968,7 @@ impl Pose {
             end: 2 * LONGEST,
             exit: 2 * LONGEST,
             limit: None,
+            turn: &Mutex::new(()),
             bytes: u128::MAX,
         };
         let legs = planner
@@ -918,6 +1015,7 @@ mod tests {
             end: END,
             exit: END,
             limit,
+            turn: &Mutex::new(()),
             bytes,
         };
         let mut stats = Stats::default();

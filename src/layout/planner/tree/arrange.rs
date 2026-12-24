@@ -7,7 +7,9 @@ use super::{
 use glam::{DVec2, Vec2};
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
-use std::{collections::HashMap, f64::consts::TAU, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap, f64::consts::TAU, ops::ControlFlow, sync::Arc, time::Instant,
+};
 
 /// Directory sites and the file offsets around each, at a file scale of one.
 #[derive(Clone, Debug)]
@@ -18,6 +20,13 @@ pub(in crate::layout) struct Arrangement {
     /// them. Empty when the arrangement did not grow from those.
     pub(in crate::layout) trail: Trail,
 }
+
+/// A refinement that leaves more than this share of the size gains nothing.
+const SETTLED: f32 = 0.98;
+/// Refinements in a row that gain nothing before they end.
+pub(in crate::layout) const STALLED: usize = 3;
+/// Rounds of refinement that open the narrowest wedge a burst is seated in.
+const ROUNDS: usize = 12;
 
 pub(in crate::layout) type Trail = Vec<Arc<[Vec2]>>;
 
@@ -36,18 +45,38 @@ pub(in crate::layout) struct Branches<'a> {
     pub(in crate::layout) counts: &'a [usize],
     pub(in crate::layout) aspect: f32,
     pub(in crate::layout) deadline: Option<Instant>,
+    /// Whether something still needs a good seat, however late it is. The start from
+    /// what is held then runs to its end, which is a fixed amount of work.
+    pub(in crate::layout) owed: bool,
 }
 
-/// Sites every directory missing from `held` in the free wedge around its parent,
-/// between the branches it stands between.
+/// Sites every directory missing from `held` in the free wedge around its nearest held
+/// ancestor, between the branches it stands between.
 pub(in crate::layout) fn seated(
     children: &[Vec<usize>],
     held: &[Option<Vec2>],
 ) -> Vec<Vec2> {
     let tree = Topology::new(children);
     let mut sites: Vec<_> = held.iter().map(|p| p.map(Vec2::as_dvec2)).collect();
+    let rows = Rows::new(children);
     for parent in 0..children.len() {
-        seat(&tree, &mut sites, parent);
+        let Some(at) = sites[parent] else { continue };
+        for (child, stem, slice) in seat(&tree, &mut sites, parent) {
+            if children[child].is_empty() {
+                continue;
+            }
+            // The branch keeps to the outer half of its stem, no wider than its slice.
+            let (wide, deep) = rows.size(children, child);
+            let step = stem / (2.0 * count(deep));
+            let across = 0.5 * stem.length() * (slice / 2.0).min(0.5).tan();
+            let side = stem.normalize().perp() * (2.0 * across / count(wide));
+            rows.place(
+                children,
+                child,
+                |x, row| at + stem / 2.0 + step * row + side * x,
+                &mut sites,
+            );
+        }
     }
     sites
         .into_iter()
@@ -55,36 +84,99 @@ pub(in crate::layout) fn seated(
         .collect()
 }
 
-/// Shares the free wedges around `parent` evenly between its missing children.
-fn seat(tree: &Topology<'_>, sites: &mut [Option<DVec2>], parent: usize) {
-    let Some(at) = sites[parent] else { return };
+/// A tree in rows by depth, each subtree in columns of its own, so that no edge can
+/// cross another however deep it is.
+struct Rows {
+    /// The columns each directory's subtree takes.
+    leaves: Vec<usize>,
+}
+
+impl Rows {
+    fn new(children: &[Vec<usize>]) -> Self {
+        let mut leaves = vec![1; children.len()];
+        for (i, children) in children.iter().enumerate().rev() {
+            let below: usize = children.iter().map(|&child| leaves[child]).sum();
+            leaves[i] = below.max(1);
+        }
+        Self { leaves }
+    }
+
+    /// The columns and the rows below `root` that its subtree takes.
+    fn size(&self, children: &[Vec<usize>], root: usize) -> (usize, usize) {
+        let mut row = vec![root];
+        let mut deep = 0;
+        loop {
+            row = row.iter().flat_map(|&i| &children[i]).copied().collect();
+            if row.is_empty() {
+                return (self.leaves[root], deep);
+            }
+            deep += 1;
+        }
+    }
+
+    /// Puts the subtree of `root` where `at` says, from the columns it stands right of
+    /// the middle and the rows it stands below `root`.
+    fn place(
+        &self,
+        children: &[Vec<usize>],
+        root: usize,
+        at: impl Fn(f64, f64) -> DVec2,
+        sites: &mut [Option<DVec2>],
+    ) {
+        let middle = count(self.leaves[root]) / 2.0;
+        let mut open = vec![(root, 0, 0)];
+        while let Some((i, mut left, row)) = open.pop() {
+            let x = count(left) + count(self.leaves[i]) / 2.0 - middle;
+            sites[i] = Some(at(x, count(row)));
+            for &child in &children[i] {
+                open.push((child, left, row + 1));
+                left += self.leaves[child];
+            }
+        }
+    }
+}
+
+/// Shares the free wedges around `parent` evenly between its missing children. Returns
+/// each of those with its stem and the angle left to it.
+fn seat(
+    tree: &Topology<'_>,
+    sites: &mut [Option<DVec2>],
+    parent: usize,
+) -> Vec<(usize, DVec2, f64)> {
+    let Some(at) = sites[parent] else {
+        return Vec::new();
+    };
     let ring: Vec<_> = tree.neighbours(parent).collect();
     if ring.iter().all(|&i| sites[i].is_some()) {
-        return;
+        return Vec::new();
     }
-    let near = sites
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| i != parent)
-        .filter_map(|(i, &site)| {
-            let site = site?;
-            let edge = (i != 0 && tree.parent[i] != parent)
-                .then(|| sites[tree.parent[i]].expect("a seated directory's parent"));
-            let Some(from) = edge else {
-                return Some(site.distance(at));
-            };
-            let stem = site - from;
-            let along = (at - from).dot(stem) / stem.length_squared();
-            Some((from + stem * along.clamp(0.0, 1.0)).distance(at))
-        })
-        .fold(f64::INFINITY, f64::min);
-    let reach = if near.is_finite() { 0.45 * near } else { 1.0 };
+    let edges: Vec<_> = tree
+        .edges()
+        .filter_map(|(a, b)| Some(((a, sites[a]? - at), (b, sites[b]? - at))))
+        .collect();
+    let total: f64 = edges.iter().map(|(a, b)| a.1.distance(b.1)).sum();
+    let typical = if edges.is_empty() {
+        1.0
+    } else {
+        total / count(edges.len())
+    };
+    // Nearly half way to the nearest thing in a slice, as another may come from there.
+    let reach = |turn: f64, slice: f64| {
+        let distances = edges.iter().map(|&(a, b)| {
+            // The slices keep clear of the edges that meet here.
+            let ends = [a, b].map(|(i, p)| if i == parent { None } else { Some(p) });
+            let first = ends[0].or(ends[1]).expect("an edge has two ends");
+            distance_within([first, ends[1].unwrap_or(first)], turn, slice / 2.0)
+        });
+        0.45 * distances.fold(typical / 0.45, f64::min)
+    };
     let n = ring.len();
     let known: Vec<_> = (0..n).filter(|&k| sites[ring[k]].is_some()).collect();
     let angle = |k: usize| (sites[ring[k]].expect("a known branch") - at).to_angle();
     let mut seats = Vec::new();
     if known.is_empty() {
-        seats.extend((0..n).map(|k| (ring[k], TAU * count(k) / count(n))));
+        let slice = TAU / count(n);
+        seats.extend((0..n).map(|k| (ring[k], slice * count(k), slice)));
     }
     for (index, &k) in known.iter().enumerate() {
         let next = known[(index + 1) % known.len()];
@@ -92,13 +184,41 @@ fn seat(tree: &Topology<'_>, sites: &mut [Option<DVec2>], parent: usize) {
         let gap = (angle(next) - angle(k)).rem_euclid(TAU);
         let gap = if gap == 0.0 { TAU } else { gap };
         for m in 1..=missing {
-            let turn = angle(k) + gap * count(m) / count(missing + 1);
-            seats.push((ring[(k + m) % n], turn));
+            let slice = gap / count(missing + 1);
+            seats.push((ring[(k + m) % n], angle(k) + slice * count(m), slice));
         }
     }
-    for (i, turn) in seats {
-        sites[i] = Some(at + DVec2::from_angle(turn) * reach);
+    let stems: Vec<_> = seats
+        .into_iter()
+        .map(|(i, turn, slice)| {
+            let stem = DVec2::from_angle(turn) * reach(turn, slice);
+            (i, stem, slice)
+        })
+        .collect();
+    for &(i, stem, _) in &stems {
+        sites[i] = Some(at + stem);
     }
+    stems
+}
+
+/// How far from the origin `segment` comes within `half` a slice either side of `turn`.
+fn distance_within([a, b]: [DVec2; 2], turn: f64, half: f64) -> f64 {
+    let along = b - a;
+    let nearest = if a == b {
+        a
+    } else {
+        a + along * (-a.dot(along) / along.length_squared()).clamp(0.0, 1.0)
+    };
+    let inside = |p: DVec2| DVec2::from_angle(turn).angle_to(p).abs() <= half;
+    let sides = [turn - half, turn + half].map(|side| {
+        let side = DVec2::from_angle(side);
+        let share = -side.perp_dot(a) / side.perp_dot(along);
+        let point = a + along * share;
+        ((0.0..=1.0).contains(&share) && side.dot(point) > 0.0).then_some(point)
+    });
+    let ends = [nearest, a, b].map(|p| inside(p).then_some(p));
+    let points = ends.into_iter().chain(sides).flatten();
+    points.map(DVec2::length).fold(f64::INFINITY, f64::min)
 }
 
 /// The factor that would part `arrangement`'s files, at most one when they stand
@@ -182,9 +302,11 @@ impl Branches<'_> {
             .into_par_iter()
             .map(|start| match start {
                 Start::Warm => {
-                    let sites = seated(self.children, &centred);
-                    let trail = vec![sites.as_slice().into()];
-                    self.refined(sites, 3, trail)
+                    let deadline = self.deadline.filter(|_| !self.owed);
+                    let warm = Branches { deadline, ..*self };
+                    let trail = warm.roomy(&centred);
+                    let sites = trail[trail.len() - 1].to_vec();
+                    warm.refined(sites, ROUNDS, trail)
                 }
                 Start::Grown { gentle } => self.grown(&centred, &radii, room, gentle),
                 Start::Fresh => self.chosen(&topology).into_iter().collect(),
@@ -226,6 +348,8 @@ impl Branches<'_> {
         mut trail: Trail,
     ) -> Vec<Arrangement> {
         let mut found: Vec<Arrangement> = Vec::new();
+        let mut size = f32::INFINITY;
+        let mut stalled = 0;
         for _ in 0..rounds {
             let before = found.len();
             refine_current(
@@ -242,18 +366,96 @@ impl Branches<'_> {
                     if !trail.is_empty() {
                         trail.push(next.points.as_slice().into());
                     }
+                    let (low, high) = bounds(&next.points);
+                    let across =
+                        ((high - low) / Vec2::new(self.aspect, 1.0)).max_element();
+                    stalled = if across > SETTLED * size {
+                        stalled + 1
+                    } else {
+                        0
+                    };
+                    size = size.min(across);
                     found.push(next);
+                    if stalled == STALLED {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
                 },
             );
-            if found.len() == before || expired(self.deadline) {
+            if found.len() == before || stalled == STALLED || expired(self.deadline) {
                 break;
             }
             let last = &found[found.len() - 1].points;
-            let low = last.iter().copied().fold(Vec2::INFINITY, Vec2::min);
-            let high = last.iter().copied().fold(Vec2::NEG_INFINITY, Vec2::max);
+            let (low, high) = bounds(last);
             sites = last.iter().map(|p| p - low.midpoint(high)).collect();
         }
         found
+    }
+
+    /// The branches between the directories in `some`, by their places there.
+    fn among(&self, some: &[usize]) -> Vec<Vec<usize>> {
+        let place = |i: &usize| some.binary_search(i).ok();
+        some.iter()
+            .map(|&i| self.children[i].iter().filter_map(place).collect())
+            .collect()
+    }
+
+    /// The way from `held` to where everything has a seat, one level of newcomers at a
+    /// time, each first given the room of its whole branch.
+    fn roomy(&self, held: &[Option<Vec2>]) -> Trail {
+        let whole_tree = Topology::new(self.children);
+        let unit = f64::from(PITCH);
+        let room = DVec2::new(f64::from(self.aspect), 1.0);
+        let mut sites: Vec<_> = held
+            .iter()
+            .map(|p| p.map(|p| p.as_dvec2() / unit))
+            .collect();
+        let mut whole: Vec<_> = self.counts.iter().map(|&n| super::radius(n)).collect();
+        for (i, children) in self.children.iter().enumerate().rev() {
+            let area: f64 = children.iter().map(|&child| whole[child].powi(2)).sum();
+            whole[i] = whole[i].hypot(area.sqrt());
+        }
+        let step = |sites: &[Option<DVec2>]| {
+            let step: Vec<_> = sites
+                .iter()
+                .map(|p| p.map(|p| (p * unit).as_vec2()))
+                .collect();
+            seated(self.children, &step).into()
+        };
+        let mut trail = vec![step(&sites)];
+        while sites.iter().any(Option::is_none) {
+            let hosts: Vec<_> =
+                (0..sites.len()).filter(|&i| sites[i].is_some()).collect();
+            for host in hosts {
+                seat(&whole_tree, &mut sites, host);
+            }
+            let some: Vec<_> =
+                (0..sites.len()).filter(|&i| sites[i].is_some()).collect();
+            let children = self.among(&some);
+            let tree = Topology::new(&children);
+            for share in [0.1, 0.3, 1.0] {
+                let files = |&i: &usize| {
+                    let lacks =
+                        self.children[i].iter().any(|&child| sites[child].is_none());
+                    let files = super::files_within(whole[i]) * share;
+                    let files = files.ceil().to_usize().filter(|_| lacks);
+                    files.map_or(self.counts[i], |files| files.max(self.counts[i]))
+                };
+                let counts: Vec<_> = some.iter().map(files).collect();
+                let from: Vec<_> = some.iter().filter_map(|&i| sites[i]).collect();
+                let Some((next, _)) =
+                    optimise::refine(&tree, &counts, &from, room, self.deadline)
+                else {
+                    break;
+                };
+                for (&i, &site) in some.iter().zip(&next) {
+                    sites[i] = Some(site);
+                }
+                trail.push(step(&sites));
+            }
+        }
+        trail
     }
 
     fn root(&self) -> Vec<Option<Vec2>> {
@@ -273,28 +475,14 @@ impl Branches<'_> {
         found
     }
 
-    /// The tree in rows by depth, each subtree in columns of its own, so that no edge
-    /// can cross another however deep it is.
+    /// The tree in rows, which always stands clear, with no solve.
     fn spread(&self) -> Arrangement {
-        let mut leaves = vec![1; self.children.len()];
-        for (i, children) in self.children.iter().enumerate().rev() {
-            let below: usize = children.iter().map(|&child| leaves[child]).sum();
-            leaves[i] = below.max(1);
-        }
-        let mut corners = vec![(0, 0); self.children.len()];
-        for (i, children) in self.children.iter().enumerate() {
-            let (mut left, row) = corners[i];
-            for &child in children {
-                corners[child] = (left, row + 1);
-                left += leaves[child];
-            }
-        }
-        let middle = |(&(left, row), &wide): (&(usize, usize), &usize)| {
-            let x = count(left) + count(wide) / 2.0;
-            DVec2::new(x, -count(row)).as_vec2()
-        };
+        let mut sites = vec![None; self.children.len()];
+        let down = |x, row: f64| DVec2::new(x, -row);
+        Rows::new(self.children).place(self.children, 0, down, &mut sites);
+        let site = |site: Option<DVec2>| site.expect("one tree").as_vec2();
         let mut spread = Arrangement {
-            points: corners.iter().zip(&leaves).map(middle).collect(),
+            points: sites.into_iter().map(site).collect(),
             slots: self.counts.iter().map(|&n| beside(&[], n)).collect(),
             trail: Trail::new(),
         };
@@ -346,11 +534,7 @@ impl Branches<'_> {
         loop {
             let some: Vec<_> =
                 (0..sites.len()).filter(|&i| sites[i].is_some()).collect();
-            let place = |i: &usize| some.binary_search(i).ok();
-            let children: Vec<Vec<_>> = some
-                .iter()
-                .map(|&i| self.children[i].iter().filter_map(place).collect())
-                .collect();
+            let children = self.among(&some);
             // A directory takes the room of the branches it still lacks.
             let room_for = |&i: &usize| {
                 let lacking = self.children[i].iter().filter(|&&c| sites[c].is_none());
@@ -451,6 +635,12 @@ enum Start {
     Fan { points: Arc<Vec<DVec2>>, turn: f64 },
 }
 
+fn bounds(points: &[Vec2]) -> (Vec2, Vec2) {
+    let low = points.iter().copied().fold(Vec2::INFINITY, Vec2::min);
+    let high = points.iter().copied().fold(Vec2::NEG_INFINITY, Vec2::max);
+    (low, high)
+}
+
 fn spaced(sites: &[DVec2]) -> Vec<Vec2> {
     sites.iter().map(|p| p.as_vec2() * PITCH).collect()
 }
@@ -485,6 +675,7 @@ fn nearest_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::PI;
 
     const CHILDREN: [&[usize]; 5] = [&[1, 2, 3], &[4], &[], &[], &[]];
 
@@ -520,6 +711,7 @@ mod tests {
             counts: &[3; 102],
             aspect: 1.0,
             deadline: None,
+            owed: false,
         };
         let spread = tree.spread();
         let sites: Vec<_> = spread.points.iter().map(|p| p.as_dvec2()).collect();
@@ -535,11 +727,42 @@ mod tests {
             counts: &[1, 9, 4, 16, 2],
             aspect: 2.0,
             deadline: Some(Instant::now()),
+            owed: false,
         };
         let found = tree.arrange(None, Effort::Usual);
         let sites: Vec<_> = found[0].points.iter().map(|p| p.as_dvec2()).collect();
         assert!(Topology::new(&children).certified(&sites));
         assert!(crowding(&children, &found[0]) <= 1.003);
+    }
+
+    #[test]
+    fn a_branch_born_between_packed_ones_gets_its_room_with_no_time_left() {
+        // Eight directories around the root, then a ninth with ten of its own.
+        let mut children = vec![Vec::new(); 20];
+        children[0] = (1..=9).collect();
+        children[9] = (10..20).collect();
+        let counts = [&[1][..], &[9; 19]].concat();
+        let solve = |held: Option<&[Option<Vec2>]>, deadline| {
+            let tree = Branches {
+                children: &children,
+                counts: &counts,
+                aspect: 1.5,
+                deadline,
+                owed: held.is_some(),
+            };
+            let size = |found: Arrangement| {
+                let (low, high) = bounds(&found.points);
+                ((high - low) / Vec2::new(1.5, 1.0)).max_element()
+            };
+            let found = tree.arrange(held, Effort::Usual).into_iter().map(size);
+            found.fold(f32::INFINITY, f32::min)
+        };
+        let ring = |i: u8| Vec2::from_angle(f32::from(i) * PI / 4.5) * 4.5 * PITCH;
+        let held: Vec<_> = (0..20)
+            .map(|i| (i < 9).then(|| if i == 0 { Vec2::ZERO } else { ring(i) }))
+            .collect();
+        let late = solve(Some(&held), Some(Instant::now()));
+        assert!(late < 1.5 * solve(None, None), "{late}");
     }
 
     #[test]
@@ -558,6 +781,7 @@ mod tests {
             counts: &[1, 9, 4, 16, 2, 5, 3, 3],
             aspect: 2.0,
             deadline: None,
+            owed: false,
         };
         let mut held = vec![None; children.len()];
         held[0] = Some(Vec2::ZERO);
@@ -602,6 +826,7 @@ mod tests {
             counts: &[1, 9, 4, 16, 2],
             aspect: 2.0,
             deadline: None,
+            owed: false,
         };
         let opening = tree.arrange(None, Effort::Usual).pop().expect("an opening");
         let spin = Vec2::from_angle(2.0);

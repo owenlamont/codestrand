@@ -6,7 +6,10 @@ use super::{
     track::Leg,
 };
 use crate::layout::{Layout, outline};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 /// Each repository's legs, in time order and without a gap, or none where it keeps
 /// its base layout.
@@ -205,7 +208,8 @@ impl Packing {
             return;
         };
         let granted = available;
-        let jobs = self.jobs(survey, &targets, layout, geometry, limit);
+        let turn = Mutex::new(());
+        let jobs = self.jobs(survey, &targets, layout, geometry, (limit, &turn));
         let rows = solve(&jobs, width, &mut available);
         if rows.iter().any(|legs| !legs.is_empty()) {
             self.show(rows, granted - available);
@@ -218,7 +222,7 @@ impl Packing {
         targets: &'a [Vec<Resize>],
         layout: &'a Layout,
         geometry: crate::theme::Geometry,
-        limit: Option<Duration>,
+        (limit, turn): (Option<Duration>, &'a Mutex<()>),
     ) -> Vec<Job<'a>> {
         let end = self.inputs.len();
         let rows = survey.lives.iter().zip(targets).enumerate();
@@ -243,6 +247,7 @@ impl Packing {
                     end,
                     exit: exit.min(end),
                     limit,
+                    turn,
                     bytes: 0,
                 };
                 Job { repo, planner }

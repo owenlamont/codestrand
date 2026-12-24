@@ -1,7 +1,7 @@
 use super::{Pose, Target};
-use crate::layout::planner::{Grid, expired, refine_current};
+use crate::layout::planner::{Grid, STALLED, expired, refine_current};
 use glam::Vec2;
-use std::{cmp::Ordering, collections::HashSet, time::Instant};
+use std::{cmp::Ordering, collections::HashSet, ops::ControlFlow, time::Instant};
 
 fn order(a: Vec2, b: Vec2) -> Ordering {
     a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y))
@@ -80,6 +80,7 @@ impl Pose {
             .collect();
         let size = target.size();
         let mut best = None;
+        let mut stalled = 0;
         refine_current(
             &children,
             &counts,
@@ -92,6 +93,14 @@ impl Pose {
                 if value > score && !expired(deadline) {
                     score = value;
                     best = Some(end);
+                    stalled = 0;
+                } else {
+                    stalled += 1;
+                }
+                if stalled == STALLED {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
                 }
             },
         );
