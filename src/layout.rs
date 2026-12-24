@@ -95,8 +95,6 @@ pub(super) struct File {
     pub arrival_revision: u64,
     pub flight: Option<DirectoryFlight>,
     pub arrival_cancelled: bool,
-    // Whether the file fades on where it stood after its slot was released.
-    detached: bool,
 }
 
 impl File {
@@ -109,7 +107,7 @@ impl File {
         let (path,) = retained_fields!(self, Self {
             path; local_position, dir, slot, slot_offset, previous_slot, position,
             presence, state, delay, heat, activity, author, arrival_author,
-            arrival_revision, flight, arrival_cancelled, detached,
+            arrival_revision, flight, arrival_cancelled,
         });
         path.capacity() as u128
     }
@@ -353,6 +351,9 @@ pub(crate) enum Release {
 struct Script {
     releases: Arc<[(u64, Release)]>,
     next: usize,
+    /// Each released file with its tick, sorted by file.
+    files: Arc<[(u64, u64)]>,
+    now: u64,
 }
 
 impl Layout {
@@ -643,9 +644,6 @@ impl Layout {
     /// Where a file is heading, which differs from its position while it glides.
     pub(super) fn target(&self, id: u64) -> Option<Vec2> {
         let file = self.files.get(&id)?;
-        if file.detached {
-            return Some(file.position);
-        }
         let dir = &self.dirs[file.dir];
         Some(dir.position + file.slot_offset * dir.file_scale)
     }
@@ -691,7 +689,6 @@ impl Layout {
                 arrival_revision: self.revision,
                 flight: None,
                 arrival_cancelled: false,
-                detached: false,
             },
         );
         self.index_file(path, id);
@@ -854,7 +851,7 @@ impl Layout {
             done(StepPart::Files);
             return;
         }
-        for file in self.files.values_mut().filter(|file| !file.detached) {
+        for file in self.files.values_mut() {
             if let Some((from, progress)) = &mut file.previous_slot {
                 *progress += dt / slot_duration(from.distance(file.slot_offset));
                 if *progress >= 1.0 {
@@ -868,9 +865,7 @@ impl Layout {
     }
 
     // The displayed pose must never feed back into compaction or a later birth.
-    /// Undoes the displayed pose; `shown` leaves each file where the pose showed it
-    /// until the step places it, so one released meanwhile fades in that place.
-    fn restore_refits(&mut self, shown: bool) {
+    fn restore_refits(&mut self) {
         for (id, point, scale) in self.refitted.drain(..) {
             let dir = &mut self.dirs[id];
             dir.position = point;
@@ -879,9 +874,7 @@ impl Layout {
                 let file = self.files.get_mut(key).expect("settled slot");
                 file.slot_offset = dir.grid.offset(file.slot);
                 file.previous_slot = None;
-                if !shown {
-                    file.position = point + file.slot_offset * dir.file_scale;
-                }
+                file.position = point + file.slot_offset * dir.file_scale;
             }
         }
     }
@@ -901,7 +894,7 @@ impl Layout {
                 dir.scale = 1.0;
             }
         }
-        self.restore_refits(files != FileMotion::Hold);
+        self.restore_refits();
         match files {
             FileMotion::Hold => return,
             FileMotion::Glide => {
@@ -967,13 +960,23 @@ impl Layout {
             );
         }
         let mut gone = Vec::new();
-        let scripted = self.script.is_some();
+        let script = self.script.as_ref().map(|s| (s.files.clone(), s.now));
         let files = &mut self.files;
         let dirs = &mut self.dirs;
         self.fading.retain(|id| {
             let Some(file) = files.get_mut(id) else {
                 return false;
             };
+            // A leaving file is gone by the tick that releases its slot.
+            if file.state == Presence::Leaving
+                && let Some((due, now)) = &script
+                && let Ok(index) = due.binary_search_by_key(id, |&(file, _)| file)
+            {
+                let left = due[index].1.saturating_sub(now + 1);
+                let left = u16::try_from(left).unwrap_or(u16::MAX);
+                let cap = f32::from(left) * dt / LEAVE_SECONDS;
+                file.presence = file.presence.min(cap);
+            }
             if file.delay > 0.0 {
                 file.delay -= dt;
                 return true;
@@ -990,9 +993,8 @@ impl Layout {
                     file.presence = (file.presence - dt / LEAVE_SECONDS).max(0.0);
                     if file.presence <= 0.0 {
                         // A scripted slot stays taken until its release is due.
-                        let held = scripted && !file.detached;
-                        gone.extend((!held).then_some(*id));
-                        return held;
+                        gone.extend(script.is_none().then_some(*id));
+                        return script.is_some();
                     }
                 }
                 Presence::Present => {}
@@ -1000,10 +1002,6 @@ impl Layout {
             file.state != Presence::Present || file.delay > 0.0
         });
         for id in gone {
-            if self.files[&id].detached {
-                self.files.remove(&id);
-                continue;
-            }
             self.vacate(id);
             self.files.remove(&id);
             if let Some(released) = &mut self.released {
@@ -1037,15 +1035,29 @@ impl Layout {
     /// instead of when this playback's own fades end.
     pub(crate) fn follow_releases(&mut self, releases: Arc<[(u64, Release)]>) {
         self.released = None;
-        self.script = Some(Script { releases, next: 0 });
+        let mut files: Vec<_> = releases
+            .iter()
+            .filter_map(|&(tick, release)| match release {
+                Release::File(id) => Some((id, tick)),
+                Release::Dir(_) => None,
+            })
+            .collect();
+        files.sort_unstable();
+        self.script = Some(Script {
+            releases,
+            next: 0,
+            files: files.into(),
+            now: 0,
+        });
     }
 
-    /// Applies the scripted releases due by `tick`. A file still fading keeps
-    /// fading where it stands, and one already faded has held its slot unseen.
+    /// Applies the scripted releases due by `tick`; each file has faded by then and
+    /// held its slot unseen.
     pub(crate) fn release_through(&mut self, tick: u64) {
         let Some(script) = &mut self.script else {
             return;
         };
+        script.now = tick;
         let due = script.releases[script.next..].partition_point(|&(at, _)| at <= tick);
         let releases = script.releases.clone();
         let range = script.next..script.next + due;
@@ -1054,13 +1066,8 @@ impl Layout {
             match release {
                 Release::File(id) => {
                     self.vacate(id);
-                    let file = self.files.get_mut(&id).expect("scripted file");
-                    if file.presence <= 0.0 && file.state == Presence::Leaving {
-                        self.files.remove(&id);
-                        self.fading.remove(&id);
-                    } else {
-                        file.detached = true;
-                    }
+                    self.files.remove(&id);
+                    self.fading.remove(&id);
                 }
                 Release::Dir(dir) => {
                     self.dirs[dir].live = false;

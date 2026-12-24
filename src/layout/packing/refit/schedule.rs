@@ -2251,7 +2251,7 @@ mod tests {
             layout.file(last).unwrap().slot_offset,
             base.cells[0].offsets[0]
         );
-        layout.restore_refits(false);
+        layout.restore_refits();
         assert_eq!(layout.file(last).unwrap().slot, 2);
         assert_eq!(
             layout.file(last).unwrap().slot_offset,
@@ -2442,7 +2442,7 @@ mod tests {
         };
         let mut previous = BTreeMap::new();
         for tick in 0..600 {
-            layout.restore_refits(false);
+            layout.restore_refits();
             if tick == born {
                 layout.add("late", 0.0, 0);
             }
@@ -2463,7 +2463,7 @@ mod tests {
                 }
             }
         }
-        layout.restore_refits(false);
+        layout.restore_refits();
         for (_, file) in layout.files() {
             assert_eq!(
                 file.slot_offset,
@@ -2543,7 +2543,7 @@ mod tests {
         let mut previous = BTreeMap::new();
         let mut shown = Vec::new();
         for tick in 0..TICKS {
-            played.restore_refits(false);
+            played.restore_refits();
             if tick == at {
                 change(&mut played);
             }
@@ -2776,7 +2776,7 @@ mod tests {
         };
         let mut previous: Vec<_> = layout.files().map(|(_, f)| f.position).collect();
         for tick in 0..still.end {
-            layout.restore_refits(false);
+            layout.restore_refits();
             tracks.apply(&mut layout, tick, true);
             assert_eq!(layout.refitted.is_empty(), tick < 60);
             for (before, (_, file)) in previous.iter_mut().zip(layout.files()) {
@@ -2787,7 +2787,7 @@ mod tests {
                 *before = file.position;
             }
         }
-        layout.restore_refits(false);
+        layout.restore_refits();
         for (_, file) in layout.files() {
             assert_eq!(
                 file.slot_offset,

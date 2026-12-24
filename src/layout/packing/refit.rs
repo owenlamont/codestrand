@@ -335,7 +335,7 @@ impl Pose {
 
     pub(super) fn show(&self, layout: &mut Layout) {
         layout.remove_offsets();
-        layout.restore_refits(false);
+        layout.restore_refits();
         self.apply(self, 1.0, true, layout);
     }
 }

@@ -2005,3 +2005,49 @@ fn a_party_keeps_the_dock_a_member_still_casts_from() {
     let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
     replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
 }
+
+#[test]
+fn a_file_deleted_mid_arrival_fades_before_its_directory_retires() {
+    let history = History {
+        repositories: 2,
+        files_per_repo: 8,
+        skew: Skew::Balanced,
+        archive: 2,
+        shared_contributor: false,
+        writes: vec![
+            10, 13, 13, 10, 0, 6, 12, 13, 15, 3, 4, 6, 15, 6, 9, 13, 2, 8, 6, 8, 13,
+            12, 0, 8, 8, 8, 1, 12, 4, 8, 8, 1, 9, 1, 6, 8, 14, 4, 8, 11, 7, 3, 9, 14,
+            4, 8,
+        ],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 7,
+            max_depth: 11,
+            suffix_offset: 11,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 6,
+            seconds_per_day: 0.2,
+            max_idle_seconds: 0.75,
+            avatar_max_speed: 480.0,
+            avatar_size: 1.0,
+            gutter: 0.0,
+            fragment_speed: 1.5,
+            bot_travel: BotTravel::Fade,
+            uncapped_walk: true,
+            shared_bot: false,
+        },
+        names: Names {
+            labels: (0..40).map(|i| format!("R{i}")).collect(),
+            segments: (0..15).map(|i| format!("s{i}")).collect(),
+            authors: (0..13).map(|i| format!("A{i}")).collect(),
+        },
+        simultaneous_births: false,
+        window_seconds: Some(3.5),
+        max_reorder_lag: u32::MAX,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+    replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
+}
