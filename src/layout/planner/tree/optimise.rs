@@ -232,7 +232,18 @@ pub(super) fn solve(
     opening: (f64, f64),
     deadline: Option<Instant>,
 ) -> Option<Vec<DVec2>> {
-    let mut sites = fan::seed(tree, radii, opening.0, opening.1);
+    let seed = fan::seed(tree, radii, opening.0, opening.1);
+    solve_from(tree, radii, aspect, seed, deadline)
+}
+
+/// Relaxes a certified arrangement of the sites towards the smallest box of `aspect`.
+fn solve_from(
+    tree: &Topology<'_>,
+    radii: &[f64],
+    aspect: DVec2,
+    mut sites: Vec<DVec2>,
+    deadline: Option<Instant>,
+) -> Option<Vec<DVec2>> {
     let cost = Cost::new(tree, radii, aspect, &sites);
     let height = 3.9
         * (radii.iter().map(|x| x * x).sum::<f64>() / aspect.element_product()).sqrt();
