@@ -87,6 +87,8 @@ pub(crate) struct Packing {
     content_scales: Arc<[f32]>,
     center_jumps: Arc<[(usize, Vec2)]>,
     refits: refit::Tracks,
+    // The content tick each commit applies at, which keys the refit plan.
+    commits: Arc<[u64]>,
     exits: Arc<[Option<crate::model::RepositoryExit>]>,
 }
 
@@ -259,7 +261,7 @@ impl Packing {
 
         let (rotated,) = retained_fields!(self, Packing {
             rotated;
-            gutter_scale, growth, lifecycle, labels, inputs, samples, exits, content_scales, center_jumps, refits,
+            gutter_scale, growth, lifecycle, labels, inputs, samples, exits, content_scales, center_jumps, refits, commits,
         });
         buffer_bytes::<bool>(rotated.capacity())
     }
@@ -409,6 +411,7 @@ impl Packing {
             content_scales: Arc::default(),
             center_jumps: Arc::default(),
             refits: refit::Tracks::default(),
+            commits: Arc::default(),
             exits,
         };
         packing.rotated = rotations(&program, &packing.inputs);

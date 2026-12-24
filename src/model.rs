@@ -1647,20 +1647,7 @@ impl Simulation {
         self.trace.add_ticks(&mut self.tick_times);
         self.progress.report(Stage::Tiles, 0, 1);
         self.packing = self.compile_packing(samples, motion_memory, options)?;
-        let pacing = self.packing.pacing();
-        let paced = self.schedule.paced(&pacing);
-        let moved = pacing.has_pauses()
-            || !paced.commit_ticks().eq(self.schedule.commit_ticks());
-        self.schedule = paced;
-        self.clock = schedule::Clock::new(self.schedule.clone(), self.schedule.clone());
-        self.clock.set_pacing(pacing, self.packing.rebalances());
-        self.departures = self
-            .departures
-            .iter()
-            .map(|&time| self.clock.present(time))
-            .collect();
-        self.finals =
-            lifecycle::finals(&self.events, &self.schedule.starts, &self.departures);
+        let moved = self.pace();
         if moved {
             // Pacing moves commits on the content clock, so the survey is taken
             // again from the replay that playback runs.
@@ -1698,6 +1685,28 @@ impl Simulation {
         self.state.layout.follow_releases(releases.into());
         self.initial = self.state.0.clone();
         Ok(snapshots)
+    }
+
+    /// Paces the schedule to the tile plan and returns whether that moved a commit.
+    fn pace(&mut self) -> bool {
+        let pacing = self.packing.pacing();
+        let paced = self.schedule.paced(&pacing);
+        let moved = pacing.has_pauses()
+            || !paced.commit_ticks().eq(self.schedule.commit_ticks());
+        self.schedule = paced;
+        self.clock = schedule::Clock::new(self.schedule.clone(), self.schedule.clone());
+        self.clock.set_pacing(pacing, self.packing.rebalances());
+        let commits = self.schedule.commit_ticks();
+        self.packing
+            .set_commits(commits.map(|tick| self.clock.rows(tick).1).collect());
+        self.departures = self
+            .departures
+            .iter()
+            .map(|&time| self.clock.present(time))
+            .collect();
+        self.finals =
+            lifecycle::finals(&self.events, &self.schedule.starts, &self.departures);
+        moved
     }
 
     /// Replays `ticks` of layout, running `each` after every tick. Returns the survey
@@ -2222,9 +2231,7 @@ impl Simulation {
         }
         self.tick_times.laps.end(Phase::TickEvents);
         // A waiting commit holds the content clock on its own tick before it applies.
-        let due = self.schedule.commit_ticks().nth(state.next_event);
-        let waits = due.is_some_and(|due| self.clock.rows(due).1 <= content);
-        let shown = content - u64::from(waits && content > 0);
+        let shown = self.packing.shown(content, state.next_event);
         let dt = tick_seconds();
         state.layout.release_through(shown);
         state.layout.sample_plan(plan_time, dt);

@@ -1912,3 +1912,51 @@ fn a_seated_avatar_rides_a_tile_edge_that_outruns_its_walking_speed() {
     let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
     replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
 }
+
+/// Windowed planning starts each window from files that the window before left
+/// waiting on a release.
+#[test]
+fn a_later_window_frees_the_slots_the_window_before_held() {
+    let history = History {
+        repositories: 13,
+        files_per_repo: 11,
+        skew: Skew::Dominant,
+        archive: 4,
+        shared_contributor: false,
+        writes: vec![
+            10, 3, 8, 0, 1, 4, 8, 0, 9, 11, 2, 10, 4, 15, 13, 12, 7, 14, 7, 13, 8, 10,
+            12, 12, 10, 4, 2, 8, 9, 5, 11, 10, 6, 5, 6, 14, 7, 7, 11, 12, 0, 7, 6, 14,
+            5, 7,
+        ],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 11,
+            max_depth: 2,
+            suffix_offset: 0,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 4,
+            seconds_per_day: 0.25,
+            max_idle_seconds: 0.75,
+            avatar_max_speed: 480.0,
+            avatar_size: 1.0,
+            gutter: 12.0,
+            fragment_speed: 1.0,
+            bot_travel: BotTravel::Walk,
+            uncapped_walk: false,
+            shared_bot: false,
+        },
+        names: Names {
+            labels: (0..40).map(|i| format!("R{i}")).collect(),
+            segments: (0..5).map(|i| format!("s{i}")).collect(),
+            authors: (0..10).map(|i| format!("A{i}")).collect(),
+        },
+        simultaneous_births: true,
+        window_seconds: Some(3.5),
+        max_reorder_lag: 0,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+    replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
+}

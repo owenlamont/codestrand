@@ -1832,6 +1832,18 @@ impl Packing {
         !self.refits.is_empty()
     }
 
+    /// Records the content tick each commit applies at.
+    pub(crate) fn set_commits(&mut self, ticks: Arc<[u64]>) {
+        self.commits = ticks;
+    }
+
+    /// The content tick shown at content tick `content` while commit `next` has yet
+    /// to apply: a commit that waits holds the layout on the tick before its own.
+    pub(crate) fn shown(&self, content: u64, next: usize) -> u64 {
+        let due = self.commits.get(next);
+        due.map_or(content, |due| content.min(due.saturating_sub(1)))
+    }
+
     pub(crate) fn apply_refits(
         &self,
         layout: &mut Layout,
