@@ -1899,7 +1899,7 @@ fn arrivals_keep_their_rays_while_a_turning_repository_shrinks_its_files() {
 }
 
 #[test]
-fn a_refit_is_skipped_when_playback_has_not_reached_its_departing_pose() {
+fn a_deep_tree_keeps_its_poses_through_changing_ranks() {
     replay_changing_ranks(TreeShape {
         branches: 15,
         max_depth: 5,

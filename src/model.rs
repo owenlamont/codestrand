@@ -1669,7 +1669,7 @@ impl Simulation {
             self.packing.motion_bytes(),
         )?;
         self.packing.plan_refits(
-            survey,
+            &survey,
             &self.state.layout,
             self.state.geometry,
             options.planning_time,
@@ -1722,8 +1722,7 @@ impl Simulation {
         crate::layout::packing::Survey,
         Vec<(u64, crate::layout::Release)>,
     ) {
-        let mut survey =
-            crate::layout::packing::Survey::new(self.layout(), memory, REGION_BATCH);
+        let mut survey = crate::layout::packing::Survey::new(self.layout(), memory);
         survey.observe(self.layout(), 0);
         let files = self.file_motion(FileMotion::Glide);
         let mut releases = Vec::new();
@@ -1757,6 +1756,8 @@ impl Simulation {
         self.state.avatar_max_speed =
             options.avatar_max_speed * self.state.field_growth;
         self.state.field = self.packing.field();
+        self.packing
+            .apply_refits(&mut self.state.layout, 0, FileMotion::Advance);
         if let Some((regions, offsets, scales)) = self.packing.sample(0) {
             self.state.layout.place_regions(
                 regions,

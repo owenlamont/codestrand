@@ -1,27 +1,21 @@
 //! Resize a settled tree without changing ownership, slot identity or branch order.
 use super::{Packing, Tile, fit};
 use crate::layout::{
-    Dir, GLYPH_SCALE, Layout, MAX_ACCELERATION, MAX_SPEED, NODE_RADIUS, outline,
+    Dir, GLYPH_SCALE, Layout, MAX_ACCELERATION, MAX_SPEED, NODE_RADIUS,
 };
 use glam::Vec2;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
-mod balance;
-#[cfg_attr(not(test), expect(dead_code, reason = "the epoch planner takes over"))]
+mod epoch;
 mod history;
 mod proof;
-#[cfg_attr(not(test), expect(dead_code, reason = "the epoch planner takes over"))]
 mod route;
 mod schedule;
 #[cfg(test)]
 pub(crate) mod script;
 mod search;
-#[cfg_attr(not(test), expect(dead_code, reason = "the epoch planner takes over"))]
 mod track;
-pub(crate) use schedule::Survey;
+pub(crate) use history::Survey;
 pub(super) use schedule::Tracks;
 
 const HALF: f32 = crate::theme::GLYPH_WIDTH * GLYPH_SCALE * 0.5;
@@ -74,24 +68,6 @@ impl Slots {
             Some(ids) => ids.binary_search(&slot),
         }
     }
-
-    fn with(&self, files: usize, slot: usize) -> Self {
-        if self.0.is_none() && slot == files {
-            return Self(None);
-        }
-        let mut ids: Vec<_> = (0..files).map(|i| self.index(i)).collect();
-        let at = ids.partition_point(|&id| id < slot);
-        ids.insert(at, slot);
-        Self(Some(ids.into()))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Site {
-    id: usize,
-    point: Vec2,
-    files: usize,
-    slots: Slots,
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +80,13 @@ struct Cell {
     offsets: Box<[Vec2]>,
 }
 
+impl Cell {
+    fn offset(&self, slot: usize) -> Option<Vec2> {
+        let index = self.slots.position(self.offsets.len(), slot).ok()?;
+        Some(self.offsets[index])
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Pose {
     cells: Box<[Cell]>,
@@ -113,6 +96,24 @@ pub(super) struct Pose {
 }
 
 impl Pose {
+    fn holds(&self, roster: &history::Roster) -> bool {
+        roster.0.iter().all(|(dir, slots)| {
+            let index = self.cells.binary_search_by_key(dir, |cell| cell.id);
+            index.is_ok_and(|index| {
+                let cell = &self.cells[index];
+                slots.iter().all(|&slot| cell.offset(slot).is_some())
+            })
+        })
+    }
+
+    fn bytes(&self) -> u128 {
+        let cell = |cell: &Cell| {
+            let ids = cell.slots.0.as_ref().map_or(0, |ids| size_of_val(&**ids));
+            size_of::<Cell>() + size_of_val(&*cell.offsets) + ids
+        };
+        (size_of::<Self>() + self.cells.iter().map(cell).sum::<usize>()) as u128
+    }
+
     /// The directories and slots `roster` names, all of which this pose holds.
     fn restricted(&self, roster: &history::Roster) -> Self {
         let place = |dir: usize| {
@@ -128,8 +129,7 @@ impl Pose {
                 .expect("a pose holds every directory it shows");
             let cell = &self.cells[index];
             let offset = |&slot: &usize| {
-                let at = cell.slots.position(cell.offsets.len(), slot);
-                cell.offsets[at.expect("a pose holds every slot it shows")]
+                cell.offset(slot).expect("a pose holds every slot it shows")
             };
             Cell {
                 id: cell.id,
@@ -140,30 +140,6 @@ impl Pose {
             }
         });
         Self::new(cells.collect(), self.scale)
-    }
-
-    fn capture(layout: &Layout, sites: &[Site], scale: f32) -> Self {
-        let cells = sites
-            .iter()
-            .map(|site| {
-                let dir = layout.dir(site.id);
-                let parent = dir.parent.map(|id| {
-                    sites
-                        .binary_search_by_key(&id, |s| s.id)
-                        .expect("active parent")
-                });
-                Cell {
-                    id: site.id,
-                    parent,
-                    point: site.point,
-                    slots: site.slots.clone(),
-                    offsets: (0..site.files)
-                        .map(|k| dir.grid.offset(site.slots.index(k)))
-                        .collect(),
-                }
-            })
-            .collect();
-        Self::new(cells, scale)
     }
 
     fn new(cells: Box<[Cell]>, scale: f32) -> Self {
@@ -187,105 +163,8 @@ impl Pose {
         }
     }
 
-    /// The same sites with files `factor` times smaller.
-    fn shrunk(&self, factor: f32) -> Self {
-        Self::new(self.cells.clone(), self.scale / factor)
-    }
-
     fn center(&self) -> Vec2 {
         self.low.midpoint(self.high)
-    }
-
-    /// The base at `sites` and `scale` over this pose's slots, including those since
-    /// emptied.
-    fn rebased(&self, layout: &Layout, sites: &[Site], scale: f32) -> Self {
-        let cells = self
-            .cells
-            .iter()
-            .zip(sites)
-            .map(|(cell, site)| {
-                debug_assert_eq!(cell.id, site.id);
-                let grid = &layout.dir(cell.id).grid;
-                Cell {
-                    id: cell.id,
-                    parent: cell.parent,
-                    point: site.point,
-                    slots: cell.slots.clone(),
-                    offsets: (0..cell.offsets.len())
-                        .map(|k| grid.offset(cell.slots.index(k)))
-                        .collect(),
-                }
-            })
-            .collect();
-        Self::new(cells, scale)
-    }
-
-    /// These sites holding the slots of `other`: each file at its offset here, or
-    /// at `other`'s where this pose has no such slot.
-    fn like(&self, other: &Self) -> Self {
-        let cells = self.cells.iter().zip(&other.cells).map(|(cell, wanted)| {
-            debug_assert_eq!(cell.id, wanted.id);
-            let offset = |k: usize| {
-                let held = cell
-                    .slots
-                    .position(cell.offsets.len(), wanted.slots.index(k));
-                held.map_or(wanted.offsets[k], |index| cell.offsets[index])
-            };
-            Cell {
-                id: cell.id,
-                parent: cell.parent,
-                point: cell.point,
-                slots: wanted.slots.clone(),
-                offsets: (0..wanted.offsets.len()).map(offset).collect(),
-            }
-        });
-        Self::new(cells.collect(), self.scale)
-    }
-
-    /// This pose without the slots `keep` rejects, inside the same outline.
-    fn pruned(&self, mut keep: impl FnMut(usize, usize) -> bool) -> Option<Self> {
-        let mut changed = false;
-        let cells = self
-            .cells
-            .iter()
-            .enumerate()
-            .map(|(site, cell)| {
-                let files = cell.offsets.len();
-                let kept: Vec<_> = (0..files)
-                    .filter(|&k| keep(site, cell.slots.index(k)))
-                    .collect();
-                if kept.len() == files {
-                    return cell.clone();
-                }
-                changed = true;
-                Cell {
-                    id: cell.id,
-                    parent: cell.parent,
-                    point: cell.point,
-                    slots: Slots(Some(
-                        kept.iter().map(|&k| cell.slots.index(k)).collect(),
-                    )),
-                    offsets: kept.iter().map(|&k| cell.offsets[k]).collect(),
-                }
-            })
-            .collect();
-        changed.then_some(Self { cells, ..*self })
-    }
-
-    fn insert(&mut self, site: usize, slot: usize, offset: Vec2) {
-        let cell = &mut self.cells[site];
-        let files = cell.offsets.len();
-        let at = cell
-            .slots
-            .position(files, slot)
-            .expect_err("a slot the pose lacks");
-        let mut offsets = std::mem::take(&mut cell.offsets).into_vec();
-        offsets.insert(at, offset);
-        cell.offsets = offsets.into();
-        cell.slots = cell.slots.with(files, slot);
-        let point = cell.point + offset * self.scale;
-        self.low = self.low.min(point - HALF * self.scale);
-        self.high = self.high.max(point + HALF * self.scale);
     }
 
     /// The ticks a move to `other` takes.
@@ -309,7 +188,7 @@ impl Pose {
         let seconds = (1.5 * length / MAX_SPEED)
             .max((6.0 * length / MAX_ACCELERATION).sqrt())
             .max(crate::layout::slot_duration(0.0));
-        usize::try_from(crate::model::Time::seconds(seconds).ticks(true))
+        usize::try_from((crate::model::Time::ZERO + seconds).ticks(true))
             .expect("bounded refit")
     }
 
@@ -323,7 +202,6 @@ impl Pose {
             let dir = &mut layout.dirs[a.id];
             layout.refitted.push((a.id, dir.position, dir.file_scale));
             dir.position = a.point.lerp(b.point, eased);
-            // A pose keeps the scale it left with until it returns to its base's.
             dir.file_scale = self.scale + (to.scale - self.scale) * eased;
             if !files {
                 continue;
@@ -361,19 +239,6 @@ impl Pose {
 
 #[cfg(test)]
 impl Pose {
-    pub(super) fn settled(layout: &Layout) -> Self {
-        let sites: Vec<_> = layout
-            .dirs()
-            .map(|(id, dir)| Site {
-                id,
-                point: dir.position,
-                files: dir.files,
-                slots: Slots::capture(dir),
-            })
-            .collect();
-        Self::capture(layout, &sites, layout.dir(sites[0].id).file_scale)
-    }
-
     pub(super) fn show(&self, layout: &mut Layout) {
         layout.remove_offsets();
         layout.restore_refits();

@@ -1,5 +1,9 @@
+mod arrange;
 mod bands;
 mod cells;
+pub(in crate::layout) use arrange::{
+    Arrangement, Branches, Effort, Trail, beside, crowding, seated,
+};
 pub(super) use bands::Bands;
 mod fan;
 mod geometry;
@@ -11,7 +15,6 @@ use glam::{DVec2, Vec2};
 use num_traits::ToPrimitive;
 use std::{sync::Arc, time::Instant};
 
-pub(in crate::layout) use geometry::edge_normal;
 pub(in crate::layout) const MAX_SEARCH_SITES: usize = 192;
 pub(in crate::layout) const MAX_SEARCH_FILES: usize = 8192;
 const PITCH: f32 = 0.69;
@@ -70,24 +73,6 @@ impl Grid {
         self.slots
             .get(slot)
             .map_or_else(|| cells::lattice(slot).as_vec2() * PITCH, |s| s.offset)
-    }
-
-    pub(in crate::layout) fn candidates(
-        &self,
-        files: usize,
-    ) -> impl Iterator<Item = Vec2> {
-        let side = files.isqrt() + 3;
-        let count = if self.lanes.is_some() {
-            2 * side * (2 * side + 1)
-        } else {
-            4 * files + 16
-        };
-        (0..count).map(move |i| {
-            self.lanes.map_or_else(
-                || cells::lattice(i).as_vec2() * PITCH,
-                |lanes| lanes.refit_offset(i, side),
-            )
-        })
     }
 
     pub(super) fn reach(&self, files: usize) -> f32 {
@@ -289,6 +274,15 @@ pub(in crate::layout) fn refine_current(
     }
 }
 
+/// The radius, in slots, of a disc that stands in for `files` files.
+fn radius(files: usize) -> f64 {
+    if files == 0 {
+        0.72
+    } else {
+        0.56 * geometry::count(files).sqrt() + 0.77
+    }
+}
+
 fn choose(
     tree: &geometry::Topology<'_>,
     counts: &[usize],
@@ -306,16 +300,7 @@ fn choose(
         );
         return None;
     }
-    let radii: Vec<_> = counts
-        .iter()
-        .map(|&n| {
-            if n == 0 {
-                0.72
-            } else {
-                0.56 * geometry::count(n).sqrt() + 0.77
-            }
-        })
-        .collect();
+    let radii: Vec<_> = counts.iter().map(|&n| radius(n)).collect();
     let aspect = DVec2::new(f64::from(target), 1.0);
     let mut best: Option<Candidate> = None;
     let landscape = 16.0 / 9.0;

@@ -59,10 +59,13 @@ fn descent(gradient: &Pose, history: &mut VecDeque<Step>) -> Pose {
     direction
 }
 
+/// Descends `cost` from `pose`. `mend` makes a trial step from the first pose to the
+/// second legal, or refuses it.
 pub(super) fn minimise(
     pose: &mut Pose,
     iterations: usize,
     deadline: Option<Instant>,
+    mend: impl Fn(&Pose, &mut Pose) -> bool,
     cost: impl Fn(&Pose, &mut Pose) -> f64,
 ) {
     let mut history = VecDeque::with_capacity(10);
@@ -81,6 +84,10 @@ pub(super) fn minimise(
         for _ in 0..18 {
             trial.clone_from(pose);
             trial.add(&direction, -length);
+            if !mend(pose, &mut trial) {
+                length *= 0.5;
+                continue;
+            }
             let proposal = cost(&trial, &mut next);
             if proposal < value - 1.0e-4 * length * slope {
                 value = proposal;

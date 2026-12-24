@@ -972,10 +972,12 @@ mod tests {
         render(&output, (app, target), Some(70), 5, None, None).unwrap();
         for index in 0..70 {
             let theme = usize::try_from(index / 10).unwrap();
-            assert_eq!(
-                corner(&output, index),
-                references[theme],
-                "{} must replace the previous camera target at frame {index}",
+            let (shown, ground) = (corner(&output, index), references[theme]);
+            // Glow from files standing near the corner may reach it.
+            assert!(
+                (0..3).all(|c| shown[c].abs_diff(ground[c]) <= 2),
+                "{} must replace the previous camera target at frame {index}: \
+                 {shown:?} against {ground:?}",
                 ThemeName::ALL[theme].title()
             );
         }

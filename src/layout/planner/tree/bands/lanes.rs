@@ -25,21 +25,6 @@ impl Lanes {
         NODE + HALF + 0.02 + x.to_f32().expect("column") * PITCH
     }
 
-    pub(in crate::layout::planner::tree) fn refit_offset(
-        self,
-        index: usize,
-        side: usize,
-    ) -> Vec2 {
-        let pair = index / 2;
-        let dx = Self::offset_x(pair / (2 * side + 1));
-        let row = (pair % (2 * side + 1)).to_f32().expect("row")
-            - side.to_f32().expect("side");
-        self.axes(Vec2::new(
-            if index.is_multiple_of(2) { dx } else { -dx },
-            row * PITCH,
-        ))
-    }
-
     pub(in crate::layout::planner::tree) fn offset(self, slot: usize) -> Vec2 {
         let (ring, pair) = self.indices(slot);
         let cols = self.columns;

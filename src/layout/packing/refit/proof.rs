@@ -121,7 +121,7 @@ impl Pose {
         let first = self.paths(&mid);
         let second = mid.paths(end);
         for (i, cell) in self.cells.iter().enumerate() {
-            if super::search::expired(deadline) {
+            if crate::layout::planner::expired(deadline) {
                 return None;
             }
             if cell.offsets.is_empty()
@@ -140,31 +140,12 @@ impl Pose {
                     continue;
                 }
                 mid.cells[i].offsets[k] = detours(p)
-                    .take_while(|_| !super::search::expired(deadline))
+                    .take_while(|_| !crate::layout::planner::expired(deadline))
                     .find(|&q| allowed(q))?;
             }
         }
         let mid = Self::new(mid.cells, scale);
         (self.reaches(&mid, deadline) && mid.reaches(end, deadline)).then_some(mid)
-    }
-
-    /// Whether a file joining cell `owner` at `offset` stays owned and clear of edges
-    /// from `progress` along the move to `to`.
-    pub(super) fn admits(
-        &self,
-        to: &Self,
-        progress: f32,
-        owner: usize,
-        offset: glam::Vec2,
-    ) -> bool {
-        let eased = progress * progress * (3.0 - 2.0 * progress);
-        let sites: Vec<Path> = self
-            .cells
-            .iter()
-            .zip(&to.cells)
-            .map(|(a, b)| [a.point.lerp(b.point, eased).as_dvec2(), b.point.as_dvec2()])
-            .collect();
-        self.slot_clear(&sites, owner, [offset; 2], to.scale)
     }
 
     fn paths(&self, other: &Self) -> Vec<Path> {
@@ -206,7 +187,7 @@ impl Pose {
             f64::from(2.0 * super::NODE_RADIUS * self.scale.max(other.scale));
         let mut edges = Vec::new();
         for (i, cell) in self.cells.iter().enumerate() {
-            if super::search::expired(deadline) {
+            if crate::layout::planner::expired(deadline) {
                 return false;
             }
             // Ownership proofs cover files only, so sites need their own separation.
@@ -234,81 +215,9 @@ impl Pose {
 
         self.cells.iter().enumerate().all(|(i, cell)| {
             cell.offsets.is_empty()
-                || !super::search::expired(deadline)
+                || !crate::layout::planner::expired(deadline)
                     && self.cell_clear(other, &sites, i)
         })
-    }
-
-    /// Whether cell `new` stands clear among the cells `seated`: apart from every
-    /// site, its edge crossing none, and each side's files owned and off the other's
-    /// edge.
-    pub(super) fn seats(&self, new: usize, seated: &[bool]) -> bool {
-        let paths = self.paths(self);
-        let sites = &paths;
-        let half = [f64::from(HALF * self.scale); 2];
-        let diameter = f64::from(2.0 * super::NODE_RADIUS * self.scale);
-        let Some(parent) = self.cells[new].parent else {
-            return false;
-        };
-        let edge = |ids: [usize; 2]| Edge {
-            ids,
-            from: ids.map(|j| sites[j][0]),
-            to: ids.map(|j| sites[j][1]),
-        };
-        let stem = edge([parent, new]);
-        let files = |i: usize| {
-            self.cells[i].offsets.iter().map(move |&p| {
-                let p = (p * self.scale).as_dvec2();
-                ([p; 2], [sites[i][0] + p; 2])
-            })
-        };
-        stem.nondegenerate()
-            && self.cells.iter().enumerate().all(|(j, rival)| {
-                if j == new || !seated[j] {
-                    return true;
-                }
-                let axis = difference(sites[j], sites[new]);
-                let back = difference(sites[new], sites[j]);
-                shortest_squared(axis) >= diameter * diameter
-                    && rival
-                        .parent
-                        .is_none_or(|k| stem.separated(edge([k, j]), SPLITS))
-                    && files(new).all(|(offset, file)| {
-                        owned(axis, offset, half, SPLITS)
-                            && rival.parent.is_none_or(|k| {
-                                k == new
-                                    || clear(sites[j], sites[k], file, half, SPLITS)
-                            })
-                    })
-                    && files(j).all(|(offset, file)| {
-                        owned(back, offset, half, SPLITS)
-                            && (parent == j
-                                || clear(sites[new], sites[parent], file, half, SPLITS))
-                    })
-            })
-    }
-
-    /// Whether the seated branches around cell `around` turn in the same cyclic order
-    /// as in `base`.
-    pub(super) fn ordered(&self, base: &Self, around: usize, seated: &[bool]) -> bool {
-        let mut fan: Vec<usize> = self.cells[around].parent.into_iter().collect();
-        fan.extend(
-            (0..self.cells.len())
-                .filter(|&i| seated[i] && self.cells[i].parent == Some(around)),
-        );
-        let turn = |pose: &Self| {
-            let mut fan = fan.clone();
-            let angle = |i: usize| {
-                let ray = pose.cells[i].point - pose.cells[around].point;
-                ray.y.atan2(ray.x)
-            };
-            fan.sort_by(|&a, &b| angle(a).total_cmp(&angle(b)));
-            let first = fan.iter().copied().min();
-            let least = fan.iter().position(|&i| Some(i) == first);
-            fan.rotate_left(least.unwrap_or(0));
-            fan
-        };
-        turn(self) == turn(base)
     }
 
     fn cell_clear(&self, other: &Self, sites: &[Path], i: usize) -> bool {

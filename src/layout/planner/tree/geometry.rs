@@ -37,22 +37,58 @@ impl<'a> Topology<'a> {
     }
 
     fn ordered(&self, sites: &[DVec2]) -> bool {
-        (0..sites.len()).all(|i| {
-            let mut ring = self.neighbours(i);
-            let Some(first) = ring.next() else {
-                return true;
-            };
-            let axis = sites[first] - sites[i];
-            let mut previous = 0.0;
-            ring.all(|neighbour| {
-                let turn = axis
-                    .angle_to(sites[neighbour] - sites[i])
-                    .rem_euclid(std::f64::consts::TAU);
-                let follows = turn > previous;
-                previous = turn;
-                follows
-            })
+        (0..sites.len()).all(|i| self.turns(i, sites))
+    }
+
+    /// Whether the branches at `i` stand in their turning order.
+    fn turns(&self, i: usize, sites: &[DVec2]) -> bool {
+        let mut ring = self.neighbours(i);
+        let Some(first) = ring.next() else {
+            return true;
+        };
+        let axis = sites[first] - sites[i];
+        let mut previous = 0.0;
+        ring.all(|neighbour| {
+            let turn = axis
+                .angle_to(sites[neighbour] - sites[i])
+                .rem_euclid(std::f64::consts::TAU);
+            let follows = turn > previous;
+            previous = turn;
+            follows
         })
+    }
+
+    /// Puts sites of `to` back where they are in the certified `from` until no edge
+    /// crosses another.
+    pub(super) fn mended(&self, from: &[DVec2], to: &mut [DVec2]) -> bool {
+        for _ in 0..4 {
+            if self.certified(to) {
+                return true;
+            }
+            for i in self.tangled(to) {
+                to[i] = from[i];
+            }
+        }
+        self.certified(to)
+    }
+
+    /// The sites that keep `sites` from being certified.
+    fn tangled(&self, sites: &[DVec2]) -> Vec<usize> {
+        let mut found = Vec::new();
+        for i in 0..sites.len() {
+            if !self.turns(i, sites) {
+                found.push(i);
+                found.extend(self.neighbours(i));
+            }
+        }
+        for (a, b) in self.edges() {
+            for (i, j) in self.edges().take(b - 1) {
+                if !disjoint((a, b), (i, j), sites) {
+                    found.extend([a, b, i, j]);
+                }
+            }
+        }
+        found
     }
 
     pub(super) fn certified(&self, sites: &[DVec2]) -> bool {
@@ -92,11 +128,7 @@ fn separate(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
 
 // Endpoint cells protect slots that project beyond a segment, so only an interior
 // projection adds a half-plane.
-pub(in crate::layout) fn edge_normal(
-    site: DVec2,
-    from: DVec2,
-    to: DVec2,
-) -> Option<DVec2> {
+pub(super) fn edge_normal(site: DVec2, from: DVec2, to: DVec2) -> Option<DVec2> {
     let edge = to - from;
     let along = (site - from).dot(edge);
     if along <= 0.0 || along >= edge.length_squared() {

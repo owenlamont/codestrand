@@ -1,0 +1,995 @@
+//! Solves one repository's tree afresh as its history changes, and moves between solves.
+use super::{
+    Cell, Pose, Slots, Target, Vec2,
+    history::{Life, Roster},
+    route::Route,
+    schedule::Resize,
+    track::{Leg, Mark, Track},
+};
+use crate::layout::{
+    Layout,
+    planner::{
+        Arrangement, Branches, Effort, MAX_SEARCH_FILES, Trail, beside, crowding,
+        expired, seated,
+    },
+};
+use num_traits::ToPrimitive;
+use rayon::prelude::*;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// Changes closer together than this many ticks share one solve.
+const SHORTEST: usize = 300;
+/// The most ticks one solve stands for.
+const LONGEST: usize = 3_600;
+/// The gain in glyph size that earns a move nothing else forces.
+const GAIN: f32 = 1.03;
+/// A burst seated below this share of the best solve asks for more work.
+const SEATED: f32 = 0.8;
+/// Shrinking files on the way costs as much as showing them that small for this many
+/// ticks.
+const DIP: usize = 600;
+/// Candidates routed, best first.
+const ROUTED: usize = 48;
+
+/// Why a repository keeps its base layout for the whole playback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cause {
+    Size,
+    Memory,
+    /// No certified way seats what arrives at this tick.
+    Unseated(usize),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Stats {
+    pub(super) epochs: usize,
+    pub(super) solves: usize,
+    pub(super) legs: usize,
+    pub(super) moves: usize,
+    pub(super) merged: usize,
+    pub(super) shrunk: usize,
+    /// Solves the time limit cut short.
+    pub(super) timed: usize,
+    pub(super) longest: usize,
+}
+
+impl Stats {
+    pub(super) fn include(&mut self, other: Self) {
+        self.epochs += other.epochs;
+        self.solves += other.solves;
+        self.legs += other.legs;
+        self.moves += other.moves;
+        self.merged += other.merged;
+        self.shrunk += other.shrunk;
+        self.timed += other.timed;
+        self.longest = self.longest.max(other.longest);
+    }
+}
+
+impl std::fmt::Display for Stats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "epochs={} solves={} legs={} moves={} merged={} shrunk={} time_limits={} longest_ticks={}",
+            self.epochs,
+            self.solves,
+            self.legs,
+            self.moves,
+            self.merged,
+            self.shrunk,
+            self.timed,
+            self.longest,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Planner<'a> {
+    pub(super) layout: &'a Layout,
+    pub(super) lives: &'a [Life],
+    pub(super) tiles: &'a [Resize],
+    /// Fits a pose to a tile, whose own tile is not used.
+    pub(super) target: Target,
+    /// The first tick after playback.
+    pub(super) end: usize,
+    /// The tick from which nothing may move.
+    pub(super) exit: usize,
+    pub(super) limit: Option<Duration>,
+    pub(super) bytes: u128,
+}
+
+/// The span of ticks one solve stands for: up to `stop`, exclusive.
+#[derive(Clone, Copy)]
+struct Epoch {
+    start: usize,
+    stop: usize,
+    /// The first tick the solve need not hold.
+    until: usize,
+}
+
+enum Step {
+    /// Everything stays, with newcomers seated beside it.
+    Hold(Pose),
+    /// Newcomers sit beside the held pose, which leaves when it likes.
+    Late {
+        held: Pose,
+        route: Route,
+        to: Pose,
+        depart: usize,
+    },
+    /// A move that lands before the epoch starts.
+    Land {
+        route: Route,
+        to: Pose,
+        depart: usize,
+    },
+}
+
+struct Decision {
+    step: Step,
+    /// The glyph size it settles at.
+    glyph: f32,
+}
+
+#[derive(Default)]
+struct Chosen {
+    decision: Option<Decision>,
+    /// The largest glyph any solve reached, whether or not a move leads there.
+    best: f32,
+    /// Whether something arrives that the pose before has no room for.
+    forced: bool,
+    /// Whether the time limit cut the solve short.
+    timed: bool,
+}
+
+impl Chosen {
+    fn glyph(&self) -> f32 {
+        self.decision
+            .as_ref()
+            .map_or(0.0, |decision| decision.glyph)
+    }
+
+    fn seated(&self) -> bool {
+        self.decision.is_some() && self.glyph() >= SEATED * self.best
+    }
+}
+
+/// What an epoch must hold, and the tree it hangs on.
+struct Scene {
+    roster: Roster,
+    children: Vec<Vec<usize>>,
+    counts: Vec<usize>,
+    target: Target,
+    /// The tick up to which a pose taken now is likely to last.
+    lasts: usize,
+}
+
+impl Scene {
+    fn aspect(&self) -> f32 {
+        let size = self.target.size();
+        size.x / size.y
+    }
+
+    fn pose(
+        &self,
+        points: impl Iterator<Item = Vec2>,
+        offsets: Vec<Box<[Vec2]>>,
+        scale: f32,
+    ) -> Pose {
+        let mut parents = vec![None; self.children.len()];
+        for (parent, children) in self.children.iter().enumerate() {
+            for &child in children {
+                parents[child] = Some(parent);
+            }
+        }
+        let cells = points.zip(offsets).zip(parents).zip(&self.roster.0);
+        let cells = cells.map(|(((point, offsets), parent), (id, slots))| Cell {
+            id: *id,
+            parent,
+            point,
+            slots: Slots::listed(slots),
+            offsets,
+        });
+        Pose::new(cells.collect(), scale)
+    }
+
+    /// Each directory's cell in `pose`, where that has one.
+    fn cells<'p>(&self, pose: &'p Pose) -> Vec<Option<&'p Cell>> {
+        let cell = |(id, _): &(usize, Vec<usize>)| {
+            let index = pose.cells.binary_search_by_key(id, |cell| cell.id).ok()?;
+            Some(&pose.cells[index])
+        };
+        self.roster.0.iter().map(cell).collect()
+    }
+
+    fn newborn(&self, pose: &Pose) -> bool {
+        self.cells(pose).iter().any(Option::is_none)
+    }
+
+    /// `pose` with everything new seated where there is room, its files shrunk until
+    /// all stand clear. `None` when no size of file would do.
+    fn held(&self, pose: &Pose) -> Option<Pose> {
+        if pose.holds(&self.roster) {
+            return Some(pose.restricted(&self.roster));
+        }
+        let cells = self.cells(pose);
+        let points: Vec<_> = cells
+            .iter()
+            .map(|cell| cell.map(|cell| cell.point / pose.scale))
+            .collect();
+        let points = seated(&self.children, &points);
+        let slots: Vec<Vec<Vec2>> = cells
+            .iter()
+            .zip(&self.roster.0)
+            .map(|(cell, (_, slots))| {
+                let settled = cell.map_or(&[][..], |cell| &cell.offsets);
+                let known: Vec<_> = slots.iter().map(|&s| (*cell)?.offset(s)).collect();
+                let missing = known.iter().filter(|slot| slot.is_none()).count();
+                let mut free = beside(settled, missing).into_iter();
+                known
+                    .into_iter()
+                    .map(|slot| slot.or_else(|| free.next()).expect("a free slot"))
+                    .collect()
+            })
+            .collect();
+        let arrangement = Arrangement {
+            points,
+            slots,
+            trail: Trail::new(),
+        };
+        let crowding = crowding(&self.children, &arrangement);
+        let sites = arrangement.points.iter().map(|&point| point * pose.scale);
+        // Clearance already leaves this much to spare.
+        let factor = if crowding > 1.001 { crowding } else { 1.0 };
+        let offsets = arrangement.slots.into_iter().map(Vec::into).collect();
+        let held = self.pose(sites, offsets, pose.scale / factor);
+        held.reaches(&held, None).then_some(held)
+    }
+
+    /// A way for all that `shown` names, past `trail` where nothing more direct is clear.
+    fn way(
+        &self,
+        from: &Pose,
+        (to, trail): (&Pose, &[Arc<[Vec2]>]),
+        shown: &Roster,
+        limit: usize,
+        deadline: Option<Instant>,
+    ) -> Option<Route> {
+        if !to.holds(shown) || !from.holds(shown) {
+            return None;
+        }
+        let [from, to] = [from, to].map(|pose| pose.restricted(shown));
+        let direct = from.way(&to, limit, deadline);
+        if direct.is_some() || trail.is_empty() {
+            return direct;
+        }
+        let row = |(id, _): &(usize, Vec<usize>)| {
+            let row = self.roster.0.binary_search_by_key(id, |row| row.0);
+            row.expect("a directory shown on the way")
+        };
+        let rows: Vec<_> = shown.0.iter().map(row).collect();
+        let sites = |step: &Arc<[Vec2]>| rows.iter().map(|&i| step[i]).collect();
+        let trail: Vec<Vec<Vec2>> = trail.iter().map(sites).collect();
+        from.along(&to, &trail, limit, deadline)
+    }
+
+    /// `arrangement` brought nearest `held`, each file of which keeps its slot.
+    fn goal(&self, arrangement: Arrangement, held: Option<&Pose>) -> Pose {
+        let Some(held) = held else {
+            let offsets = arrangement.slots.into_iter().map(Vec::into).collect();
+            return self.pose(arrangement.points.into_iter(), offsets, 1.0);
+        };
+        let cells = self.cells(held);
+        let both = || {
+            cells
+                .iter()
+                .zip(&arrangement.points)
+                .filter_map(|(cell, &point)| Some((cell.as_ref()?.point, point)))
+        };
+        let shift = both().map(|(from, to)| from - to).sum::<Vec2>()
+            / both().map(|_| 1.0).sum::<f32>().max(1.0);
+        let offsets = arrangement
+            .slots
+            .iter()
+            .zip(&cells)
+            .zip(&self.roster.0)
+            .map(|((offers, cell), (_, slots))| {
+                let known: Vec<_> =
+                    slots.iter().map(|&s| cell.as_ref()?.offset(s)).collect();
+                super::search::matched(&known, offers)
+            })
+            .collect();
+        let points = arrangement.points.iter().map(|&point| point + shift);
+        self.pose(points, offsets, 1.0)
+    }
+}
+
+/// A pose to move to.
+struct Goal {
+    /// Its glyph size on the epoch's tile.
+    glyph: f32,
+    pose: Pose,
+    /// The sites passed on a way there from the pose before, if one is known.
+    trail: Trail,
+}
+
+impl<'a> Planner<'a> {
+    pub(super) fn plan(&self, stats: &mut Stats) -> Result<Vec<Leg>, Cause> {
+        let files = self.lives.iter().filter(|life| life.slot.is_some());
+        let Some(mut start) = files.map(|life| life.from).min() else {
+            return Ok(Vec::new());
+        };
+        if self.tiles.is_empty() || start >= self.exit {
+            return Ok(Vec::new());
+        }
+        let mut track: Option<Track<'a>> = None;
+        // Each epoch's start and the track before it, for a later one to take it in.
+        let mut past: Vec<(usize, Option<Mark>)> = Vec::new();
+        while start < self.exit {
+            let deadline = self.limit.map(|limit| Instant::now() + limit);
+            let epoch = self.epoch(start, self.stop(start));
+            if let Some(current) = &mut track {
+                self.enter(current, &mut past, epoch, deadline, stats)?;
+                if current.bytes() > self.bytes {
+                    return Err(Cause::Memory);
+                }
+            } else {
+                track = Some(self.open(epoch, deadline, stats)?);
+                past.push((start, None));
+            }
+            start = epoch.stop;
+        }
+        let mut track = track.expect("an opening pose");
+        track.rest(self.end);
+        stats.epochs = past.len();
+        stats.legs = track.legs.len();
+        Ok(track.legs)
+    }
+
+    /// The most working memory planning takes: every candidate of one epoch at once,
+    /// over all the directories and slots the repository ever shows.
+    pub(super) fn scratch(&self) -> u128 {
+        const CANDIDATES: usize = 200;
+        // Gradient pairs and pairwise turns of the energy solves run on every thread.
+        let site = 24 * size_of::<Vec2>() * 16;
+        let each = size_of::<Cell>() + 4 * size_of::<Vec2>();
+        (self.lives.len() * (CANDIDATES * each / 4 + site)) as u128
+    }
+
+    fn epoch(&self, start: usize, stop: usize) -> Epoch {
+        let until = if stop >= self.exit { self.end } else { stop };
+        Epoch { start, stop, until }
+    }
+
+    /// The first change at least [`SHORTEST`] ticks after `start`, within [`LONGEST`].
+    fn stop(&self, start: usize) -> usize {
+        let dirs = self.lives.iter().filter(|life| life.slot.is_none());
+        dirs.flat_map(|life| [life.from, life.until.saturating_add(1)])
+            .chain(self.tiles.iter().map(|resize| resize.tick))
+            .filter(|&tick| tick >= start + SHORTEST)
+            .fold(start + LONGEST, usize::min)
+            .min(self.exit)
+    }
+
+    /// The earliest tick from which a move into `start` meets nothing more than one
+    /// leaving `lead` ticks before.
+    fn begin(&self, start: usize, landed: usize, lead: usize) -> usize {
+        let begin = start.saturating_sub(lead).max(landed);
+        let gone = self.lives.iter().filter(|life| life.until < begin);
+        gone.map(|life| life.until + 1)
+            .max()
+            .unwrap_or(0)
+            .max(landed)
+    }
+
+    fn scene(&self, begin: usize, epoch: Epoch) -> Result<Scene, Cause> {
+        let roster = Roster::during(self.lives, begin..=epoch.until - 1);
+        let counts: Vec<_> = roster.0.iter().map(|(_, slots)| slots.len()).collect();
+        if counts.iter().sum::<usize>() > MAX_SEARCH_FILES {
+            return Err(Cause::Size);
+        }
+        let mut children = vec![Vec::new(); counts.len()];
+        for (index, &(id, _)) in roster.0.iter().enumerate() {
+            if let Some(parent) = self.layout.dir(id).parent {
+                let parent = roster.0.binary_search_by_key(&parent, |row| row.0);
+                children[parent.expect("a shown directory's parent")].push(index);
+            }
+        }
+        // A pose outlives its epoch until something arrives that it has no room for.
+        let arrivals = self.lives.iter().filter(|life| life.slot.is_none());
+        let lasts = arrivals
+            .map(|life| life.from)
+            .filter(|&tick| tick >= epoch.stop)
+            .fold(epoch.start + 2 * LONGEST, usize::min)
+            .max(epoch.start + LONGEST);
+        Ok(Scene {
+            lasts,
+            roster,
+            children,
+            counts,
+            target: Target {
+                tile: self.tile(epoch),
+                ..self.target
+            },
+        })
+    }
+
+    /// The tile the repository has for most of `epoch`.
+    fn tile(&self, epoch: Epoch) -> super::Tile {
+        let shown = |index: usize| {
+            let next = self
+                .tiles
+                .get(index + 1)
+                .map_or(epoch.stop, |next| next.tick);
+            let from = self.tiles[index].tick.max(epoch.start);
+            next.min(epoch.stop).saturating_sub(from)
+        };
+        let longest = (0..self.tiles.len()).max_by_key(|&index| shown(index));
+        self.tiles[longest.expect("a tile")].tile
+    }
+
+    fn open(
+        &self,
+        epoch: Epoch,
+        deadline: Option<Instant>,
+        stats: &mut Stats,
+    ) -> Result<Track<'a>, Cause> {
+        let mut scene = self.scene(0, epoch)?;
+        // A large tree may never find a way to another shape, so it opens in the one
+        // its longest tile asks for.
+        scene.target.tile = self.tile(self.epoch(epoch.start, scene.lasts));
+        let goals = scene.solve(None, None, Effort::Usual, deadline);
+        stats.solves += 1;
+        stats.timed += usize::from(expired(deadline));
+        let goal = goals
+            .into_iter()
+            .next()
+            .ok_or(Cause::Unseated(epoch.start))?;
+        Ok(Track::new(self.lives, self.target.pad, goal.pose))
+    }
+
+    /// Moves `current` into `epoch`, with the epochs before it where that is too short.
+    fn enter(
+        &self,
+        current: &mut Track<'a>,
+        past: &mut Vec<(usize, Option<Mark>)>,
+        epoch: Epoch,
+        deadline: Option<Instant>,
+        stats: &mut Stats,
+    ) -> Result<(), Cause> {
+        let mut chosen = Chosen::default();
+        for effort in [
+            (Effort::Usual, deadline),
+            (Effort::Most, deadline),
+            // A legal way in comes before the time limit, so the last try has none.
+            (Effort::Least, None),
+        ] {
+            let next = self.decide(current, epoch, effort, stats)?;
+            if chosen.decision.is_none() || next.glyph() > chosen.glyph() {
+                chosen = next;
+            }
+            // Only what a pose has no room for is worth more than that.
+            if chosen.seated() || !chosen.forced && effort.0 == Effort::Most {
+                break;
+            }
+            if chosen.forced
+                && effort.0 != Effort::Most
+                && let Some((index, joined)) =
+                    self.join(current, past, epoch, effort, stats)?
+            {
+                past.truncate(index + 1);
+                *current = joined;
+                return Ok(());
+            }
+        }
+        let decision = chosen.decision.ok_or(Cause::Unseated(epoch.start))?;
+        past.push((epoch.start, Some(current.mark())));
+        current.take(decision.step, epoch, stats);
+        Ok(())
+    }
+
+    /// Takes in as few earlier epochs as let `epoch` seat its newcomers, for more time
+    /// to move. Returns the earliest one's index and the track through `epoch`.
+    fn join(
+        &self,
+        current: &Track<'a>,
+        past: &[(usize, Option<Mark>)],
+        epoch: Epoch,
+        effort: (Effort, Option<Instant>),
+        stats: &mut Stats,
+    ) -> Result<Option<(usize, Track<'a>)>, Cause> {
+        for (index, (start, mark)) in past.iter().enumerate().rev() {
+            if epoch.stop - start > LONGEST || expired(effort.1) {
+                break;
+            }
+            let joined = self.epoch(*start, epoch.stop);
+            let Some(mark) = mark else {
+                stats.merged += 1;
+                return Ok(Some((index, self.open(joined, effort.1, stats)?)));
+            };
+            let mut track = current.rewound(mark);
+            let chosen = self.decide(&track, joined, effort, stats)?;
+            if chosen.seated()
+                && let Some(decision) = chosen.decision
+            {
+                stats.merged += 1;
+                track.take(decision.step, joined, stats);
+                return Ok(Some((index, track)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// How to enter `epoch`. Each retry looks further back for time to move; the
+    /// most effort looks back all the way.
+    fn decide(
+        &self,
+        track: &Track<'_>,
+        epoch: Epoch,
+        (effort, deadline): (Effort, Option<Instant>),
+        stats: &mut Stats,
+    ) -> Result<Chosen, Cause> {
+        let leads = [0, SHORTEST, 3 * SHORTEST, 9 * SHORTEST, usize::MAX];
+        let leads = &leads[if effort == Effort::Most {
+            leads.len() - 1
+        } else {
+            0
+        }..];
+        let mut begins: Vec<_> = leads
+            .iter()
+            .map(|&lead| self.begin(epoch.start, track.landed, lead))
+            .collect();
+        begins.dedup();
+        let mut chosen = Chosen::default();
+        for begin in begins {
+            let scene = self.scene(begin, epoch)?;
+            let next = weigh(track, &scene, begin, epoch, (effort, deadline));
+            stats.solves += 1;
+            stats.timed += usize::from(next.timed);
+            chosen.best = chosen.best.max(next.best);
+            chosen.forced |= next.forced;
+            if chosen.decision.is_none() || next.glyph() > chosen.glyph() {
+                chosen.decision = next.decision;
+            }
+            if chosen.seated() || expired(deadline) {
+                break;
+            }
+        }
+        Ok(chosen)
+    }
+}
+
+impl Scene {
+    /// Certified poses near `held`, largest glyphs first. `rest` is a legal pose
+    /// that already holds everything.
+    fn solve(
+        &self,
+        held: Option<&Pose>,
+        rest: Option<&Pose>,
+        effort: Effort,
+        deadline: Option<Instant>,
+    ) -> Vec<Goal> {
+        let points = held.map(|pose| -> Vec<_> {
+            let cells = self.cells(pose).into_iter();
+            cells
+                .map(|cell| cell.map(|cell| cell.point / pose.scale))
+                .collect()
+        });
+        let branches = Branches {
+            children: &self.children,
+            counts: &self.counts,
+            aspect: self.aspect(),
+            deadline,
+        };
+        let measured = |pose: Pose, trail| Goal {
+            glyph: self.target.glyph(&pose),
+            pose,
+            trail,
+        };
+        let largest = |goals: &mut Vec<Goal>| {
+            goals.sort_by(|a, b| b.glyph.total_cmp(&a.glyph));
+        };
+        let mut goals: Vec<_> = branches
+            .arrange(points.as_deref(), effort)
+            .into_iter()
+            .map(|mut found| {
+                let trail = std::mem::take(&mut found.trail);
+                measured(self.goal(found, rest.or(held)), trail)
+            })
+            .collect();
+        largest(&mut goals);
+        let polished: Vec<_> = goals
+            .iter()
+            .take(2)
+            .map(|goal| (&goal.pose, &goal.trail[..]))
+            .chain(rest.map(|rest| (rest, &[][..])))
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .filter_map(|(pose, trail)| {
+                let polished = pose.polished(self.target, deadline)?;
+                let mut trail = trail.to_vec();
+                if !trail.is_empty() {
+                    let sites = pose.cells.iter().map(|cell| cell.point / pose.scale);
+                    trail.push(sites.collect());
+                }
+                Some(measured(polished, trail))
+            })
+            .collect();
+        goals.extend(polished);
+        largest(&mut goals);
+        goals
+    }
+}
+
+/// The best step into `epoch` that leaves from `begin` on.
+fn weigh(
+    track: &Track<'_>,
+    scene: &Scene,
+    begin: usize,
+    epoch: Epoch,
+    (effort, deadline): (Effort, Option<Instant>),
+) -> Chosen {
+    let Epoch { start, stop, .. } = epoch;
+    let held = scene.held(&track.pose);
+    let ramp = held.as_ref().map_or(0, |held| track.ramp(held));
+    let (rest, crowded) = match held {
+        Some(held) if held.scale >= track.pose.scale && begin + ramp <= start => {
+            (Some(held), None)
+        }
+        held => (None, held),
+    };
+    let newborn = scene.newborn(&track.pose);
+    let forced = newborn || rest.is_none();
+    if rest.is_none() && begin >= start {
+        return Chosen {
+            forced,
+            ..Chosen::default()
+        };
+    }
+    // The other half of the time that is left finds a way to one of them.
+    let halfway = deadline.map(|end| {
+        let now = Instant::now();
+        now + end.saturating_duration_since(now) / 2
+    });
+    let goals = scene.solve(Some(&track.pose), rest.as_ref(), effort, halfway);
+    let timed = expired(halfway);
+    // With nothing to compare, files that had to shrink count as badly seated.
+    let unknown = if crowded.is_some() {
+        f32::INFINITY
+    } else {
+        0.0
+    };
+    let best = goals.first().map_or(unknown, |goal| goal.glyph);
+    let from = rest.as_ref().unwrap_or(&track.pose).clone();
+    // Only a pose that seats the newcomers itself may still be moving among them.
+    let (leave, land) = if rest.is_some() {
+        (begin + ramp, start + (stop - start) / 2)
+    } else {
+        (begin, start)
+    };
+    let shown = Roster::during(track.lives, begin..=land.saturating_sub(1).max(begin));
+    let limit = land - leave;
+    let way = |to: &Pose, trail: &[Arc<[Vec2]>], deadline| {
+        scene.way(&from, (to, trail), &shown, limit, deadline)
+    };
+    let depart = |route: &Route| start.saturating_sub(route.ticks).max(leave);
+    let held_glyph = scene.target.glyph(&from);
+    let spans = Spans {
+        target: scene.target,
+        leave,
+        start,
+        stop: scene.lasts,
+        held: held_glyph,
+    };
+    let crowded = crowded.and_then(|to| {
+        let route = way(&to, &[], None)?;
+        Some((scene.target.glyph(&to), route, to))
+    });
+    let least = match &rest {
+        Some(_) if newborn => spans.hold(1.0),
+        Some(_) => spans.hold(GAIN),
+        None => crowded
+            .as_ref()
+            .map_or(f32::NEG_INFINITY, |(glyph, route, _)| {
+                spans.follow(route, *glyph)
+            }),
+    };
+    let goal =
+        spans.choose(goals, least, |goal| way(&goal.pose, &goal.trail, deadline));
+    let decision = match (rest, goal, crowded) {
+        (Some(held), Some((glyph, route, to)), _) => Some(Decision {
+            glyph,
+            step: Step::Late {
+                depart: depart(&route),
+                held,
+                route,
+                to,
+            },
+        }),
+        (Some(held), None, _) => Some(Decision {
+            glyph: held_glyph,
+            step: Step::Hold(held),
+        }),
+        (None, goal, crowded) => goal.or(crowded).map(|(glyph, route, to)| Decision {
+            glyph,
+            step: Step::Land {
+                depart: depart(&route),
+                route,
+                to,
+            },
+        }),
+    };
+    Chosen {
+        decision,
+        best,
+        forced,
+        timed,
+    }
+}
+
+/// Weighs steps into an epoch by the glyph size shown from `leave` to `stop`: the sum
+/// of its logarithm over those ticks.
+struct Spans {
+    target: Target,
+    leave: usize,
+    start: usize,
+    stop: usize,
+    held: f32,
+}
+
+impl Spans {
+    fn sum(glyph: f32, ticks: usize) -> f32 {
+        glyph.max(f32::MIN_POSITIVE).ln() * ticks.to_f32().expect("bounded ticks")
+    }
+
+    /// Holding files `gain` times their present size.
+    fn hold(&self, gain: f32) -> f32 {
+        Self::sum(self.held * gain, self.stop - self.leave)
+    }
+
+    fn follow(&self, route: &Route, glyph: f32) -> f32 {
+        let depart = self.start.saturating_sub(route.ticks).max(self.leave);
+        let way: f32 = route
+            .stops
+            .windows(2)
+            .map(|pair| {
+                let ends = [&pair[0], &pair[1]].map(|pose| self.target.glyph(pose));
+                Self::sum((ends[0] * ends[1]).sqrt(), pair[0].span(&pair[1]))
+            })
+            .sum();
+        let least = |poses: &[Pose]| {
+            let glyphs = poses.iter().map(|pose| self.target.glyph(pose));
+            glyphs.fold(f32::INFINITY, f32::min)
+        };
+        let ends = [&route.stops[..1], &route.stops[route.stops.len() - 1..]];
+        let dip = least(&route.stops)
+            / ends.map(least).into_iter().fold(f32::INFINITY, f32::min);
+        Self::sum(dip, DIP)
+            + Self::sum(self.held, depart - self.leave)
+            + way
+            + Self::sum(glyph, self.stop.saturating_sub(depart + route.ticks))
+    }
+
+    /// The goal that shows the largest files, above `least`, by the route from `way`.
+    fn choose(
+        &self,
+        goals: Vec<Goal>,
+        mut least: f32,
+        way: impl Fn(&Goal) -> Option<Route> + Sync,
+    ) -> Option<(f32, Route, Pose)> {
+        let mut best = None;
+        let goals: Vec<_> = goals.into_iter().take(ROUTED).collect();
+        for batch in goals.chunks(rayon::current_num_threads().clamp(1, 8)) {
+            // No route shows more than both of its ends throughout.
+            let most = batch[0].glyph.max(self.held);
+            if Self::sum(most, self.stop - self.leave) <= least {
+                break;
+            }
+            let ways: Vec<_> = batch
+                .par_iter()
+                .filter_map(|goal| {
+                    let route = way(goal)?;
+                    Some((self.follow(&route, goal.glyph), route, goal))
+                })
+                .collect();
+            for (value, route, goal) in ways {
+                if value > least {
+                    least = value;
+                    best = Some((route, goal));
+                }
+            }
+        }
+        best.map(|(route, goal)| (goal.glyph, route, goal.pose.clone()))
+    }
+}
+
+impl Track<'_> {
+    fn take(
+        &mut self,
+        step: Step,
+        Epoch { start, stop, .. }: Epoch,
+        stats: &mut Stats,
+    ) {
+        let (route, to, depart) = match step {
+            Step::Hold(held) => {
+                self.extend(held, start);
+                self.settle(stop);
+                return;
+            }
+            Step::Late {
+                held,
+                route,
+                to,
+                depart,
+            } => {
+                self.extend(held, depart);
+                (route, to, depart)
+            }
+            Step::Land { route, to, depart } => (route, to, depart),
+        };
+        stats.moves += 1;
+        stats.shrunk += usize::from(to.scale < self.pose.scale);
+        stats.longest = stats.longest.max(route.ticks);
+        self.follow(route, to, depart, stop);
+    }
+}
+
+#[cfg(test)]
+impl Pose {
+    /// The poses a settled layout rests in on each of two tiles in turn.
+    pub(in crate::layout::packing) fn resized(
+        layout: &Layout,
+        tiles: [super::Tile; 2],
+    ) -> [super::Arc<Self>; 2] {
+        let shown = |dir: usize, slot| Life {
+            dir,
+            slot,
+            from: 0,
+            until: usize::MAX,
+        };
+        let lives: Vec<_> = layout
+            .dirs()
+            .flat_map(|(id, dir)| {
+                let slots = (0..dir.files).map(Some);
+                std::iter::once(None)
+                    .chain(slots)
+                    .map(move |slot| shown(id, slot))
+            })
+            .collect();
+        let geometry = crate::theme::Theme::neon().geometry();
+        let tiles = [0, LONGEST].map(|tick| Resize {
+            tick,
+            tile: tiles[usize::from(tick > 0)],
+        });
+        let planner = Planner {
+            layout,
+            lives: &lives,
+            tiles: &tiles,
+            target: Target::new(tiles[0].tile, false, geometry, geometry.file_max.y),
+            end: 2 * LONGEST,
+            exit: 2 * LONGEST,
+            limit: None,
+            bytes: u128::MAX,
+        };
+        let legs = planner
+            .plan(&mut Stats::default())
+            .expect("a settled layout");
+        [&legs[0], &legs[legs.len() - 1]].map(|leg| leg.to.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const END: usize = 8_000;
+
+    fn life(dir: usize, slot: Option<usize>, from: usize, until: usize) -> Life {
+        Life {
+            dir,
+            slot,
+            from,
+            until,
+        }
+    }
+
+    /// Plans `lives` of the directories that hold `files` on one small tile.
+    fn plan(
+        files: &[&str],
+        lives: &[Life],
+        limit: Option<Duration>,
+        bytes: u128,
+    ) -> (Result<Vec<Leg>, Cause>, Stats, Target) {
+        let layout = Layout::planned_paths(files, 0);
+        let geometry = crate::theme::Theme::neon().geometry();
+        let tile = super::super::Tile {
+            low: Vec2::ZERO,
+            high: Vec2::new(2.0, 1.0),
+        };
+        let target = Target::new(tile, false, geometry, geometry.file_max.y);
+        let planner = Planner {
+            layout: &layout,
+            lives,
+            tiles: &[Resize { tick: 0, tile }],
+            target,
+            end: END,
+            exit: END,
+            limit,
+            bytes,
+        };
+        let mut stats = Stats::default();
+        let legs = planner.plan(&mut stats);
+        if let Ok(legs) = &legs {
+            for pair in legs.windows(2) {
+                assert_eq!(pair[0].end, pair[1].start);
+                let shown =
+                    Roster::during(lives, pair[1].start..=pair[1].end.min(END) - 1);
+                assert!(pair[1].to.holds(&shown));
+            }
+        }
+        (legs, stats, target)
+    }
+
+    #[test]
+    fn files_close_up_after_deletions_and_keep_their_slots() {
+        let kept = [0, 13, 26, 39];
+        let files: Vec<_> = (0..40).map(|file| format!("f{file:02}")).collect();
+        let files: Vec<_> = files.iter().map(String::as_str).collect();
+        let slots = (0..files.len()).map(|slot| {
+            let until = if kept.contains(&slot) { END } else { 2_000 };
+            life(0, Some(slot), 0, until)
+        });
+        let lives: Vec<_> = std::iter::once(life(0, None, 0, END))
+            .chain(slots)
+            .collect();
+        let (legs, _, target) = plan(&files, &lives, None, u128::MAX);
+        let legs = legs.unwrap();
+        let last = &legs[legs.len() - 1].to;
+        assert_eq!(last.cells[0].slots, Slots::listed(&kept));
+        let sizes = [&legs[0].from, last].map(|pose| target.glyph(pose));
+        assert!(sizes[1] > 2.0 * sizes[0], "{sizes:?}");
+    }
+
+    const FILES: [&str; 8] = [
+        "r", "a/f", "b/f", "c/f", "a/d/f", "a/d/e/f", "a/d/g/f", "b/h/f",
+    ];
+
+    /// The tree of [`FILES`], whose nested directories arrive at tick 700.
+    fn burst() -> Vec<Life> {
+        let layout = Layout::planned_paths(&FILES, 0);
+        layout
+            .dirs()
+            .flat_map(|(id, dir)| {
+                let from = if dir.depth > 1 { 700 } else { 0 };
+                [life(id, None, from, END), life(id, Some(0), from, END)]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_burst_is_seated_well_even_with_no_time_left() {
+        let smallest = |limit| {
+            let (legs, stats, target) = plan(&FILES, &burst(), limit, u128::MAX);
+            let glyphs = legs.unwrap().into_iter().map(|leg| target.glyph(&leg.to));
+            (glyphs.fold(f32::INFINITY, f32::min), stats)
+        };
+        let (free, stats) = smallest(None);
+        assert_eq!(stats.timed, 0);
+        let (hurried, stats) = smallest(Some(Duration::ZERO));
+        assert!(stats.timed > 0);
+        assert!(hurried > 0.3 * free, "{hurried} against {free}");
+    }
+
+    #[test]
+    fn a_repository_past_a_bound_keeps_its_base_layout_and_says_why() {
+        let (legs, ..) = plan(&FILES, &burst(), None, 0);
+        assert_eq!(legs.unwrap_err(), Cause::Memory);
+        let mut lives = burst();
+        lives.extend((1..=MAX_SEARCH_FILES).map(|slot| life(0, Some(slot), 0, END)));
+        let (legs, ..) = plan(&FILES, &lives, None, u128::MAX);
+        assert_eq!(legs.unwrap_err(), Cause::Size);
+    }
+}

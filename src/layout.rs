@@ -333,7 +333,6 @@ pub(super) struct Layout {
     placed: bool,
     reserve_fixed_points: Vec<Option<u32>>,
     refitted: Vec<(usize, Vec2, f32)>,
-    skipped_refits: Vec<Option<usize>>,
     // The slots and directories given up since the last call to `take_releases`.
     released: Option<Vec<Release>>,
     script: Option<Script>,
@@ -369,11 +368,10 @@ impl Layout {
             repositories,
             reserve_fixed_points,
             refitted,
-            skipped_refits,
             released,
         ) = retained_fields!(self, Self {
             dirs, dir_index, files, fading, file_index, file_index_capacity, plan,
-            repositories, reserve_fixed_points, refitted, skipped_refits, released;
+            repositories, reserve_fixed_points, refitted, released;
             next_id, revision, placed, script,
         });
         buffer_bytes::<Dir>(dirs.capacity())
@@ -399,7 +397,6 @@ impl Layout {
                 .sum::<u128>()
             + buffer_bytes::<Option<u32>>(reserve_fixed_points.capacity())
             + buffer_bytes::<(usize, Vec2, f32)>(refitted.capacity())
-            + buffer_bytes::<Option<usize>>(skipped_refits.capacity())
             + buffer_bytes::<Release>(released.as_ref().map_or(0, Vec::capacity))
     }
 }
@@ -483,7 +480,6 @@ impl Layout {
             placed: false,
             reserve_fixed_points: Vec::new(),
             refitted: Vec::new(),
-            skipped_refits: Vec::new(),
             released: None,
             script: None,
         }
@@ -894,16 +890,15 @@ impl Layout {
                 dir.scale = 1.0;
             }
         }
-        self.restore_refits();
         match files {
-            FileMotion::Hold => return,
+            FileMotion::Hold => return self.restore_refits(),
             FileMotion::Glide => {
                 if placed {
                     for file in self.files.values_mut() {
                         file.position = file.local_position;
                     }
                 }
-                return;
+                return self.restore_refits();
             }
             FileMotion::Advance => {}
         }
@@ -918,6 +913,7 @@ impl Layout {
             }
             file.activity *= (-dt / 1.6).exp();
         }
+        self.restore_refits();
     }
 
     /// Completes pending fades and relaxes for `steps` ticks, for history before playback.

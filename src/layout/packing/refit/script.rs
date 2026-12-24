@@ -1,6 +1,8 @@
 //! Scripted moves for one repository, to test playback on routes no history forces.
 use super::{
-    Cell, Layout, Packing, Pose, Slots, Vec2, history::Life, schedule::Move,
+    Cell, Layout, Packing, Pose, Slots, Vec2,
+    history::{Life, Roster},
+    track::Leg,
     track::Track,
 };
 use std::{cell::Cell as Shared, ops::Range};
@@ -26,7 +28,7 @@ pub(crate) fn turn_next(script: &'static [Turn]) {
 
 impl Packing {
     /// The scripted moves, each checked to change legs while its commit's files fly.
-    pub(super) fn scripted(&self, layout: &Layout, pad: Vec2) -> Option<Vec<Move>> {
+    pub(super) fn scripted(&self, layout: &Layout, pad: Vec2) -> Option<Vec<Leg>> {
         let script = SCRIPT.take()?;
         let opening = whole(layout);
         let lives: Vec<_> = opening
@@ -51,24 +53,28 @@ impl Packing {
                 cell.point = Vec2::from_angle(turn.angle).rotate(cell.point);
             }
             let to = Pose::new(cells, opening.scale * turn.scale);
-            let [from, end] = track.ends(&to, (depart, depart + 2_000));
-            let route = from.way(&end, 2_000, None).expect("a certified turn");
+            let shown = Roster::during(track.lives, depart..=depart + 2_000);
+            let route = track
+                .pose
+                .restricted(&shown)
+                .way(&to.restricted(&shown), 2_000, None)
+                .expect("a certified turn");
             let before = track.legs.len();
-            track.follow(route, to, depart);
+            track.follow(route, to, depart, self.inputs.len());
             let flight: Range<usize> = commit + 5..commit + 40;
             assert!(
                 track.legs[before..]
                     .iter()
-                    .any(|leg| flight.contains(&leg.arrive)),
+                    .any(|leg| flight.contains(&leg.end)),
                 "no leg ends in {flight:?}: {:?}",
                 track.legs[before..]
                     .iter()
-                    .map(|leg| leg.arrive)
+                    .map(|leg| leg.end)
                     .collect::<Vec<_>>()
             );
         }
         track.rest(self.inputs.len());
-        Some(track.legs.iter().map(Move::from).collect())
+        Some(track.legs)
     }
 }
 

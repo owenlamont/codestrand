@@ -1,11 +1,18 @@
 use super::{
-    cells::{self, Cell},
+    cells::{self, Cell as Block},
     fan,
     geometry::{Topology, count},
     minimise::{Pose, minimise},
 };
 use glam::DVec2;
-use std::{f64::consts::TAU, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    f64::consts::TAU,
+    time::Instant,
+};
+
+/// The farthest a site goes between two sets of a trail, as a share of the height.
+const STRIDE: f64 = 0.04;
 
 struct Turn {
     site: usize,
@@ -38,7 +45,7 @@ struct Cost<'a> {
     radii: &'a [f64],
     aspect: DVec2,
     turns: Vec<Turn>,
-    cells: Option<&'a [Cell]>,
+    cells: Option<&'a [Block]>,
 }
 
 impl<'a> Cost<'a> {
@@ -126,7 +133,7 @@ impl<'a> Cost<'a> {
         }
         0.5 * sum
     }
-    fn cell_cost(&self, cells: &[Cell], pose: &Pose, gradient: &mut Pose) -> f64 {
+    fn cell_cost(&self, cells: &[Block], pose: &Pose, gradient: &mut Pose) -> f64 {
         let sites = &pose.sites;
         let g = &mut gradient.sites;
         let bounds = self.aspect * pose.height * 0.5;
@@ -190,7 +197,7 @@ impl<'a> Cost<'a> {
 fn segment_cost(
     sites: &[DVec2],
     g: &mut [DVec2],
-    cells: &[Cell],
+    cells: &[Block],
     a: usize,
     b: usize,
 ) -> f64 {
@@ -233,30 +240,60 @@ pub(super) fn solve(
     deadline: Option<Instant>,
 ) -> Option<Vec<DVec2>> {
     let seed = fan::seed(tree, radii, opening.0, opening.1);
-    solve_from(tree, radii, aspect, seed, deadline)
+    solve_from(tree, radii, aspect, seed, deadline, false, None)
 }
 
 /// Relaxes a certified arrangement of the sites towards the smallest box of `aspect`.
-fn solve_from(
+/// A `gentle` solve keeps the spacing it starts with instead of pressing it together
+/// first. With a `trail` no step may cross two edges, and the way there is added to that.
+pub(super) fn solve_from(
     tree: &Topology<'_>,
     radii: &[f64],
     aspect: DVec2,
     mut sites: Vec<DVec2>,
     deadline: Option<Instant>,
+    gentle: bool,
+    trail: Option<&mut Vec<Vec<DVec2>>>,
 ) -> Option<Vec<DVec2>> {
     let cost = Cost::new(tree, radii, aspect, &sites);
-    let height = 3.9
-        * (radii.iter().map(|x| x * x).sum::<f64>() / aspect.element_product()).sqrt();
     let low = sites.iter().copied().reduce(DVec2::min)?;
     let high = sites.iter().copied().reduce(DVec2::max)?;
-    let scale = height / ((high - low) / aspect).max_element().max(1.0);
+    let across = ((high - low) / aspect).max_element().max(1.0);
+    let stages = [(0.5, 110), (8.0, 130), (200.0, 155), (5000.0, 180)];
+    let (height, stages) = if gentle {
+        (across, &stages[2..])
+    } else {
+        let area = radii.iter().map(|x| x * x).sum::<f64>();
+        (3.9 * (area / aspect.element_product()).sqrt(), &stages[..])
+    };
+    let scale = height / across;
     for site in &mut sites {
         *site = (*site - (high + low) * 0.5) * scale;
     }
     let mut pose = Pose { sites, height };
-    for (penalty, iterations) in [(0.5, 110), (8.0, 130), (200.0, 155), (5000.0, 180)] {
-        minimise(&mut pose, iterations, deadline, |p, g| {
-            cost.cost(p, g, 1.0 / penalty)
+    let trail = trail.map(|trail| {
+        trail.push(pose.sites.clone());
+        RefCell::new(trail)
+    });
+    for &(penalty, iterations) in stages {
+        let lowest = Cell::new(f64::INFINITY);
+        let mend = |from: &Pose, to: &mut Pose| {
+            trail.is_none() || tree.mended(&from.sites, &mut to.sites)
+        };
+        minimise(&mut pose, iterations, deadline, mend, |p, g| {
+            let value = cost.cost(p, g, 1.0 / penalty);
+            if let Some(trail) = &trail
+                && value < lowest.get()
+            {
+                lowest.set(value);
+                let mut trail = trail.borrow_mut();
+                let last = &trail[trail.len() - 1];
+                let moved = last.iter().zip(&p.sites).map(|(a, b)| a.distance(*b));
+                if moved.fold(0.0, f64::max) > STRIDE * height {
+                    trail.push(p.sites.clone());
+                }
+            }
+            value
         });
         if super::expired(deadline) {
             break;
@@ -271,7 +308,7 @@ pub(super) fn refine(
     sites: &[DVec2],
     aspect: DVec2,
     deadline: Option<Instant>,
-) -> Option<(Vec<DVec2>, Vec<Cell>)> {
+) -> Option<(Vec<DVec2>, Vec<Block>)> {
     let height = sites
         .iter()
         .zip(counts)
@@ -289,9 +326,13 @@ pub(super) fn refine(
     };
     for (penalty, iterations) in [(2.0, 160), (40.0, 180), (800.0, 230), (30000.0, 255)]
     {
-        minimise(&mut pose, iterations, deadline, |p, g| {
-            cost.cost(p, g, 1.0 / penalty)
-        });
+        minimise(
+            &mut pose,
+            iterations,
+            deadline,
+            |_, _| true,
+            |p, g| cost.cost(p, g, 1.0 / penalty),
+        );
         if super::expired(deadline) {
             break;
         }
