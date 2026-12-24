@@ -225,7 +225,7 @@ fn clear_position(
         })
         .flatten()
         .chain(std::iter::once(target))
-        .filter(|&point| point == from || allowed(point))
+        .filter(|&point| allowed(point))
         .map(|point| (cost(point), point))
         .min_by(|a, b| a.0.partial_cmp(&b.0).expect("finite disc positions"))
         .unwrap_or_else(|| (cost(from), from));
@@ -633,6 +633,18 @@ fn overlaps(centre: Vec2, radius: f32, rect: Rect) -> bool {
 mod tests {
     use super::*;
     use crate::{contributors::Mappings, model::Options, theme::Theme, timeline};
+
+    #[test]
+    fn a_crowded_avatar_carried_out_of_view_steps_back_in() {
+        let crowd = [Disc {
+            centre: Vec2::ZERO,
+            radius: 1.0,
+        }];
+        let visible = |point: Vec2| point.x >= -1.0;
+        let (outside, seat) = (Vec2::X * -1.5, Vec2::X * -0.9);
+        let point = clear_position(outside, seat, 1.0, &crowd, |_| 0.3, visible);
+        assert!(visible(point), "{point}");
+    }
 
     #[test]
     fn a_crowded_arrival_can_fit_between_two_disc_boundaries() {
