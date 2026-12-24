@@ -16,6 +16,7 @@ use crate::layout::{
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
 use std::{
+    f32::consts::{PI, TAU},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -245,6 +246,59 @@ impl Scene {
     /// solve it came from allowed.
     fn owed(&self, held: Option<&Pose>) -> bool {
         held.is_some_and(|pose| pose.scale < SEATED || self.newborn(pose))
+    }
+
+    /// Puts the branches of each directory in the turning order they have in `pose`, and
+    /// new ones in the widest gaps between those.
+    fn turn_like(&mut self, pose: &Pose) {
+        let sites: Vec<_> = self
+            .cells(pose)
+            .into_iter()
+            .map(|cell| cell.map(|cell| cell.point))
+            .collect();
+        let mut stems = vec![None; sites.len()];
+        for parent in 0..sites.len() {
+            let Some(at) = sites[parent] else { continue };
+            let angle = |i: usize| Some((sites[i]? - at).to_angle());
+            let axis = stems[parent].and_then(angle).unwrap_or(-PI);
+            let turn = |i| Some((angle(i)? - axis).rem_euclid(TAU));
+            let children = &mut self.children[parent];
+            for &child in &*children {
+                stems[child] = Some(parent);
+            }
+            let (mut ring, new): (Vec<_>, Vec<_>) =
+                children.iter().partition(|&&child| sites[child].is_some());
+            ring.sort_by(|&a, &b| turn(a).partial_cmp(&turn(b)).expect("angles"));
+            // Without a stem, the last gap runs on to the first branch.
+            let last = match ring.first().and_then(|&i| turn(i)) {
+                Some(first) if stems[parent].is_none() => TAU + first,
+                _ => TAU,
+            };
+            let mut ends: Vec<_> = ring.iter().filter_map(|&i| turn(i)).collect();
+            ends.push(last);
+            let mut gaps: Vec<(f32, Vec<usize>)> = Vec::new();
+            let mut from = 0.0;
+            for end in ends {
+                gaps.push((end - from, Vec::new()));
+                from = end;
+            }
+            if stems[parent].is_none() && !ring.is_empty() {
+                gaps[0].0 = 0.0;
+            }
+            for child in new {
+                let share = |(gap, new): &(f32, Vec<usize>)| {
+                    gap / (new.len() + 1).to_f32().expect("a bounded count")
+                };
+                let widest =
+                    gaps.iter_mut().max_by(|a, b| share(a).total_cmp(&share(b)));
+                widest.expect("a gap").1.push(child);
+            }
+            *children = gaps
+                .into_iter()
+                .enumerate()
+                .flat_map(|(i, (_, new))| new.into_iter().chain(ring.get(i).copied()))
+                .collect();
+        }
     }
 
     fn newborn(&self, pose: &Pose) -> bool {
@@ -611,7 +665,8 @@ impl<'a> Planner<'a> {
             if chosen.decision.is_some() && expired(deadline) && begin != first {
                 continue;
             }
-            let scene = self.scene(begin, epoch)?;
+            let mut scene = self.scene(begin, epoch)?;
+            scene.turn_like(&track.pose);
             let next = weigh(track, &scene, begin, epoch, (effort, deadline));
             stats.solves += 1;
             stats.timed += usize::from(next.timed);

@@ -10,11 +10,71 @@ struct DirectoryFrame {
     local: Vec2,
     scale: f32,
     visible_edge: bool,
+    /// Its parent and where it stands, while it is shown.
+    branch: Option<Branch>,
+}
+
+type Branch = (Option<usize>, DVec2);
+
+/// Fails unless each directory's branches, the one to its parent included, stand in
+/// the cyclic order they had before. Only those shown both times count.
+fn check_turning_order(
+    before: &[Option<Branch>],
+    after: &[Option<Branch>],
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    let mut rings = vec![Vec::new(); after.len()];
+    for (id, (old, new)) in before.iter().zip(after).enumerate() {
+        let Some(((_, old), (Some(parent), new))) = old.zip(*new) else {
+            continue;
+        };
+        let Some(((_, old_parent), (_, new_parent))) =
+            before[parent].zip(after[parent])
+        else {
+            continue;
+        };
+        let rays = [old - old_parent, new - new_parent];
+        for ray in rays {
+            proptest::prop_assert!(ray.length_squared() > 0.0, "collapsed edge {id}");
+        }
+        rings[parent].push((id, rays));
+        rings[id].push((parent, rays.map(|ray| -ray)));
+    }
+    for (id, ring) in rings.iter_mut().enumerate().filter(|(_, r)| r.len() > 2) {
+        let axis = ring[0].1;
+        let [old, new] = [0, 1].map(|time| {
+            let turn =
+                |ray: DVec2| axis[time].angle_to(ray).rem_euclid(std::f64::consts::TAU);
+            ring[1..].sort_by(|(_, a), (_, b)| turn(a[time]).total_cmp(&turn(b[time])));
+            ring.iter().map(|&(branch, _)| branch).collect::<Vec<_>>()
+        });
+        proptest::prop_assert_eq!(old, new, "branches at {} changed order", id);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
 pub(super) struct DirectoryAudit {
     previous: Vec<DirectoryFrame>,
+}
+
+fn frames(sim: &Simulation) -> Vec<DirectoryFrame> {
+    let layout = sim.layout();
+    (0..layout.dir_count())
+        .map(|id| {
+            let dir = layout.dir(id);
+            DirectoryFrame {
+                position: dir.position.as_dvec2(),
+                local: dir.local_position(),
+                scale: dir.scale,
+                visible_edge: dir.live
+                    && dir.has_landed_file
+                    && dir.scale > 0.0
+                    && sim.repository_effect(dir.repository).1 > 0.0,
+                branch: (dir.live && dir.scale > 0.0)
+                    .then(|| (dir.parent, dir.position.as_dvec2())),
+            }
+        })
+        .collect()
 }
 
 impl DirectoryAudit {
@@ -26,20 +86,11 @@ impl DirectoryAudit {
     ) -> Result<(usize, usize, usize), proptest::test_runner::TestCaseError> {
         let layout = sim.layout();
         audit_cells(sim)?;
-        let mut current: Vec<_> = (0..layout.dir_count())
-            .map(|id| {
-                let dir = layout.dir(id);
-                DirectoryFrame {
-                    position: dir.position.as_dvec2(),
-                    local: dir.local_position(),
-                    scale: dir.scale,
-                    visible_edge: dir.live
-                        && dir.has_landed_file
-                        && dir.scale > 0.0
-                        && sim.repository_effect(dir.repository).1 > 0.0,
-                }
-            })
-            .collect();
+        let mut current = frames(sim);
+        let branches = |frames: &[DirectoryFrame]| -> Vec<_> {
+            frames.iter().map(|frame| frame.branch).collect()
+        };
+        check_turning_order(&branches(&self.previous), &branches(&current))?;
         if freeze_transport {
             self.freeze_transport(sim, previous_tiles, &mut current);
         }
@@ -154,7 +205,6 @@ const PLACEMENT_ULPS: f64 = 8.0;
 
 fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseError> {
     let layout = sim.layout();
-    layout.check_branch_order()?;
     let cores = crate::scene::core_radii(layout, sim.field_space().scale());
     let mut widths = vec![None; layout.repositories.len()];
     let tick = sim.state.tick;
@@ -297,4 +347,23 @@ fn edges_may_meet_only_at_a_shared_endpoint() {
     assert!(first.separated(edge([0, 2], [DVec2::ZERO, DVec2::NEG_X]), 0));
     assert!(!first.separated(edge([0, 2], [DVec2::ZERO, DVec2::X * 2.0]), 0));
     assert!(!first.separated(edge([2, 3], [DVec2::X, DVec2::ONE]), 0));
+}
+
+#[test]
+fn branches_may_turn_and_come_and_go_but_never_swap() {
+    let root = Some((None, DVec2::ZERO));
+    let at = |degrees: f64| Some((Some(0), DVec2::from_angle(degrees.to_radians())));
+    let before = [root, at(0.0), at(120.0), at(240.0), None];
+    let holds =
+        |after: [Option<Branch>; 5]| check_turning_order(&before, &after).is_ok();
+    assert!(holds([root, at(200.0), at(300.0), at(100.0), None]));
+    assert!(holds([root, at(0.0), None, at(240.0), at(60.0)]));
+    assert!(!holds([root, at(0.0), at(240.0), at(120.0), None]));
+    // Two branches either side of the one to the parent swap past it.
+    let child = |degrees: f64| {
+        Some((Some(1), DVec2::X + DVec2::from_angle(degrees.to_radians())))
+    };
+    let before = [root, at(0.0), child(90.0), child(-90.0)];
+    let after = [root, at(0.0), child(-90.0), child(90.0)];
+    assert!(check_turning_order(&before, &after).is_err());
 }

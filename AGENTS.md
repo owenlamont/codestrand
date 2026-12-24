@@ -133,18 +133,20 @@ strictly closer to its own directory node than to any other live node in that
 repository. This includes reserved landing slots and fading files. The airborne
 part of a ray follows the contributor. Straight edges may pass through other
 Voronoi cells if they keep positive clearance from those cells' file squares.
-Keep the cyclic order of branches, including the parent. Reuse free slots before
-growing a cell. Scale uniformly, including during transitions. At equal glyph
-size prefer even sibling angles and shorter edges to smaller subtrees.
+While two sibling directories are both shown, never change the cyclic order of the
+branches around their parent, its own parent edge included. A new or returning directory
+may take any gap. Reuse free slots before growing a cell. Scale uniformly, including
+during transitions. At equal glyph size prefer even sibling angles and shorter edges to
+smaller subtrees.
 
-When a settled tile grows on either axis, try to fit its tree to the new space.
-Try one solve from the current positions, while commits arrive. Preserve vacant slot
-IDs and allow one waypoint for files that need a detour. Keep the old arrangement
-unless a larger glyph fits. Check every leg. Rays follow moving slots. A file that
-arrives during a refit joins its target and flies to its moving slot; a deleted file
-leaves the target. A new directory takes a certified site in the held arrangement in
-its parent's branch order, and a removed one leaves it. Land first only when no such
-site exists, or when a deletion makes a directory repack its slots.
+When a settled tile grows on either axis, try to fit its tree to the new space. Try one
+solve from the current positions, while commits arrive. Preserve vacant slot IDs and
+allow one waypoint for files that need a detour. Keep the old arrangement unless a
+larger glyph fits. Check every leg. Rays follow moving slots. A file that arrives during
+a refit joins its target and flies to its moving slot; a deleted file leaves the target.
+A new directory takes a certified site in the widest gap between its siblings, and a
+removed one leaves it. Land first only when no such site exists, or when a deletion
+makes a directory repack its slots.
 
 Settled files must stay distinct. Files in one directory may overlap only while
 repositioning within a tile. Keep their full local width as
