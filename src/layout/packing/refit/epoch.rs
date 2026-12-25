@@ -631,7 +631,7 @@ impl<'a> Planner<'a> {
             }
             if chosen.forced && effort.0 != Effort::Most {
                 if let Some((index, sooner)) =
-                    self.sooner(current, past, epoch, effort, stats)?
+                    self.sooner(current, past, epoch, effort, SEATED, stats)?
                 {
                     past.truncate(index + 1);
                     past[index].0 = epoch.start;
@@ -651,20 +651,32 @@ impl<'a> Planner<'a> {
             }
         }
         let share = chosen.share();
-        let decision = chosen.decision.ok_or(Cause::Unseated(epoch.start))?;
+        let Some(decision) = chosen.decision else {
+            // Any seat keeps the repository's poses; files as good as lost recover.
+            let effort = (Effort::Usual, deadline);
+            let (index, sooner) = self
+                .sooner(current, past, epoch, effort, 0.0, stats)?
+                .ok_or(Cause::Unseated(epoch.start))?;
+            past.truncate(index + 1);
+            past[index].0 = epoch.start;
+            *current = sooner;
+            return Ok(0.0);
+        };
         past.push((epoch.start, Some(current.mark())));
         current.take(decision.step, epoch, stats);
         Ok(share)
     }
 
-    /// Gives up the moves of as few earlier epochs as let `epoch` seat its newcomers, to
-    /// leave for it sooner. Returns the first of those and the track through `epoch`.
+    /// Gives up the moves of as few earlier epochs as let `epoch` seat its newcomers at
+    /// `least` of the best solve's glyph size, to leave for it sooner. Returns the first
+    /// of those and the track through `epoch`.
     fn sooner(
         &self,
         current: &Track<'a>,
         past: &[(usize, Option<Mark>)],
         epoch: Epoch,
         effort: (Effort, Option<Instant>),
+        least: f32,
         stats: &mut Stats,
     ) -> Result<Option<(usize, Track<'a>)>, Cause> {
         let mut tried = epoch.start.saturating_sub(current.landed);
@@ -684,7 +696,7 @@ impl<'a> Planner<'a> {
             }
             tried = time;
             let chosen = self.decide(&track, epoch, effort, stats)?;
-            if chosen.seated()
+            if chosen.share() >= least
                 && let Some(decision) = chosen.decision
             {
                 stats.merged += 1;
@@ -892,8 +904,10 @@ fn weigh(
     let lost = held_glyph < LOST * best;
     // Only a pose that seats the newcomers itself may still be moving among them.
     let (leave, land) = if rest.is_some() {
-        let share = if lost { 1 } else { 2 };
-        (begin + ramp, start + (stop - start) / share)
+        // What arrives next needs time to be let in.
+        let half = (stop - start) / 2;
+        let rest = if lost { half.min(SHORTEST) } else { half };
+        (begin + ramp, stop - rest)
     } else {
         (begin, start)
     };
@@ -1180,7 +1194,33 @@ mod tests {
         }
     }
 
-    /// Plans `lives` of the directories that hold `files` on one small tile.
+    /// What `run` finds for `lives` of the directories that hold `files` on one small tile.
+    fn on_tile<T>(
+        files: &[&str],
+        lives: &[Life],
+        base: &[Option<Room>],
+        (limit, bytes): (Option<Duration>, u128),
+        run: impl FnOnce(&Planner<'_>) -> T,
+    ) -> T {
+        let geometry = crate::theme::Theme::neon().geometry();
+        let tile = super::super::Tile {
+            low: Vec2::ZERO,
+            high: Vec2::new(2.0, 1.0),
+        };
+        run(&Planner {
+            layout: &Layout::planned_paths(files, 0),
+            lives,
+            tiles: &[Resize { tick: 0, tile }],
+            base,
+            target: Target::new(tile, false, geometry, geometry.file_max.y),
+            end: END,
+            exit: END,
+            limit,
+            turn: &Mutex::new(()),
+            bytes,
+        })
+    }
+
     fn plan(
         files: &[&str],
         lives: &[Life],
@@ -1188,27 +1228,9 @@ mod tests {
         limit: Option<Duration>,
         bytes: u128,
     ) -> (Result<Vec<Leg>, Cause>, Stats, Target) {
-        let layout = Layout::planned_paths(files, 0);
-        let geometry = crate::theme::Theme::neon().geometry();
-        let tile = super::super::Tile {
-            low: Vec2::ZERO,
-            high: Vec2::new(2.0, 1.0),
-        };
-        let target = Target::new(tile, false, geometry, geometry.file_max.y);
-        let planner = Planner {
-            layout: &layout,
-            lives,
-            tiles: &[Resize { tick: 0, tile }],
-            base,
-            target,
-            end: END,
-            exit: END,
-            limit,
-            turn: &Mutex::new(()),
-            bytes,
-        };
         let mut stats = Stats::default();
-        let legs = planner.plan(&mut stats);
+        let run = |planner: &Planner<'_>| (planner.plan(&mut stats), planner.target);
+        let (legs, target) = on_tile(files, lives, base, (limit, bytes), run);
         if let Ok(legs) = &legs {
             for pair in legs.windows(2) {
                 assert_eq!(pair[0].end, pair[1].start);
@@ -1218,6 +1240,25 @@ mod tests {
             }
         }
         (legs, stats, target)
+    }
+
+    #[test]
+    fn a_burst_that_finds_no_time_left_takes_back_the_moves_before_it() {
+        on_tile(&FILES, &burst_below(0), &[], (None, u128::MAX), |planner| {
+            let mut stats = Stats::default();
+            let opening = planner.epoch(0, 300);
+            let mut track = planner.open(opening, None, &mut stats).unwrap();
+            let mut past = vec![(300, Some(track.mark()))];
+            track.rest(700);
+            let epoch = planner.epoch(700, 1_400);
+            let alone =
+                planner.decide(&track, epoch, (Effort::Usual, None), &mut stats);
+            assert!(alone.unwrap().decision.is_none());
+            let share = planner.enter(&mut track, &mut past, epoch, None, &mut stats);
+            assert_eq!(share, Ok(1.0));
+            let shown = Roster::during(planner.lives, 700..=1_399);
+            assert!(track.pose.holds(&shown));
+        });
     }
 
     #[test]
@@ -1246,11 +1287,18 @@ mod tests {
 
     /// The tree of [`FILES`], whose nested directories arrive at tick 700.
     fn burst() -> Vec<Life> {
+        burst_below(1)
+    }
+
+    /// The tree of [`FILES`], of which all deeper than `depth` arrives at tick 700.
+    fn burst_below(depth: u16) -> Vec<Life> {
         let layout = Layout::planned_paths(&FILES, 0);
         layout
-            .dirs()
+            .dirs
+            .iter()
+            .enumerate()
             .flat_map(|(id, dir)| {
-                let from = if dir.depth > 1 { 700 } else { 0 };
+                let from = if dir.depth > depth { 700 } else { 0 };
                 [life(id, None, from, END), life(id, Some(0), from, END)]
             })
             .collect()
