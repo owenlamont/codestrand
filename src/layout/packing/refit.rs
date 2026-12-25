@@ -21,6 +21,9 @@ pub(super) use schedule::Tracks;
 
 const HALF: f32 = crate::theme::GLYPH_WIDTH * GLYPH_SCALE * 0.5;
 
+/// The low and high corners of what a repository shows.
+type Room = (Vec2, Vec2);
+
 // Only sparse cells need a map from occupied positions to logical slots.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Slots(Option<Arc<[usize]>>);
@@ -293,7 +296,11 @@ impl Target {
     }
 
     fn score(self, pose: &Pose) -> f32 {
-        let (a, b) = pose.outline(self.pad);
+        self.fit(pose.outline(self.pad))
+    }
+
+    /// The scale that fits `room` to the tile.
+    fn fit(self, (a, b): Room) -> f32 {
         let axis = |p: Vec2| if self.rotated { p.perp() } else { p };
         fit::anchored_scale(
             self.tile.usable(),

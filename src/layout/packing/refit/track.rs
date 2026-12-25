@@ -24,10 +24,18 @@ impl Leg {
             .apply(&self.to, self.progress(tick), files, layout);
     }
 
+    fn eased(&self, tick: usize) -> f32 {
+        let t = self.progress(tick);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    pub(super) fn scale(&self, tick: usize) -> f32 {
+        self.from.scale + (self.to.scale - self.from.scale) * self.eased(tick)
+    }
+
     /// The room at `tick`, eased like the move.
     pub(super) fn room(&self, tick: usize) -> (Vec2, Vec2) {
-        let t = self.progress(tick);
-        let eased = t * t * (3.0 - 2.0 * t);
+        let eased = self.eased(tick);
         let [(low, high), (next_low, next_high)] = self.bounds;
         (low.lerp(next_low, eased), high.lerp(next_high, eased))
     }

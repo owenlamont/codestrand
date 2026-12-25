@@ -1,9 +1,9 @@
 //! Solves one repository's tree afresh as its history changes, and moves between solves.
 use super::{
-    Cell, Pose, Slots, Target, Vec2,
+    Cell, Pose, Room, Slots, Target, Vec2,
     history::{Life, Roster},
     route::Route,
-    schedule::Resize,
+    schedule::{Resize, SAMPLE},
     track::{Leg, Mark, Track},
 };
 use crate::layout::{
@@ -55,6 +55,8 @@ pub(super) enum Cause {
     Memory,
     /// No certified way seats what arrives at this tick.
     Unseated(usize),
+    /// The base layout shows larger files over the whole playback.
+    Smaller,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,6 +107,8 @@ pub(super) struct Planner<'a> {
     pub(super) layout: &'a Layout,
     pub(super) lives: &'a [Life],
     pub(super) tiles: &'a [Resize],
+    /// The room the base layout takes while it shows anything, every [`SAMPLE`] ticks.
+    pub(super) base: &'a [Option<Room>],
     /// Fits a pose to a tile, whose own tile is not used.
     pub(super) target: Target,
     /// The first tick after playback.
@@ -188,8 +192,13 @@ impl Chosen {
             .map_or(0.0, |decision| decision.glyph)
     }
 
+    /// The share of the largest glyph size any solve reached that it shows.
+    fn share(&self) -> f32 {
+        self.glyph() / self.best.max(f32::MIN_POSITIVE)
+    }
+
     fn seated(&self) -> bool {
-        self.decision.is_some() && self.glyph() >= SEATED * self.best
+        self.decision.is_some() && self.share() >= SEATED
     }
 }
 
@@ -422,23 +431,22 @@ struct Goal {
 impl<'a> Planner<'a> {
     pub(super) fn plan(&self, stats: &mut Stats) -> Result<Vec<Leg>, Cause> {
         let files = self.lives.iter().filter(|life| life.slot.is_some());
-        let Some(mut start) = files.map(|life| life.from).min() else {
+        let Some(born) = files.map(|life| life.from).min() else {
             return Ok(Vec::new());
         };
-        if self.tiles.is_empty() || start >= self.exit {
+        if self.tiles.is_empty() || born >= self.exit {
             return Ok(Vec::new());
         }
+        let mut start = born;
         let mut track: Option<Track<'a>> = None;
         // Each epoch's start and the track before it, for a later one to take it in.
         let mut past: Vec<(usize, Option<Mark>)> = Vec::new();
         // What the last solve that seated everything well stood for.
         let mut solved: Option<Demand> = None;
+        let mut share = 1.0;
         while start < self.exit {
-            let stuck = track.as_ref().is_some_and(|track| lost(&track.pose));
-            let epoch = self.epoch(
-                start,
-                self.stop(start, if stuck { STUCK } else { SHORTEST }),
-            );
+            let shortest = if share < LOST { STUCK } else { SHORTEST };
+            let epoch = self.epoch(start, self.stop(start, shortest));
             if let (Some(current), Some(last)) = (&mut track, &solved) {
                 let begin = self.begin(start, current.landed, 0);
                 let scene = self.scene(begin, epoch)?;
@@ -453,9 +461,9 @@ impl<'a> Planner<'a> {
             let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
             let deadline = self.limit.map(|limit| Instant::now() + limit);
             if let Some(current) = &mut track {
-                let seated = self.enter(current, &mut past, epoch, deadline, stats)?;
+                share = self.enter(current, &mut past, epoch, deadline, stats)?;
                 let demand = self.scene(epoch.start, epoch)?.demand();
-                solved = seated.then_some(demand);
+                solved = (share >= SEATED).then_some(demand);
                 if current.bytes() > self.bytes {
                     return Err(Cause::Memory);
                 }
@@ -470,7 +478,30 @@ impl<'a> Planner<'a> {
         track.rest(self.end);
         stats.epochs = past.len();
         stats.legs = track.legs.len();
+        if self.gain(&track.legs, born) < 0.0 {
+            return Err(Cause::Smaller);
+        }
         Ok(track.legs)
+    }
+
+    /// How much larger `legs` show files than the base layout from tick `born` on: the
+    /// sum of the logarithm of their ratio at each sampled tick.
+    fn gain(&self, legs: &[Leg], born: usize) -> f32 {
+        let first = born.div_ceil(SAMPLE);
+        let ticks = (first..).map(|index| index * SAMPLE);
+        let ticks = ticks.take_while(|&tick| tick < self.exit);
+        let gains = ticks.zip(&self.base[first.min(self.base.len())..]);
+        let gains = gains.filter_map(|(tick, base)| {
+            let leg = &legs[legs.partition_point(|leg| leg.end <= tick)];
+            let tile = self.tiles.partition_point(|resize| resize.tick <= tick);
+            let target = Target {
+                tile: self.tiles[tile.saturating_sub(1)].tile,
+                ..self.target
+            };
+            let shown = target.fit(leg.room(tick)) * leg.scale(tick);
+            base.map(|base| (shown / target.fit(base)).ln())
+        });
+        gains.sum()
     }
 
     /// The most working memory planning takes: every candidate of one epoch at once,
@@ -576,7 +607,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Moves `current` into `epoch`, with the epochs before it where that is too short.
-    /// Returns whether it is seated about as well as any solve found.
+    /// Returns its share of the largest glyph size any solve reached.
     fn enter(
         &self,
         current: &mut Track<'a>,
@@ -584,7 +615,7 @@ impl<'a> Planner<'a> {
         epoch: Epoch,
         deadline: Option<Instant>,
         stats: &mut Stats,
-    ) -> Result<bool, Cause> {
+    ) -> Result<f32, Cause> {
         let mut chosen = Chosen::default();
         for effort in [(Effort::Usual, deadline), (Effort::Most, deadline)] {
             let next = self.decide(current, epoch, effort, stats)?;
@@ -602,25 +633,25 @@ impl<'a> Planner<'a> {
                     past.truncate(index + 1);
                     past[index].0 = epoch.start;
                     *current = sooner;
-                    return Ok(true);
+                    return Ok(1.0);
                 }
                 if let Some((index, joined)) =
                     self.join(current, past, epoch, effort, stats)?
                 {
                     past.truncate(index + 1);
                     *current = joined;
-                    return Ok(true);
+                    return Ok(1.0);
                 }
             }
             if expired(deadline) {
                 break;
             }
         }
-        let seated = chosen.seated();
+        let share = chosen.share();
         let decision = chosen.decision.ok_or(Cause::Unseated(epoch.start))?;
         past.push((epoch.start, Some(current.mark())));
         current.take(decision.step, epoch, stats);
-        Ok(seated)
+        Ok(share)
     }
 
     /// Gives up the moves of as few earlier epochs as let `epoch` seat its newcomers, to
@@ -821,11 +852,6 @@ fn fold(from: &Pose, to: &Pose, shown: &Roster, limit: usize) -> Option<Route> {
     ends.and_then(|[from, to]| from.folded(&to, limit))
 }
 
-/// Whether the files in `pose` are far smaller than the solve it came from allowed.
-fn lost(pose: &Pose) -> bool {
-    pose.scale < LOST
-}
-
 /// The best step into `epoch` that leaves from `begin` on.
 fn weigh(
     track: &Track<'_>,
@@ -863,9 +889,11 @@ fn weigh(
     };
     let best = goals.first().map_or(unknown, |goal| goal.glyph);
     let from = rest.as_ref().unwrap_or(&track.pose).clone();
+    let held_glyph = scene.target.glyph(&from);
+    let lost = held_glyph < LOST * best;
     // Only a pose that seats the newcomers itself may still be moving among them.
     let (leave, land) = if rest.is_some() {
-        let share = if lost(&from) { 1 } else { 2 };
+        let share = if lost { 1 } else { 2 };
         (begin + ramp, start + (stop - start) / share)
     } else {
         (begin, start)
@@ -876,7 +904,6 @@ fn weigh(
         scene.way(&from, (to, trail), &shown, limit, deadline)
     };
     let depart = |route: &Route| start.saturating_sub(route.ticks).max(leave);
-    let held_glyph = scene.target.glyph(&from);
     let spans = Spans {
         target: scene.target,
         leave,
@@ -901,7 +928,7 @@ fn weigh(
         &goals,
         least,
         (
-            rest.is_none() || lost(&from),
+            rest.is_none() || lost,
             rest.is_none() || scene.owed(Some(&track.pose)),
         ),
         deadline,
@@ -1123,6 +1150,7 @@ impl Pose {
             layout,
             lives: &lives,
             tiles: &tiles,
+            base: &[],
             target: Target::new(tiles[0].tile, false, geometry, geometry.file_max.y),
             end: 2 * LONGEST,
             exit: 2 * LONGEST,
@@ -1156,6 +1184,7 @@ mod tests {
     fn plan(
         files: &[&str],
         lives: &[Life],
+        base: &[Option<Room>],
         limit: Option<Duration>,
         bytes: u128,
     ) -> (Result<Vec<Leg>, Cause>, Stats, Target) {
@@ -1170,6 +1199,7 @@ mod tests {
             layout: &layout,
             lives,
             tiles: &[Resize { tick: 0, tile }],
+            base,
             target,
             end: END,
             exit: END,
@@ -1202,7 +1232,7 @@ mod tests {
         let lives: Vec<_> = std::iter::once(life(0, None, 0, END))
             .chain(slots)
             .collect();
-        let (legs, _, target) = plan(&files, &lives, None, u128::MAX);
+        let (legs, _, target) = plan(&files, &lives, &[], None, u128::MAX);
         let legs = legs.unwrap();
         let last = &legs[legs.len() - 1].to;
         assert_eq!(last.cells[0].slots, Slots::listed(&kept));
@@ -1229,7 +1259,7 @@ mod tests {
     #[test]
     fn a_burst_is_seated_well_even_with_no_time_left() {
         let smallest = |limit| {
-            let (legs, stats, target) = plan(&FILES, &burst(), limit, u128::MAX);
+            let (legs, stats, target) = plan(&FILES, &burst(), &[], limit, u128::MAX);
             let glyphs = legs.unwrap().into_iter().map(|leg| target.glyph(&leg.to));
             (glyphs.fold(f32::INFINITY, f32::min), stats)
         };
@@ -1242,11 +1272,28 @@ mod tests {
 
     #[test]
     fn a_repository_past_a_bound_keeps_its_base_layout_and_says_why() {
-        let (legs, ..) = plan(&FILES, &burst(), None, 0);
+        let (legs, ..) = plan(&FILES, &burst(), &[], None, 0);
         assert_eq!(legs.unwrap_err(), Cause::Memory);
         let mut lives = burst();
         lives.extend((1..=MAX_SEARCH_FILES).map(|slot| life(0, Some(slot), 0, END)));
-        let (legs, ..) = plan(&FILES, &lives, None, u128::MAX);
+        let (legs, ..) = plan(&FILES, &lives, &[], None, u128::MAX);
         assert_eq!(legs.unwrap_err(), Cause::Size);
+    }
+
+    #[test]
+    fn only_a_base_layout_with_larger_files_overall_is_kept() {
+        let room = |size: f32| Some((Vec2::ZERO, Vec2::splat(size)));
+        let base = |larger: usize| -> Vec<_> {
+            let samples = 0..END.div_ceil(SAMPLE);
+            samples
+                .map(|index| room(if index < larger { 0.1 } else { 1000.0 }))
+                .collect()
+        };
+        let planned = |base: &[_]| plan(&FILES, &burst(), base, None, u128::MAX).0;
+        assert_eq!(planned(&base(END)).unwrap_err(), Cause::Smaller);
+        assert!(planned(&base(10)).is_ok());
+        let mut unshown = base(60);
+        unshown[..50].fill(None);
+        assert!(planned(&unshown).is_ok());
     }
 }

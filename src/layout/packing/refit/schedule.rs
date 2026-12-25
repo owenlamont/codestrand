@@ -1,6 +1,6 @@
 //! Plans every repository's poses and shows them during playback.
 use super::{
-    Packing, Target, Tile,
+    Packing, Room, Target, Tile,
     epoch::{Cause, Planner, Stats},
     history::Survey,
     track::Leg,
@@ -73,6 +73,12 @@ impl Resize {
         Some(targets)
     }
 }
+
+/// Ticks between the moments at which a plan is compared with the base layout.
+pub(super) const SAMPLE: usize = 60;
+
+/// The room one repository takes at each of those moments that shows it.
+type Rooms = Vec<Option<Room>>;
 
 struct Job<'a> {
     repo: usize,
@@ -209,7 +215,18 @@ impl Packing {
         };
         let granted = available;
         let turn = Mutex::new(());
-        let jobs = self.jobs(survey, &targets, layout, geometry, (limit, &turn));
+        let base: Vec<Rooms> = (0..width)
+            .map(|repo| {
+                let sampled = self.inputs.iter().step_by(SAMPLE);
+                let inputs = sampled.map(|row| &row[repo]);
+                let room = |input: &super::super::Input| (input.low, input.high);
+                inputs
+                    .map(|input| input.live.then(|| room(input)))
+                    .collect()
+            })
+            .collect();
+        let known = (survey, &targets[..], &base[..]);
+        let jobs = self.jobs(known, layout, geometry, (limit, &turn));
         let rows = solve(&jobs, width, &mut available);
         if rows.iter().any(|legs| !legs.is_empty()) {
             self.show(rows, granted - available);
@@ -218,8 +235,7 @@ impl Packing {
 
     fn jobs<'a>(
         &self,
-        survey: &'a Survey,
-        targets: &'a [Vec<Resize>],
+        (survey, targets, base): (&'a Survey, &'a [Vec<Resize>], &'a [Rooms]),
         layout: &'a Layout,
         geometry: crate::theme::Geometry,
         (limit, turn): (Option<Duration>, &'a Mutex<()>),
@@ -243,6 +259,7 @@ impl Packing {
                     layout,
                     lives,
                     tiles,
+                    base: &base[repo],
                     target,
                     end,
                     exit: exit.min(end),
