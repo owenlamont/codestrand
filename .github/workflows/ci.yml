@@ -123,7 +123,7 @@ jobs:
           shared-key: coverage
       - name: Install cargo-nextest and cargo-llvm-cov
         if: steps.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960  # v2.90.13
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c  # v2.91.3
         with:
           tool: cargo-nextest,cargo-llvm-cov
       - name: Report test coverage
@@ -165,7 +165,7 @@ jobs:
         continue-on-error: true
       - name: Comment coverage summary on the pull request
         if: hashFiles('coverage.md') != ''
-        uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88
+        uses: marocchino/sticky-pull-request-comment@c3e6139e1aa911ef0265c0fbefdcf036f68acdfe
         with:
           header: codestrand-coverage
           path: coverage.md
@@ -236,7 +236,7 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Install cargo-nextest
         if: steps.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960  # v2.90.13
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c  # v2.91.3
         with:
           tool: cargo-nextest
       - name: Run tests
@@ -285,7 +285,7 @@ jobs:
           workspaces: crates/tile-planner-tests -> ../../target
       - name: Install gungraun-runner
         if: steps.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960  # v2.90.13
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c  # v2.91.3
         with:
           tool: gungraun-runner@0.20.1
       - name: Count the base branch's planner instructions
