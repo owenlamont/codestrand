@@ -552,6 +552,15 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn large_equal_repositories_recover_glyph_sizes_after_a_twofold_deletion() {
+        let counts = [80; 4];
+        let mut simulation =
+            glyph_settling_simulation(counts, [80, 80, 160, 80], false);
+        let violation = incomparable_glyphs(&mut simulation, &counts);
+        assert!(violation.is_none(), "file glyph widths: {violation:?}");
+    }
+
+    #[test]
     fn a_square_can_reach_past_a_bisector_even_when_its_centre_does_not() {
         let rival = Vec2::splat(2.0);
         let centre = Vec2::splat(0.8);

@@ -31,7 +31,8 @@ const LONGEST: usize = 3_600;
 const GAIN: f32 = 1.03;
 /// A burst seated below this share of the best solve asks for more work.
 const SEATED: f32 = 0.8;
-/// The change in a tile's aspect, or in what is shown, that asks for a new solve.
+/// The change in a tile's aspect, or in what is shown, that asks for a new solve, and
+/// the lead in glyph size that keeps a base layout.
 const CHANGE: f32 = 1.1;
 /// Shrinking files on the way costs as much as showing them that small for this many
 /// ticks.
@@ -481,14 +482,16 @@ impl<'a> Planner<'a> {
         track.rest(self.end);
         stats.epochs = past.len();
         stats.legs = track.legs.len();
-        if self.gain(&track.legs, born) < 0.0 {
+        // Poses close up after deletions, which a base layout never does, so they win
+        // near ties.
+        if self.gain(&track.legs, born) * CHANGE < 1.0 {
             return Err(Cause::Smaller);
         }
         Ok(track.legs)
     }
 
     /// How much larger `legs` show files than the base layout from tick `born` on: the
-    /// sum of the logarithm of their ratio at each sampled tick.
+    /// geometric mean of their ratio over the sampled ticks, or 1 without any.
     fn gain(&self, legs: &[Leg], born: usize) -> f32 {
         let first = born.div_ceil(SAMPLE);
         let ticks = (first..).map(|index| index * SAMPLE);
@@ -504,7 +507,9 @@ impl<'a> Planner<'a> {
             let shown = target.fit(leg.room(tick)) * leg.scale(tick);
             base.map(|base| (shown / target.fit(base)).ln())
         });
-        gains.sum()
+        let gains: Vec<f32> = gains.collect();
+        let count = gains.len().max(1).to_f32().expect("bounded samples");
+        (gains.iter().sum::<f32>() / count).exp()
     }
 
     /// The most working memory planning takes: every candidate of one epoch at once,
