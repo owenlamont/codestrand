@@ -7,6 +7,7 @@ use glam::Vec2;
 use std::{sync::Arc, time::Instant};
 
 mod epoch;
+mod fold;
 mod history;
 mod proof;
 mod route;

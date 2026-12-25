@@ -85,7 +85,7 @@ impl Pose {
     }
 
     /// The file scale `share` of the way to `to`, by equal factors.
-    fn size(&self, to: &Self, share: f32) -> f32 {
+    pub(super) fn size(&self, to: &Self, share: f32) -> f32 {
         self.scale.powf(1.0 - share) * to.scale.powf(share)
     }
 
