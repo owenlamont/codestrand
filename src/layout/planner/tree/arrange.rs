@@ -45,8 +45,8 @@ pub(in crate::layout) struct Branches<'a> {
     pub(in crate::layout) counts: &'a [usize],
     pub(in crate::layout) aspect: f32,
     pub(in crate::layout) deadline: Option<Instant>,
-    /// Whether something still needs a good seat, however late it is. The start from
-    /// what is held then runs to its end, which is a fixed amount of work.
+    /// Whether something still needs a good seat, however late it is. The energy solves
+    /// then run to their end, which is a fixed amount of work.
     pub(in crate::layout) owed: bool,
 }
 
@@ -279,6 +279,10 @@ impl Branches<'_> {
                 &[(1.0, 0.5), (1.34, 0.68), (0.8, 0.22)],
             ),
         };
+        let whole = Branches {
+            deadline: self.deadline.filter(|_| !self.owed),
+            ..*self
+        };
         let mut starts = [false, true].map(|gentle| Start::Grown { gentle }).to_vec();
         if effort > Effort::Least {
             starts.push(Start::Warm);
@@ -302,15 +306,13 @@ impl Branches<'_> {
             .into_par_iter()
             .map(|start| match start {
                 Start::Warm => {
-                    let deadline = self.deadline.filter(|_| !self.owed);
-                    let warm = Branches { deadline, ..*self };
-                    let trail = warm.roomy(&centred);
+                    let trail = self.roomy(&centred);
                     let sites = trail[trail.len() - 1].to_vec();
-                    warm.refined(sites, ROUNDS, trail)
+                    self.refined(sites, ROUNDS, trail)
                 }
-                Start::Grown { gentle } => self.grown(&centred, &radii, room, gentle),
+                Start::Grown { gentle } => whole.grown(&centred, &radii, room, gentle),
                 Start::Fresh => self.chosen(&topology).into_iter().collect(),
-                Start::Sprouted => self.sprouted(room),
+                Start::Sprouted => whole.sprouted(room),
                 Start::Fan { points, turn } => {
                     let spin = DVec2::from_angle(turn);
                     let seed = points.iter().map(|&p| spin.rotate(p)).collect();
@@ -319,12 +321,12 @@ impl Branches<'_> {
                         &radii,
                         room,
                         seed,
-                        self.deadline,
+                        whole.deadline,
                         false,
                         None,
                     )
                     .map_or_else(Vec::new, |sites| {
-                        self.refined(spaced(&sites), 1, Trail::new())
+                        whole.refined(spaced(&sites), 1, Trail::new())
                     })
                 }
             })

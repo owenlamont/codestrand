@@ -46,8 +46,6 @@ const LOST: f32 = 0.5;
 const FOLDED: usize = 3;
 /// Earlier epochs a badly seated burst may still take in past the time limit.
 const JOINED: usize = 3;
-/// Those routed past the time limit when files still need a good seat.
-const LATE: usize = 8;
 
 /// Why a repository keeps its base layout for the whole playback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,6 +430,13 @@ struct Goal {
     trail: Trail,
 }
 
+/// The goals one solve found, for a later start with the same things to hold.
+struct Solved {
+    roster: Roster,
+    rested: bool,
+    goals: Vec<Goal>,
+}
+
 impl<'a> Planner<'a> {
     pub(super) fn plan(&self, stats: &mut Stats) -> Result<Vec<Leg>, Cause> {
         let files = self.lives.iter().filter(|life| life.slot.is_some());
@@ -643,10 +648,11 @@ impl<'a> Planner<'a> {
                     *current = sooner;
                     return Ok(1.0);
                 }
-                if let Some((index, joined)) =
+                if let Some((index, from, joined)) =
                     self.join(current, past, epoch, effort, stats)?
                 {
                     past.truncate(index + 1);
+                    past[index].0 = from;
                     *current = joined;
                     return Ok(1.0);
                 }
@@ -713,7 +719,8 @@ impl<'a> Planner<'a> {
     }
 
     /// Takes in as few earlier epochs as let `epoch` seat its newcomers, for more time
-    /// to move. Returns the earliest one's index and the track through `epoch`.
+    /// to move. Returns the index of the earliest one given up or taken in, the tick the
+    /// joined epoch starts at and the track through `epoch`.
     fn join(
         &self,
         current: &Track<'a>,
@@ -721,7 +728,7 @@ impl<'a> Planner<'a> {
         epoch: Epoch,
         effort: (Effort, Option<Instant>),
         stats: &mut Stats,
-    ) -> Result<Option<(usize, Track<'a>)>, Cause> {
+    ) -> Result<Option<(usize, usize, Track<'a>)>, Cause> {
         let mut late = 0;
         for (index, (start, mark)) in past.iter().enumerate().rev() {
             late += usize::from(expired(effort.1));
@@ -731,7 +738,8 @@ impl<'a> Planner<'a> {
             let joined = self.epoch(*start, epoch.stop);
             let Some(mark) = mark else {
                 stats.merged += 1;
-                return Ok(Some((index, self.open(joined, effort.1, stats)?)));
+                let opened = self.open(joined, effort.1, stats)?;
+                return Ok(Some((index, *start, opened)));
             };
             let mut track = current.rewound(mark);
             let chosen = self.decide(&track, joined, effort, stats)?;
@@ -740,7 +748,13 @@ impl<'a> Planner<'a> {
             {
                 stats.merged += 1;
                 track.take(decision.step, joined, stats);
-                return Ok(Some((index, track)));
+                return Ok(Some((index, *start, track)));
+            }
+            let before = &past[..index];
+            if let Some((index, sooner)) =
+                self.sooner(&track, before, joined, effort, SEATED, stats)?
+            {
+                return Ok(Some((index, *start, sooner)));
             }
         }
         Ok(None)
@@ -767,6 +781,7 @@ impl<'a> Planner<'a> {
             .collect();
         begins.dedup();
         let mut chosen = Chosen::default();
+        let mut solved = None;
         let first = begins[begins.len() - 1];
         for begin in begins {
             // Out of time, only the one that leaves the most time to move is worth it.
@@ -775,7 +790,8 @@ impl<'a> Planner<'a> {
             }
             let mut scene = self.scene(begin, epoch)?;
             scene.turn_like(&track.pose);
-            let next = weigh(track, &scene, begin, epoch, (effort, deadline));
+            let work = (effort, deadline, &mut solved);
+            let next = weigh(track, &scene, begin, epoch, work);
             stats.solves += 1;
             stats.timed += usize::from(next.timed);
             chosen.best = chosen.best.max(next.best);
@@ -792,6 +808,26 @@ impl<'a> Planner<'a> {
 }
 
 impl Scene {
+    /// What a solve finds, or `known` when it holds the same directories and files.
+    fn solved<'s>(
+        &self,
+        known: &'s mut Option<Solved>,
+        held: &Pose,
+        rest: Option<&Pose>,
+        (effort, deadline): (Effort, Option<Instant>),
+    ) -> &'s [Goal] {
+        let rested = rest.is_some();
+        let same = |s: &Solved| s.rested == rested && s.roster == self.roster;
+        if !known.as_ref().is_some_and(same) {
+            *known = Some(Solved {
+                roster: self.roster.clone(),
+                rested,
+                goals: self.solve(Some(held), rest, effort, deadline),
+            });
+        }
+        known.as_ref().map_or(&[], |solved| &solved.goals)
+    }
+
     /// Certified poses near `held`, largest glyphs first. `rest` is a legal pose
     /// that already holds everything.
     fn solve(
@@ -878,7 +914,7 @@ fn weigh(
     scene: &Scene,
     begin: usize,
     epoch: Epoch,
-    (effort, deadline): (Effort, Option<Instant>),
+    (effort, deadline, solved): (Effort, Option<Instant>, &mut Option<Solved>),
 ) -> Chosen {
     let Epoch { start, stop, .. } = epoch;
     let held = scene.held(&track.pose);
@@ -899,7 +935,7 @@ fn weigh(
     }
     // The other half of the time that is left finds a way to one of them.
     let halfway = deadline.map(halfway);
-    let goals = scene.solve(Some(&track.pose), rest.as_ref(), effort, halfway);
+    let goals = scene.solved(solved, &track.pose, rest.as_ref(), (effort, halfway));
     let timed = expired(halfway);
     // With nothing to compare, files that had to shrink count as badly seated.
     let unknown = crowded.as_ref().map_or(0.0, |_| f32::INFINITY);
@@ -944,7 +980,7 @@ fn weigh(
             }),
     };
     let goal = spans.reach(
-        &goals,
+        goals,
         least,
         (
             // Newcomers that fit in as they are never need files to vanish.
@@ -1049,19 +1085,9 @@ impl Spans {
         ),
     ) -> Option<Found> {
         let all: Vec<_> = goals.iter().collect();
+        let deadline = deadline.filter(|_| !owed);
         let direct = |goal: &Goal| way(&goal.pose, &goal.trail, deadline);
         let mut found = self.choose(&all, least, gone, direct);
-        if owed && expired(deadline) {
-            // The few best that may have a way there are a fixed amount of work.
-            let known = all.iter().copied().filter(|goal| !goal.trail.is_empty());
-            let few: Vec<_> = known.take(LATE).collect();
-            let late = |goal: &Goal| way(&goal.pose, &goal.trail, None);
-            let late = self.choose(&few, least, gone, late);
-            let glyph = |found: &Option<Found>| found.as_ref().map_or(0.0, |f| f.0);
-            if glyph(&late) > glyph(&found) {
-                found = late;
-            }
-        }
         let best = goals.first().map_or(0.0, |goal| goal.glyph);
         if gone && found.as_ref().map_or(0.0, |found| found.0) < LOST * best {
             let few = &all[..all.len().min(FOLDED)];
@@ -1263,6 +1289,56 @@ mod tests {
             assert_eq!(share, Ok(1.0));
             let shown = Roster::during(planner.lives, 700..=1_399);
             assert!(track.pose.holds(&shown));
+        });
+    }
+
+    const CROWD: [&str; 6] = ["r", "a/f", "a/b/f", "a/c/f", "a/d/f", "a/e/f"];
+
+    /// The tree of [`CROWD`] with nine files each, of which all below `a` arrives at tick
+    /// 700, too much to seat well within a few ticks.
+    fn crowd() -> Vec<Life> {
+        let layout = Layout::planned_paths(&CROWD, 0);
+        let rows = layout.dirs.iter().enumerate().map(|(id, dir)| {
+            let from = if dir.depth > 1 { 700 } else { 0 };
+            let slots = std::iter::once(None).chain((0..9).map(Some));
+            slots.map(move |slot| life(id, slot, from, END))
+        });
+        rows.flatten().collect()
+    }
+
+    #[test]
+    fn a_burst_with_no_good_seat_in_reach_takes_any() {
+        on_tile(&CROWD, &crowd(), &[], (None, u128::MAX), |planner| {
+            let mut stats = Stats::default();
+            let opening = planner.epoch(0, 675);
+            let mut track = planner.open(opening, None, &mut stats).unwrap();
+            track.rest(675);
+            let mut past = vec![(675, Some(track.mark()))];
+            track.rest(700);
+            let epoch = planner.epoch(700, 1_400);
+            let share = planner.enter(&mut track, &mut past, epoch, None, &mut stats);
+            assert_eq!(share, Ok(0.0));
+            let shown = Roster::during(planner.lives, 700..=1_399);
+            assert!(track.pose.holds(&shown));
+        });
+    }
+
+    #[test]
+    fn a_burst_is_seated_well_from_before_a_file_that_arrives_just_ahead_of_it() {
+        let mut lives = crowd();
+        lives.push(life(0, Some(9), 650, END));
+        on_tile(&CROWD, &lives, &[], (None, u128::MAX), |planner| {
+            let mut stats = Stats::default();
+            let opening = planner.epoch(0, 300);
+            let mut track = planner.open(opening, None, &mut stats).unwrap();
+            let mut past = vec![(300, Some(track.mark()))];
+            track.rest(625);
+            let mut enter =
+                |epoch| planner.enter(&mut track, &mut past, epoch, None, &mut stats);
+            enter(planner.epoch(650, 700)).unwrap();
+            assert_eq!(enter(planner.epoch(700, 1_400)), Ok(1.0));
+            assert_eq!(past.len(), 1);
+            assert_eq!(past[0].0, 650);
         });
     }
 
