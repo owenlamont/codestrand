@@ -62,15 +62,6 @@ fn aspect_fits(tile: Tile) -> bool {
 }
 
 impl Layout {
-    /// Estimates the aspect before directory positions and the motion plan exist.
-    pub(crate) fn forecast(counts: &[f32], gap: f32) -> Option<Self> {
-        let mut order: Vec<_> =
-            (0..counts.len()).filter(|&i| counts[i] > 0.0).collect();
-        order.sort_by(|&a, &b| counts[b].total_cmp(&counts[a]).then(a.cmp(&b)));
-        let space = Space::new(gap, Space::growth(counts.iter().sum(), counts.len()));
-        endpoint::select_order(space, counts, &order, &Self::default())
-    }
-
     pub(crate) fn order(&self) -> impl Iterator<Item = usize> + '_ {
         self.columns.iter().flat_map(columns::Column::members)
     }

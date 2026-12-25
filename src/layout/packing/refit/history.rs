@@ -55,8 +55,7 @@ struct Shown {
 
 #[derive(Default)]
 struct Watch {
-    // Repositories whose directories renumber their slots cannot keep a pose.
-    repository: Option<usize>,
+    repository: usize,
     latest: Shown,
     current: Shown,
     /// The open life of the directory and of each slot.
@@ -81,7 +80,7 @@ impl Survey {
             .dirs
             .iter()
             .map(|dir| Watch {
-                repository: dir.keeps_slots.then_some(dir.repository),
+                repository: dir.repository,
                 ..Watch::default()
             })
             .collect();
@@ -109,9 +108,6 @@ impl Survey {
             return;
         }
         for (watch, dir) in self.watched.iter_mut().zip(&layout.dirs) {
-            if watch.repository.is_none() {
-                continue;
-            }
             let known = |shown: &Shown| {
                 shown.live && shown.files == dir.files && shown.slots.matches(dir)
             };
@@ -141,7 +137,7 @@ impl Survey {
             if watch.latest == watch.current {
                 continue;
             }
-            let lives = &mut self.lives[watch.repository.expect("watched directory")];
+            let lives = &mut self.lives[watch.repository];
             let mut turn = |open: &mut Option<usize>, shown: bool, slot| {
                 if shown == open.is_some() {
                     return;

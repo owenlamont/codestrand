@@ -1,60 +1,7 @@
 use bevy::math::Vec2;
 
-use super::{Layout, RepositoryRegion, planner::TileAspect};
-use crate::timeline::{Event, Kind};
-
-fn opening_aspects(
-    events: &[Event],
-    starts: &[crate::model::Time],
-    repositories: usize,
-    gutter: f32,
-    max_reorder_lag: u32,
-) -> Vec<TileAspect> {
-    let mut aspects =
-        vec![
-            TileAspect::fixed(crate::tile_planner::Tile::viewport().ground_aspect());
-            repositories
-        ];
-    if !(2..=crate::tile_planner::MAX_REBALANCE_TILES).contains(&repositories) {
-        return aspects;
-    }
-    let mut counts = vec![0.0_f32; repositories];
-    let mut seen = vec![false; repositories];
-    let mut next = 0;
-    for (event, &start) in events.iter().zip(starts) {
-        let i = event.repository;
-        if std::mem::replace(&mut seen[i], true) {
-            continue;
-        }
-        while starts
-            .get(next)
-            .is_some_and(|&t| t <= start + super::planner::OPENING_SECONDS)
-        {
-            let e = &events[next];
-            let count = &mut counts[e.repository];
-            for change in &e.changes {
-                match change.kind {
-                    Kind::Added => *count += 1.0,
-                    Kind::Deleted => *count = (*count - 1.0).max(0.0),
-                    Kind::Modified | Kind::Moved { .. } => {}
-                }
-            }
-            *count = count.max(1.0);
-            next += 1;
-        }
-        if let Some(layout) = crate::tile_planner::Layout::forecast(&counts, gutter)
-            && let Some(tile) = layout.tiles[i]
-        {
-            let opening = tile.ground_aspect();
-            aspects[i] = if max_reorder_lag == 0 {
-                TileAspect::fixed(opening)
-            } else {
-                TileAspect::forecast(opening)
-            };
-        }
-    }
-    aspects
-}
+use super::{Layout, RepositoryRegion};
+use crate::timeline::Event;
 
 /// Maps fixed-size chunks of `items` on up to `threads` scoped threads at a time and
 /// returns the results in item order; zero threads takes the machine's parallelism.
@@ -183,15 +130,9 @@ impl RegionSample {
 impl Layout {
     pub(crate) fn scheduled_repositories(
         events: &[Event],
-        starts: &[crate::model::Time],
         names: &[String],
         progress: &crate::progress::Progress,
-        limit: Option<std::time::Duration>,
-        gutter: f32,
-        max_reorder_lag: u32,
     ) -> Self {
-        let aspects =
-            opening_aspects(events, starts, names.len(), gutter, max_reorder_lag);
         let mut combined = Self::empty();
         combined.dirs.clear();
         combined.dir_index.clear();
@@ -205,53 +146,22 @@ impl Layout {
             let end = first.saturating_add(workers).min(names.len());
             let quiet = crate::progress::Progress::default();
             let detailed = if names.len() == 1 { progress } else { &quiet };
-            let layouts = Self::scheduled_batch(
-                events,
-                starts,
-                first..end,
-                detailed,
-                limit,
-                &aspects,
-            );
+            let repositories: Vec<_> = (first..end).collect();
+            let layouts = in_order(&repositories, 1, workers, |part| {
+                part.iter()
+                    .map(|&repository| {
+                        let local =
+                            events.iter().filter(|e| e.repository == repository);
+                        let skip = crate::repositories::prefix(repository).len();
+                        Self::scheduled(&local.collect::<Vec<_>>(), skip, detailed)
+                    })
+                    .collect()
+            });
             for (repository, layout) in (first..end).zip(layouts) {
                 combined.append_repository(repository, &names[repository], layout);
             }
         }
         combined
-    }
-
-    fn scheduled_batch(
-        events: &[Event],
-        starts: &[crate::model::Time],
-        repositories: std::ops::Range<usize>,
-        progress: &crate::progress::Progress,
-        limit: Option<std::time::Duration>,
-        aspects: &[TileAspect],
-    ) -> Vec<Self> {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = repositories
-                .map(|repository| {
-                    scope.spawn(move || {
-                        Self::scheduled_repository(
-                            events,
-                            starts,
-                            repository,
-                            progress,
-                            limit,
-                            aspects[repository],
-                        )
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect::<Vec<_>>()
-        })
     }
 
     fn append_repository(&mut self, repository: usize, label: &str, layout: Self) {
@@ -281,33 +191,6 @@ impl Layout {
             self.dir_index.insert(dir.path.clone(), base + index);
             self.dirs.push(dir);
         }
-        self.plan.add_part(base, layout.plan);
-    }
-
-    fn scheduled_repository(
-        events: &[Event],
-        starts: &[crate::model::Time],
-        repository: usize,
-        progress: &crate::progress::Progress,
-        limit: Option<std::time::Duration>,
-        aspect: TileAspect,
-    ) -> Self {
-        let mut local = Vec::new();
-        let mut times = Vec::new();
-        for (event, &time) in events.iter().zip(starts) {
-            if event.repository == repository {
-                local.push(event);
-                times.push(time);
-            }
-        }
-        Self::scheduled(
-            &local,
-            &times,
-            crate::repositories::prefix(repository).len(),
-            progress,
-            limit,
-            aspect,
-        )
     }
 
     pub(crate) fn region_labels(&self) -> Vec<String> {
@@ -634,15 +517,10 @@ mod tests {
     #[test]
     fn same_paths_and_rename_identity_are_independent_per_repository() {
         let events = crate::repositories::merge(vec![history(0), history(1)]);
-        let starts = crate::model::schedule::Schedule::new(&events, 0.5, 1.0).starts;
         let mut layout = Layout::scheduled_repositories(
             &events,
-            &starts,
             &["Same".to_owned(), "Same".to_owned()],
             &crate::progress::Progress::default(),
-            None,
-            4.0,
-            0,
         );
         let first = layout.add("0/src/layout.rs", 0.0, 0);
         let second = layout.add("1/src/layout.rs", 0.0, 0);

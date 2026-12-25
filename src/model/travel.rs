@@ -2172,7 +2172,6 @@ mod tests {
                 &crate::contributors::Mappings::default(),
                 &[],
                 &["first".into(), "second".into()],
-                &mut None,
             )
             .unwrap();
             let captured = capture(&mut simulation);
@@ -2222,7 +2221,6 @@ mod tests {
             &crate::contributors::Mappings::default(),
             &[],
             &["first".into(), "second".into()],
-            &mut None,
         )
         .unwrap();
         let captured = capture(&mut simulation);

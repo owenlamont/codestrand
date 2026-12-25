@@ -1,21 +1,23 @@
-//! Scripted moves for one repository, to test playback on routes no history forces.
+//! Scripted moves for one repository, to test playback on moves no history forces.
 use super::{
     Cell, Layout, Packing, Pose, Slots, Vec2,
-    history::{Life, Roster},
-    track::Leg,
-    track::Track,
+    flight::{Move, straight},
+    track::{self, Leg, Track},
 };
-use std::{cell::Cell as Shared, ops::Range};
+use crate::layout::{Pace, planner};
+use std::cell::Cell as Shared;
 
-/// A turn of the whole tree with its files resized, under way as a commit applies.
+/// A turn of the whole tree with its files resized, which lands while the files of a
+/// commit fly.
 #[derive(Clone, Copy)]
 pub(crate) struct Turn {
     pub(crate) commit: usize,
-    /// How many ticks before the commit it departs.
-    pub(crate) lead: usize,
     pub(crate) angle: f32,
     pub(crate) scale: f32,
 }
+
+/// The size of the turning tree at a scale of one.
+pub(crate) const SIZE: f32 = 0.25;
 
 thread_local! {
     static SCRIPT: Shared<Option<&'static [Turn]>> = const { Shared::new(None) };
@@ -27,51 +29,33 @@ pub(crate) fn turn_next(script: &'static [Turn]) {
 }
 
 impl Packing {
-    /// The scripted moves, each checked to change legs while its commit's files fly.
+    /// The scripted moves.
     pub(super) fn scripted(&self, layout: &Layout, pad: Vec2) -> Option<Vec<Leg>> {
         let script = SCRIPT.take()?;
-        let opening = whole(layout);
-        let lives: Vec<_> = opening
-            .cells
-            .iter()
-            .flat_map(|cell| {
-                let slots = (0..cell.offsets.len()).map(|k| Some(cell.slots.index(k)));
-                std::iter::once(None).chain(slots).map(|slot| Life {
-                    dir: cell.id,
-                    slot,
-                    from: 0,
-                    until: usize::MAX,
-                })
-            })
-            .collect();
-        let mut track = Track::new(&lives, pad, opening.clone());
+        // Small, so that a turn is short.
+        let opening = whole(layout).resized(SIZE);
+        let mut track = Track::new(pad, opening.clone());
         for turn in script {
             let commit = usize::try_from(self.commits[turn.commit]).unwrap();
-            let depart = commit - turn.lead;
             let mut cells = opening.cells.clone();
             for cell in &mut cells {
                 cell.point = Vec2::from_angle(turn.angle).rotate(cell.point);
             }
             let to = Pose::new(cells, opening.scale * turn.scale);
-            let shown = Roster::during(track.lives, depart..=depart + 2_000);
-            let route = track
-                .pose
-                .restricted(&shown)
-                .way(&to.restricted(&shown), 2_000, None)
-                .expect("a certified turn");
-            let before = track.legs.len();
-            track.follow(route, to, depart, self.inputs.len());
-            let flight: Range<usize> = commit + 5..commit + 40;
-            assert!(
-                track.legs[before..]
-                    .iter()
-                    .any(|leg| flight.contains(&leg.end)),
-                "no leg ends in {flight:?}: {:?}",
-                track.legs[before..]
-                    .iter()
-                    .map(|leg| leg.end)
-                    .collect::<Vec<_>>()
-            );
+            let ticks = Pace::STEADY.ticks(track.pose.widest(&to));
+            let depart = commit + 20 - ticks;
+            assert!(depart >= track.landed + track::ramp());
+            let from = Pose::clone(&track.pose);
+            let flights = straight(&from, &to);
+            let way = Move {
+                from: &from,
+                to: &to,
+                pad,
+                pace: Pace::STEADY,
+            };
+            let room = way.room(&flights, ticks);
+            let ends = [from, to.clone()];
+            track.fly(flights, room, ends, to, depart..depart + ticks);
         }
         track.rest(self.inputs.len());
         Some(track.legs)
@@ -87,7 +71,7 @@ fn whole(layout: &Layout) -> Pose {
     let place = |id| dirs.binary_search_by_key(&id, |(id, _)| *id).unwrap();
     let cells = dirs.iter().map(|&(id, dir)| {
         let slots = Slots::capture(dir);
-        let offsets = (0..dir.files).map(|k| dir.grid.offset(slots.index(k)));
+        let offsets = (0..dir.files).map(|k| planner::offset(slots.index(k)));
         Cell {
             id,
             parent: dir.parent.map(place),

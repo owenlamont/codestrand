@@ -1,18 +1,35 @@
+//! Presses a legal drawing together a little at a time.
 use super::{
-    cells::{self, Cell as Block},
-    fan,
-    geometry::{Topology, count},
+    cells::{self, Cell},
+    geometry::{Nearby, OWN_SHARE, Topology},
     minimise::{Pose, minimise},
 };
 use glam::DVec2;
-use std::{
-    cell::{Cell, RefCell},
-    f64::consts::TAU,
-    time::Instant,
-};
+use num_traits::ToPrimitive;
+use std::{cell::RefCell, f64::consts::TAU, time::Instant};
 
-/// The farthest a site goes between two sets of a trail, as a share of the height.
-const STRIDE: f64 = 0.04;
+/// How far a site may go, in slots, before the pairs near each other are found again.
+const SKIN: f64 = 1.0;
+/// The room between a file and an edge that is not its directory's, in slots.
+const EDGE: f64 = 0.12;
+
+/// A repeatable stream of numbers from -1, inclusive, to 1, exclusive.
+pub(super) struct Random(pub(super) u64);
+
+impl Random {
+    pub(super) fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let bits = ((z ^ (z >> 31)) >> 40).to_f64().expect("a few bits");
+        bits / f64::from(1_u32 << 23) - 1.0
+    }
+
+    pub(super) fn point(&mut self) -> DVec2 {
+        DVec2::new(self.next(), self.next())
+    }
+}
 
 struct Turn {
     site: usize,
@@ -40,327 +57,353 @@ impl Turn {
     }
 }
 
+fn turns(tree: &Topology<'_>, sites: &[DVec2]) -> Vec<Turn> {
+    let mut turns = Vec::new();
+    for site in 0..sites.len() {
+        let ring: Vec<_> = tree.neighbours(site).collect();
+        if ring.len() < 3 {
+            continue;
+        }
+        for (index, &from) in ring.iter().enumerate() {
+            let to = ring[(index + 1) % ring.len()];
+            let first = sites[from] - sites[site];
+            let second = sites[to] - sites[site];
+            turns.push(Turn {
+                site,
+                from,
+                to,
+                first,
+                second,
+                span: first.angle_to(second).rem_euclid(TAU),
+            });
+        }
+    }
+    turns
+}
+
 struct Cost<'a> {
-    tree: &'a Topology<'a>,
     radii: &'a [f64],
     aspect: DVec2,
     turns: Vec<Turn>,
-    cells: Option<&'a [Block]>,
+    cells: Option<&'a [Cell]>,
 }
 
-impl<'a> Cost<'a> {
-    fn new(
-        tree: &'a Topology<'a>,
-        radii: &'a [f64],
-        aspect: DVec2,
-        seed: &[DVec2],
-    ) -> Self {
-        let mut turns = Vec::new();
-        for site in 0..seed.len() {
-            let ring: Vec<_> = tree.neighbours(site).collect();
-            if ring.len() < 3 {
-                continue;
-            }
-            for (index, &from) in ring.iter().enumerate() {
-                let to = ring[(index + 1) % ring.len()];
-                let first = seed[from] - seed[site];
-                let second = seed[to] - seed[site];
-                let span = first.angle_to(second).rem_euclid(TAU);
-                turns.push(Turn {
-                    site,
-                    from,
-                    to,
-                    first,
-                    second,
-                    span,
-                });
-            }
-        }
-        Self {
-            tree,
-            radii,
-            aspect,
-            turns,
-            cells: None,
-        }
-    }
-
-    fn cost(&self, pose: &Pose, gradient: &mut Pose, weight: f64) -> f64 {
+impl Cost<'_> {
+    /// What directories pay for reaching out of a box of the pose's height, over each
+    /// other's share of the way and over edges, by the pairs in `near`.
+    fn of(&self, near: &Nearby, pose: &Pose, gradient: &mut Pose) -> f64 {
         let sites = &pose.sites;
-        let mut sum = 2.0 * weight * pose.height;
-        gradient.height = weight;
-        if let Some(cells) = self.cells {
-            sum += self.cell_cost(cells, pose, gradient);
-        } else {
-            sum += self.disc_cost(pose, gradient);
-        }
         let g = &mut gradient.sites;
-        let pull = if self.cells.is_some() {
-            0.0
-        } else {
-            weight * 0.06 / count(sites.len())
-        };
-        for (a, b) in self.tree.edges() {
-            let delta = sites[b] - sites[a];
-            let length = delta.length();
-            sum += pull * length * length;
-            g[a] -= pull * delta;
-            g[b] += pull * delta;
-            if let Some(cells) = self.cells {
-                sum += segment_cost(sites, g, cells, a, b);
-                continue;
-            }
-            // Circular seed envelopes give the first pass a cheap planar starting point.
-            let middle = (sites[a] + sites[b]) * 0.5;
-            let radius = 0.5 * length + 0.035;
-            for (k, &point) in sites.iter().enumerate() {
-                let v = point - middle;
-                let distance = v.length_squared();
-                if distance < radius * radius && k != a && k != b {
-                    let d = distance.sqrt();
-                    let error = d - radius;
-                    let force = v * (error / (d + 1e-13));
-                    let axial = delta * (error / (length + 1e-13));
-                    g[k] += force;
-                    g[a] += (axial - force) * 0.5;
-                    g[b] -= (axial + force) * 0.5;
-                    sum += error * error;
-                }
-            }
+        gradient.height = 0.0;
+        let bounds = self.aspect * pose.height * 0.5;
+        let mut sum = 0.0;
+        for (i, &p) in sites.iter().enumerate() {
+            let (low, high) = self.cells.map_or_else(
+                || (DVec2::splat(-self.radii[i]), DVec2::splat(self.radii[i])),
+                |cells| (cells[i].low, cells[i].high),
+            );
+            let low = (p + low + bounds).min(DVec2::ZERO);
+            let high = (p + high - bounds).max(DVec2::ZERO);
+            g[i] = low + high;
+            sum += low.length_squared() + high.length_squared();
+        }
+        for &(i, j) in &near.pairs {
+            sum += self.pair(sites, g, i, j);
+        }
+        for &(k, a, b) in &near.edges {
+            sum += match self.cells {
+                Some(cells) => cell_by_edge(sites, g, &cells[k], [k, a, b]),
+                None => disc_by_edge(sites, g, self.radii[k], [k, a, b]),
+            };
         }
         for turn in &self.turns {
             sum += turn.penalty(sites, g);
         }
         0.5 * sum
     }
-    fn cell_cost(&self, cells: &[Block], pose: &Pose, gradient: &mut Pose) -> f64 {
-        let sites = &pose.sites;
-        let g = &mut gradient.sites;
-        let bounds = self.aspect * pose.height * 0.5;
+
+    fn pair(&self, sites: &[DVec2], g: &mut [DVec2], i: usize, j: usize) -> f64 {
+        let delta = sites[j] - sites[i];
+        let d = delta.length() + 1.0e-13;
+        let unit = delta / d;
+        let Some(cells) = self.cells else {
+            // The larger disc of a pair comes first and needs the most room.
+            let gap = (d - self.radii[i] / OWN_SHARE).min(0.0);
+            g[i] -= gap * unit;
+            g[j] += gap * unit;
+            return gap * gap;
+        };
         let mut sum = 0.0;
-        for (i, cell) in cells.iter().enumerate() {
-            let low = (sites[i] + cell.low + bounds).min(DVec2::ZERO);
-            let high = (sites[i] + cell.high - bounds).max(DVec2::ZERO);
-            g[i] = low + high;
-            gradient.height += 0.5 * (low - high).dot(self.aspect);
-            sum += low.length_squared() + high.length_squared();
-        }
-        for (i, cell) in cells.iter().enumerate() {
-            for (j, &other) in sites.iter().enumerate() {
-                let delta = other - sites[i];
-                if i == j || delta.length_squared() >= 4.0 * cell.radius * cell.radius {
-                    continue;
-                }
-                let d = delta.length() + 1.0e-13;
-                let unit = delta / d;
-                let edge = cell.edge(unit);
-                let projection = edge.dot(unit);
-                let gap = (0.5 * d - projection).min(0.0);
-                let force = gap * (0.5 * unit - (edge - unit * projection) / d);
-                g[i] -= force;
-                g[j] += force;
-                sum += gap * gap;
+        for (cell, unit, side) in [(&cells[i], unit, 1.0), (&cells[j], -unit, -1.0)] {
+            if OWN_SHARE * d >= cell.radius {
+                continue;
             }
-        }
-        sum
-    }
-    fn disc_cost(&self, pose: &Pose, gradient: &mut Pose) -> f64 {
-        let sites = &pose.sites;
-        let g = &mut gradient.sites;
-        let bounds = self.aspect * pose.height * 0.5;
-        let mut sum = 0.0;
-        for (i, &point) in sites.iter().enumerate() {
-            let excess = (point.abs() + self.radii[i] - bounds).max(DVec2::ZERO);
-            g[i] = excess * point.signum();
-            gradient.height -= 0.5 * excess.dot(self.aspect);
-            sum += excess.length_squared();
-        }
-        for (i, &point) in sites.iter().enumerate() {
-            for (j, &other) in sites[..i].iter().enumerate() {
-                let delta = point - other;
-                let distance = delta.length_squared();
-                let clearance = 2.0 * self.radii[i].max(self.radii[j]);
-                if distance < clearance * clearance {
-                    let d = distance.sqrt();
-                    let error = d - clearance;
-                    let force = delta * (error / (d + 1e-13));
-                    g[i] += force;
-                    g[j] -= force;
-                    sum += error * error;
-                }
-            }
+            let edge = cell.edge(unit);
+            let projection = edge.dot(unit);
+            let gap = (OWN_SHARE * d - projection).min(0.0);
+            let force =
+                side * gap * (OWN_SHARE * unit - (edge - unit * projection) / d);
+            g[i] -= force;
+            g[j] += force;
+            sum += gap * gap;
         }
         sum
     }
 }
 
-fn segment_cost(
+/// What edge `a` to `b` pays for passing within `clear` of site `k`.
+fn disc_by_edge(
     sites: &[DVec2],
     g: &mut [DVec2],
-    cells: &[Block],
-    a: usize,
-    b: usize,
+    clear: f64,
+    [k, a, b]: [usize; 3],
 ) -> f64 {
-    let mut sum = 0.0;
+    let delta = sites[b] - sites[a];
+    let length = delta.length();
+    let unit = delta / (length + 1e-13);
+    let relative = sites[k] - sites[a];
+    let along = relative.dot(unit);
+    let across = relative.dot(unit.perp());
+    let error = across.abs() - clear;
+    if along <= 0.0 || along >= length || error >= 0.0 {
+        return 0.0;
+    }
+    let force = unit.perp() * across.signum() * error;
+    let part = along / length;
+    g[k] += force;
+    g[a] -= force * (1.0 - part);
+    g[b] -= force * part;
+    error * error
+}
+
+/// The same for the files of `cell`.
+fn cell_by_edge(
+    sites: &[DVec2],
+    g: &mut [DVec2],
+    cell: &Cell,
+    [k, a, b]: [usize; 3],
+) -> f64 {
     let delta = sites[b] - sites[a];
     let length = delta.length().max(1e-12);
-    let unit = delta / length.max(1e-12);
-    let normal = unit.perp();
-    for (i, cell) in cells.iter().enumerate() {
-        if i == a || i == b {
-            continue;
-        }
-        let relative = sites[i] - sites[a];
-        let along = relative.dot(unit);
-        if along <= 0.0 || along >= length {
-            continue;
-        }
-        let distance = relative.dot(normal);
-        if distance.abs() >= cell.radius + 0.12 {
-            continue;
-        }
-        let facing = normal * distance.signum();
-        let point = relative + cell.edge(-facing);
-        let gap = (point.dot(facing) - 0.12).min(0.0);
-        let fraction = point.dot(unit) / length;
-        let force = facing * gap;
-        g[i] += force;
-        g[a] -= (1.0 - fraction) * force;
-        g[b] -= fraction * force;
-        sum += gap * gap;
+    let unit = delta / length;
+    let relative = sites[k] - sites[a];
+    let along = relative.dot(unit);
+    let distance = relative.dot(unit.perp());
+    if along <= 0.0 || along >= length || distance.abs() >= cell.radius + EDGE {
+        return 0.0;
     }
-    sum
+    let facing = unit.perp() * distance.signum();
+    let point = relative + cell.edge(-facing);
+    let gap = (point.dot(facing) - EDGE).min(0.0);
+    let fraction = point.dot(unit) / length;
+    let force = facing * gap;
+    g[k] += force;
+    g[a] -= (1.0 - fraction) * force;
+    g[b] -= fraction * force;
+    gap * gap
 }
 
-pub(super) fn solve(
-    tree: &Topology<'_>,
-    radii: &[f64],
-    aspect: DVec2,
-    opening: (f64, f64),
-    deadline: Option<Instant>,
-) -> Option<Vec<DVec2>> {
-    let seed = fan::seed(tree, radii, opening.0, opening.1);
-    solve_from(tree, radii, aspect, seed, deadline, false, None)
+/// How finely a drawing is pressed: the shares of its size between which each step stays.
+#[derive(Clone, Copy)]
+pub(super) struct Steps {
+    least: f64,
+    most: f64,
 }
 
-/// Relaxes a certified arrangement of the sites towards the smallest box of `aspect`.
-/// A `gentle` solve keeps the spacing it starts with instead of pressing it together
-/// first. With a `trail` no step may cross two edges, and the way there is added to that.
-pub(super) fn solve_from(
-    tree: &Topology<'_>,
-    radii: &[f64],
-    aspect: DVec2,
-    mut sites: Vec<DVec2>,
-    deadline: Option<Instant>,
-    gentle: bool,
-    trail: Option<&mut Vec<Vec<DVec2>>>,
-) -> Option<Vec<DVec2>> {
-    let cost = Cost::new(tree, radii, aspect, &sites);
-    let low = sites.iter().copied().reduce(DVec2::min)?;
-    let high = sites.iter().copied().reduce(DVec2::max)?;
-    let across = ((high - low) / aspect).max_element().max(1.0);
-    let stages = [(0.5, 110), (8.0, 130), (200.0, 155), (5000.0, 180)];
-    let (height, stages) = if gentle {
-        (across, &stages[2..])
-    } else {
-        let area = radii.iter().map(|x| x * x).sum::<f64>();
-        (3.9 * (area / aspect.element_product()).sqrt(), &stages[..])
-    };
-    let scale = height / across;
-    for site in &mut sites {
-        *site = (*site - (high + low) * 0.5) * scale;
-    }
-    let mut pose = Pose { sites, height };
-    let trail = trail.map(|trail| {
-        trail.push(pose.sites.clone());
-        RefCell::new(trail)
-    });
-    for &(penalty, iterations) in stages {
-        let lowest = Cell::new(f64::INFINITY);
-        let mend = |from: &Pose, to: &mut Pose| {
-            trail.is_none() || tree.mended(&from.sites, &mut to.sites)
-        };
-        minimise(&mut pose, iterations, deadline, mend, |p, g| {
-            let value = cost.cost(p, g, 1.0 / penalty);
-            if let Some(trail) = &trail
-                && value < lowest.get()
-            {
-                lowest.set(value);
-                let mut trail = trail.borrow_mut();
-                let last = &trail[trail.len() - 1];
-                let moved = last.iter().zip(&p.sites).map(|(a, b)| a.distance(*b));
-                if moved.fold(0.0, f64::max) > STRIDE * height {
-                    trail.push(p.sites.clone());
-                }
-            }
-            value
-        });
-        if super::expired(deadline) {
-            break;
+pub(super) const COARSE: Steps = Steps {
+    least: 0.03,
+    most: 0.2,
+};
+pub(super) const FINE: Steps = Steps {
+    least: 0.002,
+    most: 0.08,
+};
+
+/// A drawing whose directories stand clear as discs of `radii`, or as the cells they
+/// have.
+struct Drawing {
+    sites: Vec<DVec2>,
+    cells: Option<Vec<Cell>>,
+    height: f64,
+}
+
+/// What a drawing is pressed for: a box as wide to its height as `aspect`.
+pub(super) struct Press<'a> {
+    pub(super) tree: &'a Topology<'a>,
+    pub(super) radii: &'a [f64],
+    pub(super) aspect: DVec2,
+    pub(super) deadline: Option<Instant>,
+}
+
+impl Press<'_> {
+    /// `sites` pressed together as discs.
+    pub(super) fn discs(
+        &self,
+        mut sites: Vec<DVec2>,
+        steps: Steps,
+        random: &mut Random,
+    ) -> Vec<DVec2> {
+        let near = Nearby::new(self.tree, &sites, self.radii, SKIN);
+        let factor = self.parted(&cells::normals(&near, &sites));
+        for p in &mut sites {
+            *p *= factor;
         }
+        self.pressed(sites, None, &[], steps, random).sites
     }
-    tree.certified(&pose.sites).then_some(pose.sites)
-}
 
-pub(super) fn refine(
-    tree: &Topology<'_>,
-    counts: &[usize],
-    sites: &[DVec2],
-    aspect: DVec2,
-    deadline: Option<Instant>,
-) -> Option<(Vec<DVec2>, Vec<Block>)> {
-    let height = sites
-        .iter()
-        .zip(counts)
-        .map(|(&p, &n)| {
-            ((p.abs() + 0.55 * count(n).sqrt() + 0.5) / aspect).max_element()
-        })
-        .fold(0.0, f64::max)
-        * 2.0;
-    let cells = cells::assign(tree, sites, counts, aspect * height * 0.5);
-    let mut cost = Cost::new(tree, &[], aspect, sites);
-    cost.cells = Some(&cells);
-    let mut pose = Pose {
-        sites: sites.to_vec(),
-        height,
-    };
-    for (penalty, iterations) in [(2.0, 160), (40.0, 180), (800.0, 230), (30000.0, 255)]
-    {
-        minimise(
-            &mut pose,
-            iterations,
-            deadline,
-            |_, _| true,
-            |p, g| cost.cost(p, g, 1.0 / penalty),
+    /// `sites` pressed together with the files where they stand best. `measure` gives the
+    /// factor that makes a drawing legal and hears of the first and the last.
+    pub(super) fn files(
+        &self,
+        mut sites: Vec<DVec2>,
+        counts: &[usize],
+        random: &mut Random,
+        mut measure: impl FnMut(&[DVec2], &[Cell]) -> f64,
+    ) {
+        let packed: Vec<_> = counts.iter().map(|&n| Cell::packed(n)).collect();
+        let factor = measure(&sites, &packed);
+        for p in &mut sites {
+            *p *= factor;
+        }
+        let last = self.pressed(sites, Some(packed), counts, FINE, random);
+        measure(&last.sites, last.cells.as_deref().expect("placed files"));
+    }
+
+    fn height(&self, sites: &[DVec2], cells: Option<&[Cell]>) -> (DVec2, DVec2, f64) {
+        let (low, high) = cells.map_or_else(
+            || {
+                sites.iter().zip(self.radii).fold(
+                    (DVec2::INFINITY, DVec2::NEG_INFINITY),
+                    |(low, high), (&p, &r)| (low.min(p - r), high.max(p + r)),
+                )
+            },
+            |cells| cells::bounds(sites, cells),
         );
-        if super::expired(deadline) {
-            break;
-        }
+        (low, high, ((high - low) / self.aspect).max_element())
     }
-    let mut best = None;
-    let mut size = f64::INFINITY;
-    for mix in [1.0, 0.75, 0.5, 0.25, 0.0] {
-        let mut trial: Vec<_> = sites
-            .iter()
-            .zip(&pose.sites)
-            .map(|(&a, &b)| a.lerp(b, mix))
-            .collect();
-        if !tree.certified(&trial) {
-            continue;
-        }
-        let scale = cells::expansion(tree, &trial, &cells);
-        for p in &mut trial {
-            *p *= scale;
-        }
-        let (low, high) = cells::bounds(&trial, &cells);
-        let needed = ((high - low) / aspect).max_element();
-        if needed < size {
-            best = Some(trial);
-            size = needed;
-        }
-        if mix >= 1.0 && scale < 1.001 {
-            break;
-        }
+
+    /// The factor that parts the discs, at least one.
+    fn parted(&self, normals: &[Vec<DVec2>]) -> f64 {
+        let need = normals.iter().zip(self.radii);
+        need.flat_map(|(normals, r)| normals.iter().map(move |n| n.length() * r))
+            .fold(1.0, f64::max)
     }
-    Some((best?, cells))
+
+    /// Shrinks the box of a legal drawing for as long as what gives way fits, taking
+    /// longer steps while that works and shorter ones once it does not.
+    fn pressed(
+        &self,
+        sites: Vec<DVec2>,
+        cells: Option<Vec<Cell>>,
+        counts: &[usize],
+        Steps { least, most }: Steps,
+        random: &mut Random,
+    ) -> Drawing {
+        let height = self.height(&sites, cells.as_deref()).2;
+        let mut drawing = Drawing {
+            sites,
+            cells,
+            height,
+        };
+        let mut step = 0.04;
+        while step > least && !super::expired(self.deadline) {
+            if let Some(next) = self.shrunk(&drawing, counts, step, random) {
+                drawing = next;
+                step = f64::min(step * 1.3, most);
+            } else {
+                step *= 0.6;
+            }
+        }
+        drawing
+    }
+
+    /// `drawing` in a box smaller by the share `step`, or at least by a part of that.
+    fn shrunk(
+        &self,
+        drawing: &Drawing,
+        counts: &[usize],
+        step: f64,
+        random: &mut Random,
+    ) -> Option<Drawing> {
+        const NUDGE: f64 = 0.2;
+        const ROUNDS: usize = 4;
+        let cells = drawing.cells.as_deref();
+        let (low, high, _) = self.height(&drawing.sites, cells);
+        let aim = drawing.height * (1.0 - step);
+        let stretch = (self.aspect * aim / (high - low)).min(DVec2::splat(1.0 + step));
+        let middle = low.midpoint(high);
+        let place = |&p: &DVec2| (p - middle) * stretch;
+        let from: Vec<_> = drawing.sites.iter().map(place).collect();
+        let reach: Vec<_> = cells.map_or_else(
+            || self.radii.to_vec(),
+            |cells| cells.iter().map(|cell| cell.radius + EDGE).collect(),
+        );
+        // Directories pressed in a straight line need a nudge to give way.
+        let mut to: Vec<_> = from.iter().map(|&p| p + random.point() * NUDGE).collect();
+        let near = Nearby::new(self.tree, &from, &reach, SKIN);
+        let nudged = self.tree.mended(&near, &from, &mut to);
+        let mut pose = Pose {
+            sites: if nudged { to } else { from },
+            height: aim,
+        };
+        for _ in 0..ROUNDS {
+            self.relax(&mut pose, cells, &reach);
+            if super::expired(self.deadline) {
+                return None;
+            }
+            let near = Nearby::new(self.tree, &pose.sites, &reach, SKIN);
+            let normals = cells::normals(&near, &pose.sites);
+            let (cells, factor) = if cells.is_some() {
+                let reach: Vec<_> = reach.iter().map(|r| r + SKIN).collect();
+                let extent = self.aspect * pose.height * 0.5;
+                let seated = cells::seat(
+                    &normals,
+                    &pose.sites,
+                    counts,
+                    &reach,
+                    extent,
+                    self.deadline,
+                )?;
+                let factor = cells::clearing(&normals, &seated);
+                (Some(seated), factor)
+            } else {
+                (None, self.parted(&normals))
+            };
+            let sites: Vec<_> = pose.sites.iter().map(|&p| p * factor).collect();
+            let height = self.height(&sites, cells.as_deref()).2;
+            if height < drawing.height * (1.0 - 0.1 * step) {
+                return Some(Drawing {
+                    sites,
+                    cells,
+                    height,
+                });
+            }
+        }
+        None
+    }
+
+    /// Moves the sites apart where they press on each other, no edge crossing another.
+    fn relax(&self, pose: &mut Pose, cells: Option<&[Cell]>, reach: &[f64]) {
+        const ITERATIONS: usize = 20;
+        let cost = Cost {
+            radii: self.radii,
+            aspect: self.aspect,
+            turns: turns(self.tree, &pose.sites),
+            cells,
+        };
+        let near = RefCell::new(Nearby::new(self.tree, &pose.sites, reach, SKIN));
+        let mend = |from: &Pose, to: &mut Pose| {
+            if !near.borrow().holds(&to.sites) {
+                let mut ways = from.sites.iter().zip(&to.sites);
+                if ways.any(|(a, b)| a.distance_squared(*b) > SKIN * SKIN) {
+                    return false;
+                }
+                near.replace(Nearby::new(self.tree, &from.sites, reach, SKIN));
+            }
+            self.tree.mended(&near.borrow(), &from.sites, &mut to.sites)
+        };
+        minimise(pose, ITERATIONS, self.deadline, mend, |pose, gradient| {
+            cost.of(&near.borrow(), pose, gradient)
+        });
+    }
 }

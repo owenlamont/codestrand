@@ -63,30 +63,25 @@ fn a_dense_neighbour_does_not_shrink_a_lone_file() {
 }
 
 #[test]
-fn crossing_files_keep_full_width_while_repositioning() {
-    const DIRS: usize = 192;
-    let files: Vec<_> = (0..6).map(|i| added(&format!("src/{i}.rs"))).collect();
-    // Only a repository with too many directories to refit packs its slots.
-    let dirs = (0..DIRS).map(|i| added(&format!("z{i}/a.rs")));
-    let start = Event::at(0, files.iter().cloned().chain(dirs).collect());
-    let mut files: Vec<_> = [1, 2, 3, 5].map(|i| files[i].clone()).into();
+fn files_keep_full_width_while_they_close_up() {
+    let files: Vec<_> = (0..40).map(|i| added(&format!("src/{i}.rs"))).collect();
+    let start = Event::at(0, files.clone());
+    let mut files = files[1..39].to_vec();
     for file in &mut files {
         file.kind = Kind::Deleted;
     }
+    let late = Event::at(20 * 86_400, Vec::new());
     let (mut world, palette, mut pools, mut simulation) =
-        fixture(vec![start, Event::at(86_400, files)]);
+        fixture(vec![start, Event::at(86_400, files), late]);
     let glyph = simulation.theme().glyph_transform();
-    let mut crossed = false;
+    let mut gaps: Vec<f32> = Vec::new();
     let mut distinct = false;
     for frame in 36..simulation.frames(60).unwrap() {
         simulation.advance_to(frame, 60);
         let layout = simulation.layout();
-        if layout.files().count() != 2 + DIRS {
-            continue;
-        }
         sync_files(&mut world, &palette, &mut pools, &simulation);
         let (focus, distance) = simulation.planner_view();
-        let [a, b] = [0, 4].map(|id| {
+        let [a, b] = [0, 39].map(|id| {
             let transform = world.get::<Transform>(pools.files[&id]).unwrap();
             let file = layout.file(id).unwrap();
             let scale = file.draw_scale(layout);
@@ -101,10 +96,16 @@ fn crossing_files_keep_full_width_while_repositioning() {
             Rect::from_center_size(centre.xz() / depth, Vec2::splat(width))
         });
         let overlap = a.intersect(b).size().min_element() > 0.0;
-        crossed |= overlap;
+        let settled = [0, 39].map(|id| layout.file(id).unwrap().state);
+        if settled == [crate::layout::Presence::Present; 2] {
+            gaps.push(a.center().distance(b.center()) / a.width());
+        }
         distinct = !overlap && a.width() > 0.0 && b.width() > 0.0;
     }
-    assert!(crossed);
+    let changes = gaps
+        .windows(2)
+        .filter(|pair| (pair[0] - pair[1]).abs() > 0.01);
+    assert!(changes.count() > 5, "the survivors never move");
     assert!(distinct, "the survivors must settle in separate slots");
 }
 

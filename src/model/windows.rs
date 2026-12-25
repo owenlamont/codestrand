@@ -934,16 +934,9 @@ mod tests {
                 ..Options::default()
             };
             let theme = crate::theme::Theme::neon();
-            let sim = Simulation::build(
-                events,
-                &options,
-                &theme,
-                &mappings,
-                &[],
-                &labels,
-                &mut None,
-            )
-            .unwrap();
+            let sim =
+                Simulation::build(events, &options, &theme, &mappings, &[], &labels)
+                    .unwrap();
             sim.report_global(0, std::time::Duration::ZERO);
             (sim.packing.exact_state(), trace.reports()[0].counts())
         };
@@ -1151,7 +1144,6 @@ mod tests {
                 &mappings,
                 &[],
                 &labels,
-                &mut None,
             )
             .unwrap();
             if changed == 1 {

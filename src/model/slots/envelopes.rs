@@ -203,7 +203,6 @@ mod tests {
                     &mappings,
                     padding,
                     &["Only".to_owned()],
-                    &mut None,
                 )
                 .unwrap();
                 let mut snapshots =

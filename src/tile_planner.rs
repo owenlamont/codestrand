@@ -180,7 +180,7 @@ impl std::fmt::Display for Error {
                 limit,
             } => write!(
                 formatter,
-                "tile planning stopped at source tick {source_tick}: retained motion plan {retained} bytes exceeds remaining RAM budget {limit} bytes"
+                "planning stopped at source tick {source_tick}: retained motion plan {retained} bytes exceeds remaining RAM budget {limit} bytes"
             ),
             #[cfg(test)]
             Self::Captured => formatter.write_str("count timeline captured"),

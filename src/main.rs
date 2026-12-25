@@ -581,6 +581,7 @@ impl Source {
             names.join(" | ")
         };
         let mut options = model::Options {
+            search: crate::layout::Search::default(),
             available_memory: self.max_memory.map_or(available_memory, |limit| {
                 available_memory.min(limit * 1024 * 1024)
             }),
@@ -960,6 +961,7 @@ mod single_source_tests {
         let options = crate::model::Options {
             seconds_per_day: 2.0,
             max_idle_seconds: 6.0,
+            search: crate::layout::Search::FULL,
             ..Default::default()
         };
         let mut sim = super::Source::playback(
@@ -1110,10 +1112,6 @@ fn dispatch(cli: Cli, launched: Instant) -> anyhow::Result<()> {
             let started = std::time::Instant::now();
             let (mut simulation, _) = source.load(&Progress::default())?;
             eprintln!("load_plan_seconds={:.6}", started.elapsed().as_secs_f64());
-            eprintln!(
-                "region_plan_seconds={:.6}",
-                simulation.layout().planning_seconds()
-            );
             let started = std::time::Instant::now();
             let mut writer = std::io::BufWriter::new(std::fs::File::create(output)?);
             serde_json::to_writer(

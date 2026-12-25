@@ -5,12 +5,13 @@ use crate::model::checkpoint_memory::{
     buffer_bytes, hash_table_bytes, retained_fields, tree_bytes,
 };
 use bevy::math::Vec2;
-use planner::Plan;
 
 pub(crate) mod outline;
 pub(crate) mod packing;
 mod planner;
+pub(crate) use planner::Search;
 mod repositories;
+#[cfg(test)]
 pub(crate) mod sweep;
 pub(crate) use repositories::{RegionSample, in_order};
 
@@ -53,18 +54,39 @@ impl RepositoryRegion {
 }
 
 pub(crate) const MAX_SPEED: f32 = 3.0;
-const MAX_ACCELERATION: f32 = 48.0;
 const GLYPH_SCALE: f32 = 1.25;
 const GLYPH_HALF: f32 = 0.5 * crate::theme::GLYPH_WIDTH * GLYPH_SCALE;
 pub(crate) const NODE_RADIUS: f32 = 0.14;
 const LEAVE_SECONDS: f32 = 1.2;
 
-fn slot_duration(length: f32) -> f32 {
-    // Smoothstep peaks at 1.5 times the average speed, and the directory carrying
-    // the file takes half the motion budget.
-    (3.0 * length / MAX_SPEED)
-        .max((12.0 * length / MAX_ACCELERATION).sqrt())
-        .max(0.2)
+/// How fast directories and their files may move, in the units of a drawing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pace {
+    speed: f32,
+    acceleration: f32,
+}
+
+impl Pace {
+    pub(crate) const STEADY: Self = Self {
+        speed: MAX_SPEED,
+        acceleration: 48.0,
+    };
+    /// The seconds the shortest move takes.
+    const LEAST: f32 = 0.2;
+
+    /// The seconds in which a smoothstep covers `length`.
+    pub(crate) fn seconds(self, length: f32) -> f32 {
+        // Smoothstep peaks at 1.5 times its average speed.
+        (1.5 * length / self.speed)
+            .max((6.0 * length / self.acceleration).sqrt())
+            .max(Self::LEAST)
+    }
+
+    /// The whole ticks in which a smoothstep covers `length`.
+    pub(crate) fn ticks(self, length: f32) -> usize {
+        let ticks = crate::model::Time::seconds(self.seconds(length)).ticks(true);
+        usize::try_from(ticks).expect("a bounded move")
+    }
 }
 pub(super) const FADE_SECONDS: f32 = 0.6;
 
@@ -139,14 +161,6 @@ impl File {
         })
     }
 
-    fn set_slot(&mut self, slot: usize, offset: Vec2) {
-        if slot != self.slot {
-            self.previous_slot = Some((self.offset(), 0.0));
-            self.slot = slot;
-            self.slot_offset = offset;
-        }
-    }
-
     pub(super) fn visible_half_width(&self, dir: &Dir) -> f32 {
         self.visible_scale(dir) * crate::theme::GLYPH_WIDTH * 0.5
     }
@@ -209,13 +223,10 @@ pub(super) struct Dir {
     pub parent: Option<usize>,
     pub depth: u16,
     pub position: Vec2,
+    /// Where it stands while no drawing says otherwise.
+    home: Vec2,
+    // A drawing is keyed by slot for the directory's whole life.
     slots: Vec<Option<u64>>,
-    // A refit pose is keyed by slot for the directory's whole life.
-    keeps_slots: bool,
-    grid: planner::Grid,
-    occupied: Option<usize>,
-    shifting: usize,
-    shift_time: f32,
     file_scale: f32,
     pub files: usize,
     children: usize,
@@ -241,9 +252,8 @@ pub(crate) fn misses_square(
 impl Dir {
     fn replay_bytes(&self) -> u128 {
         let (path, slots) = retained_fields!(self, Self {
-            path, slots; local_position, scale, repository, parent, depth, position, files,
-            children, live, reserve, arrival, has_landed_file, grid, occupied, shifting, shift_time, file_scale,
-            keeps_slots,
+            path, slots; local_position, scale, repository, parent, depth, position, home,
+            files, children, live, reserve, arrival, has_landed_file, file_scale,
         });
         path.capacity() as u128 + buffer_bytes::<Option<u64>>(slots.capacity())
     }
@@ -257,12 +267,8 @@ impl Dir {
             parent,
             depth,
             position: Vec2::ZERO,
+            home: Vec2::ZERO,
             slots: Vec::new(),
-            keeps_slots: false,
-            grid: planner::Grid::default(),
-            occupied: None,
-            shifting: 0,
-            shift_time: 0.0,
             file_scale: 1.0,
             files: 0,
             children: 0,
@@ -294,17 +300,13 @@ impl Dir {
         0.62 * slot_count(self.slots.len()).sqrt() + 0.4
     }
 
-    fn release_shifts(&mut self, dt: f32) {
-        if self.shifting > 0 {
-            self.shift_time -= dt;
-            if self.shift_time <= 0.0 {
-                self.shifting = 0;
-            }
-        }
-    }
-
     fn glyph_scale(&self) -> f32 {
         self.scale * self.file_scale * GLYPH_SCALE
+    }
+
+    /// The widest its edge may be drawn to stay clear of files that stand still.
+    pub(super) fn edge_room(&self) -> f32 {
+        2.0 * planner::EDGE_MARGIN * self.scale * self.file_scale
     }
 
     pub(super) fn radius(&self) -> f32 {
@@ -328,7 +330,6 @@ pub(super) struct Layout {
     file_index_capacity: usize,
     next_id: u64,
     revision: u64,
-    plan: Plan,
     pub repositories: Vec<RepositoryRegion>,
     placed: bool,
     reserve_fixed_points: Vec<Option<u32>>,
@@ -364,13 +365,12 @@ impl Layout {
             fading,
             file_index,
             file_index_capacity,
-            plan,
             repositories,
             reserve_fixed_points,
             refitted,
             released,
         ) = retained_fields!(self, Self {
-            dirs, dir_index, files, fading, file_index, file_index_capacity, plan,
+            dirs, dir_index, files, fading, file_index, file_index_capacity,
             repositories, reserve_fixed_points, refitted, released;
             next_id, revision, placed, script,
         });
@@ -389,7 +389,6 @@ impl Layout {
                 .keys()
                 .map(|path| path.capacity() as u128)
                 .sum::<u128>()
-            + plan.replay_bytes()
             + buffer_bytes::<RepositoryRegion>(repositories.capacity())
             + repositories
                 .iter()
@@ -405,7 +404,6 @@ impl Layout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StepPart {
     Fade,
-    Compact,
     Prune,
     Relax,
     Files,
@@ -460,11 +458,6 @@ impl StepCounts {
 }
 
 impl Layout {
-    #[cfg(test)]
-    pub(crate) fn planned_time(&self) -> crate::model::Time {
-        self.plan.time
-    }
-
     fn empty() -> Self {
         Self {
             dirs: vec![Dir::new(String::new(), None, 0, 0)],
@@ -475,7 +468,6 @@ impl Layout {
             file_index_capacity: 0,
             next_id: 0,
             revision: 0,
-            plan: Plan::default(),
             repositories: Vec::new(),
             placed: false,
             reserve_fixed_points: Vec::new(),
@@ -588,28 +580,6 @@ impl Layout {
         self.dirs.iter().enumerate().filter(|(_, dir)| dir.live)
     }
 
-    #[cfg(test)]
-    pub(crate) fn check_branch_order(&self) -> proptest::test_runner::TestCaseResult {
-        let mut fans = vec![None; self.dir_count()];
-        for (id, dir) in self.dirs().filter(|(_, dir)| dir.scale > 0.0) {
-            let Some(parent) = dir.parent else { continue };
-            let ray = dir.position.as_dvec2() - self.dir(parent).position.as_dvec2();
-            proptest::prop_assert!(ray.length_squared() > 0.0, "collapsed edge {id}");
-            fans[id] = Some((-ray, 0.0));
-            if let Some((axis, previous)) = &mut fans[parent] {
-                let turn = axis.angle_to(ray).rem_euclid(std::f64::consts::TAU);
-                proptest::prop_assert!(
-                    turn > *previous,
-                    "branch {parent} to {id} changed order"
-                );
-                *previous = turn;
-            } else {
-                fans[parent] = Some((ray, 0.0));
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn revision(&self) -> u64 {
         self.revision
     }
@@ -671,10 +641,10 @@ impl Layout {
                 path: path.to_owned(),
                 dir,
                 slot,
-                slot_offset: self.dirs[dir].grid.offset(slot),
+                slot_offset: planner::offset(slot),
                 previous_slot: None,
                 position: self.dirs[dir].position
-                    + self.dirs[dir].grid.offset(slot) * self.dirs[dir].file_scale,
+                    + planner::offset(slot) * self.dirs[dir].file_scale,
                 presence: 0.0,
                 state: Presence::Arriving,
                 delay,
@@ -775,7 +745,7 @@ impl Layout {
         if file.dir != dir {
             file.dir = dir;
             file.slot = slot;
-            file.slot_offset = self.dirs[dir].grid.offset(slot);
+            file.slot_offset = planner::offset(slot);
             file.previous_slot = None;
             file.position =
                 self.dirs[dir].position + file.slot_offset * self.dirs[dir].file_scale;
@@ -828,11 +798,8 @@ impl Layout {
         self.fade_files(dt);
         for dir in &mut self.dirs {
             dir.arrival = dir.arrival.and_then(|arrival| arrival.step(dt));
-            dir.release_shifts(dt);
         }
         done(StepPart::Fade);
-        self.compact_slots();
-        done(StepPart::Compact);
         self.prune_empty();
         done(StepPart::Prune);
         let before: Option<Vec<_>> = counts
@@ -848,12 +815,6 @@ impl Layout {
             return;
         }
         for file in self.files.values_mut() {
-            if let Some((from, progress)) = &mut file.previous_slot {
-                *progress += dt / slot_duration(from.distance(file.slot_offset));
-                if *progress >= 1.0 {
-                    file.previous_slot = None;
-                }
-            }
             let dir = &self.dirs[file.dir];
             file.position = dir.position + file.offset() * dir.file_scale;
         }
@@ -868,7 +829,7 @@ impl Layout {
             dir.file_scale = scale;
             for key in dir.slots.iter().flatten() {
                 let file = self.files.get_mut(key).expect("settled slot");
-                file.slot_offset = dir.grid.offset(file.slot);
+                file.slot_offset = planner::offset(file.slot);
                 file.previous_slot = None;
                 file.position = point + file.slot_offset * dir.file_scale;
             }
@@ -935,9 +896,7 @@ impl Layout {
             }
         }
         for _ in 0..steps {
-            let time = self.plan.time;
             self.step(dt);
-            self.plan.time = time;
         }
         for file in self.files.values_mut() {
             let dir = &self.dirs[file.dir];
@@ -1081,27 +1040,6 @@ impl Layout {
         self.free_slot(dir, slot);
     }
 
-    fn compact_slots(&mut self) {
-        for dir in &mut self.dirs {
-            if dir.keeps_slots || dir.slots.len() <= dir.files.saturating_mul(2) {
-                continue;
-            }
-            dir.shifting = dir.shifting.max(dir.slots.len());
-            let mut packed = Vec::with_capacity(dir.files);
-            for &id in dir.slots.iter().flatten() {
-                let file = self.files.get_mut(&id).expect("occupied slots have files");
-                file.set_slot(packed.len(), dir.grid.offset(packed.len()));
-                if let Some((from, _)) = file.previous_slot {
-                    dir.shift_time = dir
-                        .shift_time
-                        .max(slot_duration(from.distance(file.slot_offset)));
-                }
-                packed.push(Some(id));
-            }
-            dir.slots = packed;
-        }
-    }
-
     fn free_slot(&mut self, dir: usize, slot: usize) {
         let entry = &mut self.dirs[dir];
         entry.slots[slot] = None;
@@ -1160,13 +1098,9 @@ impl Layout {
                     let parent = self.ensure_dir(parent_path(path), arrival);
                     self.dirs[parent].children += 1;
                 }
-                let position = self
-                    .plan
-                    .position(index)
-                    .expect("history directories have planned trajectories");
                 let dir = &mut self.dirs[index];
                 dir.live = true;
-                dir.position = position;
+                dir.position = dir.home;
                 dir.arrival = dir.parent.and(arrival);
                 dir.has_landed_file = false;
                 if let Some(rested) = self.reserve_fixed_points.get_mut(index) {
@@ -1253,40 +1187,15 @@ mod tests {
     }
 
     #[test]
-    fn slot_offsets_follow_compaction_and_cross_directory_renames() {
-        let mut layout = Layout::planned_paths(&["source/4", "target/occupied"], 0);
-        // Only a repository too large to refit packs its slots.
-        for dir in &mut layout.dirs {
-            dir.keeps_slots = false;
-        }
-        for index in 0..5 {
-            layout.add(&format!("source/{index}"), 0.0, 0);
-        }
-        let kept = layout.file_index["source/4"];
-        assert_eq!(layout.files[&kept].slot, 4);
-        for index in 0..4 {
-            layout.remove(&format!("source/{index}"), 0.0, 0);
-        }
-        layout.fade_files(1.0);
-        layout.compact_slots();
-        assert_eq!(layout.files[&kept].slot, 0);
-        let from = &layout.dir(layout.files[&kept].dir).grid;
-        assert_eq!(layout.files[&kept].slot_offset, from.offset(0));
-        assert_eq!(
-            layout.files[&kept].previous_slot,
-            Some((from.offset(4), 0.0))
-        );
+    fn a_rename_between_directories_takes_the_next_free_place() {
+        let mut layout = Layout::planned_paths(&["source/a", "target/occupied"], 0);
+        let kept = layout.add("source/a", 0.0, 0);
         layout.add("target/occupied", 0.0, 0);
-        assert_eq!(layout.rename("source/4", "target/moved", 0), kept);
+        assert_eq!(layout.rename("source/a", "target/moved", 0), kept);
         assert_eq!(layout.files[&kept].slot, 1);
-        let target = layout.dir(layout.files[&kept].dir).grid.offset(1);
-        assert_eq!(layout.files[&kept].slot_offset, target);
-        layout.step(DT);
-        let transition = layout.files[&kept].previous_slot;
-        assert_eq!(transition, None);
+        assert_eq!(layout.files[&kept].slot_offset, planner::offset(1));
         assert_eq!(layout.rename("target/moved", "target/renamed", 0), kept);
-        assert_eq!(layout.files[&kept].slot_offset, target);
-        assert_eq!(layout.files[&kept].previous_slot, transition);
+        assert_eq!(layout.files[&kept].slot, 1);
     }
 
     #[test]

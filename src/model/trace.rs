@@ -33,7 +33,6 @@ pub(crate) enum Phase {
     TickHeat,
     TickEvents,
     TickFade,
-    TickCompact,
     TickPrune,
     TickRelax,
     TickFiles,
@@ -45,12 +44,11 @@ pub(crate) enum Phase {
 }
 
 /// The sections of one playback tick, in the order the tick runs them.
-const TICK_PHASES: [Phase; 13] = [
+const TICK_PHASES: [Phase; 12] = [
     Phase::TickPacking,
     Phase::TickHeat,
     Phase::TickEvents,
     Phase::TickFade,
-    Phase::TickCompact,
     Phase::TickPrune,
     Phase::TickRelax,
     Phase::TickFiles,
@@ -89,7 +87,6 @@ impl Phase {
             Self::TickHeat => "tick_heat",
             Self::TickEvents => "tick_events",
             Self::TickFade => "tick_fade",
-            Self::TickCompact => "tick_compact",
             Self::TickPrune => "tick_prune",
             Self::TickRelax => "tick_relax",
             Self::TickFiles => "tick_files",

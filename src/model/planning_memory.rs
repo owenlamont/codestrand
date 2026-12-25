@@ -113,8 +113,7 @@ pub(super) fn check(
         + events.len() as u128 * size_of::<Event>() as u128
         + paths
         + co_authors;
-    let (layout, layout_peak, directories) =
-        layout_bytes(events, options, &history, repositories.len());
+    let directories = directory_count(events, repositories.len());
     let files = events
         .iter()
         .flat_map(|event| &event.changes)
@@ -126,14 +125,13 @@ pub(super) fn check(
         * (crate::layout::RegionSample::bytes(directories, files) as u128 + row_bytes);
     // Resident code and allocator bookkeeping remain outside the retained payloads.
     let overhead = 64 * 1024 * 1024 + regions * 16 + history_frames * 3 * 16;
-    let retained = packing_bytes + labels + layout + input + overhead;
-    let global =
-        (packing_bytes + conversion + row_bytes + batch + labels + layout + input * 2)
-            .max(layout_peak + input * 3)
-            + overhead;
+    let retained = packing_bytes + labels + input + overhead;
+    let global = (packing_bytes + conversion + row_bytes + batch + labels + input * 2)
+        .max(input * 3)
+        + overhead;
     if options.trace.on() {
         eprintln!(
-            "planning_memory_parts packing={packing_bytes} layout_retained={layout} layout_peak={layout_peak} input={input} overhead={overhead} global={global}"
+            "planning_memory_parts packing={packing_bytes} input={input} overhead={overhead} global={global}"
         );
     }
     if options.travel_window_seconds.is_some() {
@@ -266,12 +264,7 @@ fn pose_count(
     Ok(poses)
 }
 
-fn layout_bytes(
-    events: &[Event],
-    options: &Options,
-    selected: &Schedule,
-    repositories: usize,
-) -> (u128, u128, usize) {
+fn directory_count(events: &[Event], repositories: usize) -> usize {
     let mut directories = vec![HashSet::from([""]); repositories];
     let prefixes = Vec::from_fn(repositories, crate::repositories::prefix);
     for event in events {
@@ -289,26 +282,7 @@ fn layout_bytes(
             }
         }
     }
-    let starts = selected.layout_starts(events, options);
-    let mut ends = vec![super::Time::seconds(0.5); repositories];
-    for (event, &start) in events.iter().zip(&starts) {
-        ends[event.repository] = start;
-    }
-    let count = directories.iter().map(HashSet::len).sum();
-    let (retained, peak) =
-        directories
-            .iter()
-            .zip(ends)
-            .fold((0, 0), |(retained, peak), (dirs, end)| {
-                let ticks = u128::from((end + 2.5).ticks(true));
-                let samples = ticks / (ticks / 8192 + 1).max(15) + 2;
-                let rows = dirs.len() as u128;
-                (
-                    retained + rows * (samples * 8 + 24),
-                    peak + rows * (samples * 16 + 72) + samples * 128,
-                )
-            });
-    (retained, peak, count)
+    directories.iter().map(HashSet::len).sum()
 }
 
 fn cover_bytes(commits: usize) -> u128 {

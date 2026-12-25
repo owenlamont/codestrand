@@ -1849,11 +1849,11 @@ fn replay_changing_ranks(tree: TreeShape) {
     replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
 }
 
-/// Files land one at a time and in a group while their repository turns half round,
-/// its files shrinking to pass, in several legs, as its tile gives way to a neighbour.
+/// Files land one at a time and in a group while their repository turns half round with
+/// its files resized, as its tile gives way to a neighbour.
 #[test]
 fn arrivals_keep_their_rays_while_a_turning_repository_shrinks_its_files() {
-    use crate::layout::packing::refit::script::{Turn, turn_next};
+    use crate::layout::packing::refit::script::{SIZE, Turn, turn_next};
     let files = |dir: &'static str, range: std::ops::Range<usize>| {
         range.map(move |i| format!("{dir}/{i}.rs"))
     };
@@ -1871,13 +1871,11 @@ fn arrivals_keep_their_rays_while_a_turning_repository_shrinks_its_files() {
     turn_next(&[
         Turn {
             commit: 2,
-            lead: 140,
             angle: 2.5,
             scale: 0.5,
         },
         Turn {
             commit: 4,
-            lead: 110,
             angle: 0.0,
             scale: 0.8,
         },
@@ -1892,7 +1890,10 @@ fn arrivals_keep_their_rays_while_a_turning_repository_shrinks_its_files() {
     let report = replay_checked(events, &labels, &options, limit, |sim| {
         let root = sim.layout().dir(0);
         let file_scale = root.radius() / (root.scale * crate::layout::NODE_RADIUS);
-        prop_assert!((file_scale - 0.8).abs() < 1e-3, "the script was not shown");
+        prop_assert!(
+            (file_scale - 0.8 * SIZE).abs() < 1e-3,
+            "the script was not shown"
+        );
         Ok(())
     });
     assert!(report.unwrap().rays_on_resizing_tiles > 0);

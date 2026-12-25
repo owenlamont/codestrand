@@ -105,33 +105,6 @@ impl Time {
             + u64::try_from(rest).expect("ticks within a span")
     }
 
-    /// The whole `step`s before this time, at most `last`, and the seconds past them.
-    pub(crate) fn steps(self, step: f32, last: usize) -> (usize, f32) {
-        if self.span == 0 {
-            let whole = (self.seconds.max(0.0) / step).floor();
-            let index =
-                usize::try_from(std::time::Duration::from_secs_f32(whole).as_secs())
-                    .unwrap_or(usize::MAX)
-                    .min(last);
-            let before =
-                count_u32(u32::try_from(index).expect("step index fits u32")) * step;
-            return (index, self.seconds - before);
-        }
-        let whole = (self.as_secs_f64() / f64::from(step)).floor();
-        let index =
-            usize::try_from(std::time::Duration::from_secs_f64(whole).as_secs())
-                .unwrap_or(usize::MAX)
-                .min(last);
-        let before = f64::from(u32::try_from(index).expect("step index fits u32"))
-            * f64::from(step);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "seconds past a step round to the nearest f32"
-        )]
-        let rest = (self.as_secs_f64() - before) as f32;
-        (index, rest)
-    }
-
     pub(crate) fn as_secs_f64(self) -> f64 {
         f64::from(self.span) * f64::from(SPAN) + f64::from(self.seconds)
     }
@@ -155,16 +128,6 @@ impl Time {
             return Self::INFINITY;
         }
         Self::new(self.span + elapsed.span, self.seconds + elapsed.seconds)
-    }
-
-    /// This time as it rounds when added to `origin` and taken back in one `f32`.
-    ///
-    /// Exports in the first span were made with that rounding; later spans keep `self`.
-    pub(crate) fn rounded_through(self, origin: Self) -> Self {
-        if self.span > 0 {
-            return self;
-        }
-        Self::ZERO + (origin.after(self) - origin)
     }
 
     /// The length of time from `earlier` to `self`, at full resolution.

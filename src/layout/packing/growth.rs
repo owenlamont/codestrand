@@ -1,7 +1,7 @@
 use super::{Tile, fit};
 use crate::{
     layout::{FileMotion, Layout},
-    model::{Time, framing},
+    model::framing,
     progress::Progress,
     theme::Theme,
     timeline::{Event, FileChange, Kind},
@@ -81,7 +81,7 @@ fn growth() -> impl Strategy<Value = (Vec2, Vec2)> {
 }
 
 impl Tree {
-    fn settle(&self, aspect: f32) -> Layout {
+    fn settle(&self) -> Layout {
         let mut paths = vec![String::new()];
         for (i, &parent) in self.parents.iter().enumerate() {
             paths.push(format!("{}{i}/", paths[parent]));
@@ -100,14 +100,7 @@ impl Tree {
             })
             .collect();
         let event = Event::at(0, changes);
-        let mut layout = Layout::scheduled(
-            &[&event],
-            &[Time::ZERO],
-            0,
-            &Progress::default(),
-            None,
-            crate::layout::planner::TileAspect::fixed(aspect),
-        );
+        let mut layout = Layout::scheduled(&[&event], 0, &Progress::default());
         for change in &event.changes {
             layout.add(&change.path, 0.0, 0);
         }
@@ -139,7 +132,6 @@ fn place(layout: &mut Layout, tile: Tile) -> f32 {
 }
 
 fn assert_edges(layout: &Layout) -> TestCaseResult {
-    layout.check_branch_order()?;
     for (i, dir) in layout.dirs() {
         let site = dir.position.as_dvec2();
         let Some(parent) = dir.parent else { continue };
@@ -256,7 +248,7 @@ fn a_crowded_minimum_tile_grows_to_either_aspect_limit() {
         parents: vec![0; 1_999],
         files: vec![1; 2_000],
     };
-    let mut layout = tree.settle(1.0);
+    let mut layout = tree.settle();
     let original = check(&mut layout, Vec2::splat(16.0)).unwrap();
     for size in [Vec2::new(80.0, 16.0), Vec2::new(16.0, 32.0)] {
         assert!(check(&mut layout, size).unwrap() > original);
@@ -269,7 +261,7 @@ fn a_single_file_still_grows_when_the_shorter_side_stays_fixed() {
         parents: Vec::new(),
         files: vec![1],
     }
-    .settle(3072.0 / 2160.0);
+    .settle();
     let original = check(&mut layout, Vec2::new(3072.0, 2160.0)).unwrap();
     assert!(check(&mut layout, Vec2::new(3840.0, 2160.0)).unwrap() > original);
 }
@@ -281,8 +273,8 @@ fn growing_either_side_increases_settled_square_area() {
     let minimum = RefCell::new(None::<(f64, Tree, Vec2, Vec2)>);
     runner
         .run(&(trees(), growth()), |(tree, (small, big))| {
-            let mut layout = tree.settle(small.x / small.y);
-            let [first, second] = super::refit::Pose::resized(
+            let mut layout = tree.settle();
+            let [first, second] = super::refit::Pose::resting_on(
                 &layout,
                 [rectangle(small), rectangle(big)],
             );

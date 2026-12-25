@@ -1,20 +1,16 @@
-//! Resize a settled tree without changing ownership, slot identity or branch order.
+//! Draws each repository's tree for its tile and moves it from drawing to drawing.
 use super::{Packing, Tile, fit};
-use crate::layout::{
-    Dir, GLYPH_SCALE, Layout, MAX_ACCELERATION, MAX_SPEED, NODE_RADIUS,
-};
+use crate::layout::{Dir, GLYPH_SCALE, Layout, NODE_RADIUS};
 use glam::Vec2;
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 mod epoch;
-mod fold;
+mod flight;
 mod history;
-mod proof;
-mod route;
 mod schedule;
 #[cfg(test)]
 pub(crate) mod script;
-mod search;
+mod seats;
 mod track;
 pub(crate) use history::Survey;
 pub(super) use schedule::Tracks;
@@ -89,6 +85,13 @@ impl Cell {
         let index = self.slots.position(self.offsets.len(), slot).ok()?;
         Some(self.offsets[index])
     }
+
+    /// The most that its files travel round it to `to`, at these file scales.
+    fn swing(&self, to: &Self, [from, until]: [f32; 2]) -> f32 {
+        let files = self.offsets.iter().zip(&to.offsets);
+        let ways = files.map(|(&p, &q)| (p * from).distance(q * until));
+        ways.fold(0.0, f32::max)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -100,50 +103,12 @@ pub(super) struct Pose {
 }
 
 impl Pose {
-    fn holds(&self, roster: &history::Roster) -> bool {
-        roster.0.iter().all(|(dir, slots)| {
-            let index = self.cells.binary_search_by_key(dir, |cell| cell.id);
-            index.is_ok_and(|index| {
-                let cell = &self.cells[index];
-                slots.iter().all(|&slot| cell.offset(slot).is_some())
-            })
-        })
-    }
-
     fn bytes(&self) -> u128 {
         let cell = |cell: &Cell| {
             let ids = cell.slots.0.as_ref().map_or(0, |ids| size_of_val(&**ids));
             size_of::<Cell>() + size_of_val(&*cell.offsets) + ids
         };
         (size_of::<Self>() + self.cells.iter().map(cell).sum::<usize>()) as u128
-    }
-
-    /// The directories and slots `roster` names, all of which this pose holds.
-    fn restricted(&self, roster: &history::Roster) -> Self {
-        let place = |dir: usize| {
-            roster
-                .0
-                .binary_search_by_key(&dir, |row| row.0)
-                .expect("a shown directory's parent")
-        };
-        let cells = roster.0.iter().map(|(dir, slots)| {
-            let index = self
-                .cells
-                .binary_search_by_key(dir, |cell| cell.id)
-                .expect("a pose holds every directory it shows");
-            let cell = &self.cells[index];
-            let offset = |&slot: &usize| {
-                cell.offset(slot).expect("a pose holds every slot it shows")
-            };
-            Cell {
-                id: cell.id,
-                parent: cell.parent.map(|parent| place(self.cells[parent].id)),
-                point: cell.point,
-                slots: Slots::listed(slots),
-                offsets: slots.iter().map(offset).collect(),
-            }
-        });
-        Self::new(cells.collect(), self.scale)
     }
 
     fn new(cells: Box<[Cell]>, scale: f32) -> Self {
@@ -167,46 +132,145 @@ impl Pose {
         }
     }
 
-    fn center(&self) -> Vec2 {
-        self.low.midpoint(self.high)
+    /// This pose with its files and the ways between them larger by `factor`.
+    fn resized(&self, factor: f32) -> Self {
+        let mut cells = self.cells.clone();
+        for cell in &mut cells {
+            cell.point *= factor;
+        }
+        Self::new(cells, self.scale * factor)
     }
 
-    /// The ticks a move to `other` takes.
-    fn span(&self, other: &Self) -> usize {
-        let mut farthest = 0.0_f32;
-        let travel = |site: usize, [p, q]: [Vec2; 2]| {
-            let delta = self.cells[site].point - other.cells[site].point;
-            (delta + p * self.scale - q * other.scale).length_squared()
-        };
-        for (site, (a, b)) in self.cells.iter().zip(&other.cells).enumerate() {
-            farthest = farthest.max(travel(site, [Vec2::ZERO; 2]));
-            for (&p, &q) in a.offsets.iter().zip(&b.offsets) {
-                farthest = farthest.max(travel(site, [p, q]));
+    /// `to` moved and resized so that both take as much room.
+    fn matched(&self, to: &Self, pad: Vec2) -> Self {
+        let [(a, b), (c, d)] = [self, to].map(|pose| pose.outline(pad));
+        let factor = ((b - a) / (d - c)).element_product().sqrt();
+        let mut to = to.resized(factor);
+        let shift = a.midpoint(b) - c.midpoint(d) * factor;
+        for cell in &mut to.cells {
+            cell.point += shift;
+        }
+        (to.low, to.high) = (to.low + shift, to.high + shift);
+        to
+    }
+
+    /// This pose half a turn round its middle, with files upright.
+    fn turned_over(&self) -> Self {
+        let mut cells = self.cells.clone();
+        for cell in &mut cells {
+            cell.point = self.low + self.high - cell.point;
+            for offset in &mut cell.offsets {
+                *offset = -*offset;
             }
         }
-        let length = farthest.sqrt();
-        if length == 0.0 {
-            return 0;
-        }
-        // A shared smoothstep keeps every point on its certified segment.
-        let seconds = (1.5 * length / MAX_SPEED)
-            .max((6.0 * length / MAX_ACCELERATION).sqrt())
-            .max(crate::layout::slot_duration(0.0));
-        usize::try_from((crate::model::Time::ZERO + seconds).ticks(true))
-            .expect("bounded refit")
+        Self::new(cells, self.scale)
     }
 
-    /// Shows the pose `progress` of the way to `to`; `files` false moves only
-    /// directories, for a replay that holds its files.
-    fn apply(&self, to: &Self, progress: f32, files: bool, layout: &mut Layout) {
-        let eased = progress * progress * (3.0 - 2.0 * progress);
-        for (a, b) in self.cells.iter().zip(&to.cells) {
+    /// How far anything travels to `to`, which holds the same, by straight ways.
+    fn widest(&self, to: &Self) -> f32 {
+        let cells = self.cells.iter().zip(&to.cells);
+        let ways = cells.map(|(a, b)| {
+            a.point.distance(b.point) + a.swing(b, [self.scale, to.scale])
+        });
+        ways.fold(0.0, f32::max)
+    }
+
+    fn cell(&self, id: usize) -> Option<&Cell> {
+        let index = self.cells.binary_search_by_key(&id, |cell| cell.id).ok()?;
+        Some(&self.cells[index])
+    }
+
+    /// How far the directory that travels farthest to `to` goes.
+    fn farthest(&self, to: &Self) -> f32 {
+        let ways = to
+            .cells
+            .iter()
+            .filter_map(|cell| Some(self.cell(cell.id)?.point.distance(cell.point)));
+        ways.fold(0.0, f32::max)
+    }
+
+    /// Everything that `to` holds where it stands here, and the rest where it stands
+    /// there.
+    fn joined(&self, to: &Self) -> Self {
+        let cells = to.cells.iter().map(|cell| {
+            let held = self.cell(cell.id);
+            let offset = |(k, &end): (usize, &Vec2)| {
+                let known = held.and_then(|held| held.offset(cell.slots.index(k)));
+                known.unwrap_or(end * to.scale / self.scale)
+            };
+            Cell {
+                point: held.map_or(cell.point, |held| held.point),
+                offsets: cell.offsets.iter().enumerate().map(offset).collect(),
+                ..cell.clone()
+            }
+        });
+        Self::new(cells.collect(), self.scale)
+    }
+
+    /// This pose with all else that `shown` names riding along from where `held` has it,
+    /// for what goes before the move there lands.
+    fn carrying(&self, held: &Self, shown: &history::Roster) -> Self {
+        let mut cells: Vec<Cell> = Vec::with_capacity(shown.0.len());
+        for (id, slots) in &shown.0 {
+            let (here, there) = (self.cell(*id), held.cell(*id));
+            let known = here.or(there).expect("a directory shown before or after");
+            let parent = here.or(there).and_then(|cell| {
+                let from = if here.is_some() { self } else { held };
+                Some(from.cells[cell.parent?].id)
+            });
+            let parent = parent.map(|parent| {
+                let index = cells.binary_search_by_key(&parent, |cell| cell.id);
+                index.expect("a shown directory's parent")
+            });
+            // One that goes keeps its way from its parent.
+            let point = match (here, parent) {
+                (None, Some(parent)) => {
+                    let before = held.cell(cells[parent].id);
+                    let before = before.expect("a parent shown as long");
+                    cells[parent].point + known.point - before.point
+                }
+                _ => known.point,
+            };
+            let offsets = slots.iter().map(|&slot| {
+                let offset = here.and_then(|cell| cell.offset(slot));
+                // Among larger files, what goes keeps its place.
+                let place = |p| p * held.scale / self.scale;
+                let offset = offset.or_else(|| there?.offset(slot).map(place));
+                offset.expect("a file shown before or after")
+            });
+            cells.push(Cell {
+                id: *id,
+                parent,
+                point,
+                offsets: offsets.collect(),
+                slots: Slots::listed(slots),
+            });
+        }
+        Self::new(cells.into(), self.scale)
+    }
+
+    /// Shows the pose `progress` of the way to `to`, each directory on its own flight if
+    /// it has one; `files` false moves only directories, for a replay that holds its
+    /// files.
+    fn show_between(
+        &self,
+        to: &Self,
+        flights: Option<&[flight::Flight]>,
+        progress: f32,
+        files: bool,
+        layout: &mut Layout,
+    ) {
+        let scale = self.scale + (to.scale - self.scale) * flight::ease(progress);
+        for (i, (a, b)) in self.cells.iter().zip(&to.cells).enumerate() {
+            let own = flights.map_or(progress, |flights| flights[i].local(progress));
+            let via = flights.map_or(a.point.midpoint(b.point), |f| f[i].via);
+            let eased = flight::ease(own);
             // A directory's last frame sweeps to the tick that releases it, so its pose
             // still places it then.
             let dir = &mut layout.dirs[a.id];
             layout.refitted.push((a.id, dir.position, dir.file_scale));
-            dir.position = a.point.lerp(b.point, eased);
-            dir.file_scale = self.scale + (to.scale - self.scale) * eased;
+            dir.position = flight::bend(a.point, via, b.point, eased);
+            dir.file_scale = scale;
             if !files {
                 continue;
             }
@@ -215,14 +279,13 @@ impl Pose {
                 let index = a.slots.position(a.offsets.len(), slot);
                 debug_assert!(index.is_ok(), "directory {} slot {slot}", a.id);
                 let Ok(index) = index else { continue };
-                let (from, end) = (a.offsets[index], b.offsets[index]);
+                // Files go straight, however far their size has come.
+                let from = a.offsets[index] * (self.scale / scale);
+                let end = b.offsets[index] * (to.scale / scale);
                 let file = layout.files.get_mut(id).expect("live file");
                 file.slot_offset = end;
-                file.previous_slot =
-                    (progress < 1.0 && from != end).then_some((from, progress));
-                // Certified paths are straight, also where the scale changes.
-                let offset = (from * self.scale).lerp(end * to.scale, eased);
-                file.position = dir.position + offset;
+                file.previous_slot = (own < 1.0 && from != end).then_some((from, own));
+                file.position = dir.position + from.lerp(end, eased) * scale;
             }
         }
     }
@@ -246,7 +309,7 @@ impl Pose {
     pub(super) fn show(&self, layout: &mut Layout) {
         layout.remove_offsets();
         layout.restore_refits();
-        self.apply(self, 1.0, true, layout);
+        self.show_between(self, None, 1.0, true, layout);
     }
 }
 
@@ -285,9 +348,6 @@ impl Target {
         } else {
             size
         }
-    }
-    fn ceiling(self) -> f32 {
-        fit::inset(self.tile.usable(), f32::INFINITY)
     }
 
     /// The size of `pose`'s file glyphs on the tile.

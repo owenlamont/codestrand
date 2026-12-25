@@ -1,18 +1,19 @@
 //! Plans every repository's poses and shows them during playback.
 use super::{
-    Packing, Room, Target, Tile,
-    epoch::{Cause, Planner, Stats},
+    Packing, Target, Tile,
+    epoch::{Planner, Stats},
     history::Survey,
     track::Leg,
 };
-use crate::layout::{Layout, outline};
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
+use crate::{
+    layout::{Layout, Search, outline},
+    progress::{Progress, Stage},
+    tile_planner::Error,
 };
+use std::{sync::Arc, time::Duration};
 
-/// Each repository's legs, in time order and without a gap, or none where it keeps
-/// its base layout.
+/// Each repository's legs, in time order and without a gap, or none where it never
+/// shows.
 #[derive(Clone, Debug, Default)]
 pub(in crate::layout::packing) struct Tracks {
     rows: Arc<[Vec<Leg>]>,
@@ -74,85 +75,56 @@ impl Resize {
     }
 }
 
-/// Ticks between the moments at which a plan is compared with the base layout.
-pub(super) const SAMPLE: usize = 60;
-
-/// The room one repository takes at each of those moments that shows it.
-type Rooms = Vec<Option<Room>>;
-
 struct Job<'a> {
     repo: usize,
     planner: Planner<'a>,
 }
 
-/// Each repository's legs. Plans run together while their working memory fits side by
-/// side in `available`, which pays for the poses they keep.
-fn solve(jobs: &[Job<'_>], width: usize, available: &mut u128) -> Vec<Vec<Leg>> {
+/// Each repository's legs. Every plan uses all cores, so they run in turn.
+fn solve(
+    jobs: &[Job<'_>],
+    width: usize,
+    available: &mut u128,
+    progress: &Progress,
+) -> Result<Vec<Vec<Leg>>, Error> {
     let mut rows = vec![Vec::new(); width];
     let mut stats = Stats::default();
-    let mut baseline = 0;
-    let mut rest = jobs;
-    while !rest.is_empty() {
-        let mut reserved = 0;
-        let mut batch = 0;
-        for job in rest.iter().take(rayon::current_num_threads()) {
-            let scratch = job.planner.scratch();
-            if reserved + scratch > *available {
-                break;
-            }
-            reserved += scratch;
-            batch += 1;
-        }
-        let (now, later) = rest.split_at(batch.max(1));
-        rest = later;
-        let share = (*available - reserved) / now.len() as u128;
-        // Waiting on a shared pool can run another repository's whole plan inside this
-        // one's time limit, so each has its own thread.
-        let plans: Vec<_> = std::thread::scope(|scope| {
-            let plan = |&Job { repo, planner }: &Job<'_>| {
-                let mut stats = Stats::default();
-                let planner = Planner {
-                    bytes: share,
-                    ..planner
-                };
-                let legs = if batch == 0 {
-                    Err(Cause::Memory)
-                } else {
-                    planner.plan(&mut stats)
-                };
-                (repo, legs, stats)
-            };
-            let threads: Vec<_> = now
-                .iter()
-                .map(|job| scope.spawn(move || plan(job)))
-                .collect();
-            let plans = threads.into_iter().map(std::thread::ScopedJoinHandle::join);
-            plans.map(|plan| plan.expect("a plan")).collect()
-        });
-        for (repo, legs, spent) in plans {
-            stats.include(spent);
-            match legs {
-                Ok(legs) => {
-                    *available -= Leg::total(&legs);
-                    rows[repo] = legs;
-                }
-                Err(cause) => {
-                    baseline += 1;
-                    eprintln!(
-                        "directory epochs limit repository={repo} baseline=true reason={cause:?}"
-                    );
-                }
-            }
-        }
+    let total: usize = jobs.iter().map(|job| job.planner.exit).sum();
+    let done = std::cell::Cell::new(0);
+    for &Job { repo, planner } in jobs {
+        let scratch = planner.scratch();
+        let planner = Planner {
+            bytes: available.checked_sub(scratch).ok_or(Error::MemoryLimit {
+                source_tick: 0,
+                retained: scratch,
+                limit: *available,
+            })?,
+            ..planner
+        };
+        let before = done.get();
+        let mut own = Stats::default();
+        rows[repo] = planner.plan(&mut own, |ticks| {
+            done.set(done.get() + ticks);
+            progress.report(Stage::DirectoryPacking, done.get() as u64, total as u64);
+        })?;
+        stats.include(own);
+        done.set(before + planner.exit);
+        *available -= Leg::total(&rows[repo]);
     }
-    eprintln!(
-        "directory epochs repositories={} baseline={baseline} {stats}",
-        jobs.len()
-    );
-    rows
+    eprintln!("directory epochs repositories={} {stats}", jobs.len());
+    Ok(rows)
 }
 
 impl Packing {
+    /// Whether the directories of `repository` fly at content tick `tick`.
+    #[cfg(test)]
+    pub(crate) fn flies(&self, repository: usize, tick: u64) -> bool {
+        let tick = usize::try_from(tick).expect("bounded source tick");
+        let legs = self.refits.rows.get(repository);
+        let mut legs = legs.into_iter().flatten();
+        legs.any(|leg| (leg.start..leg.end).contains(&tick) && leg.flights.is_some())
+    }
+
     pub(crate) fn has_refits(&self) -> bool {
         !self.refits.rows.is_empty()
     }
@@ -188,11 +160,12 @@ impl Packing {
         survey: &Survey,
         layout: &Layout,
         geometry: crate::theme::Geometry,
-        limit: Option<Duration>,
+        (search, limit): (Search, Option<Duration>),
         memory: u128,
-    ) {
+        progress: &Progress,
+    ) -> Result<(), Error> {
         let Some(program) = &self.lifecycle else {
-            return;
+            return Ok(());
         };
         let end = self.inputs.len();
         let width = self.rotated.len();
@@ -201,44 +174,32 @@ impl Packing {
             let mut rows = vec![Vec::new(); width];
             rows[0] = legs;
             self.show(rows, 0);
-            return;
+            return Ok(());
         }
         let mut available = memory.saturating_sub(survey.bytes);
         let targets = (!survey.limited)
             .then(|| Resize::collect(program, end, width, &mut available))
             .flatten();
-        let Some(targets) = targets else {
-            eprintln!(
-                "directory epochs limit repository=all baseline=true reason=Memory"
-            );
-            return;
-        };
+        let targets = targets.ok_or(Error::MemoryLimit {
+            source_tick: 0,
+            retained: survey.bytes,
+            limit: memory,
+        })?;
         let granted = available;
-        let turn = Mutex::new(());
-        let base: Vec<Rooms> = (0..width)
-            .map(|repo| {
-                let sampled = self.inputs.iter().step_by(SAMPLE);
-                let inputs = sampled.map(|row| &row[repo]);
-                let room = |input: &super::super::Input| (input.low, input.high);
-                inputs
-                    .map(|input| input.live.then(|| room(input)))
-                    .collect()
-            })
-            .collect();
-        let known = (survey, &targets[..], &base[..]);
-        let jobs = self.jobs(known, layout, geometry, (limit, &turn));
-        let rows = solve(&jobs, width, &mut available);
+        let jobs = self.jobs((survey, &targets), layout, geometry, (search, limit));
+        let rows = solve(&jobs, width, &mut available, progress)?;
         if rows.iter().any(|legs| !legs.is_empty()) {
             self.show(rows, granted - available);
         }
+        Ok(())
     }
 
     fn jobs<'a>(
         &self,
-        (survey, targets, base): (&'a Survey, &'a [Vec<Resize>], &'a [Rooms]),
+        (survey, targets): (&'a Survey, &'a [Vec<Resize>]),
         layout: &'a Layout,
         geometry: crate::theme::Geometry,
-        (limit, turn): (Option<Duration>, &'a Mutex<()>),
+        (search, limit): (Search, Option<Duration>),
     ) -> Vec<Job<'a>> {
         let end = self.inputs.len();
         let rows = survey.lives.iter().zip(targets).enumerate();
@@ -259,12 +220,11 @@ impl Packing {
                     layout,
                     lives,
                     tiles,
-                    base: &base[repo],
                     target,
                     end,
                     exit: exit.min(end),
                     limit,
-                    turn,
+                    search,
                     bytes: 0,
                 };
                 Job { repo, planner }

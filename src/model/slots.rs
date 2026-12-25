@@ -4145,7 +4145,6 @@ pub(super) mod tests {
             &Mappings::default(),
             &[],
             &labels,
-            &mut None,
         )
         .unwrap();
         let build = start.elapsed();

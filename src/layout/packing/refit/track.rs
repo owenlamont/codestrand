@@ -1,6 +1,10 @@
-//! One repository's poses over the whole playback, joined by certified legs.
-use super::{Arc, Pose, Vec2, history::Life, route::Route};
-use crate::layout::Layout;
+//! One repository's poses over the whole playback.
+use super::{
+    Arc, Pose, Room, Vec2,
+    flight::{self, Flight},
+};
+use crate::layout::{Layout, Pace};
+use std::ops::Range;
 
 /// A move between two poses, or a rest in one, over everything shown meanwhile.
 #[derive(Clone, Debug)]
@@ -11,7 +15,9 @@ pub(super) struct Leg {
     pub(super) from: Arc<Pose>,
     pub(super) to: Arc<Pose>,
     /// The room the repository takes at each end, which outlasts what is shown.
-    pub(super) bounds: [(Vec2, Vec2); 2],
+    pub(super) bounds: [Room; 2],
+    /// How each directory travels, or none where all go together.
+    pub(super) flights: Option<Arc<[Flight]>>,
 }
 
 impl Leg {
@@ -20,46 +26,51 @@ impl Leg {
     }
 
     pub(super) fn apply(&self, layout: &mut Layout, tick: usize, files: bool) {
-        self.from
-            .apply(&self.to, self.progress(tick), files, layout);
+        self.from.show_between(
+            &self.to,
+            self.flights.as_deref(),
+            self.progress(tick),
+            files,
+            layout,
+        );
     }
 
     fn eased(&self, tick: usize) -> f32 {
-        let t = self.progress(tick);
-        t * t * (3.0 - 2.0 * t)
-    }
-
-    pub(super) fn scale(&self, tick: usize) -> f32 {
-        self.from.scale + (self.to.scale - self.from.scale) * self.eased(tick)
+        flight::ease(self.progress(tick))
     }
 
     /// The room at `tick`, eased like the move.
-    pub(super) fn room(&self, tick: usize) -> (Vec2, Vec2) {
+    pub(super) fn room(&self, tick: usize) -> Room {
         let eased = self.eased(tick);
         let [(low, high), (next_low, next_high)] = self.bounds;
         (low.lerp(next_low, eased), high.lerp(next_high, eased))
     }
 
     pub(super) fn total(legs: &[Self]) -> u128 {
-        legs.iter().map(Self::bytes).sum()
-    }
-
-    fn bytes(&self) -> u128 {
+        let mut last = std::ptr::null();
+        let mut poses = 0;
         // Neighbouring legs share the pose between them.
-        size_of::<Self>() as u128 + self.to.bytes()
+        for pose in legs.iter().flat_map(|leg| [&leg.from, &leg.to]) {
+            if !std::ptr::eq(last, Arc::as_ptr(pose)) {
+                last = Arc::as_ptr(pose);
+                poses += pose.bytes();
+            }
+        }
+        let flights = legs.iter().filter_map(|leg| leg.flights.as_deref());
+        let flights = flights.map(size_of_val).sum::<usize>();
+        poses + (size_of_val(legs) + flights) as u128
     }
 }
 
 /// Poses under construction. Every leg leaves from the exact pose the last reached.
-pub(super) struct Track<'a> {
-    pub(super) lives: &'a [Life],
+pub(super) struct Track {
     pad: Vec2,
     pub(super) legs: Vec<Leg>,
     /// Holds everything shown from its landing until the next leg lands.
     pub(super) pose: Arc<Pose>,
     pub(super) landed: usize,
     /// The bounds shown when the last leg ends.
-    room: (Vec2, Vec2),
+    room: Room,
 }
 
 /// How far a [`Track`] had come, to drop what followed.
@@ -67,13 +78,12 @@ pub(super) struct Mark {
     legs: usize,
     pose: Arc<Pose>,
     landed: usize,
-    room: (Vec2, Vec2),
+    room: Room,
 }
 
-impl<'a> Track<'a> {
-    pub(super) fn new(lives: &'a [Life], pad: Vec2, pose: Pose) -> Self {
+impl Track {
+    pub(super) fn new(pad: Vec2, pose: Pose) -> Self {
         Self {
-            lives,
             pad,
             legs: Vec::new(),
             room: pose.outline(pad),
@@ -106,46 +116,46 @@ impl<'a> Track<'a> {
         Leg::total(&self.legs)
     }
 
-    /// The ticks it takes to make room for `held` before it is shown.
-    pub(super) fn ramp(&self, held: &Pose) -> usize {
-        let (low, high) = held.outline(self.pad);
-        let inside = low.cmpge(self.room.0).all() && high.cmple(self.room.1).all();
-        if inside { 0 } else { ramp() }
+    /// Flies from `from` to `to` during `ticks`, and goes on from `landing`: the same
+    /// without what has gone by then. `from` stands where the current pose does, with
+    /// others beside it. [`ramp`] ticks before it departs, the track widens to `room`.
+    pub(super) fn fly(
+        &mut self,
+        flights: Vec<Flight>,
+        room: Room,
+        [from, to]: [Pose; 2],
+        landing: Pose,
+        ticks: Range<usize>,
+    ) {
+        self.rest(ticks.start - ramp());
+        let room = (room.0.min(self.room.0), room.1.max(self.room.1));
+        self.push(self.pose.clone(), self.pose.clone(), ticks.start, room);
+        self.push(Arc::new(from), Arc::new(to), ticks.end, room);
+        let leg = self.legs.last_mut().expect("a flight");
+        leg.flights = Some(flights.into());
+        self.pose = Arc::new(landing);
     }
 
-    /// Rests until `depart`, then follows `route` to `to`, all of it before `stop`.
-    pub(super) fn follow(
-        &mut self,
-        route: Route,
-        to: Pose,
-        depart: usize,
-        stop: usize,
-    ) {
-        debug_assert!(depart >= self.landed);
-        self.rest(depart);
-        let (start, end) = (self.room, to.outline(self.pad));
-        let mut stops = route.stops.into_iter().map(Arc::new);
-        let mut from = stops.next().expect("a route leaves a pose");
-        let last = stops.len();
-        for (index, stop) in stops.enumerate() {
-            let arrive = self.landed + from.span(&stop);
-            let next = if index + 1 == last {
-                end
-            } else {
-                // Room for the stop and the share of the way it stands for.
-                let share =
-                    crate::tile_planner::timing::progress(arrive - depart, route.ticks);
-                let (low, high) = stop.outline(self.pad);
-                (
-                    low.min(start.0.lerp(end.0, share)),
-                    high.max(start.1.lerp(end.1, share)),
-                )
-            };
-            self.push(from, stop.clone(), arrive, next);
-            from = stop;
+    /// Gives up the room that nothing in the current pose needs, and then brings an
+    /// enlarged pose back to its own size, which looks still on the tile and leaves less
+    /// way for the next move: each if it ends before `stop`.
+    pub(super) fn settle(&mut self, stop: usize) {
+        let room = self.pose.outline(self.pad);
+        let end = self.landed + ramp();
+        if room != self.room && end < stop {
+            self.push(self.pose.clone(), self.pose.clone(), end, room);
         }
-        self.pose = Arc::new(to);
-        self.settle(stop);
+        let factor = self.pose.scale.recip();
+        if factor >= 1.0 {
+            return;
+        }
+        let small = Arc::new(self.pose.resized(factor));
+        let end = self.landed + Pace::STEADY.ticks(self.pose.widest(&small));
+        if end < stop {
+            let room = (self.room.0 * factor, self.room.1 * factor);
+            self.push(self.pose.clone(), small.clone(), end, room);
+            self.pose = small;
+        }
     }
 
     /// Holds the current pose until `end`.
@@ -153,28 +163,7 @@ impl<'a> Track<'a> {
         self.push(self.pose.clone(), self.pose.clone(), end, self.room);
     }
 
-    /// Rests until `at`, then holds `held`, which stands where the current pose does
-    /// with others beside it.
-    pub(super) fn extend(&mut self, held: Pose, at: usize) {
-        let ramp = self.ramp(&held);
-        self.rest(at - ramp);
-        let (low, high) = held.outline(self.pad);
-        let room = (low.min(self.room.0), high.max(self.room.1));
-        self.push(self.pose.clone(), self.pose.clone(), at, room);
-        self.pose = Arc::new(held);
-    }
-
-    /// Gives up the room that nothing in the current pose needs, if that ends before
-    /// `stop`.
-    pub(super) fn settle(&mut self, stop: usize) {
-        let room = self.pose.outline(self.pad);
-        let end = self.landed + ramp();
-        if room != self.room && end < stop {
-            self.push(self.pose.clone(), self.pose.clone(), end, room);
-        }
-    }
-
-    fn push(&mut self, from: Arc<Pose>, to: Arc<Pose>, end: usize, room: (Vec2, Vec2)) {
+    fn push(&mut self, from: Arc<Pose>, to: Arc<Pose>, end: usize, room: Room) {
         if end > self.landed {
             self.legs.push(Leg {
                 start: self.landed,
@@ -182,6 +171,7 @@ impl<'a> Track<'a> {
                 from,
                 to,
                 bounds: [self.room, room],
+                flights: None,
             });
             self.landed = end;
             self.room = room;
@@ -190,15 +180,16 @@ impl<'a> Track<'a> {
 }
 
 /// The ticks that ease a repository's room when nothing in it moves.
-fn ramp() -> usize {
-    let seconds = crate::layout::slot_duration(0.0);
-    usize::try_from(crate::model::Time::seconds(seconds).ticks(true))
-        .expect("a short ramp")
+pub(super) fn ramp() -> usize {
+    Pace::STEADY.ticks(0.0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Cell, Slots};
+    use super::super::{
+        Cell, Slots,
+        flight::{Move, straight},
+    };
     use super::*;
     use crate::layout::MAX_SPEED;
 
@@ -209,15 +200,6 @@ mod tests {
             point: Vec2::new(x, 0.0),
             slots: Slots::default(),
             offsets: offsets.into(),
-        }
-    }
-
-    fn life(dir: usize, slot: Option<usize>, from: usize, until: usize) -> Life {
-        Life {
-            dir,
-            slot,
-            from,
-            until,
         }
     }
 
@@ -242,18 +224,20 @@ mod tests {
 
     const DEPART: usize = 20;
 
-    /// Both ends of a leg to `to` that may use the ticks of `span`.
-    fn ends(track: &Track<'_>, to: &Pose, span: (usize, usize)) -> Vec<Pose> {
-        let shown = super::super::history::Roster::during(track.lives, span.0..=span.1);
-        vec![track.pose.restricted(&shown), to.restricted(&shown)]
-    }
-
-    fn moved(lives: &[Life], from: Pose, to: Pose) -> Vec<Leg> {
-        let mut track = Track::new(lives, Vec2::ZERO, from);
-        let ends = ends(&track, &to, (DEPART, 200));
-        let route = Route::through(ends, 200, None).expect("a certified leg");
-        assert!(DEPART + route.ticks < 200);
-        track.follow(route, to, DEPART, 400);
+    fn moved(from: &Pose, to: &Pose) -> Vec<Leg> {
+        let ticks = Pace::STEADY.ticks(from.widest(to));
+        assert!(DEPART + ticks < 200);
+        let mut track = Track::new(Vec2::ZERO, from.clone());
+        let way = Move {
+            from,
+            to,
+            pad: Vec2::ZERO,
+            pace: Pace::STEADY,
+        };
+        let flights = straight(from, to);
+        let room = way.room(&flights, ticks);
+        let ends = [from.clone(), to.clone()];
+        track.fly(flights, room, ends, to.clone(), DEPART..DEPART + ticks);
         track.rest(400);
         track.legs
     }
@@ -288,55 +272,35 @@ mod tests {
     }
 
     #[test]
-    fn a_file_landing_late_in_a_leg_is_part_of_its_proof_and_its_duration() {
-        let pose = |y: f32, x: f32| {
-            let mut offsets = row(1);
-            offsets.push(Vec2::new(x, y));
+    fn a_file_that_lands_during_a_leg_rides_it() {
+        let pose = |x: f32| {
+            let offsets = [Vec2::ZERO, Vec2::new(x, 0.7)];
             Pose::new([cell(0, None, 0.0, &offsets)].into(), 1.0)
         };
-        let known = [life(0, None, 0, 999), life(0, Some(0), 0, 999)];
-        let late = [&known[..], &[life(0, Some(1), DEPART + 5, 999)]].concat();
-        let (from, to) = (pose(0.7, 0.0), pose(0.7, 4.0));
-        let ticks = |lives: &[Life]| {
-            let track = Track::new(lives, Vec2::ZERO, from.clone());
-            Route::through(ends(&track, &to, (DEPART, 200)), 200, None)
-                .unwrap()
-                .ticks
-        };
-        assert_eq!(ticks(&known), 0);
-        assert!(ticks(&late) > 60);
-
         let mut layout = Layout::planned_paths(&["a", "late"], 0);
         layout.add("a", 0.0, 0);
         layout.settle(1, 1.0 / 60.0);
-        play(&mut layout, &moved(&late, from, to), |layout, tick| {
-            if tick == DEPART + 5 {
-                layout.add("late", 0.0, 0);
-            }
-        });
+        play(
+            &mut layout,
+            &moved(&pose(0.0), &pose(4.0)),
+            |layout, tick| {
+                if tick == DEPART + 5 {
+                    layout.add("late", 0.0, 0);
+                }
+            },
+        );
     }
 
     #[test]
-    fn a_leg_may_not_pull_a_retiring_directory_through_its_parent() {
+    fn a_directory_follows_its_leg_to_the_tick_that_releases_it() {
         let pose = |x| {
             Pose::new(
                 [cell(0, None, 0.0, &[]), cell(1, Some(0), x, &row(1))].into(),
                 1.0,
             )
         };
-        let lives = [
-            life(0, None, 0, 999),
-            life(1, None, 0, DEPART + 5),
-            life(1, Some(0), 0, DEPART + 5),
-        ];
-        let track = Track::new(&lives, Vec2::ZERO, pose(3.0));
-        let leg = |to: &Pose, span| Route::through(ends(&track, to, span), 400, None);
-        assert!(leg(&pose(-3.0), (DEPART, 200)).is_none());
-        // Once it has gone, nothing shown crosses.
-        assert!(leg(&pose(-3.0), (DEPART + 6, 200)).is_some());
-
         let mut layout = holds(&["old/a"]);
-        let legs = moved(&lives, pose(3.0), pose(6.0));
+        let legs = moved(&pose(3.0), &pose(6.0));
         let mut last = layout.dir(1).position;
         for tick in 0..=DEPART + 5 {
             layout.restore_refits();
@@ -367,12 +331,7 @@ mod tests {
     fn a_row_turns_into_a_column_at_a_legal_speed() {
         let pose =
             |offsets: &[Vec2]| Pose::new([cell(0, None, 0.0, offsets)].into(), 1.0);
-        let lives = [
-            life(0, None, 0, 999),
-            life(0, Some(0), 0, 999),
-            life(0, Some(1), 0, 999),
-        ];
-        let legs = moved(&lives, pose(&row(2)), pose(&column(2)));
+        let legs = moved(&pose(&row(2)), &pose(&column(2)));
         assert!(Arc::ptr_eq(&legs[0].from, &legs[0].to));
         assert!(legs[1].end - legs[1].start > 1);
         play(&mut holds(&["a", "b"]), &legs, |_, _| ());
@@ -386,13 +345,7 @@ mod tests {
         offsets.rotate_left(1);
         let to = Pose::new([cell(0, None, 0.0, &offsets)].into(), 1.0);
         let gone = DEPART + 8;
-        let lives = [
-            life(0, None, 0, 999),
-            life(0, Some(0), 0, gone),
-            life(0, Some(1), 0, gone),
-            life(0, Some(2), 0, 999),
-        ];
-        let legs = moved(&lives, from, to);
+        let legs = moved(&from, &to);
         let mut layout = holds(&["a", "b", "c"]);
         let survivor = layout.file_identity("c").unwrap();
         play(&mut layout, &legs, |layout, tick| {
@@ -402,7 +355,6 @@ mod tests {
                 layout.follow_releases(ids.to_vec().into());
                 layout.release_through(0);
             }
-            layout.compact_slots();
         });
         let file = layout.file(survivor).unwrap();
         assert_eq!((file.slot, file.slot_offset), (2, Vec2::ZERO));

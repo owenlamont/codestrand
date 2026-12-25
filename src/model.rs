@@ -146,6 +146,7 @@ pub(super) struct Options {
     pub available_memory: u64,
     pub memory_cap: Option<u64>,
     pub planning_time: Option<std::time::Duration>,
+    pub(crate) search: crate::layout::Search,
     pub contributor_inactivity_days: u32,
     pub repository_ends: Vec<Option<i64>>,
     pub repository_archived: Vec<bool>,
@@ -264,6 +265,7 @@ impl Default for Options {
             available_memory: 2 * 1024 * 1024 * 1024,
             memory_cap: None,
             planning_time: None,
+            search: crate::layout::Search::default(),
             contributor_inactivity_days: 60,
             repository_ends: Vec::new(),
             repository_archived: Vec::new(),
@@ -1112,15 +1114,8 @@ impl Simulation {
         let events = windows::Events::from(events);
         let global_started = std::time::Instant::now();
         let trace = &options.trace;
-        let mut layout_cache = None;
-        let mut simulation = Self::build_shared(
-            &events,
-            options,
-            theme,
-            &[],
-            repositories,
-            &mut layout_cache,
-        )?;
+        let mut simulation =
+            Self::build_shared(&events, options, theme, &[], repositories)?;
         if let Some(seconds) = options.travel_window_seconds {
             simulation.report_global(0, global_started.elapsed());
             return simulation.plan_windows(events, options, repositories, seconds);
@@ -1342,47 +1337,16 @@ impl Simulation {
             .collect()
     }
 
-    fn scheduled_layout(
-        events: &[Event],
-        layout_starts: &[Time],
-        repositories: &[String],
-        layout_cache: &mut Option<(Vec<Time>, Layout)>,
-        options: &Options,
-    ) -> Layout {
-        if let Some((starts, layout)) = layout_cache
-            && *starts == layout_starts
-        {
-            layout.clone()
-        } else {
-            #[cfg(test)]
-            tests::LAYOUT_COUNTS
-                .with(|counts| counts.set((counts.get().0 + 1, counts.get().1)));
-            let layout = Layout::scheduled_repositories(
-                events,
-                layout_starts,
-                repositories,
-                &options.progress,
-                options.planning_time,
-                options.gutter,
-                options.tile_motion.max_reorder_lag,
-            );
-            *layout_cache = Some((layout_starts.to_vec(), layout.clone()));
-            layout
-        }
-    }
-
-    fn build_schedules(
+    fn build_schedule(
         events: &[Event],
         options: &Options,
         padding: &[(usize, u32)],
-    ) -> (Schedule, Vec<Time>) {
+    ) -> Schedule {
         let start = options.start;
         let history = Schedule::for_replay(events, options);
-        let schedule = history.with_travel(history.starts.len(), |index| {
+        history.with_travel(history.starts.len(), |index| {
             schedule::padding_at(padding, start + index)
-        });
-        let layout_starts = schedule.layout_starts(events, options);
-        (schedule, layout_starts)
+        })
     }
 
     #[cfg(test)]
@@ -1393,19 +1357,11 @@ impl Simulation {
         mappings: &Mappings,
         padding: &[(usize, u32)],
         repositories: &[String],
-        layout_cache: &mut Option<(Vec<Time>, Layout)>,
     ) -> anyhow::Result<Self> {
         if events.iter().any(|event| event.contributor.is_none()) {
             mappings.apply(&mut events);
         }
-        Self::build_shared(
-            &events.into(),
-            options,
-            theme,
-            padding,
-            repositories,
-            layout_cache,
-        )
+        Self::build_shared(&events.into(), options, theme, padding, repositories)
     }
 
     /// Plays `events`, whose contributors are already mapped, sharing their storage.
@@ -1415,33 +1371,17 @@ impl Simulation {
         theme: &Theme,
         padding: &[(usize, u32)],
         repositories: &[String],
-        layout_cache: &mut Option<(Vec<Time>, Layout)>,
     ) -> anyhow::Result<Self> {
         let _phase = options.trace.phase(Phase::Build);
         let Range { start, end } = options.selected_range(events.len());
-        let (schedule, layout_starts) = Self::build_schedules(events, options, padding);
+        let schedule = Self::build_schedule(events, options, padding);
         let layout = {
             let _phase = options.trace.phase(Phase::ScheduledLayout);
-            Self::scheduled_layout(
-                events,
-                &layout_starts,
-                repositories,
-                layout_cache,
-                options,
-            )
+            Layout::scheduled_repositories(events, repositories, &options.progress)
         };
         let mut state = State::new(layout, theme.geometry(), options);
         state.apply_history(&events[..start]);
         if start > 0 {
-            state.layout.plan_time(
-                layout_starts[start.min(layout_starts.len() - 1)].since(
-                    schedule
-                        .starts
-                        .first()
-                        .copied()
-                        .unwrap_or(Time::seconds(LEAD_IN)),
-                ),
-            );
             state.layout.settle(SETTLE_TICKS, tick_seconds());
             state.avatars.clear();
             state.authors.clear();
@@ -1596,9 +1536,6 @@ impl Simulation {
         options: &Options,
     ) -> anyhow::Result<Option<slots::Snapshots>> {
         let threads = options.region_threads;
-        #[cfg(test)]
-        tests::LAYOUT_COUNTS
-            .with(|counts| counts.set((counts.get().0, counts.get().1 + 1)));
         let _phase = self.trace.phase(Phase::PlanRepositories);
         let mut snapshots = (!self.windowed)
             .then(|| slots::Snapshots::new(&self.events, self.state.fragment_pace));
@@ -1672,9 +1609,10 @@ impl Simulation {
             &survey,
             &self.state.layout,
             self.state.geometry,
-            options.planning_time,
+            (options.search, options.planning_time),
             remaining,
-        );
+            &options.progress,
+        )?;
         self.packing.finish_fit();
         if self.packing.has_refits() {
             snapshots = None;
@@ -2173,12 +2111,19 @@ impl Simulation {
         shown
     }
 
+    /// Whether the directories of `repository` fly between drawings right now.
+    #[cfg(test)]
+    pub(crate) fn flies(&self, repository: usize) -> bool {
+        let content = self.clock.rows(self.state.tick).1;
+        let shown = self.packing.shown(content, self.state.next_event);
+        self.packing.flies(repository, shown)
+    }
+
     /// Advances the layout one tick and returns the content tick it then shows.
     fn tick_local_layout(&mut self, files: FileMotion) -> u64 {
         self.tick_times.laps.begin(&self.trace);
         let canonical = self.state.tick + 1;
         let content = self.clock.rows(canonical).1;
-        let plan_time = self.clock.history.layout_time(tick_time(content));
         let state = &mut *self.state;
         state.tick = canonical;
 
@@ -2235,7 +2180,6 @@ impl Simulation {
         let shown = self.packing.shown(content, state.next_event);
         let dt = tick_seconds();
         state.layout.release_through(shown);
-        state.layout.sample_plan(plan_time, dt);
         let laps = &mut self.tick_times.laps;
         state.layout.step_observed(
             dt,
@@ -2244,7 +2188,6 @@ impl Simulation {
             |part| {
                 laps.end(match part {
                     StepPart::Fade => Phase::TickFade,
-                    StepPart::Compact => Phase::TickCompact,
                     StepPart::Prune => Phase::TickPrune,
                     StepPart::Relax => Phase::TickRelax,
                     StepPart::Files => Phase::TickFiles,
@@ -4279,10 +4222,6 @@ fn prior_activity(events: &[Event], count: usize) -> Vec<bool> {
 
 #[cfg(test)]
 mod tests {
-    thread_local! {
-        pub(super) static LAYOUT_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-    }
-
     #[test]
     fn a_shallow_view_aims_at_the_target_as_seen_from_the_ring() {
         let view = super::RayView::new(Vec3::ZERO, Vec3::Z);
@@ -5157,13 +5096,16 @@ mod tests {
         let mut compared = 0;
         for frame in 0..simulation.frames(60).unwrap() {
             simulation.advance_to(frame, 60);
-            compared += assert_subtrees_clear(simulation.layout(), frame);
+            compared += assert_subtrees_clear(&simulation, frame);
         }
         assert!(compared > 0);
     }
 
-    fn assert_subtrees_clear(layout: &Layout, frame: u32) -> usize {
-        let dirs: Vec<_> = layout.dirs().map(|(_, dir)| dir).collect();
+    fn assert_subtrees_clear(simulation: &Simulation, frame: u32) -> usize {
+        let dirs = simulation.layout().dirs().map(|(_, dir)| dir);
+        let dirs: Vec<_> = dirs
+            .filter(|dir| !simulation.flies(dir.repository))
+            .collect();
         let mut compared = 0;
         let ancestor = |path: &str, sub: &str| {
             sub.strip_prefix(path)
@@ -5307,7 +5249,6 @@ mod tests {
             &Mappings::default(),
             &[],
             &labels,
-            &mut None,
         )
         .unwrap();
         let history = simulation.schedule.clone();
@@ -5393,7 +5334,6 @@ mod tests {
             &Mappings::default(),
             &[],
             &labels,
-            &mut None,
         )
         .unwrap();
         let write = simulation.schedule.commit_ticks().nth(1).unwrap();
@@ -5405,46 +5345,6 @@ mod tests {
         assert_eq!(before[0].gutter, now[0].gutter);
         assert_eq!(now[0].gutter, after[0].gutter);
         assert!(!now[1].live);
-    }
-
-    #[test]
-    fn unchanged_rebuild_reuses_layout_but_changed_times_replan() {
-        let mut events = crate::timeline::synthetic();
-        events.truncate(2);
-        crate::repositories::namespace(&mut events, 0);
-        let options = Options::default();
-        let theme = Theme::neon();
-        let mappings = Mappings::default();
-        let names = ["One".to_owned()];
-        let build = |padding: &[(usize, u32)],
-                     cache: &mut Option<(Vec<Time>, Layout)>| {
-            Simulation::build(
-                events.clone(),
-                &options,
-                &theme,
-                &mappings,
-                padding,
-                &names,
-                cache,
-            )
-            .unwrap()
-        };
-        let mut cache = None;
-        let first = build(&[], &mut cache);
-        let repeated = build(&[], &mut cache);
-        assert!(
-            first
-                .initial
-                .layout
-                .shares_repository_plan(&repeated.initial.layout)
-        );
-        let changed = build(&[(1, 60)], &mut cache);
-        assert!(
-            !first
-                .initial
-                .layout
-                .shares_repository_plan(&changed.initial.layout)
-        );
     }
 
     #[test]
@@ -6153,7 +6053,6 @@ mod tests {
             &Mappings::default(),
             &[],
             &labels,
-            &mut None,
         )
         .unwrap();
         simulation.advance_to(frames_for(simulation.duration(), 60).unwrap(), 60);
@@ -6175,7 +6074,6 @@ mod tests {
             &Mappings::default(),
             &[],
             &labels,
-            &mut None,
         )
         .unwrap();
         for frame in 0..=frames_for(simulation.duration(), 60).unwrap() {
@@ -6266,7 +6164,6 @@ mod tests {
                 &Mappings::default(),
                 &[],
                 &labels,
-                &mut None,
             )
             .unwrap();
             for tick in 0..=frames_for(simulation.duration(), 60).unwrap() {

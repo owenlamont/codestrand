@@ -94,6 +94,7 @@ impl Tile {
             .all()
     }
 
+    #[cfg(test)]
     pub fn ground_aspect(self) -> f32 {
         let size = self.pixels();
         size.x / size.y

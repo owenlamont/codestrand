@@ -628,38 +628,7 @@ impl Schedule {
         Self::with_padding(events, rate, idle, |_| 0)
     }
 
-    pub(super) fn layout_starts(
-        &self,
-        events: &[Event],
-        options: &super::Options,
-    ) -> Vec<Time> {
-        if options.start == 0 && self.starts.len() == events.len() {
-            return self.starts.clone();
-        }
-        let mut starts = Self::with_padding(
-            events,
-            options.seconds_per_day,
-            options.max_idle_seconds,
-            |_| 0,
-        )
-        .starts;
-        let start = options.start.min(starts.len());
-        let count = self.starts.len().min(starts.len() - start);
-        if count > 0 {
-            let origin = starts[start].since(Time::seconds(LEAD_IN));
-            let end = start + count;
-            let last = starts[end - 1];
-            for (time, &shown) in starts[start..end].iter_mut().zip(&self.starts) {
-                *time = shown.after(origin);
-            }
-            let delay = starts[end - 1].since(last);
-            for time in &mut starts[end..] {
-                *time = time.after(delay);
-            }
-        }
-        starts
-    }
-
+    #[cfg(test)]
     pub(crate) fn with_padding(
         events: &[Event],
         rate: f32,
@@ -758,20 +727,6 @@ impl Schedule {
     pub(crate) fn frame_tick(frame: u32, fps: u16) -> u64 {
         u64::from(frame) * u64::from(TICK_RATE) / u64::from(fps)
     }
-
-    pub(crate) fn layout_time(&self, time: Time) -> Time {
-        let next = self.starts.partition_point(|&start| start <= time);
-        if next == 0 {
-            return time;
-        }
-        let previous = self.starts[next - 1];
-        // Preserve launch-timeline rounding so existing exports and quality reports stay identical.
-        if next == self.starts.len() {
-            return time.rounded_through(previous);
-        }
-        let gap = self.starts[next] - previous;
-        previous + (time - previous) / gap * gap
-    }
 }
 
 fn archive_windows(exits: &[Option<super::RepositoryExit>]) -> Vec<(u64, u64)> {
@@ -866,25 +821,6 @@ pub(super) fn first_tick(start: Time) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn directory_reservations_wait_for_a_ray_in_the_selected_range() {
-        let events = vec![crate::timeline::synthetic().remove(0); 4];
-        let options = super::super::Options {
-            start: 1,
-            commits: 2,
-            ..Default::default()
-        };
-        let mut history = Schedule::for_replay(&events, &options);
-        let before = history.layout_starts(&events, &options);
-        history.ray_holds.push((1, 0, 120));
-        let schedule = history.with_travel(2, |_| 0);
-        let starts = schedule.layout_starts(&events, &options);
-        assert_eq!(starts[..2], before[..2]);
-        assert!(starts[2] > before[2]);
-        assert!((starts[2] - starts[1] - 2.0).abs() < 1e-5);
-        assert!((starts[3] - starts[2] - (before[3] - before[2])).abs() < 1e-5);
-    }
 
     #[test]
     fn unrelated_travel_keeps_an_active_exchange_moving() {
