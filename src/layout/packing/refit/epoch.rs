@@ -375,7 +375,8 @@ impl Scene {
         }
         let [from, to] = [from, to].map(|pose| pose.restricted(shown));
         let direct = from.way(&to, limit, deadline);
-        if direct.is_some() || trail.is_empty() {
+        let shallow = |route: &Route| route.dip() >= LOST;
+        if direct.as_ref().is_some_and(shallow) || trail.is_empty() {
             return direct;
         }
         let row = |(id, _): &(usize, Vec<usize>)| {
@@ -385,7 +386,9 @@ impl Scene {
         let rows: Vec<_> = shown.0.iter().map(row).collect();
         let sites = |step: &Arc<[Vec2]>| rows.iter().map(|&i| step[i]).collect();
         let trail: Vec<Vec<Vec2>> = trail.iter().map(sites).collect();
-        from.along(&to, &trail, limit, deadline)
+        let along = from.along(&to, &trail, limit, deadline);
+        let ways = direct.into_iter().chain(along);
+        ways.max_by(|a, b| a.dip().total_cmp(&b.dip()))
     }
 
     /// `arrangement` brought nearest `held`, each file of which keeps its slot.
@@ -672,7 +675,7 @@ impl<'a> Planner<'a> {
             };
             let time = epoch.start - track.landed;
             let shown = Roster::during(self.lives, track.landed..=epoch.start - 1);
-            if time > LONGEST || !track.pose.holds(&shown) {
+            if time > 2 * LONGEST || !track.pose.holds(&shown) {
                 break;
             }
             // Doubling the time bounds the tries, which may run past the time limit.
@@ -882,11 +885,7 @@ fn weigh(
     let goals = scene.solve(Some(&track.pose), rest.as_ref(), effort, halfway);
     let timed = expired(halfway);
     // With nothing to compare, files that had to shrink count as badly seated.
-    let unknown = if crowded.is_some() {
-        f32::INFINITY
-    } else {
-        0.0
-    };
+    let unknown = crowded.as_ref().map_or(0.0, |_| f32::INFINITY);
     let best = goals.first().map_or(unknown, |goal| goal.glyph);
     let from = rest.as_ref().unwrap_or(&track.pose).clone();
     let held_glyph = scene.target.glyph(&from);
@@ -915,20 +914,22 @@ fn weigh(
         let route = way(&to, &[], None)?;
         Some((scene.target.glyph(&to), route, to))
     });
+    let crowded_glyph = crowded.as_ref().map_or(0.0, |(glyph, ..)| *glyph);
     let least = match &rest {
         Some(_) if newborn => spans.hold(1.0),
         Some(_) => spans.hold(GAIN),
         None => crowded
             .as_ref()
             .map_or(f32::NEG_INFINITY, |(glyph, route, _)| {
-                spans.follow(route, *glyph)
+                spans.follow(route, *glyph).1
             }),
     };
     let goal = spans.reach(
         &goals,
         least,
         (
-            rest.is_none() || lost,
+            // Newcomers that fit in as they are never need files to vanish.
+            lost || rest.is_none() && crowded_glyph < LOST * best,
             rest.is_none() || scene.owed(Some(&track.pose)),
         ),
         deadline,
@@ -965,6 +966,9 @@ fn weigh(
     }
 }
 
+/// A goal's glyph size, the way there and its pose.
+type Found = (f32, Route, Pose);
+
 /// Weighs steps into an epoch by the glyph size shown from `leave` to `stop`: the sum
 /// of its logarithm over those ticks.
 struct Spans {
@@ -985,7 +989,9 @@ impl Spans {
         Self::sum(self.held * gain, self.stop - self.leave)
     }
 
-    fn follow(&self, route: &Route, glyph: f32) -> f32 {
+    /// Whether `route` keeps files above [`LOST`] of the smaller size at its ends, and
+    /// the sum for following it.
+    fn follow(&self, route: &Route, glyph: f32) -> (bool, f32) {
         let depart = self.start.saturating_sub(route.ticks).max(self.leave);
         let way: f32 = route
             .stops
@@ -1002,15 +1008,16 @@ impl Spans {
         let ends = [&route.stops[..1], &route.stops[route.stops.len() - 1..]];
         let dip = least(&route.stops)
             / ends.map(least).into_iter().fold(f32::INFINITY, f32::min);
-        Self::sum(dip, DIP)
+        let sum = Self::sum(dip, DIP)
             + Self::sum(self.held, depart - self.leave)
             + way
-            + Self::sum(glyph, self.stop.saturating_sub(depart + route.ticks))
+            + Self::sum(glyph, self.stop.saturating_sub(depart + route.ticks));
+        (dip >= LOST, sum)
     }
 
     /// The goal that shows the largest files by a way that `ways` finds, the second of
-    /// which folds the tree. That is only for files as good as `gone`; those `owed` a
-    /// good seat let the first run past `deadline`.
+    /// which folds the tree. Only files as good as `gone` may fold or shrink below
+    /// [`LOST`] on the way; those `owed` a good seat let the first run past `deadline`.
     fn reach(
         &self,
         goals: &[Goal],
@@ -1021,53 +1028,46 @@ impl Spans {
             impl Fn(&Pose, &[Arc<[Vec2]>], Option<Instant>) -> Option<Route> + Sync,
             impl Fn(&Goal) -> Option<Route> + Sync,
         ),
-    ) -> Option<(f32, Route, Pose)> {
+    ) -> Option<Found> {
         let all: Vec<_> = goals.iter().collect();
         let direct = |goal: &Goal| way(&goal.pose, &goal.trail, deadline);
-        let mut found = self.choose(&all, least, direct);
+        let mut found = self.choose(&all, least, gone, direct);
         if owed && expired(deadline) {
+            // The few best that may have a way there are a fixed amount of work.
+            let known = all.iter().copied().filter(|goal| !goal.trail.is_empty());
+            let few: Vec<_> = known.take(LATE).collect();
             let late = |goal: &Goal| way(&goal.pose, &goal.trail, None);
-            found = self.late(&all, least, late, found);
+            let late = self.choose(&few, least, gone, late);
+            let glyph = |found: &Option<Found>| found.as_ref().map_or(0.0, |f| f.0);
+            if glyph(&late) > glyph(&found) {
+                found = late;
+            }
         }
         let best = goals.first().map_or(0.0, |goal| goal.glyph);
         if gone && found.as_ref().map_or(0.0, |found| found.0) < LOST * best {
             let few = &all[..all.len().min(FOLDED)];
-            found = self.choose(few, least, fold).or(found);
+            found = self.choose(few, least, true, fold).or(found);
         }
         found
     }
 
-    /// `found`, or a goal with larger files from the few best that may have a way there,
-    /// which are a fixed amount of work.
-    fn late(
-        &self,
-        goals: &[&Goal],
-        least: f32,
-        way: impl Fn(&Goal) -> Option<Route> + Sync,
-        found: Option<(f32, Route, Pose)>,
-    ) -> Option<(f32, Route, Pose)> {
-        let known = goals.iter().copied().filter(|goal| !goal.trail.is_empty());
-        let few: Vec<_> = known.take(LATE).collect();
-        let glyph = |goal: &(f32, Route, Pose)| goal.0;
-        let shown = found.as_ref().map_or(0.0, glyph);
-        self.choose(&few, least, way)
-            .filter(|goal| glyph(goal) > shown)
-            .or(found)
-    }
-
-    /// The goal that shows the largest files, above `least`, by the route from `way`.
+    /// The goal that shows the largest files, above `least`, by the route from `way`,
+    /// and one that shrinks them below [`LOST`] only if `deep` and no other does.
     fn choose(
         &self,
         goals: &[&Goal],
-        mut least: f32,
+        least: f32,
+        deep: bool,
         way: impl Fn(&Goal) -> Option<Route> + Sync,
-    ) -> Option<(f32, Route, Pose)> {
+    ) -> Option<Found> {
+        let mut most = (false, least);
         let mut best = None;
         let goals = &goals[..goals.len().min(ROUTED)];
         for batch in goals.chunks(rayon::current_num_threads().clamp(1, 8)) {
             // No route shows more than both of its ends throughout.
-            let most = batch[0].glyph.max(self.held);
-            if Self::sum(most, self.stop - self.leave) <= least {
+            let bound = batch[0].glyph.max(self.held);
+            let beaten = if most.0 { most.1 } else { least };
+            if Self::sum(bound, self.stop - self.leave) <= beaten {
                 break;
             }
             let ways: Vec<_> = batch
@@ -1078,8 +1078,8 @@ impl Spans {
                 })
                 .collect();
             for (value, route, goal) in ways {
-                if value > least {
-                    least = value;
+                if value.1 > least && (value.0 || deep) && value > most {
+                    most = value;
                     best = Some((route, goal));
                 }
             }
@@ -1295,5 +1295,47 @@ mod tests {
         let mut unshown = base(60);
         unshown[..50].fill(None);
         assert!(planned(&unshown).is_ok());
+    }
+
+    #[test]
+    fn a_move_shrinks_files_below_half_only_when_nothing_else_leads_out() {
+        let file = |scale| {
+            let cell = Cell {
+                id: 0,
+                parent: None,
+                point: Vec2::ZERO,
+                slots: Slots::listed(&[0]),
+                offsets: Box::new([Vec2::ZERO]),
+            };
+            Pose::new([cell].into(), scale)
+        };
+        let target = plan(&FILES, &burst(), &[], None, u128::MAX).2;
+        let from = file(0.1);
+        let spans = Spans {
+            target,
+            leave: 0,
+            start: 0,
+            stop: END,
+            held: target.glyph(&from),
+        };
+        let goals = [0.3, 0.2].map(|scale| Goal {
+            glyph: target.glyph(&from) * scale * 10.0,
+            pose: file(scale),
+            trail: Trail::default(),
+        });
+        let chosen = |dips: [f32; 2], deep| {
+            let way = |goal: &Goal| {
+                let dip = dips[usize::from(goal.pose.scale < 0.25)];
+                let stops = vec![from.clone(), file(0.1 * dip), goal.pose.clone()];
+                Some(Route { stops, ticks: 100 })
+            };
+            let goals: Vec<_> = goals.iter().collect();
+            let found = spans.choose(&goals, spans.hold(1.0), deep, way);
+            found.map(|(_, _, pose)| pose.scale)
+        };
+        assert_eq!(chosen([0.9, 0.9], false), Some(0.3));
+        assert_eq!(chosen([0.3, 0.9], true), Some(0.2));
+        assert_eq!(chosen([0.3, 0.3], true), Some(0.3));
+        assert_eq!(chosen([0.3, 0.3], false), None);
     }
 }

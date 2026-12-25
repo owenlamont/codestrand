@@ -19,6 +19,15 @@ pub(super) struct Route {
 }
 
 impl Route {
+    /// The least file scale on the way as a share of the smaller one at its ends.
+    pub(super) fn dip(&self) -> f32 {
+        let scales = self.stops.iter().map(|stop| stop.scale);
+        let ends = self.stops[0]
+            .scale
+            .min(self.stops[self.stops.len() - 1].scale);
+        scales.fold(f32::INFINITY, f32::min) / ends
+    }
+
     /// The route through `stops` when it fits `limit` ticks and the motion proof
     /// certifies each part of it.
     pub(super) fn through(
