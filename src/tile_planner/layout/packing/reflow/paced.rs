@@ -324,6 +324,13 @@ impl PlanningWindow<'_> {
         self.held.iter().any(|held| held.contains(&ready))
     }
 
+    /// When a retry can reconsider the order its windows hold at `ready`.
+    fn release(&self, ready: usize) -> Option<usize> {
+        self.latest?;
+        let windows = self.held.iter().filter(|held| held.contains(&ready));
+        windows.map(|held| held.end().saturating_add(1)).max()
+    }
+
     /// Whether a commit scheduled from index `served` on starts too late.
     fn is_late(&self, clock: &clock::Clock<'_>, served: usize) -> bool {
         self.latest
@@ -1118,6 +1125,7 @@ impl Program {
             };
             let window = admission::Window {
                 hold: window.holds(ready),
+                release: window.release(ready),
                 counts_at: states[selected].0,
                 forecast_at: horizon.min(source_end),
                 source_end,
@@ -1134,7 +1142,7 @@ impl Program {
             )?;
             wake = retry;
             self.worst_planning = self.worst_planning.max(began.elapsed());
-            if let Some(event) = event {
+            if let Some(event) = event.filter(|step| !attempt.restarts_fade(step)) {
                 debt.check_starts |= retrying;
                 event.retain(events, &mut retained, memory_limit, ready)?;
             }
@@ -1948,12 +1956,26 @@ pub(crate) mod tests {
         assert!(area_ratio(&resize.sequence.after) > 2.0);
     }
 
-    #[test]
-    fn a_resize_after_the_hold_does_not_delay_an_archive() {
-        let mut rows = vec![vec![190.0, 1000.0, 120.0, 600.0]; 641];
-        rows[0] = vec![250.0, 1000.0, 200.0, 200.0];
-        rows[1..101].fill(vec![190.0, 1000.0, 200.0, 200.0]);
-        let commits: Vec<_> = (1..=601)
+    /// Each row of counts lasts until its tick, exclusive.
+    fn rows_until<const N: usize>(rows: &[(usize, [f32; N])]) -> Vec<Vec<f32>> {
+        let mut live_items = Vec::new();
+        for (end, row) in rows {
+            live_items.resize(*end, row.to_vec());
+        }
+        live_items
+    }
+
+    /// When `archived` starts to close if it leaves at `tick` while tile 0 commits
+    /// every 40 ticks.
+    fn closure_start<const N: usize>(
+        rows: &[(usize, [f32; N])],
+        archived: usize,
+        tick: usize,
+    ) -> usize {
+        let live_items = rows_until(rows);
+        let mut exits = [None; N];
+        exits[archived] = Some(exit_at(tick));
+        let commits: Vec<_> = (1..live_items.len())
             .step_by(40)
             .map(|tick| Service {
                 tick,
@@ -1964,9 +1986,9 @@ pub(crate) mod tests {
         space.motion.max_reorder_lag = u32::MAX;
         let plan = Program::compile_with_services(
             Timeline {
-                live_items: &rows,
-                births: &[(0, 0); 4],
-                archives: &[None, None, Some(exit_at(400)), None],
+                live_items: &live_items,
+                births: &[(0, 0); N],
+                archives: &exits,
             },
             space,
             128 << 20,
@@ -1978,12 +2000,34 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let closure = plan
-            .events
+        plan.events
             .iter()
-            .find(|event| event.sequence.after.tiles[2].is_none())
-            .unwrap();
-        assert_eq!(closure.start, 400);
+            .find(|event| event.sequence.after.tiles[archived].is_none())
+            .unwrap()
+            .start
+    }
+
+    #[test]
+    fn a_resize_after_the_hold_does_not_delay_an_archive() {
+        let rows = [
+            (1, [250.0, 1000.0, 200.0, 200.0]),
+            (101, [190.0, 1000.0, 200.0, 200.0]),
+            (641, [190.0, 1000.0, 120.0, 600.0]),
+        ];
+        assert_eq!(closure_start(&rows, 2, 400), 400);
+    }
+
+    #[test]
+    fn a_resize_after_a_swap_that_completes_the_order_does_not_delay_an_archive() {
+        let rows = [(101, [1000.0, 200.0, 200.0]), (741, [1000.0, 140.0, 560.0])];
+        assert_eq!(closure_start(&rows, 1, 500), 500);
+    }
+
+    #[test]
+    fn a_resize_with_every_reorder_held_does_not_delay_an_archive() {
+        let rows = [(341, [1000.0, 200.0, 200.0]), (741, [1000.0, 140.0, 560.0])];
+        let start = admission::lifecycle_only(|| closure_start(&rows, 1, 500));
+        assert_eq!(start, 500);
     }
 
     /// At tick 61 the first pair must wait for a ray until tick 63, but the
@@ -2640,10 +2684,7 @@ pub(crate) mod tests {
         rows: &[(usize, [f32; N])],
         late_commits: &[usize],
     ) -> Program {
-        let mut live_items = Vec::new();
-        for (end, row) in rows {
-            live_items.resize(*end, row.to_vec());
-        }
+        let live_items = rows_until(rows);
         let mut archives = [None; N];
         archives[2] = Some(exit_at(320));
         let commits: Vec<_> = [320, 340, 360]
@@ -2675,6 +2716,8 @@ pub(crate) mod tests {
             &[],
         );
         assert_eq!(plan.held, [RangeInclusive::new(0, 320)]);
+        let last = &plan.events.last().unwrap().sequence.after;
+        assert_eq!(last.order().next(), Some(1), "the swap follows the hold");
     }
 
     #[test]
@@ -2698,7 +2741,7 @@ pub(crate) mod tests {
             (320..1100).contains(&event.source)
                 && before.same_membership(after)
                 && before.order().eq([0, 3, 1])
-                && after.order().eq([0, 1, 3])
+                && after.order().eq([1, 0, 3])
         }));
     }
 

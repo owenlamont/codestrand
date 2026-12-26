@@ -45,6 +45,7 @@ pub(crate) fn lifecycle_only<T>(run: impl FnOnce() -> T) -> T {
 
 pub(super) struct Window {
     pub hold: bool,
+    pub release: Option<usize>,
     pub counts_at: usize,
     pub forecast_at: usize,
     pub source_end: usize,
@@ -357,8 +358,10 @@ impl Attempt<'_, '_> {
                 self.mandatory(&current_counts, cached, ranks.as_deref())
             {
                 let changed = held.sequence.before != held.sequence.after;
+                let release = window.release.filter(|&tick| tick <= window.source_end);
                 // Holding a discretionary move cannot postpone a required one.
-                return Ok((changed.then_some(held), deadline));
+                let retry = deadline.into_iter().chain(release).min();
+                return Ok((changed.then_some(held), retry));
             }
         }
         // Retrying inside a batch of count changes can force an extra resize.
@@ -394,7 +397,7 @@ impl Attempt<'_, '_> {
                 // A return swap after the hold can make a resize during the hold needless.
                 let event = event.filter(|step| {
                     lag != u32::MAX
-                        || (self.layout <= self.arrived && !self.blocks_archive(step))
+                        || self.layout <= self.arrived
                         || step.holds_order
                         || !step.sequence.before.same_membership(&step.sequence.after)
                         || !step.sequence.only_resizes()
@@ -541,10 +544,13 @@ impl Attempt<'_, '_> {
                 else {
                     continue;
                 };
-                if !unlimited || choice.step.is_some() {
+                if choice.step.is_some() {
                     return Some(choice);
                 }
                 deferred.get_or_insert(choice);
+            }
+            if !unlimited && deferred.is_some() {
+                return deferred;
             }
         }
         // Only fall back to a worse count rank when no better move or retry fits.
@@ -603,6 +609,15 @@ impl Attempt<'_, '_> {
         let [(_, moves)] = edges;
         step.moves = moves;
         true
+    }
+
+    /// Whether `event` only changes shares and would restart an archive's fade.
+    pub fn restarts_fade(&self, event: &Event) -> bool {
+        let sequence = &event.sequence;
+        self.space.motion.max_reorder_lag == u32::MAX
+            && sequence.only_resizes()
+            && sequence.before.same_membership(&sequence.after)
+            && self.blocks_archive(event)
     }
 
     fn blocks_archive(&self, event: &Event) -> bool {
@@ -905,8 +920,18 @@ mod tests {
         busy: &[usize],
         latest: usize,
     ) -> Option<Opportunity> {
+        during_casts_at_lag(u32::MAX, opening, next, busy, latest)
+    }
+
+    fn during_casts_at_lag<const N: usize>(
+        lag: u32,
+        opening: [f32; N],
+        next: [f32; N],
+        busy: &[usize],
+        latest: usize,
+    ) -> Option<Opportunity> {
         let mut space = Space::new(4.0, 1.0);
-        space.motion.max_reorder_lag = u32::MAX;
+        space.motion.max_reorder_lag = lag;
         let current = endpoint::select(space, &opening, &[true; N], &Layout::default());
         let target = endpoint::select(space, &next, &[true; N], &current);
         let commits: Vec<_> = busy
@@ -971,6 +996,19 @@ mod tests {
         let choice = during_casts(TWO_PAIRS, SHIFT_RIGHT, &[0], 100).unwrap();
         let after = choice.step.unwrap().sequence.after;
         assert_eq!(after.order().collect::<Vec<_>>(), [0, 2, 1, 3]);
+    }
+
+    /// Resizing with the swap needs the busy first tile, but the swap alone does not.
+    #[test]
+    fn a_swap_that_can_start_now_beats_its_resized_retry_at_finite_lag() {
+        let next = [20.0, 12.0, 13.0, 13.0];
+        let choice = during_casts_at_lag(100, TWO_PAIRS, next, &[0], 400).unwrap();
+        let event = choice.step.unwrap();
+        assert_eq!(event.start, 20);
+        assert_eq!(
+            event.sequence.after.order().collect::<Vec<_>>(),
+            [0, 2, 1, 3]
+        );
     }
 
     #[test]
