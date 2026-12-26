@@ -27,6 +27,9 @@ impl Tracks {
                 leg.apply(layout, tick, files);
             }
         }
+        if files {
+            layout.glide_files();
+        }
     }
 }
 

@@ -182,7 +182,7 @@ fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseEr
             "tick {}: different file sizes in one tile",
             tick
         );
-        if sim.flies(owner.repository) {
+        if sim.flies(owner.repository) || layout.glides(id) {
             continue;
         }
         let centre = file.position.as_dvec2();

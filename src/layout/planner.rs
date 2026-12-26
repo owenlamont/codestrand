@@ -322,11 +322,13 @@ mod probes {
             assert_separated(&sim);
             for (id, file) in sim.layout().files() {
                 if file.presence == 0.0 {
-                    previous.remove(&id);
+                    let gone = previous.remove(&id).is_none()
+                        || file.state == crate::layout::Presence::Leaving;
+                    assert!(gone, "{} vanished at {}", file.path, sim.seconds());
                 } else if let Some(before) = previous.insert(id, file.local_position) {
                     assert!(file.local_position.distance(before) <= sim.step(0));
                 }
-                if sim.flies(0) {
+                if sim.flies(0) || sim.layout().glides(id) {
                     continue;
                 }
                 let own = sim.layout().dir(file.dir);

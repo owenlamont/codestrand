@@ -182,6 +182,12 @@ impl File {
         self.flight = None;
         self.arrival_cancelled = false;
     }
+
+    /// Whether it only holds the place that a renamed file glides from.
+    fn is_seat(&self) -> bool {
+        self.path.is_empty()
+    }
+
     fn offset(&self) -> Vec2 {
         self.previous_slot.map_or(self.slot_offset, |(from, t)| {
             from.lerp(self.slot_offset, t * t * (3.0 - 2.0 * t))
@@ -353,6 +359,11 @@ pub(super) struct Layout {
     files: BTreeMap<u64, File>,
     /// Files with a delay or fade pending; every other file is present and still.
     fading: BTreeSet<u64>,
+    /// Each renamed file with the seat it glides from, a seat's own glide first.
+    glides: Vec<(u64, u64)>,
+    /// The content tick shown, and whether the last frame already showed it.
+    shown: Option<u64>,
+    held: bool,
     file_index: HashMap<String, u64>,
     file_index_capacity: usize,
     next_id: u64,
@@ -390,6 +401,7 @@ impl Layout {
             dir_index,
             files,
             fading,
+            glides,
             file_index,
             file_index_capacity,
             repositories,
@@ -397,9 +409,9 @@ impl Layout {
             refitted,
             released,
         ) = retained_fields!(self, Self {
-            dirs, dir_index, files, fading, file_index, file_index_capacity,
+            dirs, dir_index, files, fading, glides, file_index, file_index_capacity,
             repositories, reserve_fixed_points, refitted, released;
-            next_id, revision, placed, script,
+            next_id, revision, placed, script, shown, held,
         });
         buffer_bytes::<Dir>(dirs.capacity())
             + dirs.iter().map(Dir::replay_bytes).sum::<u128>()
@@ -411,6 +423,7 @@ impl Layout {
             + tree_bytes::<u64, File>(files.len())
             + files.values().map(File::replay_bytes).sum::<u128>()
             + tree_bytes::<u64, ()>(fading.len())
+            + buffer_bytes::<(u64, u64)>(glides.capacity())
             + hash_table_bytes::<String, u64>(*file_index_capacity)
             + file_index
                 .keys()
@@ -491,6 +504,9 @@ impl Layout {
             dir_index: HashMap::from([(String::new(), 0)]),
             files: BTreeMap::new(),
             fading: BTreeSet::new(),
+            glides: Vec::new(),
+            shown: None,
+            held: false,
             file_index: HashMap::new(),
             file_index_capacity: 0,
             next_id: 0,
@@ -534,8 +550,10 @@ impl Layout {
         Self::planned(&[event])
     }
 
+    /// Every file, without the seats that renamed ones glide from.
     pub(super) fn files(&self) -> impl Iterator<Item = (u64, &File)> {
-        self.files.iter().map(|(&id, file)| (id, file))
+        let files = self.files.iter().map(|(&id, file)| (id, file));
+        files.filter(|(_, file)| !file.is_seat())
     }
 
     pub(super) fn arriving_files(&self) -> impl Iterator<Item = (u64, &File)> {
@@ -742,7 +760,7 @@ impl Layout {
         Some(id)
     }
 
-    /// A rename keeps its identity. A change of parent starts a new arrival.
+    /// A rename keeps its identity and glides to a new parent.
     pub(super) fn rename(&mut self, from: &str, to: &str, author: usize) -> u64 {
         self.revision += 1;
         let delay = crate::model::ADD_DELAY;
@@ -758,29 +776,11 @@ impl Layout {
             parent_path(to),
             Some(DirectoryArrival::new(author, delay, self.revision)),
         );
-        let slot = if self.files[&id].dir == dir {
-            self.files[&id].slot
-        } else {
-            let slot = self.claim_slot(dir);
-            self.dirs[dir].slots[slot] = Some(id);
-            self.dirs[dir].files += 1;
-            self.release(id);
-            slot
-        };
+        if self.files[&id].dir != dir {
+            self.reseat(id, dir);
+        }
         let file = self.files.get_mut(&id).expect("indexed files exist");
         to.clone_into(&mut file.path);
-        if file.dir != dir {
-            file.dir = dir;
-            file.slot = slot;
-            file.slot_offset = planner::offset(slot);
-            file.previous_slot = None;
-            file.position =
-                self.dirs[dir].position + file.slot_offset * self.dirs[dir].file_scale;
-            file.presence = 0.0;
-            file.restore(author, self.revision);
-            file.delay = delay;
-            self.fading.insert(id);
-        }
         file.author = author;
         file.activity = 1.0;
         if file.state == Presence::Leaving {
@@ -794,6 +794,59 @@ impl Layout {
         }
         self.index_file(to, id);
         id
+    }
+
+    /// Gives file `id` a slot in `dir`, and its old one to an unseen file that leaves
+    /// once `id` has glided from there.
+    fn reseat(&mut self, id: u64, dir: usize) {
+        let seat = self.next_id;
+        self.next_id += 1;
+        let slot = self.claim_slot(dir);
+        self.dirs[dir].slots[slot] = Some(id);
+        self.dirs[dir].files += 1;
+        let file = self.files.get_mut(&id).expect("indexed files exist");
+        let old = File {
+            path: String::new(),
+            presence: 0.0,
+            state: Presence::Leaving,
+            delay: Pace::CROSSING,
+            ..file.clone()
+        };
+        file.dir = dir;
+        file.slot = slot;
+        file.slot_offset = planner::offset(slot);
+        file.previous_slot = None;
+        self.dirs[old.dir].slots[old.slot] = Some(seat);
+        self.files.insert(seat, old);
+        self.fading.insert(seat);
+        // A glide under way goes on under the seat that the next one leaves from.
+        for (glider, _) in &mut self.glides {
+            if *glider == id {
+                *glider = seat;
+            }
+        }
+        self.glides.push((id, seat));
+    }
+
+    /// Moves each renamed file between the places that its two directories give it.
+    fn glide_files(&mut self) {
+        let files = &mut self.files;
+        self.glides
+            .retain(|(id, seat)| files.contains_key(id) && files.contains_key(seat));
+        for (id, seat) in &self.glides {
+            let (from, left) = (files[seat].position, files[seat].delay);
+            let file = files.get_mut(id).expect("a gliding file");
+            let dir = &self.dirs[file.dir];
+            let to = dir.position + file.offset() * dir.file_scale;
+            let t = (1.0 - left / Pace::CROSSING).min(1.0);
+            file.position = from.lerp(to, t * t * (3.0 - 2.0 * t));
+        }
+    }
+
+    /// Whether file `id` is on its way between two directories.
+    #[cfg(test)]
+    pub(super) fn glides(&self, id: u64) -> bool {
+        self.glides.iter().any(|&(glider, _)| glider == id)
     }
 
     fn index_file(&mut self, path: &str, id: u64) {
@@ -845,6 +898,7 @@ impl Layout {
             let dir = &self.dirs[file.dir];
             file.position = dir.position + file.offset() * dir.file_scale;
         }
+        self.glide_files();
         done(StepPart::Files);
     }
 
@@ -943,12 +997,17 @@ impl Layout {
         }
         let mut gone = Vec::new();
         let script = self.script.as_ref().map(|s| (s.files.clone(), s.now));
+        let held = self.held;
         let files = &mut self.files;
         let dirs = &mut self.dirs;
         self.fading.retain(|id| {
             let Some(file) = files.get_mut(id) else {
                 return false;
             };
+            // A glide waits with the rest of the layout, or its seat goes too soon.
+            if held && file.is_seat() {
+                return true;
+            }
             // A leaving file is gone by the tick that releases its slot.
             if file.state == Presence::Leaving
                 && let Some((due, now)) = &script
@@ -1036,6 +1095,7 @@ impl Layout {
     /// Applies the scripted releases due by `tick`; each file has faded by then and
     /// held its slot unseen.
     pub(crate) fn release_through(&mut self, tick: u64) {
+        self.held = self.shown.replace(tick) == Some(tick);
         let Some(script) = &mut self.script else {
             return;
         };
@@ -1249,7 +1309,7 @@ mod tests {
     }
 
     #[test]
-    fn rename_keeps_identity_and_arrives_in_the_new_cell() {
+    fn rename_keeps_identity_and_glides_between_directories() {
         let mut layout = Layout::planned_paths(
             &[
                 "src/layout.rs",
@@ -1265,17 +1325,12 @@ mod tests {
         layout.settle(300, DT);
         let before = layout.file(id).expect("added file exists").position;
         assert_eq!(layout.rename("src/layout.rs", "src/scene/layout.rs", 0), id);
-        assert_eq!(layout.file(id).unwrap().state, Presence::Arriving);
+        let mut previous = before;
         for _ in 0..240 {
             layout.step(DT);
-            let file = layout.file(id).unwrap();
-            let owner = layout.dir(file.dir);
-            for (_, other) in layout.dirs().filter(|(i, _)| *i != file.dir) {
-                assert!(
-                    file.position.distance(owner.position)
-                        < file.position.distance(other.position)
-                );
-            }
+            let position = layout.file(id).expect("renamed file exists").position;
+            assert!(position.distance(previous) < 0.5, "file jumped");
+            previous = position;
         }
         let file = layout.file(id).expect("renamed file exists");
         assert_eq!(file.path, "src/scene/layout.rs");

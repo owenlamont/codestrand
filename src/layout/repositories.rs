@@ -213,8 +213,9 @@ impl Layout {
                 })
                 .collect(),
             files: self
-                .files()
-                .map(|(_, file)| FilePoint {
+                .files
+                .values()
+                .map(|file| FilePoint {
                     dir: file.dir,
                     position: file.position,
                     counted: file.state != super::Presence::Leaving,
@@ -257,7 +258,7 @@ impl Layout {
         let nodes = self
             .dirs()
             .map(|(_, dir)| (dir.repository, dir.position, dir.radius()));
-        let slots = self.files().map(|(_, file)| {
+        let slots = self.files.values().map(|file| {
             let dir = self.dir(file.dir);
             let local = dir.position + file.offset() * dir.file_scale;
             (dir.repository, local, super::GLYPH_HALF * dir.file_scale)
@@ -526,14 +527,11 @@ mod tests {
         let second = layout.add("1/src/layout.rs", 0.0, 0);
         assert_ne!(first, second);
         layout.settle(120, crate::model::tick_seconds());
+        let mut previous = layout.file(first).unwrap().position;
         assert_eq!(
             layout.rename("0/src/layout.rs", "0/src/scene/layout.rs", 0),
             first
         );
-        let handoff = layout.file(first).unwrap();
-        assert_eq!(handoff.state, crate::layout::Presence::Arriving);
-        assert_eq!(handoff.presence, 0.0);
-        let mut previous = handoff.position;
         for _ in 0..120 {
             layout.step(crate::model::tick_seconds());
             let position = layout.file(first).unwrap().position;
