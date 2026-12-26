@@ -166,6 +166,10 @@ pub enum Error {
         retained: u128,
         limit: u128,
     },
+    WorkingMemory {
+        needed: u128,
+        limit: u128,
+    },
     #[cfg(test)]
     Captured,
 }
@@ -181,6 +185,10 @@ impl std::fmt::Display for Error {
             } => write!(
                 formatter,
                 "planning stopped at source tick {source_tick}: retained motion plan {retained} bytes exceeds remaining RAM budget {limit} bytes"
+            ),
+            Self::WorkingMemory { needed, limit } => write!(
+                formatter,
+                "drawing the directories needs {needed} bytes of working memory, which exceeds remaining RAM budget {limit} bytes"
             ),
             #[cfg(test)]
             Self::Captured => formatter.write_str("count timeline captured"),

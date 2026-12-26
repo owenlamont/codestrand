@@ -602,9 +602,7 @@ fn search_event(
             retained: baseline + retained,
             limit,
         },
-        other @ Error::InvalidTimeline(_) => other,
-        #[cfg(test)]
-        other @ Error::Captured => other,
+        other => other,
     })?;
     let Some(plan) = route else {
         eprintln!(

@@ -160,11 +160,11 @@ with the route's move count, lower bound and gap. If no route to the sorted layo
 found within the work bound, the event keeps the current order, logged; its new tiles
 join after the survivors unless maximum lag admits a birth near its forecast rank.
 A later layout event retries the reorder. Planning stops
-with an error in two cases only. `retained motion plan … exceeds remaining RAM budget`
-reports the memory limit the plan cannot fit. `the field cannot fit another repository
-column at the minimum tile side` means a kept order has no room for a new tile. Full
-cover, disjoint finite geometry and the minimum side stay hard. No tile appears before
-its displayed birth begins.
+with an error in two cases only. `retained motion plan …` and `drawing the directories
+needs … bytes of working memory` report the memory limit that planning cannot fit. `the
+field cannot fit another repository column at the minimum tile side` means a kept order
+has no room for a new tile. Full cover, disjoint finite geometry and the minimum side
+stay hard. No tile appears before its displayed birth begins.
 
 Tiles change place only by swap, transfer or insert; births, archives and share changes
 resize them. Every swap lands both tiles directly in their final cells. A share change

@@ -105,9 +105,8 @@ fn solve(
     for &Job { repo, planner } in jobs {
         let scratch = planner.scratch();
         let planner = Planner {
-            bytes: available.checked_sub(scratch).ok_or(Error::MemoryLimit {
-                source_tick: 0,
-                retained: scratch,
+            bytes: available.checked_sub(scratch).ok_or(Error::WorkingMemory {
+                needed: scratch,
                 limit: *available,
             })?,
             ..planner
