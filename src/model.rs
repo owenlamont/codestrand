@@ -93,7 +93,6 @@ const ARRIVAL_FLIGHT: f32 = 0.8;
 const ARRIVAL_SPACING: f32 = 0.025;
 const MAX_ARRIVAL_OFFSET: f32 = 0.25;
 const FRAGMENT_TARGETS: usize = 24;
-const SETTLE_TICKS: u32 = 1200;
 const TRAVEL_PASSES: u32 = 32;
 /// Ticks of the global replay whose region samples are held before they become inputs.
 const REGION_BATCH: usize = 512;
@@ -1382,7 +1381,7 @@ impl Simulation {
         let mut state = State::new(layout, theme.geometry(), options);
         state.apply_history(&events[..start]);
         if start > 0 {
-            state.layout.settle(SETTLE_TICKS, tick_seconds());
+            state.layout.settle(1, tick_seconds());
             state.avatars.clear();
             state.authors.clear();
         }
@@ -2197,7 +2196,6 @@ impl Simulation {
                 laps.end(match part {
                     StepPart::Fade => Phase::TickFade,
                     StepPart::Prune => Phase::TickPrune,
-                    StepPart::Relax => Phase::TickRelax,
                     StepPart::Files => Phase::TickFiles,
                 });
             },
@@ -2798,10 +2796,13 @@ impl Simulation {
                 current = layout.dir(ancestor).parent;
             }
         }
+        let presence = layout.edge_presence();
         let mut dirs: Vec<_> = layout
             .dirs()
             .filter(|(index, dir)| {
-                dir.depth > 0 && !permanent.contains(&Target::Dir(*index))
+                dir.depth > 0
+                    && presence[*index] > 0.0
+                    && !permanent.contains(&Target::Dir(*index))
             })
             .collect();
         dirs.sort_by_key(|&(index, dir)| {
@@ -2838,7 +2839,7 @@ impl Simulation {
                     text,
                     kind: LabelKind::Landmark,
                     scale,
-                    opacity: self.repository_effect(dir.repository).1,
+                    opacity: self.repository_effect(dir.repository).1 * presence[index],
                     priority: 0.0,
                 }
             })
@@ -2851,7 +2852,15 @@ impl Simulation {
                 if permanent.contains(&target) {
                     continue;
                 }
-                labels.extend(self.activity_label(target));
+                let shown = match target {
+                    Target::Dir(index) => presence[index],
+                    Target::File(_) => 1.0,
+                };
+                let label = self.activity_label(target).filter(|_| shown > 0.0);
+                labels.extend(label.map(|label| Label {
+                    opacity: label.opacity * shown,
+                    ..label
+                }));
             }
         }
         for avatar in &self.state.avatars {

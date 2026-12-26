@@ -297,9 +297,15 @@ impl Planner<'_> {
     }
 
     /// When a move leaves for a span that starts at `start`: to land by then, or if the
-    /// tile changes there, when files lose the least size. Tick by tick, it takes the
-    /// first of `rooms` before `start` and the second from then on.
-    fn depart(&self, start: usize, rooms: &[Vec<Room>; 2], way: &Move<'_>) -> usize {
+    /// tile changes there, when files lose the least size, but no later than `latest`. Tick
+    /// by tick, it takes the first of `rooms` before `start` and the second from then on.
+    fn depart(
+        &self,
+        start: usize,
+        latest: usize,
+        rooms: &[Vec<Room>; 2],
+        way: &Move<'_>,
+    ) -> usize {
         // Bounds the work on a slow change; at the usual speed every tick is tried.
         const TRIES: usize = 256;
         let ticks = rooms[0].len() - 1;
@@ -339,7 +345,7 @@ impl Planner<'_> {
             });
             each.sum()
         };
-        let departs = (first..=after.tick).step_by(every);
+        let departs = (first..=after.tick.min(latest)).step_by(every);
         let least = departs.min_by(|&a, &b| lost(a).total_cmp(&lost(b)));
         least.expect("a tick to leave at")
     }
@@ -599,12 +605,20 @@ impl Planner<'_> {
                 .or_insert((life.from, life.until));
             *span = (span.0.min(life.from), span.1.max(life.until));
         }
-        // What `landing` has no seat for must have gone by the time the move lands.
-        let seated = |&(id, slot): &(usize, Option<usize>)| {
-            let cell = landing.cell(id);
+        let seated = |pose: &Pose, (id, slot): (usize, Option<usize>)| {
+            let cell = pose.cell(id);
             cell.is_some_and(|c| slot.is_none_or(|slot| c.offset(slot).is_some()))
         };
-        let goes = spans.iter().filter(|(seat, _)| !seated(seat));
+        // What the last pose has no seat for must not come before the move leaves.
+        let comes = spans
+            .iter()
+            .filter(|(seat, _)| !seated(&track.pose, **seat));
+        let born = comes.map(|(_, span)| span.0).min().unwrap_or(usize::MAX);
+        if born < earliest {
+            return None;
+        }
+        // What `landing` has no seat for must have gone by the time the move lands.
+        let goes = spans.iter().filter(|(seat, _)| !seated(landing, **seat));
         let clear = goes.map(|(_, span)| span.1.saturating_add(1)).max();
         let clear = clear.unwrap_or(0);
         if clear > latest {
@@ -648,7 +662,7 @@ impl Planner<'_> {
             let arrives = |i, k| if arrival(i, k) < end { 0 } else { usize::MAX };
             way.rooms(&flights, ticks, arrives)
         });
-        let depart = self.depart(epoch.start, &rooms, &way);
+        let depart = self.depart(epoch.start, born, &rooms, &way);
         let earliest_landing = clear.max(earliest + ticks);
         let depart = depart.max(earliest_landing - ticks).min(latest - ticks);
         if depart > earliest {
@@ -971,33 +985,58 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
-    #[test]
-    fn a_tree_moves_while_its_tile_changes_shape() {
-        let tiles = [
-            resize(0, 0, Vec2::new(2.0, 0.5)),
-            resize(3_000, 3_060, Vec2::new(0.5, 2.0)),
-        ];
-        let (legs, _, target) = plan_on(&tiles, &FILES, &burst(0), None, u128::MAX);
-        let legs = legs.unwrap();
-        let moves: Vec<_> = legs.iter().filter(|leg| leg.flights.is_some()).collect();
-        assert_eq!(moves.len(), 1);
-        assert!(moves[0].start < 3_060 && 3_000 < moves[0].end);
-        let size = |tick: usize| {
-            let changed = tick.saturating_sub(3_000).min(60);
-            let changed = flight::ease(timing::progress(changed, 60));
-            let high = tiles[0].tile.high.lerp(tiles[1].tile.high, changed);
-            let target = Target {
-                tile: resize(0, 0, high).tile,
-                ..target
+    proptest::proptest! {
+        #![proptest_config(crate::tile_planner::property_config(24))]
+        /// Files shrink on the way into a new shape, but leaving at any other time would
+        /// not save them as much as one tick at a factor e larger.
+        #[test]
+        fn a_move_into_a_new_shape_leaves_when_it_loses_the_least_size(
+            parents in proptest::collection::vec(0_usize..8, 1..12),
+            shapes in proptest::array::uniform2((0.5_f32..2.0, 0.5_f32..2.0)),
+            lasts in 16_usize..=60,
+        ) {
+            let mut dirs = vec![String::new()];
+            for (k, parent) in parents.iter().enumerate() {
+                dirs.push(format!("{}d{k}/", dirs[parent % dirs.len()]));
+            }
+            let paths: Vec<_> = dirs.iter().map(|dir| format!("{dir}f")).collect();
+            let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+            let lives: Vec<_> = (0..dirs.len())
+                .flat_map(|dir| {
+                    let slots = (0..=dir % 4).map(Some);
+                    let seats = std::iter::once(None).chain(slots);
+                    seats.map(move |slot| life(dir, slot, 0, END))
+                })
+                .collect();
+            let [before, after] = shapes.map(Vec2::from);
+            let tiles =
+                [resize(0, 0, before), resize(3_000, 3_000 + lasts, after)];
+            let (legs, _, target) = plan_on(&tiles, &paths, &lives, None, u128::MAX);
+            let legs = legs.unwrap();
+            let leaves = legs.iter().find(|leg| leg.flights.is_some());
+            proptest::prop_assume!(leaves.is_some());
+            let Range { start, end } = leaves.map(|leg| leg.start..leg.end).unwrap();
+            let lost = |later: isize| -> f32 {
+                let size = |tick: usize| {
+                    let changed = tick.saturating_sub(3_000).min(lasts);
+                    let changed = flight::ease(timing::progress(changed, lasts));
+                    let high = before.lerp(after, changed);
+                    let tile = resize(0, 0, high).tile;
+                    let tick = tick.checked_add_signed(-later).unwrap();
+                    let leg = legs.iter().find(|leg| tick < leg.end).unwrap();
+                    let eased = flight::ease(leg.progress(tick));
+                    let scale = leg.from.scale + (leg.to.scale - leg.from.scale) * eased;
+                    Target { tile, ..target }.fit(leg.room(tick)) * scale
+                };
+                (2_600..3_500).map(|tick| -size(tick).ln()).sum()
             };
-            let leg = legs.iter().find(|leg| tick < leg.end).unwrap();
-            let eased = flight::ease(leg.progress(tick));
-            let scale = leg.from.scale + (leg.to.scale - leg.from.scale) * eased;
-            target.fit(leg.room(tick)) * scale
-        };
-        let least = (2_800..3_200).map(size).fold(f32::INFINITY, f32::min);
-        let ends = size(2_800).min(size(3_200));
-        assert!(least > 0.7 * ends, "{least} on the way, {ends} at the ends");
+            let own = lost(0);
+            // From landing as the tile starts to change to leaving once it has.
+            for depart in 3_000 - (end - start)..=3_000 + lasts {
+                let other = lost(depart.checked_signed_diff(start).unwrap());
+                proptest::prop_assert!(own <= other + 1.0, "{own}, {other} at {depart}");
+            }
+        }
     }
 
     #[test]
@@ -1028,6 +1067,19 @@ mod tests {
             let (legs, _, _) = plan_on(&tiles, &FILES, &lives, None, u128::MAX);
             let landed = legs.unwrap().iter().any(|leg| leg.flights.is_some());
             assert!(landed, "no move with files gone at {gone}");
+        }
+    }
+
+    #[test]
+    fn what_arrives_as_the_tile_changes_has_its_seat_from_then_on() {
+        let tiles = [
+            resize(0, 0, Vec2::new(2.0, 1.0)),
+            resize(1_000, 1_060, Vec2::new(2.2, 1.1)),
+        ];
+        for at in (1_000..1_060).step_by(10) {
+            let (legs, _, _) = plan_on(&tiles, &FILES, &burst(at), None, u128::MAX);
+            let moves = legs.unwrap().iter().any(|leg| leg.flights.is_some());
+            assert!(moves, "no move for arrivals at {at}");
         }
     }
 

@@ -7,7 +7,7 @@ use super::{
 use crate::{layout::planner::expired, tile_planner::timing};
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, ops::Range, time::Instant};
 
 /// One directory's own part of a move.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -226,19 +226,23 @@ impl Map {
         self.wide * self.tall
     }
 
-    /// Visits the cells under a file at `p`.
-    fn visit(&self, p: Vec2, half: f32, mut f: impl FnMut(usize)) {
+    /// The cells under a file at `p`, a row at a time.
+    fn rows(&self, p: Vec2, half: f32) -> impl Iterator<Item = Range<usize>> {
         let a = (p - half - self.low) / self.cell;
         let b = (p + half - self.low) / self.cell;
         let at = |v: f32| v.max(0.0).to_usize().unwrap_or(usize::MAX);
         let (x0, y0) = (at(a.x), at(a.y));
         // The last cell counts only where a file reaches well into it.
         let (x1, y1) = (at(b.x - 0.35).max(x0), at(b.y - 0.35).max(y0));
-        for y in y0..=y1.min(self.tall - 1) {
-            for x in x0..=x1.min(self.wide - 1) {
-                f(y * self.wide + x);
-            }
-        }
+        let wide = self.wide;
+        let (left, right) = (x0.min(wide), x1.saturating_add(1).min(wide));
+        let rows = y0..=y1.min(self.tall - 1);
+        rows.map(move |y| y * wide + left..y * wide + right)
+    }
+
+    /// Visits the cells under a file at `p`.
+    fn visit(&self, p: Vec2, half: f32, f: impl FnMut(usize)) {
+        self.rows(p, half).flatten().for_each(f);
     }
 }
 
@@ -262,15 +266,19 @@ impl Move<'_> {
     ) -> Option<(f32, Vec<Flight>, usize)> {
         let longest = self.longest();
         let mut best: Option<(f32, Vec<Flight>, usize)> = None;
+        // A second of the move weighs as much as one file covered for a second.
+        let lasts = |ticks| float(ticks) * crate::model::tick_seconds();
         for factor in [1.25, 1.7, 2.5] {
             let ticks = (factor * float(longest)).ceil().to_usize();
             let ticks = ticks.expect("a bounded move").min(most);
-            if ticks < longest || best.as_ref().is_some_and(|best| best.2 >= ticks) {
+            // Even with nothing covered, a longer move has to cost less than the best.
+            let worse = best.as_ref().is_some_and(|best| {
+                best.2 >= ticks || lasts(ticks) >= best.0 + lasts(best.2)
+            });
+            if ticks < longest || worse {
                 break;
             }
             let (cover, flights) = self.over(ticks, live, deadline);
-            // A second of the move weighs as much as one file covered for a second.
-            let lasts = |ticks| float(ticks) * crate::model::tick_seconds();
             let cost = cover + lasts(ticks);
             if best
                 .as_ref()
@@ -612,32 +620,46 @@ impl<'a> Trial<'a> {
     /// further second of one stretch weighing more. Without a bound past `cap`.
     fn cover(&self, i: usize, flight: &Flight, cap: f32) -> f32 {
         let step = self.total / float(FRAMES - 1) * crate::model::tick_seconds();
-        let place = |frame| self.way.place(i, flight, share(frame));
-        let places: Vec<_> = (0..FRAMES).map(place).collect();
-        let mut met = 0.0;
-        for (f, (p, q)) in self.way.offsets(i).enumerate() {
-            if met > cap || f % 64 == 63 && expired(self.deadline) {
+        let files: Vec<_> = self.way.offsets(i).zip(&self.live[i]).collect();
+        // Whether each file is covered in each frame so far, the latest in the lowest bit.
+        let mut covered = vec![0_u128; files.len()];
+        // The frames files are covered for, and those of the same stretch before each.
+        let (mut met, mut before) = (0, 0);
+        // Each frame has its own part of the map, so all files look there in turn.
+        for (frame, taken) in self.taken.chunks_exact(self.map.cells()).enumerate() {
+            let cost = step * float(met) + 2.0 * step * step * float(before);
+            // The sum below rounds otherwise, so only a clear excess ends the count.
+            if cost > 1.001 * cap || frame % 16 == 15 && expired(self.deadline) {
                 return f32::INFINITY;
             }
-            let mut run = 0.0;
-            for (frame, &(point, eased)) in places.iter().enumerate() {
-                let mut here = false;
-                if self.seen(i, f, frame) {
-                    let scale = self.way.scale(share(frame));
-                    let at = point + p.lerp(q, eased);
-                    let taken = &self.taken[frame * self.map.cells()..];
-                    self.map
-                        .visit(at, HALF * scale, |cell| here |= taken[cell] > 0);
-                }
+            let at = share(frame) * self.total;
+            let (point, eased) = self.way.place(i, flight, share(frame));
+            let half = HALF * self.way.scale(share(frame));
+            for (((p, q), [from, until]), covered) in files.iter().zip(&mut covered) {
+                let mut under = self.map.rows(point + p.lerp(*q, eased), half);
+                let here = *from <= at
+                    && at < *until
+                    && under.any(|cells| taken[cells].iter().any(|&files| files > 0));
                 if here {
-                    met += step * (1.0 + 2.0 * run);
+                    met += 1;
+                    before += covered.trailing_ones() as usize;
+                }
+                *covered = (*covered << 1) | u128::from(here);
+            }
+        }
+        let mut cost = 0.0;
+        for covered in covered.into_iter().filter(|&covered| covered > 0) {
+            let mut run = 0.0;
+            for frame in (0..FRAMES).rev() {
+                if (covered >> frame) & 1 == 1 {
+                    cost += step * (1.0 + 2.0 * run);
                     run += step;
                 } else {
                     run = 0.0;
                 }
             }
         }
-        met
+        cost
     }
 
     fn path(&self, i: usize, flight: &Flight) -> [Vec2; MOMENTS] {
@@ -707,6 +729,8 @@ impl<'a> Trial<'a> {
         let mut order: Vec<_> = (0..n)
             .filter(|&i| !self.way.from.cells[i].offsets.is_empty())
             .collect();
+        // The better paths found so far, and how many when each directory last found none.
+        let (mut gains, mut settled) = (0, vec![None; n]);
         for pass in 0..PASSES {
             order.sort_by(|&a, &b| self.costs[b].total_cmp(&self.costs[a]));
             let mut changed = false;
@@ -714,11 +738,17 @@ impl<'a> Trial<'a> {
                 if expired(self.deadline) {
                     return;
                 }
+                if settled[i] == Some(gains) {
+                    continue;
+                }
                 self.mark(i, false);
                 if let Some(better) = self.better(i) {
                     self.flights[i] = better;
                     self.pass(i);
                     changed = true;
+                    gains += 1;
+                } else {
+                    settled[i] = Some(gains);
                 }
                 self.mark(i, true);
             }
@@ -743,9 +773,11 @@ impl<'a> Trial<'a> {
     fn better(&self, i: usize) -> Option<Flight> {
         // Crossings only decide between the paths that cover least.
         const WEIGHED: usize = 16;
+        /// The least gain worth another path, in seconds.
+        const GAIN: f32 = 1e-3;
         let old = &self.flights[i];
         let now = self.cover(i, old, f32::INFINITY) + self.tangled(i, old);
-        if now <= 0.0 {
+        if now <= GAIN {
             return None;
         }
         let allowed = |flight: &Flight| {
@@ -765,7 +797,7 @@ impl<'a> Trial<'a> {
             .map(|(cost, flight)| (cost + self.tangled(i, &flight), flight))
             .collect();
         let best = found.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
-        (best.0 < now - 1e-3 && !expired(self.deadline)).then_some(best.1)
+        (best.0 < now - GAIN && !expired(self.deadline)).then_some(best.1)
     }
 
     /// Sends each directory without files along with the first below it that has some.

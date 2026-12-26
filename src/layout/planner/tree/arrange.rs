@@ -51,8 +51,9 @@ impl Search {
         const PART: f64 = 0.1;
         /// One start alone is often poor on a large tree.
         const LEAST: usize = 4;
-        /// Seconds a start takes four threads, fitted to trees of over ten directories.
-        /// Only roots, which every machine rounds alike.
+        /// The seconds that a start is held to take four threads, fitted to trees of over
+        /// ten directories; one that takes less shortens the wait and buys no more
+        /// starts. Only roots, which every machine rounds alike.
         const COST: f64 = 0.000_44;
         let (dirs, files) = (count(dirs), count(files + 1));
         let cost = COST * dirs * dirs.sqrt() / files.sqrt().sqrt();
@@ -136,7 +137,7 @@ impl Branches<'_> {
         let tree = Topology::new(self.children);
         let certified = |found: &Arrangement| {
             let sites: Vec<_> = found.points.iter().map(|p| p.as_dvec2()).collect();
-            tree.certified(&sites)
+            tree.certified(&sites, self.deadline)
         };
         let starts = self.starts(held.is_some());
         let mut idle = 0;
@@ -664,7 +665,7 @@ mod tests {
 
     fn assert_legal(children: &[Vec<usize>], found: &Arrangement) {
         let sites: Vec<_> = found.points.iter().map(|p| p.as_dvec2()).collect();
-        assert!(Topology::new(children).certified(&sites));
+        assert!(Topology::new(children).certified(&sites, None));
         let crowding = crowding(children, found);
         assert!(crowding <= 1.004, "files overlap by {crowding}");
     }

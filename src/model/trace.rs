@@ -34,7 +34,6 @@ pub(crate) enum Phase {
     TickEvents,
     TickFade,
     TickPrune,
-    TickRelax,
     TickFiles,
     TickPlace,
     TickSlots,
@@ -44,13 +43,12 @@ pub(crate) enum Phase {
 }
 
 /// The sections of one playback tick, in the order the tick runs them.
-const TICK_PHASES: [Phase; 12] = [
+const TICK_PHASES: [Phase; 11] = [
     Phase::TickPacking,
     Phase::TickHeat,
     Phase::TickEvents,
     Phase::TickFade,
     Phase::TickPrune,
-    Phase::TickRelax,
     Phase::TickFiles,
     Phase::TickPlace,
     Phase::TickSlots,
@@ -88,7 +86,6 @@ impl Phase {
             Self::TickEvents => "tick_events",
             Self::TickFade => "tick_fade",
             Self::TickPrune => "tick_prune",
-            Self::TickRelax => "tick_relax",
             Self::TickFiles => "tick_files",
             Self::TickPlace => "tick_place",
             Self::TickSlots => "tick_slots",
@@ -124,7 +121,6 @@ pub(crate) enum Counter {
     RestingFileTicks,
     ColdFileTicks,
     DirectoryTicks,
-    StillDirectoryTicks,
 }
 
 impl Counter {
@@ -148,7 +144,6 @@ impl Counter {
             Self::RestingFileTicks => "resting_file_ticks",
             Self::ColdFileTicks => "cold_file_ticks",
             Self::DirectoryTicks => "directory_ticks",
-            Self::StillDirectoryTicks => "still_directory_ticks",
         }
     }
 }
@@ -367,7 +362,6 @@ impl Trace {
             (Counter::RestingFileTicks, counts.resting_files),
             (Counter::ColdFileTicks, counts.cold_files),
             (Counter::DirectoryTicks, counts.directories),
-            (Counter::StillDirectoryTicks, counts.still_directories),
         ] {
             if amount > 0 {
                 self.count(counter, amount);

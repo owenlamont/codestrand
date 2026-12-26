@@ -1,5 +1,6 @@
 use glam::DVec2;
 use num_traits::ToPrimitive;
+use std::time::Instant;
 
 pub(super) fn count(n: usize) -> f64 {
     f64::from(u32::try_from(n).expect("directory and file counts fit u32"))
@@ -45,6 +46,10 @@ pub(super) fn hull(mut points: Vec<DVec2>) -> Vec<DVec2> {
 pub(super) struct Topology<'a> {
     pub(super) children: &'a [Vec<usize>],
     pub(super) parent: Vec<usize>,
+    /// The neighbours of every directory in turn, its parent first.
+    rings: Vec<usize>,
+    /// Where each ring starts, and the last one ends.
+    first: Vec<usize>,
 }
 
 impl<'a> Topology<'a> {
@@ -55,7 +60,19 @@ impl<'a> Topology<'a> {
                 parent[child] = i;
             }
         }
-        Self { children, parent }
+        let mut rings = Vec::with_capacity(2 * children.len());
+        let mut first = vec![0];
+        for (i, group) in children.iter().enumerate() {
+            rings.extend((i != 0).then_some(parent[i]));
+            rings.extend_from_slice(group);
+            first.push(rings.len());
+        }
+        Self {
+            children,
+            parent,
+            rings,
+            first,
+        }
     }
 
     pub(super) fn edges(&self) -> impl Iterator<Item = (usize, usize)> {
@@ -68,10 +85,7 @@ impl<'a> Topology<'a> {
     }
 
     pub(super) fn neighbours(&self, i: usize) -> impl Iterator<Item = usize> {
-        (i != 0)
-            .then_some(self.parent[i])
-            .into_iter()
-            .chain(self.children[i].iter().copied())
+        self.rings[self.first[i]..self.first[i + 1]].iter().copied()
     }
 
     /// Whether the branches at `i` stand in their turning order.
@@ -83,9 +97,7 @@ impl<'a> Topology<'a> {
         let axis = sites[first] - sites[i];
         let mut previous = 0.0;
         ring.all(|neighbour| {
-            let turn = axis
-                .angle_to(sites[neighbour] - sites[i])
-                .rem_euclid(std::f64::consts::TAU);
+            let turn = turn(axis, sites[neighbour] - sites[i]);
             let follows = turn > previous;
             previous = turn;
             follows
@@ -103,10 +115,7 @@ impl<'a> Topology<'a> {
             };
             if let Some(stem) = stem {
                 let axis = sites[stem] - sites[i];
-                let turn = |j: usize| {
-                    let turn = axis.angle_to(sites[j] - sites[i]);
-                    turn.rem_euclid(std::f64::consts::TAU)
-                };
+                let turn = |j: usize| turn(axis, sites[j] - sites[i]);
                 ring.sort_by(|&a, &b| turn(a).total_cmp(&turn(b)));
             }
             ring
@@ -157,10 +166,11 @@ impl<'a> Topology<'a> {
                 if !(fresh[k] || fresh[a] || fresh[b]) {
                     continue;
                 }
-                let gap = from_edge(to[k], to[a], to[b]);
-                if gap >= GAP + 2.0 * near.skin {
+                let gap = from_edge_squared(to[k], to[a], to[b]);
+                if gap >= (GAP + 2.0 * near.skin).powi(2) {
                     continue;
                 }
+                let gap = gap.sqrt();
                 if gap < GAP && gap < 0.999 * from_edge(from[k], from[a], from[b]) {
                     held.extend([a, b, k]);
                 }
@@ -234,8 +244,9 @@ impl<'a> Topology<'a> {
         scale
     }
 
-    /// Whether no edge meets another away from the directory they share.
-    pub(super) fn certified(&self, sites: &[DVec2]) -> bool {
+    /// Whether no edge meets another away from the directory they share, as far as can be
+    /// told before `deadline`.
+    pub(super) fn certified(&self, sites: &[DVec2], deadline: Option<Instant>) -> bool {
         let children = self.turned(sites);
         let tree = Topology::new(&children);
         // Branches of one directory in distinct directions cannot meet, so a busy one is
@@ -252,6 +263,9 @@ impl<'a> Topology<'a> {
         (0..near.wide * near.tall).all(|square| {
             let mut rest = near.square(square);
             while let Some(&first) = rest.first() {
+                if super::expired(deadline) {
+                    return false;
+                }
                 let parent = edges[first as usize].0;
                 let own = rest.partition_point(|&e| edges[e as usize].0 == parent);
                 let (mine, others) = rest.split_at(own);
@@ -313,7 +327,7 @@ impl Nearby {
                 if seen[e] != i
                     && a != i
                     && b != i
-                    && from_edge(p, sites[a], sites[b]) < reach
+                    && from_edge_squared(p, sites[a], sites[b]) < reach * reach
                 {
                     near.edges.push((i, a, b));
                 }
@@ -450,13 +464,29 @@ impl Near {
     }
 }
 
+/// A number from 0 up to 4 that grows with the angle from `axis` round to `to`, without
+/// the cost of the angle.
+fn turn(axis: DVec2, to: DVec2) -> f64 {
+    let (along, across) = (axis.dot(to), axis.perp_dot(to));
+    let part = along / (along.abs() + across.abs());
+    if across >= 0.0 {
+        1.0 - part
+    } else {
+        3.0 + part
+    }
+}
+
 /// How near, in slots, a relaxing site may come to an edge it is not on.
 const GAP: f64 = 0.4;
 
 fn from_edge(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    from_edge_squared(p, a, b).sqrt()
+}
+
+fn from_edge_squared(p: DVec2, a: DVec2, b: DVec2) -> f64 {
     let along = b - a;
     let share = (p - a).dot(along) / along.length_squared().max(f64::MIN_POSITIVE);
-    p.distance(a + along * share.clamp(0.0, 1.0))
+    p.distance_squared(a + along * share.clamp(0.0, 1.0))
 }
 
 fn disjoint((a, b): (usize, usize), (i, j): (usize, usize), sites: &[DVec2]) -> bool {
@@ -519,6 +549,19 @@ mod tests {
     }
 
     #[test]
+    fn turns_grow_with_the_angle_they_stand_for() {
+        let mut random = crate::layout::planner::tree::optimise::Random(5);
+        let mut point = || random.point() * 20.0;
+        for _ in 0..200 {
+            let (axis, a, b) = (point(), point(), point());
+            let angle = |p| axis.angle_to(p).rem_euclid(std::f64::consts::TAU);
+            assert_eq!(turn(axis, a) < turn(axis, b), angle(a) < angle(b));
+        }
+        let quarters = [DVec2::X, DVec2::Y, -DVec2::X, -DVec2::Y];
+        assert_eq!(quarters.map(|p| turn(DVec2::X, p)), [0.0, 1.0, 2.0, 3.0]);
+    }
+
+    #[test]
     fn square_centre_can_pass_while_a_corner_changes_owner() {
         let delta = DVec2::new(2.0, 1.0);
         let offset = DVec2::X;
@@ -532,7 +575,8 @@ mod tests {
         let tree = [vec![1, 2], vec![], vec![]];
         let topology = Topology::new(&tree);
         let sites = [DVec2::ZERO, DVec2::X * 4.0, DVec2::ONE];
-        assert!(topology.certified(&sites));
+        assert!(topology.certified(&sites, None));
+        assert!(!topology.certified(&sites, Some(Instant::now())));
         let normal = edge_normal(sites[2], sites[0], sites[1]).unwrap();
         assert!(support(normal, DVec2::ZERO, 0.3) < normal.length_squared());
         assert!(support(normal, -DVec2::Y * 0.8, 0.3) > normal.length_squared());
@@ -542,7 +586,9 @@ mod tests {
     fn disjoint_endpoints_do_not_prevent_a_crossing() {
         let tree = [vec![1], vec![2], vec![3], vec![]];
         let topology = Topology::new(&tree);
-        assert!(!topology.certified(&[DVec2::ZERO, DVec2::ONE, DVec2::X, DVec2::Y]));
+        assert!(
+            !topology.certified(&[DVec2::ZERO, DVec2::ONE, DVec2::X, DVec2::Y], None)
+        );
     }
 
     #[test]
@@ -550,11 +596,11 @@ mod tests {
         let children = [vec![1, 2], vec![3], vec![], vec![]];
         let tree = Topology::new(&children);
         let from = [(0.0, 0.0), (2.0, 0.0), (0.0, 2.0), (2.0, 1.0)].map(DVec2::from);
-        assert!(tree.certified(&from));
+        assert!(tree.certified(&from, None));
         let near = Nearby::new(&tree, &from, &[0.0; 4], 4.0);
         let mut to = from;
         to[3] = DVec2::new(-1.0, 1.0);
-        assert!(!tree.certified(&to));
+        assert!(!tree.certified(&to, None));
         assert!(tree.mended(&near, &from, &mut to));
         assert_eq!(to, from);
 
@@ -570,7 +616,7 @@ mod tests {
         let from = [DVec2::ZERO, DVec2::X, DVec2::Y, -DVec2::X];
         let mut to = from;
         to.swap(1, 2);
-        assert!(tree.certified(&to));
+        assert!(tree.certified(&to, None));
         let near = Nearby::new(&tree, &from, &[0.0; 4], 4.0);
         assert!(tree.mended(&near, &from, &mut to));
         assert_eq!(to, from);

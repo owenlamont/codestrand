@@ -661,17 +661,13 @@ mod tests {
             assert!(window.counter(&[], Counter::Files) > 0);
             let capture = [Phase::PlanTravel, Phase::Capture];
             assert_eq!(
-                window.calls(&[Phase::PlanTravel, Phase::Capture, Phase::TickRelax]),
+                window.calls(&[Phase::PlanTravel, Phase::Capture, Phase::TickPrune]),
                 passes
             );
             assert_eq!(
                 window.counter(&capture, Counter::DirectoryTicks),
                 window.counter(&[], Counter::Directories)
                     * window.counter(&capture, Counter::TicksReplayed)
-            );
-            assert!(
-                window.counter(&capture, Counter::StillDirectoryTicks)
-                    <= window.counter(&capture, Counter::DirectoryTicks)
             );
             assert_eq!(window.counter(&capture, Counter::FileTicks), 0);
             let checkpoint = [Phase::CheckpointReplay];

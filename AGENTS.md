@@ -145,7 +145,8 @@ While a tree moves, its edges may cross and files may briefly cover each other. 
 mover keeps both short. A file holds its slot ID and its seat until it has gone, and
 rays end on the moving slot. A renamed file glides from its old directory to its new
 one, and both places hold until it lands. The glide and the tree's move each keep
-within the speed limit.
+within the speed limit. An emptied directory's edge and name fade with its last file,
+and its room is free once that file has gone.
 
 Settled files must stay distinct. Files may overlap only while repositioning within a
 tile. Keep their full local width as

@@ -11,8 +11,6 @@ mod tree;
 pub(crate) use tree::Search;
 pub(super) use tree::{Arrangement, Branches, EDGE_MARGIN, expired, offset};
 
-pub(super) const RELEASE_RADIUS: f32 = 0.05;
-
 impl Layout {
     #[cfg(test)]
     pub(crate) fn planned(events: &[Event]) -> Self {
@@ -61,29 +59,6 @@ impl Layout {
         }
         layout
     }
-
-    /// Eases the clock on which empty directories retire.
-    pub(super) fn relax(&mut self, dt: f32) {
-        let coefficient = 1.0 - (-dt / 0.2).exp();
-        self.reserve_fixed_points.resize(self.dirs.len(), None);
-        for (index, dir) in self.dirs.iter_mut().enumerate() {
-            let rested = &mut self.reserve_fixed_points[index];
-            if !dir.live && index != 0 && *rested == Some(coefficient.to_bits()) {
-                continue;
-            }
-            *rested = None;
-            let target = if index != 0 && dir.files == 0 && dir.children == 0 {
-                0.0
-            } else {
-                dir.reserve_target()
-            };
-            let before = dir.reserve.to_bits();
-            dir.reserve += (target - dir.reserve) * coefficient;
-            if !dir.live && index != 0 && dir.reserve.to_bits() == before {
-                *rested = Some(coefficient.to_bits());
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -96,69 +71,6 @@ mod tests {
         timeline::FileChange,
     };
     use bevy::math::Vec2;
-
-    fn full_relax(layout: &mut Layout, dt: f32) {
-        for (index, dir) in layout.dirs.iter_mut().enumerate() {
-            let target = if index != 0 && dir.files == 0 && dir.children == 0 {
-                0.0
-            } else {
-                dir.reserve_target()
-            };
-            dir.reserve += (target - dir.reserve) * (1.0 - (-dt / 0.2).exp());
-        }
-    }
-
-    #[test]
-    fn inactive_reserves_match_full_relax_after_reactivation() {
-        let mut layout = Layout::planned_paths(&["src/a.rs"], 0);
-        layout.add("src/a.rs", 0.0, 0);
-        layout.remove("src/a.rs", 0.0, 0);
-        layout.fade_files(2.0);
-        let mut full = layout.clone();
-        for _ in 0..1500 {
-            layout.prune_empty();
-            full.prune_empty();
-            layout.relax(1.0 / 60.0);
-            full_relax(&mut full, 1.0 / 60.0);
-            assert_eq!(layout.exact_state(), full.exact_state());
-        }
-        let index = layout.dir_index["src"];
-        assert!(!layout.dirs[index].live);
-        assert!(layout.reserve_fixed_points[index].is_some());
-        layout.add("src/a.rs", 0.0, 0);
-        full.add("src/a.rs", 0.0, 0);
-        assert_eq!(layout.reserve_fixed_points[index], None);
-        for _ in 0..3 {
-            layout.relax(1.0 / 60.0);
-            full_relax(&mut full, 1.0 / 60.0);
-            assert_eq!(layout.exact_state(), full.exact_state());
-        }
-    }
-
-    #[test]
-    fn reserve_fixed_points_require_exact_bits_and_the_same_coefficient() {
-        let mut layout = Layout::planned_paths(&["src/a.rs"], 0);
-        let index = layout.dir_index["src"];
-        let mut full = layout.clone();
-        layout.relax(0.0);
-        full_relax(&mut full, 0.0);
-        assert!(layout.reserve_fixed_points[index].is_some());
-        for _ in 0..1500 {
-            layout.relax(1.0 / 60.0);
-            full_relax(&mut full, 1.0 / 60.0);
-            assert_eq!(layout.exact_state(), full.exact_state());
-        }
-        let reserve = layout.dirs[index].reserve.to_bits();
-        assert!(reserve > 0);
-        assert!(layout.reserve_fixed_points[index].is_some());
-        layout.relax(1.0 / 60.0);
-        full_relax(&mut full, 1.0 / 60.0);
-        assert_eq!(layout.dirs[index].reserve.to_bits(), reserve);
-        layout.relax(0.2);
-        full_relax(&mut full, 0.2);
-        assert_ne!(layout.dirs[index].reserve.to_bits(), reserve);
-        assert_eq!(layout.exact_state(), full.exact_state());
-    }
 
     pub(super) fn change(path: String, kind: Kind) -> FileChange {
         FileChange {
