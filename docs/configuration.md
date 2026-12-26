@@ -65,9 +65,9 @@ preserving the settled hold and archive fade durations.
 
 ## Advanced settings
 
-`--max-planning-time` sets a separate time allowance for each tile event, each
-repository’s initial directory layout and each attempt to fit that tree to a
-resized tile. The default is 5 seconds. The accepted range is
+`--max-planning-time` sets a separate time allowance for each tile event and for
+each change to a repository’s directory layout. One allowance covers a change’s new
+layout and the move to it. The default is 5 seconds. The accepted range is
 0.01 through 86,400, both endpoints inclusive. Choosing a target and finding a legal
 layout can take longer. Codestrand uses any remaining time to improve the result.
 When the limit binds, the result can vary between machines.

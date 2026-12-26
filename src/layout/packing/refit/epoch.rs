@@ -33,9 +33,12 @@ pub(super) struct Stats {
     pub(super) drawings: usize,
     pub(super) legs: usize,
     pub(super) merged: usize,
-    /// Drawings the time limit cut short.
+    /// Changes the time limit cut short.
     pub(super) timed: usize,
+    /// The longest move, in ticks.
     pub(super) longest: usize,
+    /// The most time a change took to plan, with every span it took in.
+    pub(super) slowest: Duration,
 }
 
 impl Stats {
@@ -45,6 +48,7 @@ impl Stats {
         self.merged += other.merged;
         self.timed += other.timed;
         self.longest = self.longest.max(other.longest);
+        self.slowest = self.slowest.max(other.slowest);
     }
 }
 
@@ -52,8 +56,14 @@ impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "drawings={} legs={} merged={} time_limits={} longest_ticks={}",
-            self.drawings, self.legs, self.merged, self.timed, self.longest,
+            "drawings={} legs={} merged={} time_limits={} longest_ticks={} \
+             slowest_change_s={:.2}",
+            self.drawings,
+            self.legs,
+            self.merged,
+            self.timed,
+            self.longest,
+            self.slowest.as_secs_f32(),
         )
     }
 }
@@ -69,7 +79,7 @@ pub(super) struct Planner<'a> {
     pub(super) end: usize,
     /// The tick from which nothing may move.
     pub(super) exit: usize,
-    /// The time each drawing and the move to it may take.
+    /// The time a change may take: its drawings, and the moves tried to them.
     pub(super) limit: Option<Duration>,
     pub(super) search: Search,
     /// The most memory the poses may keep.
@@ -191,18 +201,16 @@ impl Planner<'_> {
         if self.tiles.is_empty() {
             return Ok(Vec::new());
         }
-        let limited = || self.limit.map(|limit| Instant::now() + limit);
-        let mut deadline = limited();
         let mut opens = self.spans(born);
         opens.push(self.exit);
         let mut journey: Option<Journey> = None;
         for window in opens.windows(2) {
+            let started = Instant::now();
+            let deadline = self.limit.map(|limit| started + limit);
             let mut from = window[0];
             // A move that does not fit in the time before a span takes the span before
             // that in, and so on back to the opening.
             while !self.enter(&mut journey, self.epoch(from, window[1]), deadline) {
-                stats.timed += usize::from(expired(deadline));
-                deadline = limited();
                 let mut before = journey.expect("the opening always fits");
                 let (start, mark) = before.past.pop().expect("an epoch before");
                 stats.merged += 1;
@@ -213,7 +221,7 @@ impl Planner<'_> {
                 });
             }
             stats.timed += usize::from(expired(deadline));
-            deadline = limited();
+            stats.slowest = stats.slowest.max(started.elapsed());
             done(window[1] - window[0]);
             let retained = journey.as_ref().map_or(0, |journey| journey.track.bytes());
             if retained > self.bytes {
@@ -374,6 +382,14 @@ impl Planner<'_> {
         starts.into_iter().map(|k| ticks[k]).collect()
     }
 
+    /// The ticks between which a move into `epoch` that starts by `begin` may go, after
+    /// `track`: the room widens before anything leaves, and after it lands the room
+    /// settles before that for the next one widens.
+    fn gap(&self, track: &Track, epoch: Epoch, begin: usize) -> Range<usize> {
+        let latest = epoch.stop.min(self.exit).saturating_sub(2 * track::ramp());
+        begin.max(track.landed + track::ramp())..latest
+    }
+
     /// Draws what `epoch` shows and moves there. False when no move is short enough.
     fn enter(
         &self,
@@ -381,6 +397,13 @@ impl Planner<'_> {
         epoch: Epoch,
         deadline: Option<Instant>,
     ) -> bool {
+        if let Some(Journey { track, .. }) = journey {
+            let begin = epoch.start.saturating_sub(LEAD);
+            // Not even the shortest move fits, so there is no use for a drawing.
+            if self.gap(track, epoch, begin).len() < Pace::least() {
+                return false;
+            }
+        }
         let scene = self.scene(epoch);
         let held = journey.as_ref().map(|journey| journey.track.pose.clone());
         let points = held.as_deref().map(|pose| -> Vec<_> {
@@ -476,10 +499,10 @@ impl Planner<'_> {
         let shown = Roster::during(self.lives, begin..=epoch.until - 1);
         let to = landing.carrying(&track.pose, &shown);
         let from = track.pose.joined(&to);
-        // The room settles after the move lands, before that for the next one widens.
-        let latest = epoch.stop.min(self.exit).saturating_sub(2 * track::ramp());
-        // The room widens before anything leaves.
-        let earliest = begin.max(track.landed + track::ramp());
+        let Range {
+            start: earliest,
+            end: latest,
+        } = self.gap(track, epoch, begin);
         let mut spans = HashMap::<(usize, usize), (usize, usize)>::new();
         let shown = self.lives.iter();
         for life in shown.filter(|l| l.until >= begin && l.from < epoch.until) {
