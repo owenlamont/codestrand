@@ -320,10 +320,7 @@ impl Branches<'_> {
             }
             let mut wedges = Wedges::new(&tree, &sites);
             for host in some {
-                if expired(self.deadline) {
-                    return None;
-                }
-                wedges.seat(&mut sites, host);
+                wedges.seat(&mut sites, host, self.deadline)?;
             }
         }
         sites.into_iter().collect()
@@ -484,12 +481,18 @@ impl<'a> Wedges<'a> {
         }
     }
 
-    /// Shares the free wedges round `parent` evenly between its missing children.
-    fn seat(&mut self, sites: &mut [Option<DVec2>], parent: usize) {
+    /// Shares the free wedges round `parent` evenly between its missing children. `None`
+    /// when the time runs out first.
+    fn seat(
+        &mut self,
+        sites: &mut [Option<DVec2>],
+        parent: usize,
+        deadline: Option<Instant>,
+    ) -> Option<()> {
         let at = sites[parent].expect("a seated parent");
         let ring: Vec<_> = self.tree.neighbours(parent).collect();
         if ring.iter().all(|&i| sites[i].is_some()) {
-            return;
+            return Some(());
         }
         let typical = if self.edges.is_empty() {
             1.0
@@ -539,15 +542,16 @@ impl<'a> Wedges<'a> {
                 seats.push((ring[(k + m) % n], angle(k) + slice * count(m), slice));
             }
         }
-        let stems: Vec<_> = seats
-            .into_iter()
-            .map(|(i, turn, slice)| (i, DVec2::from_angle(turn) * reach(turn, slice)))
-            .collect();
-        for (i, stem) in stems {
+        let stems = seats.into_iter().map(|(i, turn, slice)| {
+            let stem = || DVec2::from_angle(turn) * reach(turn, slice);
+            (!expired(deadline)).then(|| (i, stem()))
+        });
+        for (i, stem) in stems.collect::<Option<Vec<_>>>()? {
             sites[i] = Some(at + stem);
             self.edges.push([(parent, at), (i, at + stem)]);
             self.total += stem.length();
         }
+        Some(())
     }
 }
 
@@ -745,6 +749,17 @@ mod tests {
                 assert_legal(&children, &found[0]);
             }
         }
+    }
+
+    #[test]
+    fn seating_the_children_of_one_directory_ends_with_the_time() {
+        let children = tree([0, 0, 0]);
+        let topology = Topology::new(&children);
+        let mut sites = vec![Some(DVec2::ZERO), Some(DVec2::X), None, None];
+        let mut wedges = Wedges::new(&topology, &sites);
+        assert!(wedges.seat(&mut sites, 0, Some(Instant::now())).is_none());
+        assert!(wedges.seat(&mut sites, 0, None).is_some());
+        assert!(sites.iter().all(Option::is_some));
     }
 
     #[test]
