@@ -258,14 +258,13 @@ impl Layout {
         let nodes = self
             .dirs()
             .map(|(_, dir)| (dir.repository, dir.position, dir.radius()));
-        let slots = self.files.values().map(|file| {
-            let dir = self.dir(file.dir);
-            let local = dir.position + file.offset() * dir.file_scale;
+        let square = |dir: &super::Dir, offset: Vec2| {
+            let local = dir.position + offset * dir.file_scale;
             (dir.repository, local, super::GLYPH_HALF * dir.file_scale)
-        });
-        for (repo, point, radius) in nodes.chain(slots) {
+        };
+        let mut include = |(repo, point, radius): (usize, Vec2, f32)| {
             let Some((center, half, fraction)) = &mut limits[repo] else {
-                continue;
+                return;
             };
             let local = regions[repo].local_axes(point);
             let scale = scales[repo];
@@ -273,6 +272,21 @@ impl Layout {
             let extent = (position - *center).abs() + Vec2::splat(radius * scale);
             if extent.cmpgt(*half).any() {
                 *fraction = fraction.min((*half / extent).min_element() * 0.999);
+            }
+        };
+        nodes.for_each(&mut include);
+        if self.posed {
+            for file in self.files.values() {
+                include(square(&self.dirs[file.dir], file.offset()));
+            }
+        } else {
+            // A replay that holds its files needs only the slots they take.
+            for dir in &self.dirs {
+                for (slot, _) in
+                    dir.slots.iter().enumerate().filter(|(_, id)| id.is_some())
+                {
+                    include(square(dir, super::planner::offset(slot)));
+                }
             }
         }
         for (repo, limit) in limits.into_iter().enumerate() {

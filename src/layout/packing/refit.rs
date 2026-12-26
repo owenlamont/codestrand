@@ -272,6 +272,7 @@ impl Pose {
         layout: &mut Layout,
     ) {
         let scale = self.scale + (to.scale - self.scale) * flight::ease(progress);
+        layout.posed |= files;
         for (i, (a, b)) in self.cells.iter().zip(&to.cells).enumerate() {
             let own = flights.map_or(progress, |flights| flights[i].local(progress));
             let via = flights.map_or(a.point.midpoint(b.point), |f| f[i].via);

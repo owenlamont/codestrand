@@ -370,6 +370,8 @@ pub(super) struct Layout {
     revision: u64,
     pub repositories: Vec<RepositoryRegion>,
     placed: bool,
+    /// Whether files stand where a drawing puts them, not where their slots do.
+    posed: bool,
     reserve_fixed_points: Vec<Option<u32>>,
     refitted: Vec<(usize, Vec2, f32)>,
     // The slots and directories given up since the last call to `take_releases`.
@@ -411,7 +413,7 @@ impl Layout {
         ) = retained_fields!(self, Self {
             dirs, dir_index, files, fading, glides, file_index, file_index_capacity,
             repositories, reserve_fixed_points, refitted, released;
-            next_id, revision, placed, script, shown, held,
+            next_id, revision, placed, posed, script, shown, held,
         });
         buffer_bytes::<Dir>(dirs.capacity())
             + dirs.iter().map(Dir::replay_bytes).sum::<u128>()
@@ -513,6 +515,7 @@ impl Layout {
             revision: 0,
             repositories: Vec::new(),
             placed: false,
+            posed: false,
             reserve_fixed_points: Vec::new(),
             refitted: Vec::new(),
             released: None,
@@ -912,11 +915,13 @@ impl Layout {
             let dir = &mut self.dirs[id];
             dir.position = point;
             dir.file_scale = scale;
-            for key in dir.slots.iter().flatten() {
-                let file = self.files.get_mut(key).expect("settled slot");
+        }
+        if std::mem::take(&mut self.posed) {
+            for file in self.files.values_mut() {
+                let dir = &self.dirs[file.dir];
                 file.slot_offset = planner::offset(file.slot);
                 file.previous_slot = None;
-                file.position = point + file.slot_offset * dir.file_scale;
+                file.position = dir.position + file.slot_offset * dir.file_scale;
             }
         }
     }
