@@ -247,6 +247,33 @@ impl DirectoryArrival {
     }
 }
 
+/// The low and high corners of where a directory's files stand round it.
+type Reach = (Vec2, Vec2);
+
+const NOWHERE: Reach = (Vec2::INFINITY, Vec2::NEG_INFINITY);
+
+fn reaching((low, high): Reach, offset: Vec2) -> Reach {
+    (low.min(offset), high.max(offset))
+}
+
+/// How a drawing stands a directory's files.
+#[derive(Clone)]
+struct Drawn {
+    /// The resting drawing that they stand in, or none where they must be placed again.
+    rest: Option<Arc<packing::refit::Pose>>,
+    reach: Reach,
+    /// Whether the tick under way has shown it.
+    shown: bool,
+}
+
+// A whole drawing for each of its directories would swamp a printed layout.
+impl std::fmt::Debug for Drawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut fields = f.debug_struct("Drawn");
+        fields.field("reach", &self.reach).finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Dir {
     local_position: Vec2,
@@ -267,6 +294,9 @@ pub(super) struct Dir {
     pub arrival: Option<DirectoryArrival>,
     pub(super) has_landed_file: bool,
     reserve: f32,
+    /// Where its taken slots reach, or none since one was taken or given up.
+    reach: Option<Reach>,
+    drawn: Option<Drawn>,
 }
 
 #[cfg(test)]
@@ -287,6 +317,7 @@ impl Dir {
         let (path, slots) = retained_fields!(self, Self {
             path, slots; local_position, scale, repository, parent, depth, position, home,
             files, children, live, reserve, arrival, has_landed_file, file_scale,
+            reach, drawn,
         });
         path.capacity() as u128 + buffer_bytes::<Option<u64>>(slots.capacity())
     }
@@ -309,6 +340,8 @@ impl Dir {
             arrival: None,
             has_landed_file: false,
             reserve: 0.4,
+            reach: None,
+            drawn: None,
         }
     }
 
@@ -325,6 +358,23 @@ impl Dir {
     #[cfg(test)]
     pub(super) fn local_position(&self) -> Vec2 {
         self.local_position
+    }
+
+    /// Where its taken slots reach, whatever a drawing makes of them.
+    fn slot_reach(&self) -> Reach {
+        self.reach.unwrap_or_else(|| {
+            let taken = self.slots.iter().enumerate().filter(|(_, id)| id.is_some());
+            taken
+                .map(|(slot, _)| planner::offset(slot))
+                .fold(NOWHERE, reaching)
+        })
+    }
+
+    /// Has the next drawing shown place its files again.
+    fn unsettle(&mut self) {
+        if let Some(drawn) = &mut self.drawn {
+            drawn.rest = None;
+        }
     }
 
     // Retire empty directories on the existing fade clock, independently of the
@@ -370,7 +420,7 @@ pub(super) struct Layout {
     revision: u64,
     pub repositories: Vec<RepositoryRegion>,
     placed: bool,
-    /// Whether files stand where a drawing puts them, not where their slots do.
+    /// Whether this tick shows files where drawings put them, not where their slots do.
     posed: bool,
     reserve_fixed_points: Vec<Option<u32>>,
     refitted: Vec<(usize, Vec2, f32)>,
@@ -655,11 +705,11 @@ impl Layout {
             .count()
     }
 
-    /// Where a file is heading, which differs from its position while it glides.
+    /// Where a file's slot puts it, whatever a drawing or a glide makes of that.
     pub(super) fn target(&self, id: u64) -> Option<Vec2> {
         let file = self.files.get(&id)?;
         let dir = &self.dirs[file.dir];
-        Some(dir.position + file.slot_offset * dir.file_scale)
+        Some(dir.position + planner::offset(file.slot) * dir.file_scale)
     }
 
     pub(super) fn add(&mut self, path: &str, delay: f32, author: usize) -> u64 {
@@ -839,7 +889,8 @@ impl Layout {
         for (id, seat) in &self.glides {
             let (from, left) = (files[seat].position, files[seat].delay);
             let file = files.get_mut(id).expect("a gliding file");
-            let dir = &self.dirs[file.dir];
+            let dir = &mut self.dirs[file.dir];
+            dir.unsettle();
             let to = dir.position + file.offset() * dir.file_scale;
             let t = (1.0 - left / Pace::CROSSING).min(1.0);
             file.position = from.lerp(to, t * t * (3.0 - 2.0 * t));
@@ -896,6 +947,9 @@ impl Layout {
         if let (Some(counts), Some(before)) = (&mut counts, before) {
             counts.count(self, &before, files);
         }
+        for dir in &mut self.dirs {
+            dir.reach = Some(dir.slot_reach());
+        }
         done(StepPart::Relax);
         if files == FileMotion::Hold {
             done(StepPart::Files);
@@ -903,7 +957,9 @@ impl Layout {
         }
         for file in self.files.values_mut() {
             let dir = &self.dirs[file.dir];
-            file.position = dir.position + file.offset() * dir.file_scale;
+            if dir.drawn.is_none() {
+                file.position = dir.position + file.offset() * dir.file_scale;
+            }
         }
         self.glide_files();
         done(StepPart::Files);
@@ -916,9 +972,21 @@ impl Layout {
             dir.position = point;
             dir.file_scale = scale;
         }
-        if std::mem::take(&mut self.posed) {
-            for file in self.files.values_mut() {
-                let dir = &self.dirs[file.dir];
+        self.posed = false;
+    }
+
+    /// Puts the files of each directory that no drawing shows any more on their slots.
+    fn leave_drawings(&mut self) {
+        for dir in &mut self.dirs {
+            let Some(drawn) = &mut dir.drawn else {
+                continue;
+            };
+            if std::mem::take(&mut drawn.shown) {
+                continue;
+            }
+            dir.drawn = None;
+            for id in dir.slots.iter().flatten() {
+                let file = self.files.get_mut(id).expect("settled slot");
                 file.slot_offset = planner::offset(file.slot);
                 file.previous_slot = None;
                 file.position = dir.position + file.slot_offset * dir.file_scale;
@@ -942,7 +1010,11 @@ impl Layout {
             }
         }
         match files {
-            FileMotion::Hold => return self.restore_refits(),
+            FileMotion::Hold => {
+                // Regions move on without the files, so their places go stale.
+                self.dirs.iter_mut().for_each(Dir::unsettle);
+                return self.restore_refits();
+            }
             FileMotion::Glide => {
                 if placed {
                     for file in self.files.values_mut() {
@@ -1138,6 +1210,8 @@ impl Layout {
 
     fn free_slot(&mut self, dir: usize, slot: usize) {
         let entry = &mut self.dirs[dir];
+        entry.reach = None;
+        entry.unsettle();
         entry.slots[slot] = None;
         entry.files -= 1;
         while entry.slots.last() == Some(&None) {
@@ -1178,7 +1252,10 @@ impl Layout {
     }
 
     fn claim_slot(&mut self, dir: usize) -> usize {
-        let slots = &mut self.dirs[dir].slots;
+        let dir = &mut self.dirs[dir];
+        dir.reach = None;
+        dir.unsettle();
+        let slots = &mut dir.slots;
         if let Some(free) = slots.iter().position(Option::is_none) {
             free
         } else {
