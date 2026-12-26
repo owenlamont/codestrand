@@ -876,7 +876,7 @@ impl Layout {
         }
     }
 
-    /// How strongly each directory's edge shows: as strongly as the strongest file
+    /// How strongly each directory's edge and name show: as strongly as the strongest file
     /// under it, or as much of the way as one that has moved elsewhere has yet to go.
     pub(super) fn edge_presence(&self) -> Vec<f32> {
         let mut shown = vec![0.0_f32; self.dirs.len()];
@@ -1038,7 +1038,7 @@ impl Layout {
         self.restore_refits();
     }
 
-    /// Completes pending fades and relaxes for `steps` ticks, for history before playback.
+    /// Completes pending fades and runs `steps` ticks, for history before playback.
     pub(super) fn settle(&mut self, steps: u32, dt: f32) {
         self.revision += 1;
         for dir in &mut self.dirs {

@@ -545,7 +545,8 @@ speed, so closing takes longer across a larger tile. Text fades in place.
 
 The first commit enlarges the contributor avatar, settling over 1.2 playback seconds.
 New files and directories descend from the contributor along a visible ray to their
-place in the tree. Deleted files grey, rise and fade over 1.2 seconds.
+place in the tree. Deleted files grey, rise and fade over 1.2 seconds. When a directory
+empties, its edge and name fade with its last file.
 
 `--contributor-inactivity-days` accepts 1–36,500 calendar days, inclusive. At the
 default of 60 days without a commit across the combined history, Codestrand assumes
