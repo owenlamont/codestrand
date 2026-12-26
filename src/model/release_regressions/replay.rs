@@ -314,6 +314,7 @@ pub(super) fn replay_checked(
                 "settled glass does not fill its field around the gutters: {:?}",
                 audit.report
             );
+            prop_assert!(audit.directory_edges.settled_files > 0, "no settled files");
             let report = audit.finish(&mut sim);
             check(&mut sim)?;
             return Ok(report);
