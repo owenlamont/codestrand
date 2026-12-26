@@ -1,0 +1,50 @@
+"""Edits a checkout for measurement: `patch.py shard|time CHECKOUT`."""
+
+import sys
+from pathlib import Path
+
+SHARD = """
+fn audit_shard(run: usize) -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    let case = NEXT[run].fetch_add(1, Ordering::Relaxed);
+    let read = |name| std::env::var(name).unwrap().parse::<usize>().unwrap();
+    let mine = case % read("AUDIT_SHARDS") == read("AUDIT_SHARD");
+    if mine {
+        println!("AUDIT run={run} case={case}");
+    }
+    mine
+}
+"""
+SKIP = "if !audit_shard({}) {{\n                return Ok(());\n            }}\n"
+PLAIN = "|history| {\n            history.replay(CI_TICK_LIMIT).map(drop)"
+VARIED = ".run(&cases, |case| {\n            let (events, labels, options, settled)"
+REFITS = "let rows = solve(&jobs, width, &mut available, progress)?;"
+TIMED = f"""let started = std::time::Instant::now();
+        {REFITS}
+        eprintln!("directory_plan_seconds={{:.6}}", started.elapsed().as_secs_f64());"""
+
+
+def replace(path: Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    if text.count(old) != 1:
+        raise SystemExit(f"{path.name}: {text.count(old)} matches of {old!r}")
+    path.write_text(text.replace(old, new), encoding="utf-8", newline="\n")
+
+
+def main() -> None:
+    kind, checkout = sys.argv[1], Path(sys.argv[2])
+    if kind == "time":
+        refits = checkout / "src/layout/packing/refit/schedule.rs"
+        replace(refits, REFITS, TIMED)
+        return
+    generated = checkout / "src/model/release_regressions/generated.rs"
+    for run, anchor in enumerate((PLAIN, VARIED)):
+        head, body = anchor.split("{\n", 1)
+        replace(generated, anchor, f"{head}{{\n            {SKIP.format(run)}{body}")
+    with generated.open("a", encoding="utf-8", newline="\n") as file:
+        file.write(SHARD)
+
+
+if __name__ == "__main__":
+    main()

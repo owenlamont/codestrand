@@ -1,0 +1,147 @@
+name: Runner checks
+
+on:
+  push:
+    branches: [tmp/296-runner-checks]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-checks
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CODESTRAND_REQUIRE_SYSTEM_FONTS: 1
+  BASE_SHA: c86037d
+  HEAD_SHA: '3595264'
+
+jobs:
+  audit-build:
+    name: Build the audit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare the runner
+        run: bash .bench/setup.sh
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960  # v2.90.13
+        with:
+          tool: cargo-nextest
+      - name: Build the sharded audit
+        run: |
+          python3 .bench/patch.py shard "$RUNNER_TEMP/head"
+          cd "$RUNNER_TEMP/head"
+          cargo nextest archive --locked --bin codestrand \
+            --archive-file "$RUNNER_TEMP/audit.tar.zst"
+      - name: Upload the audit tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: audit
+          path: ${{ runner.temp }}/audit.tar.zst
+
+  audit:
+    name: Audit seed ${{ matrix.seed }} shard ${{ matrix.shard }}
+    needs: audit-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [2761, 2762]
+        shard: [0, 1, 2, 3, 4]
+    env:
+      AUDIT_SHARD: ${{ matrix.shard }}
+      AUDIT_SHARDS: 5
+      PROPTEST_CASES: 64
+      PROPTEST_RNG_SEED: ${{ matrix.seed }}
+      PROPTEST_MAX_SHRINK_ITERS: 0
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare the runner
+        run: bash .bench/setup.sh
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960  # v2.90.13
+        with:
+          tool: cargo-nextest
+      - name: Download the audit tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: audit
+          path: ${{ runner.temp }}
+      - name: Audit
+        run: |
+          cd "$RUNNER_TEMP/head"
+          cargo nextest run --archive-file "$RUNNER_TEMP/audit.tar.zst" \
+            --workspace-remap "$PWD" --no-capture \
+            model::release_regressions::generated::generated_histories_keep_every_playback_invariant
+
+  planning:
+    name: Planning time (${{ matrix.data }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        data: [eight, toga, ruff]
+    env:
+      DATA: ${{ matrix.data }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare the runner
+        run: bash .bench/setup.sh
+      - name: Build both revisions
+        run: |
+          python3 .bench/patch.py time "$RUNNER_TEMP/head"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          for build in base head; do
+            (cd "$RUNNER_TEMP/$build" && cargo build --locked --profile fast)
+            cp "$CARGO_TARGET_DIR/fast/codestrand" "$RUNNER_TEMP/codestrand-$build"
+          done
+      - name: Alternate the builds
+        run: python3 -u .bench/planning.py "$DATA" "$RUNNER_TEMP"
+      - name: Upload the planning logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: planning-${{ matrix.data }}
+          path: ${{ runner.temp }}/logs
+
+  suite:
+    name: Test suite time
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare the runner
+        run: bash .bench/setup.sh
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960  # v2.90.13
+        with:
+          tool: cargo-nextest
+      - name: Alternate the suites
+        run: python3 -u .bench/suite.py "$RUNNER_TEMP"
+      - name: Upload the test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: suite
+          path: ${{ runner.temp }}/logs
