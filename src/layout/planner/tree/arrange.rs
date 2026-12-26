@@ -136,7 +136,7 @@ impl Branches<'_> {
         let tree = Topology::new(self.children);
         let certified = |found: &Arrangement| {
             let sites: Vec<_> = found.points.iter().map(|p| p.as_dvec2()).collect();
-            tree.certified(&sites)
+            tree.certified(&sites, self.deadline)
         };
         let starts = self.starts(held.is_some());
         let mut idle = 0;
@@ -664,7 +664,7 @@ mod tests {
 
     fn assert_legal(children: &[Vec<usize>], found: &Arrangement) {
         let sites: Vec<_> = found.points.iter().map(|p| p.as_dvec2()).collect();
-        assert!(Topology::new(children).certified(&sites));
+        assert!(Topology::new(children).certified(&sites, None));
         let crowding = crowding(children, found);
         assert!(crowding <= 1.004, "files overlap by {crowding}");
     }

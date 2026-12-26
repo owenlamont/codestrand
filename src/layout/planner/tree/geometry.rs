@@ -1,5 +1,6 @@
 use glam::DVec2;
 use num_traits::ToPrimitive;
+use std::time::Instant;
 
 pub(super) fn count(n: usize) -> f64 {
     f64::from(u32::try_from(n).expect("directory and file counts fit u32"))
@@ -243,8 +244,9 @@ impl<'a> Topology<'a> {
         scale
     }
 
-    /// Whether no edge meets another away from the directory they share.
-    pub(super) fn certified(&self, sites: &[DVec2]) -> bool {
+    /// Whether no edge meets another away from the directory they share, as far as can be
+    /// told before `deadline`.
+    pub(super) fn certified(&self, sites: &[DVec2], deadline: Option<Instant>) -> bool {
         let children = self.turned(sites);
         let tree = Topology::new(&children);
         // Branches of one directory in distinct directions cannot meet, so a busy one is
@@ -261,6 +263,9 @@ impl<'a> Topology<'a> {
         (0..near.wide * near.tall).all(|square| {
             let mut rest = near.square(square);
             while let Some(&first) = rest.first() {
+                if super::expired(deadline) {
+                    return false;
+                }
                 let parent = edges[first as usize].0;
                 let own = rest.partition_point(|&e| edges[e as usize].0 == parent);
                 let (mine, others) = rest.split_at(own);
@@ -570,7 +575,8 @@ mod tests {
         let tree = [vec![1, 2], vec![], vec![]];
         let topology = Topology::new(&tree);
         let sites = [DVec2::ZERO, DVec2::X * 4.0, DVec2::ONE];
-        assert!(topology.certified(&sites));
+        assert!(topology.certified(&sites, None));
+        assert!(!topology.certified(&sites, Some(Instant::now())));
         let normal = edge_normal(sites[2], sites[0], sites[1]).unwrap();
         assert!(support(normal, DVec2::ZERO, 0.3) < normal.length_squared());
         assert!(support(normal, -DVec2::Y * 0.8, 0.3) > normal.length_squared());
@@ -580,7 +586,9 @@ mod tests {
     fn disjoint_endpoints_do_not_prevent_a_crossing() {
         let tree = [vec![1], vec![2], vec![3], vec![]];
         let topology = Topology::new(&tree);
-        assert!(!topology.certified(&[DVec2::ZERO, DVec2::ONE, DVec2::X, DVec2::Y]));
+        assert!(
+            !topology.certified(&[DVec2::ZERO, DVec2::ONE, DVec2::X, DVec2::Y], None)
+        );
     }
 
     #[test]
@@ -588,11 +596,11 @@ mod tests {
         let children = [vec![1, 2], vec![3], vec![], vec![]];
         let tree = Topology::new(&children);
         let from = [(0.0, 0.0), (2.0, 0.0), (0.0, 2.0), (2.0, 1.0)].map(DVec2::from);
-        assert!(tree.certified(&from));
+        assert!(tree.certified(&from, None));
         let near = Nearby::new(&tree, &from, &[0.0; 4], 4.0);
         let mut to = from;
         to[3] = DVec2::new(-1.0, 1.0);
-        assert!(!tree.certified(&to));
+        assert!(!tree.certified(&to, None));
         assert!(tree.mended(&near, &from, &mut to));
         assert_eq!(to, from);
 
@@ -608,7 +616,7 @@ mod tests {
         let from = [DVec2::ZERO, DVec2::X, DVec2::Y, -DVec2::X];
         let mut to = from;
         to.swap(1, 2);
-        assert!(tree.certified(&to));
+        assert!(tree.certified(&to, None));
         let near = Nearby::new(&tree, &from, &[0.0; 4], 4.0);
         assert!(tree.mended(&near, &from, &mut to));
         assert_eq!(to, from);
