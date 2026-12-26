@@ -141,13 +141,14 @@ impl Pose {
         Self::new(cells, self.scale * factor)
     }
 
-    /// `to` moved and resized so that both take as much room, as far as the largest
-    /// file a tile may show allows.
+    /// `to` moved and resized so that both take as much room. A tile enlarges a pose only
+    /// so far, so a smaller scale would shrink files that reach the largest size there,
+    /// and a larger one would let them pass it.
     fn matched(&self, to: &Self, target: Target) -> Self {
         let [(a, b), (c, d)] = [self, to].map(|pose| pose.outline(target.pad));
-        let most = target.score(to) / fit::inset(target.tile.usable(), f32::INFINITY);
+        let filled = target.score(to) / fit::inset(target.tile.usable(), f32::INFINITY);
         let factor = ((b - a) / (d - c)).element_product().sqrt();
-        let factor = factor.clamp(most, most.recip());
+        let factor = factor.min(filled.recip()).max(filled);
         let mut to = to.resized(factor);
         let shift = a.midpoint(b) - c.midpoint(d) * factor;
         for cell in &mut to.cells {
