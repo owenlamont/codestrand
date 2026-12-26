@@ -462,7 +462,7 @@ impl Audit {
                 };
                 let movement = position.distance(previous_position);
                 prop_assert!(
-                    movement <= (crate::layout::MAX_SPEED + 0.001) * tick_seconds(),
+                    movement <= sim.step(sim.layout().dir(dir).repository),
                     "tick {tick}: retained file {id} moved {movement} units in one frame",
                 );
             }

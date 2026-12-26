@@ -91,7 +91,6 @@ mod tests {
     use super::*;
     use crate::{
         contributors::Mappings,
-        layout::MAX_SPEED,
         model::{Options, Simulation},
         theme::Theme,
         timeline::FileChange,
@@ -249,8 +248,9 @@ mod tests {
                     continue;
                 };
                 let velocity: Vec2 = (position - before) / dt;
+                let most = sim.step(0) / dt;
                 assert!(
-                    velocity.length() <= MAX_SPEED + 0.001,
+                    velocity.length() <= most,
                     "speed {:?}: {} at {tick}",
                     id,
                     velocity.length()
@@ -258,7 +258,7 @@ mod tests {
                 if let Some(&before) = velocities.get(&id) {
                     let acceleration: Vec2 = (velocity - before) / dt;
                     assert!(
-                        acceleration.length() <= 48.0 + 0.02,
+                        acceleration.length() <= 16.1 * most,
                         "acceleration {:?}: {} at {tick}",
                         id,
                         acceleration.length()
@@ -275,7 +275,6 @@ mod tests {
 #[cfg(test)]
 mod probes {
     use super::*;
-    use crate::layout::MAX_SPEED;
     use crate::{
         contributors::Mappings,
         model::{Options, Simulation},
@@ -325,10 +324,7 @@ mod probes {
                 if file.presence == 0.0 {
                     previous.remove(&id);
                 } else if let Some(before) = previous.insert(id, file.local_position) {
-                    assert!(
-                        file.local_position.distance(before) * 60.0
-                            <= MAX_SPEED + 0.001
-                    );
+                    assert!(file.local_position.distance(before) <= sim.step(0));
                 }
                 if sim.flies(0) {
                     continue;

@@ -53,39 +53,66 @@ impl RepositoryRegion {
     }
 }
 
-pub(crate) const MAX_SPEED: f32 = 3.0;
 const GLYPH_SCALE: f32 = 1.25;
 const GLYPH_HALF: f32 = 0.5 * crate::theme::GLYPH_WIDTH * GLYPH_SCALE;
 pub(crate) const NODE_RADIUS: f32 = 0.14;
 const LEAVE_SECONDS: f32 = 1.2;
 
-/// How fast directories and their files may move, in the units of a drawing.
+/// How fast directories and their files may move in a drawing, whatever its units: the
+/// same on the tile for every size of tree.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Pace {
-    speed: f32,
-    acceleration: f32,
+    /// The longer side of the drawing.
+    side: f32,
 }
 
 impl Pace {
-    pub(crate) const STEADY: Self = Self {
-        speed: MAX_SPEED,
-        acceleration: 48.0,
-    };
+    /// The seconds it takes to cross a whole tile.
+    const CROSSING: f32 = 2.5;
+    /// The seconds in which something at rest could reach full speed.
+    const STARTING: f32 = 1.0 / 16.0;
     /// The seconds the shortest move takes.
     const LEAST: f32 = 0.2;
 
+    pub(crate) fn across(side: f32) -> Self {
+        Self { side }
+    }
+
+    /// The most units a second.
+    fn speed(self) -> f32 {
+        // Smoothstep peaks at 1.5 times its average speed.
+        1.5 * self.side / Self::CROSSING
+    }
+
     /// The seconds in which a smoothstep covers `length`.
     pub(crate) fn seconds(self, length: f32) -> f32 {
-        // Smoothstep peaks at 1.5 times its average speed.
-        (1.5 * length / self.speed)
-            .max((6.0 * length / self.acceleration).sqrt())
+        let acceleration = self.speed() / Self::STARTING;
+        (1.5 * length / self.speed())
+            .max((6.0 * length / acceleration).sqrt())
             .max(Self::LEAST)
     }
 
     /// The whole ticks in which a smoothstep covers `length`.
     pub(crate) fn ticks(self, length: f32) -> usize {
-        let ticks = crate::model::Time::seconds(self.seconds(length)).ticks(true);
+        Self::whole(self.seconds(length))
+    }
+
+    /// The ticks the shortest move takes.
+    pub(crate) fn least() -> usize {
+        Self::whole(Self::LEAST)
+    }
+
+    fn whole(seconds: f32) -> usize {
+        let ticks = crate::model::Time::seconds(seconds).ticks(true);
         usize::try_from(ticks).expect("a bounded move")
+    }
+}
+
+#[cfg(test)]
+impl Pace {
+    /// The most units between two ticks, with room for rounding.
+    pub(crate) fn step(self) -> f32 {
+        1.001 * self.speed() * crate::model::tick_seconds() + 1e-5
     }
 }
 pub(super) const FADE_SECONDS: f32 = 0.6;
@@ -1137,6 +1164,16 @@ mod tests {
     use super::*;
 
     const DT: f32 = 1.0 / 60.0;
+
+    #[test]
+    fn crossing_a_tile_takes_as_long_whatever_the_size_of_the_drawing() {
+        for side in [3.0, 77.0, 900.0] {
+            let pace = Pace::across(side);
+            assert_eq!(pace.ticks(side), 150);
+            assert_eq!(pace.ticks(0.5 * side), 75);
+            assert_eq!(pace.ticks(0.0), Pace::least());
+        }
+    }
 
     #[test]
     fn outer_slots_keep_the_same_glyph_size_as_the_centre() {

@@ -4,7 +4,7 @@ use super::{
     flight::{Move, straight},
     track::{self, Leg, Track},
 };
-use crate::layout::{Pace, planner};
+use crate::layout::planner;
 use std::cell::Cell as Shared;
 
 /// A turn of the whole tree with its files resized, which lands while the files of a
@@ -42,7 +42,7 @@ impl Packing {
                 cell.point = Vec2::from_angle(turn.angle).rotate(cell.point);
             }
             let to = Pose::new(cells, opening.scale * turn.scale);
-            let ticks = Pace::STEADY.ticks(track.pose.widest(&to));
+            let ticks = track.pose.pace(&to).ticks(track.pose.widest(&to));
             let depart = commit + 20 - ticks;
             assert!(depart >= track.landed + track::ramp());
             let from = Pose::clone(&track.pose);
@@ -51,7 +51,6 @@ impl Packing {
                 from: &from,
                 to: &to,
                 pad,
-                pace: Pace::STEADY,
             };
             let room = way.room(&flights, ticks);
             let ends = [from, to.clone()];
@@ -70,14 +69,19 @@ fn whole(layout: &Layout) -> Pose {
         .collect();
     let place = |id| dirs.binary_search_by_key(&id, |(id, _)| *id).unwrap();
     let cells = dirs.iter().map(|&(id, dir)| {
-        let slots = Slots::capture(dir);
-        let offsets = (0..dir.files).map(|k| planner::offset(slots.index(k)));
+        // The slots of deleted files too, as playback shows them.
+        let last = dir
+            .files
+            .checked_sub(1)
+            .map(|k| Slots::capture(dir).index(k));
+        let slots: Vec<_> = (0..last.map_or(0, |last| last + 1)).collect();
+        let offsets = slots.iter().map(|&slot| planner::offset(slot));
         Cell {
             id,
             parent: dir.parent.map(place),
             point: dir.position,
             offsets: offsets.collect(),
-            slots,
+            slots: Slots::listed(&slots),
         }
     });
     Pose::new(cells.collect(), dirs[0].1.file_scale)

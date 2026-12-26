@@ -21,6 +21,12 @@ pub(super) struct Leg {
 }
 
 impl Leg {
+    /// How fast anything may go during it.
+    #[cfg(test)]
+    pub(super) fn pace(&self) -> Pace {
+        self.from.pace(&self.to)
+    }
+
     pub(super) fn progress(&self, tick: usize) -> f32 {
         crate::tile_planner::timing::progress(tick - self.start, self.end - self.start)
     }
@@ -150,7 +156,7 @@ impl Track {
             return;
         }
         let small = Arc::new(self.pose.resized(factor));
-        let end = self.landed + Pace::STEADY.ticks(self.pose.widest(&small));
+        let end = self.landed + self.pose.pace(&small).ticks(self.pose.widest(&small));
         if end < stop {
             let room = (self.room.0 * factor, self.room.1 * factor);
             self.push(self.pose.clone(), small.clone(), end, room);
@@ -181,7 +187,7 @@ impl Track {
 
 /// The ticks that ease a repository's room when nothing in it moves.
 pub(super) fn ramp() -> usize {
-    Pace::STEADY.ticks(0.0)
+    Pace::least()
 }
 
 #[cfg(test)]
@@ -191,7 +197,6 @@ mod tests {
         flight::{Move, straight},
     };
     use super::*;
-    use crate::layout::MAX_SPEED;
 
     fn cell(id: usize, parent: Option<usize>, x: f32, offsets: &[Vec2]) -> Cell {
         Cell {
@@ -225,14 +230,13 @@ mod tests {
     const DEPART: usize = 20;
 
     fn moved(from: &Pose, to: &Pose) -> Vec<Leg> {
-        let ticks = Pace::STEADY.ticks(from.widest(to));
+        let ticks = from.pace(to).ticks(from.widest(to));
         assert!(DEPART + ticks < 200);
         let mut track = Track::new(Vec2::ZERO, from.clone());
         let way = Move {
             from,
             to,
             pad: Vec2::ZERO,
-            pace: Pace::STEADY,
         };
         let flights = straight(from, to);
         let room = way.room(&flights, ticks);
@@ -263,7 +267,7 @@ mod tests {
                     continue;
                 };
                 assert!(
-                    position.distance(file.position) <= MAX_SPEED / 60.0 + 1e-5,
+                    position.distance(file.position) <= leg.pace().step(),
                     "file {id} jumped at tick {tick}"
                 );
             }
@@ -320,7 +324,7 @@ mod tests {
             leg.apply(&mut layout, tick, true);
             let position = layout.dir(1).position;
             if tick > 0 {
-                assert!(position.distance(last) <= MAX_SPEED / 60.0 + 1e-5);
+                assert!(position.distance(last) <= leg.pace().step());
             }
             last = position;
         }

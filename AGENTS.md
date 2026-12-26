@@ -226,7 +226,8 @@ rules 3 and 4 are soft. Apply them in order.
    limiting event if the hard constraints cannot fit within the planning bounds.
    A co-author circle casts only at full radius and holds it until its last ray
    finishes. Prefer the closest visible point on the circle that keeps the ray local.
-2. Keep motion smooth and within the configured speed. Never teleport between
+2. Keep motion smooth and within the configured speed. A directory takes 2.5 s to
+   cross its whole tile, however large its tree. Never teleport between
    consecutive commits to the same repository. Avoid fast reversals,
    repeated seat swaps and jitter. Keep names and titles steady and whole-view
    motion slow and rare.

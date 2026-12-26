@@ -1899,6 +1899,47 @@ fn arrivals_keep_their_rays_while_a_turning_repository_shrinks_its_files() {
     assert!(report.unwrap().rays_on_resizing_tiles > 0);
 }
 
+/// Files deleted while their repository turns go at their usual time, long before it
+/// lands.
+#[test]
+fn a_file_deleted_during_a_move_fades_before_the_move_lands() {
+    use crate::layout::packing::refit::script::{Turn, turn_next};
+    let names: Vec<_> = (0..8).map(|i| format!("a/{i}.rs")).collect();
+    let mut deletion = write(0, 10, names[..3].iter().cloned());
+    for change in &mut deletion.changes {
+        change.kind = Kind::Deleted;
+    }
+    let events = vec![
+        write(0, 0, names.clone()),
+        deletion,
+        write(0, 13, ["a/7.rs".to_owned()]),
+    ];
+    turn_next(&[Turn {
+        commit: 2,
+        angle: 3.0,
+        scale: 1.0,
+    }]);
+    let options = Options {
+        max_idle_seconds: 20.0,
+        ..Options::default()
+    };
+    let (theme, people) = (Theme::neon(), Mappings::default());
+    let mut sim = Simulation::new(events, &options, &theme, &people);
+    let shown = |sim: &Simulation| {
+        let files = sim.layout().files().filter(|(_, file)| file.presence > 0.0);
+        files.count()
+    };
+    let mut gone_in_flight = false;
+    let mut before = shown(&sim);
+    for tick in 0..4_000 {
+        sim.advance_to(tick, 60);
+        let now = shown(&sim);
+        gone_in_flight |= before == 8 && now == 5 && sim.flies(0);
+        before = now;
+    }
+    assert!(gone_in_flight, "deleted files stay until the move lands");
+}
+
 #[test]
 fn a_deep_tree_keeps_its_poses_through_changing_ranks() {
     replay_changing_ranks(TreeShape {

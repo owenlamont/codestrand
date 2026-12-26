@@ -2119,6 +2119,14 @@ impl Simulation {
         self.packing.flies(repository, shown)
     }
 
+    /// The most units anything in `repository` may have gone since the last tick.
+    #[cfg(test)]
+    pub(crate) fn step(&self, repository: usize) -> f32 {
+        let content = self.clock.rows(self.state.tick).1;
+        let shown = self.packing.shown(content, self.state.next_event);
+        self.packing.step(repository, shown)
+    }
+
     /// Advances the layout one tick and returns the content tick it then shows.
     fn tick_local_layout(&mut self, files: FileMotion) -> u64 {
         self.tick_times.laps.begin(&self.trace);

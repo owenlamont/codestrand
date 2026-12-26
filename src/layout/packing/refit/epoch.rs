@@ -283,9 +283,7 @@ impl Planner<'_> {
         // Changes closer together than the shortest move share one drawing, and so many
         // rows bound the work.
         const ROWS: usize = 4_096;
-        let apart = Pace::STEADY
-            .ticks(0.0)
-            .max((self.exit - born).div_ceil(ROWS));
+        let apart = Pace::least().max((self.exit - born).div_ceil(ROWS));
         let mut changes: Vec<usize> = self
             .lives
             .iter()
@@ -409,7 +407,7 @@ impl Planner<'_> {
             let to = held.matched(pose, scene.target.pad);
             let over = to.turned_over();
             [to, over].map(|to| {
-                let way = Pace::STEADY.seconds(held.farthest(&to));
+                let way = held.pace(&to).seconds(held.farthest(&to));
                 (lasts * (best / glyph).ln() + way, to)
             })
         });
@@ -496,7 +494,6 @@ impl Planner<'_> {
             from: &from,
             to: &to,
             pad: self.target.pad,
-            pace: Pace::STEADY,
         };
         // Half the time finds how long the move takes, and half its paths.
         let now = Instant::now();
@@ -772,6 +769,27 @@ mod tests {
         for threads in [4, 0] {
             assert!(alone == planned(threads), "{threads} threads differ");
         }
+    }
+
+    /// ruff as it stood on 2025-03-20: no fixed speed in a drawing's own units let it move.
+    #[test]
+    fn a_large_repository_opened_late_can_move() {
+        let files: Vec<_> = (1..=745).map(|i| format!("{}/{i}/f", i % 27)).collect();
+        let files: Vec<_> = files.iter().map(String::as_str).collect();
+        let layout = Layout::planned_paths(&files, 0);
+        let lives: Vec<_> = (0..layout.dirs.len())
+            .flat_map(|id| {
+                let late = layout.dirs[id].depth == 2 && id % 5 == 0;
+                let from = if late { 3_400 } else { 0 };
+                let slots = if layout.dirs[id].depth == 2 { 12 } else { 0 };
+                let slots = (0..slots).map(move |k| life(id, Some(k), from, END));
+                std::iter::once(life(id, None, from, END)).chain(slots)
+            })
+            .collect();
+        let limit = Some(Duration::from_secs(1));
+        let (_, stats, _) = plan(&files, &lives, limit, u128::MAX);
+        assert_eq!((stats.drawings, stats.merged), (2, 0));
+        assert!(stats.longest < 400, "{stats}");
     }
 
     #[test]

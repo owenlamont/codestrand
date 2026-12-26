@@ -125,6 +125,16 @@ impl Packing {
         legs.any(|leg| (leg.start..leg.end).contains(&tick) && leg.flights.is_some())
     }
 
+    /// The most units anything in `repository` may go in the tick up to content tick
+    /// `tick`.
+    #[cfg(test)]
+    pub(crate) fn step(&self, repository: usize, tick: u64) -> f32 {
+        let tick = usize::try_from(tick).expect("bounded source tick");
+        let legs = self.refits.rows.get(repository).into_iter().flatten();
+        let near = legs.filter(|leg| leg.start <= tick && tick <= leg.end);
+        near.map(|leg| leg.pace().step()).fold(0.0, f32::max)
+    }
+
     pub(crate) fn has_refits(&self) -> bool {
         !self.refits.rows.is_empty()
     }

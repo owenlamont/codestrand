@@ -1,7 +1,7 @@
 //! Moves between two drawings of one tree: each directory travels alone, so that edges
 //! may cross while files keep apart as far as timing and detours allow.
 use super::{HALF, NODE_RADIUS, Pose, Room, Vec2};
-use crate::layout::{Pace, planner::expired};
+use crate::layout::planner::expired;
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
 use std::time::Instant;
@@ -244,7 +244,6 @@ pub(super) struct Move<'a> {
     pub(super) from: &'a Pose,
     pub(super) to: &'a Pose,
     pub(super) pad: Vec2,
-    pub(super) pace: Pace,
 }
 
 impl Move<'_> {
@@ -326,7 +325,7 @@ impl Move<'_> {
         // The control point's legs bound the speed along the bend.
         let leg = (0.25 + bend * bend).sqrt() * a.point.distance(b.point);
         let swing = a.swing(b, [self.from.scale, self.to.scale]);
-        self.pace.ticks(2.0 * leg + swing)
+        self.from.pace(self.to).ticks(2.0 * leg + swing)
     }
 
     /// How far the files of directory `i` stand from it, before and after.

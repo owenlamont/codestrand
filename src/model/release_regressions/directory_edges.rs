@@ -69,7 +69,7 @@ impl DirectoryAudit {
             {
                 let movement = before.local.distance(after.local);
                 proptest::prop_assert!(
-                    movement <= (crate::layout::MAX_SPEED + 0.001) * tick_seconds(),
+                    movement <= sim.step(dir.repository),
                     "tick {}: retained directory {} moved {} units in one frame",
                     sim.state.tick,
                     dir.path,

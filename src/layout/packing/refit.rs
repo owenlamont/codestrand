@@ -1,6 +1,6 @@
 //! Draws each repository's tree for its tile and moves it from drawing to drawing.
 use super::{Packing, Tile, fit};
-use crate::layout::{Dir, GLYPH_SCALE, Layout, NODE_RADIUS};
+use crate::layout::{Dir, GLYPH_SCALE, Layout, NODE_RADIUS, Pace};
 use glam::Vec2;
 use std::sync::Arc;
 
@@ -164,6 +164,12 @@ impl Pose {
             }
         }
         Self::new(cells, self.scale)
+    }
+
+    /// How fast anything may go between this pose and `to`.
+    fn pace(&self, to: &Self) -> Pace {
+        let side = |pose: &Self| (pose.high - pose.low).max_element();
+        Pace::across(side(self).max(side(to)))
     }
 
     /// How far anything travels to `to`, which holds the same, by straight ways.
