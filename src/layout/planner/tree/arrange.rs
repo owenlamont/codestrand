@@ -25,6 +25,8 @@ pub(crate) struct Search {
     batch: usize,
     /// The batches without a gain after which it stops.
     idle: usize,
+    /// The most starts tried.
+    most: usize,
 }
 
 impl Search {
@@ -32,7 +34,35 @@ impl Search {
         starts: usize::MAX,
         batch: 16,
         idle: 4,
+        most: usize::MAX,
     };
+
+    /// This search with its share of the work for all of playback: for a tree of `dirs`
+    /// directories and `files` files that has `attention` seconds of the viewer's time.
+    /// Work is counted in starts, so that it is the same on every machine.
+    pub(in crate::layout) fn shared(
+        self,
+        attention: f64,
+        dirs: usize,
+        files: usize,
+    ) -> Self {
+        /// Drawing takes about this part of playback's length, however many repositories
+        /// share it.
+        const PART: f64 = 0.1;
+        /// One start alone is often poor on a large tree.
+        const LEAST: usize = 4;
+        /// Seconds a start takes four threads, fitted to trees of over ten directories.
+        /// Only roots, which every machine rounds alike.
+        const COST: f64 = 0.000_44;
+        let (dirs, files) = (count(dirs), count(files + 1));
+        let cost = COST * dirs * dirs.sqrt() / files.sqrt().sqrt();
+        let starts = (PART * attention / cost).to_usize();
+        Self {
+            most: starts.unwrap_or(usize::MAX).max(LEAST),
+            ..self
+        }
+    }
+
     pub(in crate::layout) fn batch(self) -> usize {
         self.batch
     }
@@ -46,6 +76,7 @@ impl Default for Search {
                 starts: 3,
                 batch: 3,
                 idle: 1,
+                most: usize::MAX,
             }
         } else {
             Self::FULL
@@ -86,7 +117,8 @@ impl Branches<'_> {
         const KEPT: usize = 8;
         let Search {
             batch: size,
-            idle: most,
+            idle: patience,
+            most,
             ..
         } = self.search;
         let mut best = if let &[files] = self.counts {
@@ -109,9 +141,10 @@ impl Branches<'_> {
         let starts = self.starts(held.is_some());
         let mut idle = 0;
         let mut turn = 0;
-        while idle < most && !expired(self.deadline) {
+        while idle < patience && turn < most && !expired(self.deadline) {
             let before = self.across(&best[0]);
-            let batch = (turn..turn + size).into_par_iter().map(|turn| {
+            let end = (turn + size).min(most);
+            let batch = (turn..end).into_par_iter().map(|turn| {
                 let start = starts.get(turn).copied().unwrap_or(Start::Best(turn));
                 let found = self.started(&tree, start, held, &best, turn);
                 let found = found.unwrap_or_default().into_iter();
@@ -122,7 +155,7 @@ impl Branches<'_> {
             sorted(&mut best);
             best.dedup_by_key(|found| self.across(found).to_bits());
             best.truncate(KEPT);
-            turn += size;
+            turn = end;
             let gained = self.across(&best[0]) < 0.995 * before;
             idle = if gained || turn < starts.len() {
                 0
@@ -655,6 +688,17 @@ mod tests {
     }
 
     #[test]
+    fn more_drawings_share_the_same_work() {
+        let starts = |attention| Search::FULL.shared(attention, 20, 100).most;
+        let alone = starts(600.0);
+        for drawings in [2, 30, 1_000] {
+            let each = starts(600.0 / count(drawings));
+            assert!(each >= 4 && drawings * each <= alone + 4 * drawings);
+        }
+        assert!(Search::FULL.shared(600.0, 500, 100).most < alone);
+    }
+
+    #[test]
     fn a_drawing_beats_its_rows_and_keeps_every_file_clear() {
         let children = tree((0..30).map(|i| i / 3));
         let counts: Vec<_> = (0..31).map(|i| i * 7 % 23).collect();
@@ -711,6 +755,7 @@ mod tests {
                 starts: 24,
                 batch: 8,
                 idle: 1,
+                most: 29,
             },
             ..branches(&children, &counts)
         };

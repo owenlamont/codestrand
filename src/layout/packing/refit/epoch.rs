@@ -3,7 +3,7 @@ use super::{
     Cell, Pose, Room, Slots, Target, Vec2,
     flight::{self, Flight, Move},
     history::{Life, Roster},
-    schedule::Resize,
+    schedule::{Field, Resize},
     seats,
     track::{self, Leg, Mark, Track},
 };
@@ -79,6 +79,7 @@ pub(super) struct Planner<'a> {
     pub(super) layout: &'a Layout,
     pub(super) lives: &'a [Life],
     pub(super) tiles: &'a [Resize],
+    pub(super) field: &'a Field,
     /// Fits a pose to a tile, whose own tile is not used.
     pub(super) target: Target,
     /// The first tick after playback.
@@ -481,7 +482,11 @@ impl Planner<'_> {
             counts: &scene.counts,
             aspect: scene.aspect(),
             deadline: left.map(|left| now + left.mul_f32(DRAWING)),
-            search: self.search,
+            search: self.search.shared(
+                self.field.attention(self.tiles, epoch.start..epoch.stop),
+                scene.counts.len(),
+                scene.counts.iter().sum(),
+            ),
         };
         let points = points.filter(|points| points.iter().any(Option::is_some));
         let drawn = branches.drawn(points.as_deref());
@@ -752,6 +757,7 @@ impl Pose {
             layout,
             lives: &lives,
             tiles: &tiles,
+            field: &Field::new(&[(&tiles, 2 * TURN)], 2 * TURN),
             target: Target::new(tiles[0].tile, false, geometry, geometry.file_max.y),
             end: 2 * TURN,
             exit: 2 * TURN,
@@ -842,6 +848,7 @@ mod tests {
             layout: &Layout::planned_paths(files, 0),
             lives,
             tiles,
+            field: &Field::new(&[(tiles, END)], END),
             target,
             end: END,
             exit: END,
