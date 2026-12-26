@@ -87,6 +87,86 @@ jobs:
             --workspace-remap "$PWD" --no-capture \
             model::release_regressions::generated::generated_histories_keep_every_playback_invariant
 
+  windows:
+    name: Contributor windows of the eighty (${{ matrix.build }})
+    if: contains(github.event.head_commit.message, '[windows]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [head, base]
+    env:
+      BUILD: ${{ matrix.build }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare the runner
+        run: bash .bench/setup.sh
+      - name: Build
+        run: |
+          python3 .bench/patch.py live "$RUNNER_TEMP/$BUILD"
+          cd "$RUNNER_TEMP/$BUILD"
+          cargo build --locked --profile fast
+      - name: Start planning
+        run: |
+          mkdir "$RUNNER_TEMP/logs"
+          nohup python3 -u .bench/windows.py start \
+            "$RUNNER_TEMP/$BUILD/target/fast/codestrand" "$RUNNER_TEMP" \
+            > "$RUNNER_TEMP/windows.out" 2>&1 &
+      - name: Wait until minute 25
+        run: python3 .bench/windows.py wait "$RUNNER_TEMP" 25
+      - name: Upload what is planned by minute 25
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-${{ matrix.build }}-0
+          path: ${{ runner.temp }}/logs
+      - name: Wait until minute 50
+        run: python3 .bench/windows.py wait "$RUNNER_TEMP" 25
+      - name: Upload what is planned by minute 50
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-${{ matrix.build }}-1
+          path: ${{ runner.temp }}/logs
+      - name: Wait until minute 80
+        run: python3 .bench/windows.py wait "$RUNNER_TEMP" 30
+      - name: Upload what is planned by minute 80
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-${{ matrix.build }}-2
+          path: ${{ runner.temp }}/logs
+      - name: Wait until minute 120
+        run: python3 .bench/windows.py wait "$RUNNER_TEMP" 40
+      - name: Upload what is planned by minute 120
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-${{ matrix.build }}-3
+          path: ${{ runner.temp }}/logs
+      - name: Wait until minute 180
+        run: python3 .bench/windows.py wait "$RUNNER_TEMP" 60
+      - name: Upload what is planned by minute 180
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-${{ matrix.build }}-4
+          path: ${{ runner.temp }}/logs
+      - name: Wait until minute 240
+        run: python3 .bench/windows.py wait "$RUNNER_TEMP" 60
+      - name: Upload what is planned by minute 240
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-${{ matrix.build }}-5
+          path: ${{ runner.temp }}/logs
+      - name: Wait until minute 310
+        run: python3 .bench/windows.py wait "$RUNNER_TEMP" 70
+      - name: Upload what is planned by minute 310
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-${{ matrix.build }}-6
+          path: ${{ runner.temp }}/logs
+
   build-only:
     name: Build the timed revisions
     if: contains(github.event.head_commit.message, '[build]')

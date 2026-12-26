@@ -1,4 +1,7 @@
-"""Edits a checkout for measurement: `patch.py shard|time CHECKOUT`."""
+"""Edits a checkout for measurement: `patch.py shard|time|live CHECKOUT`.
+
+`live` drops each window once planned, as playback does, where `time` keeps them all.
+"""
 
 import sys
 from pathlib import Path
@@ -46,8 +49,11 @@ def replace(path: Path, old: str, new: str) -> None:
 
 def main() -> None:
     kind, checkout = sys.argv[1], Path(sys.argv[2])
-    if kind == "time":
-        replace(checkout / "src/model/windows.rs", STREAM, WHOLE)
+    if kind in ("time", "live"):
+        whole = WHOLE
+        if kind == "live":
+            whole = WHOLE.replace("None,", "Some(&mut |_| Ok(true)),")
+        replace(checkout / "src/model/windows.rs", STREAM, whole)
         refits = checkout / "src/layout/packing/refit/schedule.rs"
         if refits.exists():
             replace(refits, REFITS, TIMED)
