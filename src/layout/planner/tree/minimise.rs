@@ -84,6 +84,9 @@ pub(super) fn minimise(
         for _ in 0..18 {
             trial.clone_from(pose);
             trial.add(&direction, -length);
+            if super::expired(deadline) {
+                return;
+            }
             if !mend(pose, &mut trial) {
                 length *= 0.5;
                 continue;

@@ -180,16 +180,18 @@ impl Planner<'_> {
         if self.tiles.is_empty() {
             return Ok(Vec::new());
         }
+        let limited = || self.limit.map(|limit| Instant::now() + limit);
+        let mut deadline = limited();
         let mut opens = self.spans(born);
         opens.push(self.exit);
         let mut journey: Option<Journey> = None;
         for window in opens.windows(2) {
-            let started = Instant::now();
-            let deadline = self.limit.map(|limit| started + limit);
             let mut from = window[0];
             // A move that does not fit in the time before a span takes the span before
             // that in, and so on back to the opening.
             while !self.enter(&mut journey, self.epoch(from, window[1]), deadline) {
+                stats.timed += usize::from(expired(deadline));
+                deadline = limited();
                 let mut before = journey.expect("the opening always fits");
                 let (start, mark) = before.past.pop().expect("an epoch before");
                 stats.merged += 1;
@@ -200,6 +202,7 @@ impl Planner<'_> {
                 });
             }
             stats.timed += usize::from(expired(deadline));
+            deadline = limited();
             done(window[1] - window[0]);
             let retained = journey.as_ref().map_or(0, |journey| journey.track.bytes());
             if retained > self.bytes {
@@ -222,11 +225,16 @@ impl Planner<'_> {
     /// The most working memory planning takes, beside the poses it keeps: one batch of
     /// drawings, or the move that follows them.
     pub(super) fn scratch(&self) -> u128 {
-        // The grids of a drawing, and what its sites and the files' places take.
-        let grids = 4 << 20;
-        let site = 2_000;
-        (self.search.batch() * (grids + self.lives.len() * site) + flight::SCRATCH)
-            as u128
+        // An edge crosses at most 513 squares of each of two grids, and a file weighs
+        // four places of a lattice in turn.
+        const DIRECTORY: usize = 2 * 513 * size_of::<u32>() + 1_024;
+        const FILE: usize = 256;
+        let mut seats: Vec<_> = self.lives.iter().map(|l| (l.dir, l.slot)).collect();
+        seats.sort_unstable();
+        seats.dedup();
+        let dirs = seats.iter().filter(|(_, slot)| slot.is_none()).count();
+        let drawing = (1 << 20) + dirs * DIRECTORY + (seats.len() - dirs) * FILE;
+        (self.search.batch() * drawing + flight::SCRATCH) as u128
     }
 
     fn epoch(&self, start: usize, stop: usize) -> Epoch {
@@ -274,7 +282,7 @@ impl Planner<'_> {
     fn spans(&self, born: usize) -> Vec<usize> {
         // Changes closer together than the shortest move share one drawing, and so many
         // rows bound the work.
-        const ROWS: usize = 8_192;
+        const ROWS: usize = 4_096;
         let apart = Pace::STEADY
             .ticks(0.0)
             .max((self.exit - born).div_ceil(ROWS));
@@ -307,7 +315,8 @@ impl Planner<'_> {
             .collect();
         lives.sort_unstable();
         let (mut comes, mut change) = (vec![0.0; n], vec![0.0; n + 1]);
-        // What comes back takes no more room in a span that showed it before.
+        // What comes back takes no more room in a span that showed it before: by where it
+        // last left, what came back by then.
         let mut again = vec![Vec::new(); n];
         let last = |until: usize| ticks.partition_point(|&tick| tick < until);
         for (i, &(dir, slot, from, until)) in lives.iter().enumerate() {
@@ -320,6 +329,14 @@ impl Planner<'_> {
                     again[first].push((last(end), room));
                 }
                 _ => comes[first] += room,
+            }
+        }
+        for back in &mut again {
+            back.sort_unstable_by_key(|&(left, _)| left);
+            let mut all = 0.0;
+            for (_, room) in back {
+                all += *room;
+                *room = all;
             }
         }
         let live = change[..n].iter().scan(0.0, |now, x| {
@@ -336,45 +353,16 @@ impl Planner<'_> {
             f64::from(target.size().x / target.size().y).ln()
         };
         let aspect: Vec<f64> = ticks[..n].iter().map(aspect).collect();
-        let logged: Vec<f64> = live.iter().map(|x| x.ln()).collect();
         let seconds: Vec<f64> = ticks
             .windows(2)
             .map(|pair| (pair[1] - pair[0]).to_f64().expect("ticks") / 60.0)
             .collect();
-        let mut best = vec![f64::INFINITY; n + 1];
-        let mut from = vec![0; n + 1];
-        best[0] = 0.0;
-        for a in 0..n {
-            let mut area = live[a];
-            let (mut time, mut ideal, mut skew, mut square) = (0.0, 0.0, 0.0, 0.0);
-            for b in a..n {
-                if b > a {
-                    let new = again[b].iter().filter(|new| new.0 <= a);
-                    area += comes[b] + new.map(|new| new.1).sum::<f64>();
-                }
-                let lasts = seconds[b];
-                time += lasts;
-                ideal += lasts * logged[b];
-                skew += lasts * (aspect[b] - aspect[a]);
-                square += lasts * (aspect[b] - aspect[a]).powi(2);
-                let spread = (square * time - skew * skew).max(0.0).sqrt();
-                let loss = f64::midpoint(time * area.ln() - ideal, spread);
-                let total = best[a] + loss + PRICE;
-                if total < best[b + 1] {
-                    best[b + 1] = total;
-                    from[b + 1] = a;
-                }
-                // A split here is no worse for any longer span.
-                if best[a] + loss > best[b + 1] + PRICE {
-                    break;
-                }
-            }
-        }
-        let starts =
-            std::iter::successors(Some(from[n]), |&k| (k > 0).then(|| from[k]));
-        let mut starts: Vec<_> = starts.map(|k| ticks[k]).collect();
-        starts.reverse();
-        starts
+        let more = |a: usize, b: usize| {
+            let back = again[b].partition_point(|&(left, _)| left <= a);
+            comes[b] + back.checked_sub(1).map_or(0.0, |k| again[b][k].1)
+        };
+        let starts = split(&seconds, &live, &aspect, more);
+        starts.into_iter().map(|k| ticks[k]).collect()
     }
 
     /// Draws what `epoch` shows and moves there. False when no move is short enough.
@@ -529,6 +517,51 @@ impl Planner<'_> {
             ticks: depart..depart + ticks,
         })
     }
+}
+
+/// Where to start a new drawing, among rows that last `seconds` and show `live` room on
+/// a tile whose shape is `aspect`: `more` gives the room by which row `b` adds to a
+/// drawing that starts at row `a`.
+fn split(
+    seconds: &[f64],
+    live: &[f64],
+    aspect: &[f64],
+    more: impl Fn(usize, usize) -> f64,
+) -> Vec<usize> {
+    let n = seconds.len();
+    let logged: Vec<f64> = live.iter().map(|x| x.ln()).collect();
+    let mut best = vec![f64::INFINITY; n + 1];
+    let mut from = vec![0; n + 1];
+    best[0] = 0.0;
+    for a in 0..n {
+        let mut area = live[a];
+        let (mut time, mut ideal, mut skew, mut square) = (0.0, 0.0, 0.0, 0.0);
+        for b in a..n {
+            if b > a {
+                area += more(a, b);
+            }
+            let lasts = seconds[b];
+            time += lasts;
+            ideal += lasts * logged[b];
+            skew += lasts * (aspect[b] - aspect[a]);
+            square += lasts * (aspect[b] - aspect[a]).powi(2);
+            let spread = (square * time - skew * skew).max(0.0).sqrt();
+            let loss = f64::midpoint(time * area.ln() - ideal, spread);
+            let total = best[a] + loss + PRICE;
+            if total < best[b + 1] {
+                best[b + 1] = total;
+                from[b + 1] = a;
+            }
+            // A split here is no worse for any longer span.
+            if best[a] + loss > best[b + 1] + PRICE {
+                break;
+            }
+        }
+    }
+    let starts = std::iter::successors(Some(from[n]), |&k| (k > 0).then(|| from[k]));
+    let mut starts: Vec<_> = starts.collect();
+    starts.reverse();
+    starts
 }
 
 /// One way to make a move.
@@ -706,5 +739,54 @@ mod tests {
     fn poses_past_the_memory_limit_stop_planning() {
         let (legs, ..) = plan(&FILES, &burst(700), None, 0);
         assert!(matches!(legs, Err(Error::MemoryLimit { limit: 0, .. })));
+    }
+
+    #[test]
+    fn a_plan_is_the_same_on_any_number_of_threads() {
+        let files: Vec<_> = (0..40)
+            .map(|i| format!("{}/{}/{i}", i % 5, i % 3))
+            .collect();
+        let files: Vec<_> = files.iter().map(String::as_str).collect();
+        let layout = Layout::planned_paths(&files, 0);
+        let lives: Vec<_> = layout
+            .dirs
+            .iter()
+            .enumerate()
+            .flat_map(|(id, dir)| {
+                let slots = if dir.depth == 2 { 2 + id % 2 } else { 0 };
+                let slots = (0..slots).map(move |k| {
+                    let from = (id + k) % 3 * 1_500;
+                    life(id, Some(k), from, END)
+                });
+                std::iter::once(life(id, None, 0, END)).chain(slots)
+            })
+            .collect();
+        let planned = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            let run = || plan(&files, &lives, None, u128::MAX).0.unwrap();
+            format!("{:?}", pool.build().unwrap().install(run))
+        };
+        let alone = planned(1);
+        assert!(alone.contains("flights: Some"), "nothing moves");
+        // No count of threads stands for every core.
+        for threads in [4, 0] {
+            assert!(alone == planned(threads), "{threads} threads differ");
+        }
+    }
+
+    #[test]
+    fn a_plan_of_a_large_tree_ends_soon_after_its_time() {
+        let files: Vec<_> = (0..5_000).map(|i| format!("{i}/f")).collect();
+        let files: Vec<_> = files.iter().map(String::as_str).collect();
+        let lives: Vec<_> = (0..=files.len())
+            .flat_map(|id| {
+                let from = if id % 3 == 1 { 3_000 } else { 0 };
+                [life(id, None, from, END), life(id, Some(0), from, END)]
+            })
+            .collect();
+        let started = Instant::now();
+        let (legs, stats, _) = plan(&files, &lives, Some(Duration::ZERO), u128::MAX);
+        assert_eq!((stats.drawings, legs.unwrap().len()), (2, 5));
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 }

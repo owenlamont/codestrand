@@ -561,43 +561,13 @@ fn crowding(children: &[Vec<usize>], arrangement: &Arrangement) -> f32 {
         let files = hulls[i].iter().map(|slot| slot.dot(normal) + corner);
         files.fold(node, f64::max)
     };
-    let owned = |i: usize, j: usize| {
-        let delta = sites[j] - sites[i];
-        support(i, delta, 0.0) / (OWN_SHARE * delta.length_squared())
+    let need = |i: usize, normal: DVec2, edge: bool| {
+        support(i, normal, if edge { EDGE_MARGIN } else { 0.0 })
     };
-    // The least the tree's own edges ask for bounds how far to look for the rest.
-    let edges: Vec<_> = tree.edges().collect();
-    let mut scale = edges
-        .iter()
-        .map(|&(a, b)| owned(a, b).max(owned(b, a)))
-        .fold(0.0, f64::max);
-    if edges.is_empty() {
+    let margin = f64::from(EDGE_MARGIN) * std::f64::consts::SQRT_2;
+    let scale = tree.parting(&sites, &reaches, margin, need);
+    if children.len() == 1 {
         return 1.0;
-    }
-    let points = Near::new(&sites.iter().map(|&p| (p, p)).collect::<Vec<_>>());
-    let lines = edges.iter().map(|&(a, b)| (sites[a], sites[b]));
-    let lines = Near::new(&lines.collect::<Vec<_>>());
-    for (i, &at) in sites.iter().enumerate() {
-        points.around(at, at, reaches[i] / (OWN_SHARE * scale), |j| {
-            if i != j && at.distance(sites[j]) * OWN_SHARE * scale < reaches[i] {
-                scale = scale.max(owned(i, j));
-            }
-        });
-        let reach = reaches[i] + f64::from(EDGE_MARGIN) * std::f64::consts::SQRT_2;
-        lines.around(at, at, reach / scale, |e| {
-            let (a, b) = edges[e];
-            if a == i || b == i {
-                return;
-            }
-            let Some(normal) = super::geometry::edge_normal(at, sites[a], sites[b])
-            else {
-                return;
-            };
-            if normal.length() * scale < reach {
-                let need = support(i, normal, EDGE_MARGIN) / normal.length_squared();
-                scale = scale.max(need);
-            }
-        });
     }
     // Rounding to the drawing's own precision takes less than this.
     (scale * 1.002).to_f32().expect("a finite factor")
@@ -637,6 +607,7 @@ fn slots(points: &[Vec2]) -> Vec<DVec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// The children of each directory, from the parents of all but the first.
     fn tree(parents: impl IntoIterator<Item = usize>) -> Vec<Vec<usize>> {
@@ -699,6 +670,58 @@ mod tests {
         held[17] = None;
         for found in branches.drawn(Some(&held)) {
             assert_legal(&children, &found);
+        }
+    }
+
+    #[test]
+    fn a_hostile_tree_is_drawn_legally_soon_after_its_time() {
+        const MANY: usize = 10_000;
+        let shapes: [(Vec<usize>, usize); 7] = [
+            (Vec::new(), 100_000),
+            (vec![0], 50_000),
+            ((0..MANY).collect(), 1),
+            (vec![0; MANY], 1),
+            ((0..MANY).map(|i| i / 100).collect(), 3),
+            ((0..MANY).map(|i| i / 2 * 2).collect(), 2),
+            ((0..MANY).map(|i| i / 3).collect(), 1),
+        ];
+        for (parents, files) in shapes {
+            let children = tree(parents);
+            let counts = vec![files; children.len()];
+            for limit in [0, 200].map(Duration::from_millis) {
+                let started = Instant::now();
+                let branches = Branches {
+                    deadline: Some(started + limit),
+                    ..branches(&children, &counts)
+                };
+                let found = branches.drawn(None);
+                // Far more than it takes, but less than work that grows with pairs.
+                assert!(started.elapsed() < limit + Duration::from_secs(10));
+                assert_legal(&children, &found[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_drawing_is_the_same_on_any_number_of_threads() {
+        let children = tree((0..30).map(|i| i / 3));
+        let counts: Vec<_> = (0..31).map(|i| i * 7 % 23).collect();
+        let branches = Branches {
+            search: Search {
+                starts: 24,
+                batch: 8,
+                idle: 1,
+            },
+            ..branches(&children, &counts)
+        };
+        let drawn = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap().install(|| branches.drawn(None))
+        };
+        let alone = drawn(1);
+        // No count of threads stands for every core.
+        for threads in [4, 0] {
+            assert!(alone == drawn(threads), "{threads} threads differ");
         }
     }
 }

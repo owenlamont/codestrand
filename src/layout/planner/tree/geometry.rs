@@ -183,6 +183,57 @@ impl<'a> Topology<'a> {
         false
     }
 
+    /// The least factor on `sites` that parts what stands round each of them: from the
+    /// share of the way that others own, and from edges that are not its own by `margin`
+    /// more. Nothing goes farther than `reaches`; `need` gives how far directory `i` goes
+    /// along a normal, as a share of its length squared, to a site or else to an edge.
+    pub(super) fn parting(
+        &self,
+        sites: &[DVec2],
+        reaches: &[f64],
+        margin: f64,
+        need: impl Fn(usize, DVec2, bool) -> f64,
+    ) -> f64 {
+        let owned = |i: usize, j: usize| {
+            let delta = sites[j] - sites[i];
+            need(i, delta, false) / (OWN_SHARE * delta.length_squared())
+        };
+        let edges: Vec<_> = self.edges().collect();
+        // What the tree's own edges ask for bounds how far to look for the rest.
+        let mut scale = edges
+            .iter()
+            .map(|&(a, b)| owned(a, b).max(owned(b, a)))
+            .fold(0.0, f64::max);
+        if edges.is_empty() {
+            return scale;
+        }
+        let points = Near::new(&sites.iter().map(|&p| (p, p)).collect::<Vec<_>>());
+        let lines = edges.iter().map(|&(a, b)| (sites[a], sites[b]));
+        let lines = Near::new(&lines.collect::<Vec<_>>());
+        for (i, &at) in sites.iter().enumerate() {
+            let far = |scale: f64| reaches[i] / (OWN_SHARE * scale);
+            points.outwards(at, far(scale), |j| {
+                if i != j && at.distance(sites[j]) < far(scale) {
+                    scale = scale.max(owned(i, j));
+                }
+                far(scale)
+            });
+            let reach = reaches[i] + margin;
+            lines.outwards(at, reach / scale, |e| {
+                let (a, b) = edges[e];
+                let normal =
+                    (a != i && b != i).then(|| edge_normal(at, sites[a], sites[b]));
+                if let Some(normal) = normal.flatten()
+                    && normal.length() * scale < reach
+                {
+                    scale = scale.max(need(i, normal, true) / normal.length_squared());
+                }
+                reach / scale
+            });
+        }
+        scale
+    }
+
     /// Whether no edge meets another away from the directory they share.
     pub(super) fn certified(&self, sites: &[DVec2]) -> bool {
         let children = self.turned(sites);
@@ -201,11 +252,14 @@ impl<'a> Topology<'a> {
         (0..near.wide * near.tall).all(|square| {
             let mut rest = near.square(square);
             while let Some(&first) = rest.first() {
-                let parent = edges[first].0;
-                let own = rest.partition_point(|&e| edges[e].0 == parent);
+                let parent = edges[first as usize].0;
+                let own = rest.partition_point(|&e| edges[e as usize].0 == parent);
                 let (mine, others) = rest.split_at(own);
-                let clear = |&e: &usize| {
-                    others.iter().all(|&f| disjoint(edges[e], edges[f], sites))
+                let clear = |&e: &u32| {
+                    let edge = edges[e as usize];
+                    others
+                        .iter()
+                        .all(|&f| disjoint(edge, edges[f as usize], sites))
                 };
                 if !mine.iter().all(clear) {
                     return false;
@@ -287,8 +341,8 @@ pub(super) struct Near {
     size: f64,
     wide: usize,
     tall: usize,
-    first: Vec<usize>,
-    items: Vec<usize>,
+    first: Vec<u32>,
+    items: Vec<u32>,
 }
 
 impl Near {
@@ -309,18 +363,18 @@ impl Near {
             first: Vec::new(),
             items: Vec::new(),
         };
-        let mut first = vec![0; near.wide * near.tall + 1];
+        let mut first = vec![0_u32; near.wide * near.tall + 1];
         for &(a, b) in shapes {
             near.squares(a, b, 0.0, |square| first[square + 1] += 1);
         }
         for k in 1..first.len() {
             first[k] += first[k - 1];
         }
-        let mut items = vec![0; first[first.len() - 1]];
+        let mut items = vec![0; first[first.len() - 1] as usize];
         let mut next = first.clone();
-        for (i, &(a, b)) in shapes.iter().enumerate() {
+        for (i, &(a, b)) in (0..).zip(shapes) {
             near.squares(a, b, 0.0, |square| {
-                items[next[square]] = i;
+                items[next[square] as usize] = i;
                 next[square] += 1;
             });
         }
@@ -336,20 +390,21 @@ impl Near {
         let (a, b) = (a - self.low, b - self.low);
         let (a, b) = if a.y <= b.y { (a, b) } else { (b, a) };
         let (top, bottom) = (place(a.y - pad, self.tall), place(b.y + pad, self.tall));
+        let flat = b.y - a.y < 1e-12;
         for row in top..=bottom {
-            let at = |y: f64| {
-                if b.y - a.y < 1e-12 {
-                    return a.x;
-                }
-                a.x + (b.x - a.x) * ((y - a.y) / (b.y - a.y)).clamp(0.0, 1.0)
+            let at =
+                |y: f64| a.x + (b.x - a.x) * ((y - a.y) / (b.y - a.y)).clamp(0.0, 1.0);
+            // The first and last rows stand for all beyond them too.
+            let p = if flat || row == 0 {
+                a.x
+            } else {
+                at(count(row) * self.size - pad)
             };
-            let (mut p, mut q) = (
-                at(count(row) * self.size - pad),
-                at(count(row + 1) * self.size + pad),
-            );
-            if b.y - a.y < 1e-12 || row == 0 || row + 1 == self.tall {
-                (p, q) = (a.x, b.x);
-            }
+            let q = if flat || row + 1 == self.tall {
+                b.x
+            } else {
+                at(count(row + 1) * self.size + pad)
+            };
             let (left, right) = (p.min(q) - pad, p.max(q) + pad);
             for column in place(left, self.wide)..=place(right, self.wide) {
                 visit(row * self.wide + column);
@@ -357,8 +412,26 @@ impl Near {
         }
     }
 
-    fn square(&self, square: usize) -> &[usize] {
-        &self.items[self.first[square]..self.first[square + 1]]
+    fn square(&self, square: usize) -> &[u32] {
+        &self.items[self.first[square] as usize..self.first[square + 1] as usize]
+    }
+
+    /// Visits the items from `p` outwards until it has seen all within what `visit` last
+    /// gave, from `far` on; it may see an item again, and some beyond.
+    pub(super) fn outwards(
+        &self,
+        p: DVec2,
+        mut far: f64,
+        mut visit: impl FnMut(usize) -> f64,
+    ) {
+        let mut seen = far.min(0.5 * self.size);
+        loop {
+            self.around(p, p, seen, |item| far = visit(item));
+            if seen >= far {
+                return;
+            }
+            seen *= 2.0;
+        }
     }
 
     /// Visits the items within `pad` of the segment, maybe more than once, and others.
@@ -371,7 +444,7 @@ impl Near {
     ) {
         self.squares(a, b, pad, |square| {
             for &item in self.square(square) {
-                visit(item);
+                visit(item as usize);
             }
         });
     }
@@ -427,6 +500,23 @@ pub(super) fn support(delta: DVec2, offset: DVec2, half: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grid_finds_every_edge_near_a_place() {
+        let mut random = crate::layout::planner::tree::optimise::Random(3);
+        let mut point = || random.point() * 20.0;
+        let mut lines: Vec<_> = (0..200).map(|_| (point(), point())).collect();
+        lines.extend([(DVec2::ZERO, DVec2::X * 9.0), (DVec2::ZERO, DVec2::Y * 9.0)]);
+        let near = Near::new(&lines);
+        for k in 0..200 {
+            let (p, pad) = (point() * 1.2, count(k) * 0.03);
+            let mut found = vec![false; lines.len()];
+            near.around(p, p, pad, |e| found[e] = true);
+            for (&(a, b), found) in lines.iter().zip(found) {
+                assert!(found || from_edge(p, a, b) > pad, "{a} {b} near {p}");
+            }
+        }
+    }
 
     #[test]
     fn square_centre_can_pass_while_a_corner_changes_owner() {

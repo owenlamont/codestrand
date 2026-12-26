@@ -216,7 +216,7 @@ pub(super) const COARSE: Steps = Steps {
 };
 pub(super) const FINE: Steps = Steps {
     least: 0.002,
-    most: 0.08,
+    most: 0.3,
 };
 
 /// A drawing whose directories stand clear as discs of `radii`, or as the cells they
@@ -243,8 +243,8 @@ impl Press<'_> {
         steps: Steps,
         random: &mut Random,
     ) -> Vec<DVec2> {
-        let near = Nearby::new(self.tree, &sites, self.radii, SKIN);
-        let factor = self.parted(&cells::normals(&near, &sites));
+        let need = |i: usize, normal: DVec2, _| self.radii[i] * normal.length();
+        let factor = self.tree.parting(&sites, self.radii, 0.0, need).max(1.0);
         for p in &mut sites {
             *p *= factor;
         }

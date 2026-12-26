@@ -1,6 +1,6 @@
 //! Moves between two drawings of one tree: each directory travels alone, so that edges
 //! may cross while files keep apart as far as timing and detours allow.
-use super::{HALF, NODE_RADIUS, Pose, Vec2};
+use super::{HALF, NODE_RADIUS, Pose, Room, Vec2};
 use crate::layout::{Pace, planner::expired};
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
@@ -206,7 +206,7 @@ struct Map {
 }
 
 impl Map {
-    fn new((low, high): (Vec2, Vec2), glyph: f32) -> Self {
+    fn new((low, high): Room, glyph: f32) -> Self {
         let size = high - low;
         let cell = (glyph / 3.0).max((size.element_product() / CELLS).sqrt());
         let cells =
@@ -250,7 +250,8 @@ pub(super) struct Move<'a> {
 impl Move<'_> {
     /// Timed paths within `most` ticks that keep files of different directories apart as
     /// far as they can, and the ticks they take. `live` gives the ticks after departure
-    /// between which each file shows. First comes what their overlaps cost. `None` when that is too soon for some directory.
+    /// between which each file shows. First comes what their overlaps cost. `None` when
+    /// that is too soon for some directory.
     pub(super) fn planned(
         &self,
         live: &[Vec<[f32; 2]>],
@@ -282,20 +283,27 @@ impl Move<'_> {
         best
     }
 
-    /// All that `flights` over `ticks` ever cover.
-    pub(super) fn room(&self, flights: &[Flight], ticks: usize) -> (Vec2, Vec2) {
+    /// The room `flights` over `ticks` never leave.
+    pub(super) fn room(&self, flights: &[Flight], ticks: usize) -> Room {
+        // Between two boxes round its files, a directory's files stay in the box between.
+        let boxes = |i: usize| {
+            let none = [(Vec2::INFINITY, Vec2::NEG_INFINITY); 2];
+            self.offsets(i).fold(none, |[a, b], (p, q)| {
+                [(a.0.min(p), a.1.max(p)), (b.0.min(q), b.1.max(q))]
+            })
+        };
+        let boxes: Vec<_> = (0..flights.len()).map(boxes).collect();
         let (mut low, mut high) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
         for tick in 0..=ticks {
             let progress = crate::tile_planner::timing::progress(tick, ticks);
             let scale = self.scale(progress);
-            for (i, flight) in flights.iter().enumerate() {
+            let (node, pad) = (Vec2::splat(NODE_RADIUS * scale), self.pad * scale);
+            for (i, (flight, [a, b])) in flights.iter().zip(&boxes).enumerate() {
                 let (point, eased) = self.place(i, flight, progress);
-                let node = NODE_RADIUS * scale;
                 (low, high) = (low.min(point - node), high.max(point + node));
-                for (p, q) in self.offsets(i) {
-                    let at = point + p.lerp(q, eased);
-                    let pad = self.pad * scale;
-                    (low, high) = (low.min(at - pad), high.max(at + pad));
+                if a.0.is_finite() {
+                    low = low.min(point + a.0.lerp(b.0, eased) - pad);
+                    high = high.max(point + a.1.lerp(b.1, eased) + pad);
                 }
             }
         }
@@ -372,7 +380,7 @@ struct Trial<'a> {
     live: &'a [Vec<[f32; 2]>],
     deadline: Option<Instant>,
     total: f32,
-    room: (Vec2, Vec2),
+    room: Room,
     map: Map,
     /// How many files take each cell of the map, by frame.
     taken: Vec<u16>,
@@ -554,6 +562,9 @@ impl<'a> Trial<'a> {
     fn mark(&mut self, i: usize, add: bool) {
         let change = if add { 1 } else { -1 };
         for frame in 0..FRAMES {
+            if expired(self.deadline) {
+                return;
+            }
             let (point, eased) = self.way.place(i, &self.flights[i], share(frame));
             let scale = self.way.scale(share(frame));
             for (f, (p, q)) in self.way.offsets(i).enumerate() {
@@ -687,6 +698,9 @@ impl<'a> Trial<'a> {
                 return;
             }
             for i in 0..n {
+                if expired(self.deadline) {
+                    return;
+                }
                 self.mark(i, false);
                 self.costs[i] = self.cover(i, &self.flights[i], f32::INFINITY);
                 self.mark(i, true);
