@@ -849,7 +849,7 @@ impl Packing {
         let count = width
             * (usize::try_from(self.motion_end()).expect("bounded motion tick") + 1);
         let mut scales = Vec::with_capacity(count);
-        let mut areas = Vec::with_capacity(count);
+        let mut sizes = Vec::with_capacity(count);
         for tick in 0..=usize::try_from(self.motion_end()).expect("bounded motion tick")
         {
             let source = (usize::try_from(
@@ -868,7 +868,7 @@ impl Packing {
                             .and_then(|exit| *exit)
                             .is_none_or(|exit| (source as u64) < exit.start)
                 });
-                areas.push(live.map_or(0.0, Tile::area));
+                sizes.push(live.map_or(Vec2::ZERO, Tile::pixels));
                 scales.push(tile.map_or(1.0, |tile| {
                     let shape = input.shape(self.rotated[i]);
                     self.fit_scale(
@@ -882,11 +882,11 @@ impl Packing {
         }
         let preview = crate::model::Time::seconds(crate::model::WINDOW_SECONDS);
         let ticks = usize::try_from(preview.ticks(true)).expect("bounded window");
-        preview_scales(&mut scales, &areas, width, ticks);
+        preview_scales(&mut scales, &sizes, width, ticks);
         for index in width..count {
             let previous = index - width;
-            if areas[index] > 0.0 && areas[previous] > 0.0 {
-                let step = scale_step(areas[previous], areas[index], scales[index]);
+            if sizes[index] != Vec2::ZERO && sizes[previous] != Vec2::ZERO {
+                let step = scale_step(sizes[previous], sizes[index], scales[index]);
                 scales[index] = scales[index].min(scales[previous] + step);
             }
         }
@@ -894,7 +894,7 @@ impl Packing {
     }
 }
 
-fn preview_scales(scales: &mut [f32], areas: &[f32], width: usize, ticks: usize) {
+fn preview_scales(scales: &mut [f32], sizes: &[Vec2], width: usize, ticks: usize) {
     use num_traits::ToPrimitive;
     use std::collections::VecDeque;
 
@@ -903,13 +903,13 @@ fn preview_scales(scales: &mut [f32], areas: &[f32], width: usize, ticks: usize)
         future.clear();
         let mut budget = 0.0_f64;
         for i in (column..scales.len()).step_by(width).rev() {
-            if areas[i] <= 0.0 {
+            if sizes[i] == Vec2::ZERO {
                 future.clear();
                 budget = 0.0;
                 continue;
             }
             if i + width < scales.len() {
-                budget += f64::from(scale_step(areas[i + width], areas[i], scales[i]));
+                budget += f64::from(scale_step(sizes[i + width], sizes[i], scales[i]));
             }
             while future
                 .front()
@@ -931,14 +931,11 @@ fn preview_scales(scales: &mut [f32], areas: &[f32], width: usize, ticks: usize)
     }
 }
 
-fn scale_step(from: f32, to: f32, scale: f32) -> f32 {
-    if to > from + 1e-6 {
-        0.02
-    } else if to + 1e-6 >= from {
-        (scale * 0.005).clamp(0.002, 0.02)
-    } else {
-        0.0
-    }
+/// How far the content's `scale` may go in a tick in which its tile goes from size `from`
+/// to `to`: as far as the tile's sides do, and a little of its own.
+fn scale_step(from: Vec2, to: Vec2, scale: f32) -> f32 {
+    let kept = (from.min(to) / from.max(to)).min_element();
+    scale * (1.0 - kept) + (scale * 0.005).clamp(0.002, 0.02)
 }
 
 #[cfg(test)]
@@ -948,7 +945,7 @@ mod tests {
     #[test]
     fn a_burst_only_constrains_the_scale_inside_the_preview() {
         let mut scales = [2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 0.5, 1.0];
-        preview_scales(&mut scales, &[1.0; 8], 2, 2);
+        preview_scales(&mut scales, &[Vec2::ONE; 8], 2, 2);
         assert_eq!(scales[0], 2.0);
         assert!((scales[2] - 0.52).abs() < 1e-6);
         assert!((scales[4] - 0.51).abs() < 1e-6);
@@ -959,9 +956,21 @@ mod tests {
     }
 
     #[test]
+    fn content_shrinks_only_as_its_tile_does() {
+        let mut scales = [2.0, 2.0, 1.0, 0.5, 0.5];
+        preview_scales(
+            &mut scales,
+            &[1.0, 1.0, 0.5, 0.25, 0.25].map(Vec2::splat),
+            1,
+            4,
+        );
+        assert_eq!(scales, [2.0, 2.0, 1.0, 0.5, 0.5]);
+    }
+
+    #[test]
     fn an_absent_tile_breaks_a_preview() {
         let mut scales = [2.0, 1.0, 0.5];
-        preview_scales(&mut scales, &[1.0, 0.0, 1.0], 1, 3);
+        preview_scales(&mut scales, &[1.0, 0.0, 1.0].map(Vec2::splat), 1, 3);
         assert_eq!(scales, [2.0, 1.0, 0.5]);
     }
 
@@ -1297,13 +1306,19 @@ mod tests {
         let packing = Packing::from_inputs(inputs, exits.into(), 0.0).unwrap();
         assert_eq!(packing.flat_lifecycle_counts(), (1, 1));
         let mut previous: Option<(f32, f32)> = None;
+        let mut widest = 0.0_f32;
         for tick in 0..=packing.motion_end() {
             let (regions, _, scales) = packing.sample(tick).unwrap();
+            widest = widest.max(scales[0]);
             let area = regions[0].tile.unwrap().area();
             let scale = scales[0];
             if let Some((prior_area, prior_scale)) = previous {
                 let change: f32 = scale - prior_scale;
-                assert!(change.abs() <= 0.025, "scale jump at {tick}: {change}");
+                let resized = (area / prior_area).max(prior_area / area) - 1.0;
+                assert!(
+                    change.abs() <= 0.025 + widest * resized,
+                    "scale jump at {tick}: {change}"
+                );
                 assert!(
                     (area - prior_area) * change >= -1e-6,
                     "scale reversed at {tick}: {prior_area} to {area}, {prior_scale} to {scale}",
