@@ -1,9 +1,11 @@
 use super::super::{
     columns::Column,
+    construct::{Builder, fold_share_resizes},
     order_bound::Target,
-    search::{Budget, Plan, builder_bytes, constructive::held_route},
+    search::{Budget, Plan, builder_bytes, constructive::held_route, hold},
+    sequence::Group,
     successors,
-    topology::{CountRanks, Slots},
+    topology::{Action, CountRanks, Slots},
 };
 use super::{
     CastPolicy, Event, Layout, Sequence, Space, after_archive_fade, clock::Clock,
@@ -42,8 +44,8 @@ pub(crate) fn lifecycle_only<T>(run: impl FnOnce() -> T) -> T {
 }
 
 pub(super) struct Window {
-    pub fresh: bool,
     pub hold: bool,
+    pub release: Option<usize>,
     pub counts_at: usize,
     pub forecast_at: usize,
     pub source_end: usize,
@@ -356,8 +358,10 @@ impl Attempt<'_, '_> {
                 self.mandatory(&current_counts, cached, ranks.as_deref())
             {
                 let changed = held.sequence.before != held.sequence.after;
+                let release = window.release.filter(|&tick| tick <= window.source_end);
                 // Holding a discretionary move cannot postpone a required one.
-                return Ok((changed.then_some(held), deadline));
+                let retry = deadline.into_iter().chain(release).min();
+                return Ok((changed.then_some(held), retry));
             }
         }
         // Retrying inside a batch of count changes can force an extra resize.
@@ -390,10 +394,10 @@ impl Attempt<'_, '_> {
                 budget,
                 debt,
             ) {
-                // Retrying the same counts during a hold can add a needless resize.
+                // A return swap after the hold can make a resize during the hold needless.
                 let event = event.filter(|step| {
                     lag != u32::MAX
-                        || (window.fresh && self.layout <= self.arrived)
+                        || self.layout <= self.arrived
                         || step.holds_order
                         || !step.sequence.before.same_membership(&step.sequence.after)
                         || !step.sequence.only_resizes()
@@ -503,7 +507,7 @@ impl Attempt<'_, '_> {
         candidates.sort_unstable();
         let mut deferred = None;
         let mut extra = 0;
-        for (_, _, action) in candidates {
+        'candidates: for (_, _, action) in candidates {
             let Some(action) = action else {
                 let choice = route.take().expect("ranked route was admitted");
                 if !unlimited || choice.step.is_some() {
@@ -524,36 +528,96 @@ impl Attempt<'_, '_> {
                 #[cfg(test)]
                 EXTRA_PROBES.set(EXTRA_PROBES.get() + 1);
             }
-            if budget
-                .deadline
-                .is_some_and(|limit| std::time::Instant::now() >= limit)
-            {
-                eprintln!(
-                    "tile pacing event={} decision=defer-independent-move limit=planning-time",
-                    self.ready
-                );
-                break;
-            }
-            let Some(step) =
-                successors::construct(self.current, self.target, self.space, action)
-            else {
-                continue;
-            };
-            if builder_bytes(&step) > remaining || !geometry_is_legal(&step.current) {
-                continue;
-            }
-            let sequence =
-                Sequence::new(self.current.clone(), step.current, step.moves);
-            let event = self.schedule_sequence(sequence, None, true);
-            if let Some(choice) = self.admit(event, latest, remaining, debt) {
-                if !unlimited || choice.step.is_some() {
+            for shares in [Some(counts), None] {
+                if budget
+                    .deadline
+                    .is_some_and(|limit| std::time::Instant::now() >= limit)
+                {
+                    eprintln!(
+                        "tile pacing event={} decision=defer-independent-move limit=planning-time",
+                        self.ready
+                    );
+                    break 'candidates;
+                }
+                let Some(choice) =
+                    self.single_move(action, shares, latest, remaining, debt)
+                else {
+                    continue;
+                };
+                if choice.step.is_some() {
                     return Some(choice);
                 }
                 deferred.get_or_insert(choice);
             }
+            if !unlimited && deferred.is_some() {
+                return deferred;
+            }
         }
         // Only fall back to a worse count rank when no better move or retry fits.
         deferred.or(route)
+    }
+
+    /// `action` as one admitted event, resized to `shares` when given.
+    fn single_move(
+        &self,
+        action: Action,
+        shares: Option<&[f32]>,
+        latest: usize,
+        remaining: u128,
+        debt: &Debt,
+    ) -> Option<Opportunity> {
+        let mut step =
+            successors::construct(self.current, self.target, self.space, action)?;
+        if shares.is_some_and(|counts| !self.carry_shares(&mut step, counts))
+            || builder_bytes(&step) > remaining
+            || !geometry_is_legal(&step.current)
+        {
+            return None;
+        }
+        let sequence = Sequence::new(self.current.clone(), step.current, step.moves);
+        self.admit(
+            self.schedule_sequence(sequence, None, true),
+            latest,
+            remaining,
+            debt,
+        )
+    }
+
+    /// Resizes `step`'s end to the shares `counts` give its order, inside its last move
+    /// where that move can carry them; `false` when there is nothing to resize.
+    fn carry_shares(&self, step: &mut Builder, counts: &[f32]) -> bool {
+        let Some(shares) = hold::layouts(
+            &step.current,
+            self.target,
+            &[],
+            self.space,
+            Some(counts),
+            None,
+        )
+        .into_iter()
+        .next()
+        .filter(|shares| {
+            *shares != step.current
+                && Slots::from_layout(shares) == Slots::from_layout(&step.current)
+        }) else {
+            return false;
+        };
+        step.resize(shares);
+        let group = Group::new(step.moves.len(), self.current, &step.current);
+        let mut edges = [(group, std::mem::take(&mut step.moves))];
+        fold_share_resizes(&mut edges);
+        let [(_, moves)] = edges;
+        step.moves = moves;
+        true
+    }
+
+    /// Whether `event` only changes shares and would restart an archive's fade.
+    pub fn restarts_fade(&self, event: &Event) -> bool {
+        let sequence = &event.sequence;
+        self.space.motion.max_reorder_lag == u32::MAX
+            && sequence.only_resizes()
+            && sequence.before.same_membership(&sequence.after)
+            && self.blocks_archive(event)
     }
 
     fn blocks_archive(&self, event: &Event) -> bool {
@@ -568,7 +632,7 @@ impl Attempt<'_, '_> {
                 let Some(tick) = exit(id).filter(|&tick| tick > self.ready) else {
                     return false;
                 };
-                if sequence.touches(id)
+                if (sequence.only_resizes() || sequence.touches(id))
                     && event.motion_end() + fade
                         > tick.saturating_add(self.arrived - self.ready)
                 {
@@ -856,8 +920,18 @@ mod tests {
         busy: &[usize],
         latest: usize,
     ) -> Option<Opportunity> {
+        during_casts_at_lag(u32::MAX, opening, next, busy, latest)
+    }
+
+    fn during_casts_at_lag<const N: usize>(
+        lag: u32,
+        opening: [f32; N],
+        next: [f32; N],
+        busy: &[usize],
+        latest: usize,
+    ) -> Option<Opportunity> {
         let mut space = Space::new(4.0, 1.0);
-        space.motion.max_reorder_lag = u32::MAX;
+        space.motion.max_reorder_lag = lag;
         let current = endpoint::select(space, &opening, &[true; N], &Layout::default());
         let target = endpoint::select(space, &next, &[true; N], &current);
         let commits: Vec<_> = busy
@@ -922,6 +996,19 @@ mod tests {
         let choice = during_casts(TWO_PAIRS, SHIFT_RIGHT, &[0], 100).unwrap();
         let after = choice.step.unwrap().sequence.after;
         assert_eq!(after.order().collect::<Vec<_>>(), [0, 2, 1, 3]);
+    }
+
+    /// Resizing with the swap needs the busy first tile, but the swap alone does not.
+    #[test]
+    fn a_swap_that_can_start_now_beats_its_resized_retry_at_finite_lag() {
+        let next = [20.0, 12.0, 13.0, 13.0];
+        let choice = during_casts_at_lag(100, TWO_PAIRS, next, &[0], 400).unwrap();
+        let event = choice.step.unwrap();
+        assert_eq!(event.start, 20);
+        assert_eq!(
+            event.sequence.after.order().collect::<Vec<_>>(),
+            [0, 2, 1, 3]
+        );
     }
 
     #[test]
