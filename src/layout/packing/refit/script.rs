@@ -52,9 +52,9 @@ impl Packing {
                 to: &to,
                 pad,
             };
-            let room = way.room(&flights, ticks);
+            let rooms = way.rooms(&flights, ticks, |_, _| 0);
             let ends = [from, to.clone()];
-            track.fly(flights, room, ends, to, depart..depart + ticks);
+            track.fly(flights, rooms, ends, to, depart..depart + ticks);
         }
         track.rest(self.inputs.len());
         Some(track.legs)

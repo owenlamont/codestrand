@@ -12,7 +12,7 @@ use crate::{
         Layout, Pace, Search,
         planner::{Arrangement, Branches, expired},
     },
-    tile_planner::Error,
+    tile_planner::{Error, timing},
 };
 use num_traits::ToPrimitive;
 use std::{
@@ -101,8 +101,7 @@ struct Epoch {
     until: usize,
 }
 
-/// The poses so far, with the start of each epoch and the track before it, for a later
-/// one to take it in.
+/// The poses so far, and the epochs they are for.
 struct Journey {
     track: Track,
     past: Vec<Entry>,
@@ -297,6 +296,50 @@ impl Planner<'_> {
                 ..self.target
             },
         }
+    }
+
+    /// When a move leaves for a span that starts at `start`: to land by then, or if the
+    /// tile changes there, when files lose the least size. Tick by tick, it takes the
+    /// first of `rooms` before `start` and the second from then on.
+    fn depart(&self, start: usize, rooms: &[Vec<Room>; 2], way: &Move<'_>) -> usize {
+        let ticks = rooms[0].len() - 1;
+        let resize = self.tiles.windows(2).find(|pair| {
+            pair[1].start <= start && start <= pair[1].tick + Pace::least()
+        });
+        let Some([before, after]) = resize else {
+            return start.saturating_sub(ticks);
+        };
+        let sides = [before, after].map(|resize| (resize.tile.low, resize.tile.high));
+        let first = after.start.saturating_sub(ticks);
+        let targets: Vec<_> = (first..=after.tick + ticks)
+            .map(|tick| {
+                // History can stand still while a tile changes.
+                let changed = if tick < after.start {
+                    0.0
+                } else {
+                    timing::progress(tick - after.start, after.tick - after.start)
+                };
+                let changed = flight::ease(changed);
+                let (low, high) = track::between(sides[0], sides[1], changed);
+                Target {
+                    tile: super::Tile { low, high },
+                    ..self.target
+                }
+            })
+            .collect();
+        let lost = |depart: usize| -> f32 {
+            let each = targets.iter().enumerate().map(|(index, target)| {
+                let tick = first + index;
+                let gone = tick.saturating_sub(depart).min(ticks);
+                let rooms = &rooms[usize::from(tick >= start)];
+                let scale = way.scale(timing::progress(gone, ticks));
+                -(scale * target.fit(rooms[gone])).ln()
+            });
+            each.sum()
+        };
+        let departs = first..=after.tick;
+        let least = departs.min_by(|&a, &b| lost(a).total_cmp(&lost(b)));
+        least.expect("a tick to leave at")
     }
 
     /// The tile the repository has for most of `epoch`.
@@ -512,7 +555,7 @@ impl Planner<'_> {
         let Some(trip) = trips.min_by(|a, b| a.cost.total_cmp(&b.cost)) else {
             return false;
         };
-        track.fly(trip.flights, trip.room, trip.ends, landing, trip.ticks);
+        track.fly(trip.flights, trip.rooms, trip.ends, landing, trip.ticks);
         track.settle(epoch.stop.min(self.exit).saturating_sub(track::ramp()));
         true
     }
@@ -533,12 +576,11 @@ impl Planner<'_> {
             start: earliest,
             end: latest,
         } = self.gap(track, epoch, begin);
-        let mut spans = HashMap::<(usize, usize), (usize, usize)>::new();
+        let mut spans = HashMap::<(usize, Option<usize>), (usize, usize)>::new();
         let shown = self.lives.iter();
         for life in shown.filter(|l| l.until >= begin && l.from < epoch.until) {
-            let Some(slot) = life.slot else { continue };
             let span = spans
-                .entry((life.dir, slot))
+                .entry((life.dir, life.slot))
                 .or_insert((life.from, life.until));
             *span = (span.0.min(life.from), span.1.max(life.until));
         }
@@ -547,7 +589,7 @@ impl Planner<'_> {
             let after =
                 |tick: usize| tick.saturating_sub(depart).to_f32().expect("ticks");
             let file = |cell: &Cell, k: usize| {
-                let span = spans.get(&(cell.id, cell.slots.index(k)));
+                let span = spans.get(&(cell.id, Some(cell.slots.index(k))));
                 span.map_or([f32::INFINITY; 2], |&(a, b)| {
                     [after(a), after(b.saturating_add(1))]
                 })
@@ -569,14 +611,28 @@ impl Planner<'_> {
         let most = latest.saturating_sub(earliest);
         let (mut cost, mut flights, ticks) =
             way.planned(&live(earliest), most, half)?;
-        let depart = epoch.start.saturating_sub(ticks).max(earliest);
+        let arrival = |i: usize, k: Option<usize>| {
+            let cell = &to.cells[i];
+            let slot = k.map(|k| cell.slots.index(k));
+            spans.get(&(cell.id, slot)).map_or(0, |span| span.0)
+        };
+        // What shows before the span, and everything.
+        let rooms = [epoch.start, usize::MAX].map(|end| {
+            let arrives = |i, k| if arrival(i, k) < end { 0 } else { usize::MAX };
+            way.rooms(&flights, ticks, arrives)
+        });
+        let depart = self.depart(epoch.start, &rooms, &way);
+        let depart = depart.max(earliest).min(latest - ticks);
         if depart > earliest {
             // Leaving later changes who is shown on the way.
             (cost, flights) = way.over(ticks, &live(depart), deadline);
         }
         Some(Trip {
             cost,
-            room: way.room(&flights, ticks),
+            // Once it lands, the track holds room for all that the span shows.
+            rooms: way.rooms(&flights, ticks, |i, k| {
+                arrival(i, k).saturating_sub(depart).min(ticks)
+            }),
             flights,
             ends: [from, to],
             ticks: depart..depart + ticks,
@@ -634,7 +690,7 @@ struct Trip {
     /// How long files cover each other, in seconds.
     cost: f32,
     flights: Vec<Flight>,
-    room: Room,
+    rooms: Vec<Room>,
     ends: [Pose; 2],
     ticks: Range<usize>,
 }
@@ -664,6 +720,7 @@ impl Pose {
             .collect();
         let geometry = crate::theme::Theme::neon().geometry();
         let tiles = [0, TURN].map(|tick| Resize {
+            start: tick,
             tick,
             tile: tiles[usize::from(tick > 0)],
         });
@@ -687,6 +744,7 @@ impl Pose {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::NODE_RADIUS;
 
     const END: usize = 8_000;
 
@@ -713,16 +771,30 @@ mod tests {
         limit: Option<Duration>,
         bytes: u128,
     ) -> (Result<Vec<Leg>, Error>, Stats, Target) {
+        let tile = resize(0, 0, Vec2::new(2.0, 1.0));
+        plan_on(&[tile], files, lives, limit, bytes)
+    }
+
+    fn resize(start: usize, tick: usize, high: Vec2) -> Resize {
+        let low = Vec2::ZERO;
+        let tile = super::super::Tile { low, high };
+        Resize { start, tick, tile }
+    }
+
+    /// The same on a tile that changes.
+    fn plan_on(
+        tiles: &[Resize],
+        files: &[&str],
+        lives: &[Life],
+        limit: Option<Duration>,
+        bytes: u128,
+    ) -> (Result<Vec<Leg>, Error>, Stats, Target) {
         let geometry = crate::theme::Theme::neon().geometry();
-        let tile = super::super::Tile {
-            low: Vec2::ZERO,
-            high: Vec2::new(2.0, 1.0),
-        };
-        let target = Target::new(tile, false, geometry, geometry.file_max.y);
+        let target = Target::new(tiles[0].tile, false, geometry, geometry.file_max.y);
         let planner = Planner {
             layout: &Layout::planned_paths(files, 0),
             lives,
-            tiles: &[Resize { tick: 0, tile }],
+            tiles,
             target,
             end: END,
             exit: END,
@@ -803,6 +875,73 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_moves_while_its_tile_changes_shape() {
+        let tiles = [
+            resize(0, 0, Vec2::new(2.0, 0.5)),
+            resize(3_000, 3_060, Vec2::new(0.5, 2.0)),
+        ];
+        let (legs, _, target) = plan_on(&tiles, &FILES, &burst(0), None, u128::MAX);
+        let legs = legs.unwrap();
+        let moves: Vec<_> = legs.iter().filter(|leg| leg.flights.is_some()).collect();
+        assert_eq!(moves.len(), 1);
+        assert!(moves[0].start < 3_060 && 3_000 < moves[0].end);
+        let size = |tick: usize| {
+            let changed = tick.saturating_sub(3_000).min(60);
+            let changed = flight::ease(timing::progress(changed, 60));
+            let high = tiles[0].tile.high.lerp(tiles[1].tile.high, changed);
+            let target = Target {
+                tile: resize(0, 0, high).tile,
+                ..target
+            };
+            let leg = legs.iter().find(|leg| tick < leg.end).unwrap();
+            let eased = flight::ease(leg.progress(tick));
+            let scale = leg.from.scale + (leg.to.scale - leg.from.scale) * eased;
+            target.fit(leg.room(tick)) * scale
+        };
+        let least = (2_800..3_200).map(size).fold(f32::INFINITY, f32::min);
+        let ends = size(2_800).min(size(3_200));
+        assert!(least > 0.7 * ends, "{least} on the way, {ends} at the ends");
+    }
+
+    #[test]
+    fn everything_stays_in_its_room_on_the_way_into_a_growing_tile() {
+        let sizes = [Vec2::new(2.0, 0.3), Vec2::new(2.0, 1.5)];
+        let tiles = [resize(0, 0, sizes[0]), resize(3_000, 3_060, sizes[1])];
+        let mut layout = Layout::planned_paths(&FILES, 0);
+        for path in FILES {
+            layout.add(path, 0.0, 0);
+        }
+        layout.settle(1, 1.0 / 60.0);
+        let depths: Vec<_> = layout.dirs().map(|(_, dir)| dir.depth).collect();
+        // Files that arrive just before the tile grows, and then only the tile.
+        for arrival in [2_990, 0] {
+            let (legs, _, target) =
+                plan_on(&tiles, &FILES, &burst(arrival), None, u128::MAX);
+            let legs = legs.unwrap();
+            assert!(legs.iter().any(|leg| leg.flights.is_some()));
+            for tick in 2_600..3_400 {
+                let leg = legs.iter().find(|leg| tick < leg.end).unwrap();
+                let shown = |dir: usize| arrival <= tick || depths[dir] < 2;
+                layout.restore_refits();
+                leg.apply(&mut layout, tick, true);
+                let (low, high) = leg.room(tick);
+                let holds = |p: Vec2, pad: Vec2| {
+                    (p - pad).cmpge(low - 1e-4).all()
+                        && (p + pad).cmple(high + 1e-4).all()
+                };
+                for (id, dir) in layout.dirs().filter(|&(id, _)| shown(id)) {
+                    let radius = Vec2::splat(NODE_RADIUS * dir.file_scale);
+                    assert!(holds(dir.position, radius), "directory {id} at {tick}");
+                }
+                for (id, file) in layout.files().filter(|(_, file)| shown(file.dir)) {
+                    let pad = target.pad * layout.dir(file.dir).file_scale;
+                    assert!(holds(file.position, pad), "file {id} at {tick}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn poses_past_the_memory_limit_stop_planning() {
         let (legs, ..) = plan(&FILES, &burst(700), None, 0);
         assert!(matches!(legs, Err(Error::MemoryLimit { limit: 0, .. })));
@@ -874,7 +1013,12 @@ mod tests {
             .collect();
         let started = Instant::now();
         let (legs, stats, _) = plan(&files, &lives, Some(Duration::ZERO), u128::MAX);
-        assert_eq!((stats.drawings, legs.unwrap().len()), (2, 5));
+        let moves = legs
+            .unwrap()
+            .iter()
+            .filter(|leg| leg.flights.is_some())
+            .count();
+        assert_eq!((stats.drawings, moves), (2, 1));
         assert!(started.elapsed() < Duration::from_secs(20));
     }
 }

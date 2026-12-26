@@ -32,6 +32,8 @@ impl Tracks {
 
 #[derive(Clone, Copy)]
 pub(super) struct Resize {
+    /// When the tile starts to change, and when it has.
+    pub(super) start: usize,
     pub(super) tick: usize,
     pub(super) tile: Tile,
 }
@@ -44,10 +46,10 @@ impl Resize {
         available: &mut u128,
     ) -> Option<Vec<Vec<Self>>> {
         let mut targets = vec![Vec::<Resize>::new(); width];
-        let events =
-            std::iter::once(0).chain(program.motion_intervals().map(|(_, end)| end));
-        for end in events {
-            let tick = program.source_tick(end).min(ticks - 1);
+        let events = std::iter::once((0, 0)).chain(program.motion_intervals());
+        for (start, end) in events {
+            let [start, tick] =
+                [start, end].map(|tick| program.source_tick(tick).min(ticks - 1));
             for (row, tile) in targets.iter_mut().zip(program.sample(end).tiles) {
                 let Some(tile) = tile else { continue };
                 if let Some(previous) =
@@ -67,7 +69,7 @@ impl Resize {
                     return None;
                 }
                 *available -= cost;
-                row.push(Resize { tick, tile });
+                row.push(Resize { start, tick, tile });
             }
         }
 

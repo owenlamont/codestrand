@@ -18,6 +18,17 @@ pub(super) struct Leg {
     pub(super) bounds: [Room; 2],
     /// How each directory travels, or none where all go together.
     pub(super) flights: Option<Arc<[Flight]>>,
+    /// The room at each tick, or none where it eases between the ends.
+    rooms: Arc<[Room]>,
+}
+
+/// The least room round both.
+pub(super) fn around(a: Room, b: Room) -> Room {
+    (a.0.min(b.0), a.1.max(b.1))
+}
+
+pub(super) fn between(a: Room, b: Room, eased: f32) -> Room {
+    (a.0.lerp(b.0, eased), a.1.lerp(b.1, eased))
 }
 
 impl Leg {
@@ -45,11 +56,10 @@ impl Leg {
         flight::ease(self.progress(tick))
     }
 
-    /// The room at `tick`, eased like the move.
     pub(super) fn room(&self, tick: usize) -> Room {
-        let eased = self.eased(tick);
-        let [(low, high), (next_low, next_high)] = self.bounds;
-        (low.lerp(next_low, eased), high.lerp(next_high, eased))
+        let [room, next] = self.bounds;
+        let own = self.rooms.get(tick - self.start).copied();
+        own.unwrap_or_else(|| between(room, next, self.eased(tick)))
     }
 
     pub(super) fn total(legs: &[Self]) -> u128 {
@@ -64,7 +74,11 @@ impl Leg {
         }
         let flights = legs.iter().filter_map(|leg| leg.flights.as_deref());
         let flights = flights.map(size_of_val).sum::<usize>();
-        poses + (size_of_val(legs) + flights) as u128
+        let rooms = legs
+            .iter()
+            .map(|leg| size_of_val(&*leg.rooms))
+            .sum::<usize>();
+        poses + (size_of_val(legs) + flights + rooms) as u128
     }
 }
 
@@ -124,21 +138,29 @@ impl Track {
 
     /// Flies from `from` to `to` during `ticks`, and goes on from `landing`: the same
     /// without what has gone by then. `from` stands where the current pose does, with
-    /// others beside it. [`ramp`] ticks before it departs, the track widens to `room`.
+    /// others beside it. [`ramp`] ticks before it departs, the track widens to the first
+    /// of `rooms`, and gives up what it had besides in as many ticks after.
     pub(super) fn fly(
         &mut self,
         flights: Vec<Flight>,
-        room: Room,
+        mut rooms: Vec<Room>,
         [from, to]: [Pose; 2],
         landing: Pose,
         ticks: Range<usize>,
     ) {
         self.rest(ticks.start - ramp());
-        let room = (room.0.min(self.room.0), room.1.max(self.room.1));
-        self.push(self.pose.clone(), self.pose.clone(), ticks.start, room);
-        self.push(Arc::new(from), Arc::new(to), ticks.end, room);
+        let first = rooms[0];
+        let wide = around(first, self.room);
+        for (tick, room) in rooms.iter_mut().enumerate().take(ramp()) {
+            let progress = crate::tile_planner::timing::progress(tick, ramp());
+            *room = around(*room, between(wide, first, flight::ease(progress)));
+        }
+        let last = rooms[rooms.len() - 1];
+        self.push(self.pose.clone(), self.pose.clone(), ticks.start, wide);
+        self.push(Arc::new(from), Arc::new(to), ticks.end, last);
         let leg = self.legs.last_mut().expect("a flight");
         leg.flights = Some(flights.into());
+        leg.rooms = rooms.into();
         self.pose = Arc::new(landing);
     }
 
@@ -166,6 +188,7 @@ impl Track {
                 to,
                 bounds: [self.room, room],
                 flights: None,
+                rooms: Arc::default(),
             });
             self.landed = end;
             self.room = room;
@@ -227,11 +250,33 @@ mod tests {
             pad: Vec2::ZERO,
         };
         let flights = straight(from, to);
-        let room = way.room(&flights, ticks);
+        let rooms = way.rooms(&flights, ticks, |_, _| 0);
         let ends = [from.clone(), to.clone()];
-        track.fly(flights, room, ends, to.clone(), DEPART..DEPART + ticks);
+        track.fly(flights, rooms, ends, to.clone(), DEPART..DEPART + ticks);
         track.rest(400);
         track.legs
+    }
+
+    #[test]
+    fn a_move_takes_no_room_for_a_directory_until_it_arrives() {
+        let near = cell(0, None, 0.0, &row(1));
+        let far = cell(1, Some(0), 50.0, &row(1));
+        let pose = |cells: &[Cell]| Pose::new(cells.into(), 1.0);
+        let [alone, both] = [pose(std::slice::from_ref(&near)), pose(&[near, far])];
+        let way = |pose: &Pose, arrives: usize| {
+            let flights = straight(pose, pose);
+            let way = Move {
+                from: pose,
+                to: pose,
+                pad: Vec2::ONE,
+            };
+            way.rooms(&flights, 100, |i, _| i * arrives)
+        };
+        let [without, with, late] = [way(&alone, 0), way(&both, 0), way(&both, 60)];
+        assert_eq!(late[..=60 - ramp()], without[..=60 - ramp()]);
+        assert_eq!(late[60..], with[60..]);
+        let widths: Vec<_> = late.iter().map(|room| room.1.x).collect();
+        assert!(widths.is_sorted() && widths[59] < widths[60]);
     }
 
     /// Plays `legs`, checking each tick's step, and calls `change` before each tick.

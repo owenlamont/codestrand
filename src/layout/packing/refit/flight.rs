@@ -1,10 +1,13 @@
 //! Moves between two drawings of one tree: each directory travels alone, so that edges
 //! may cross while files keep apart as far as timing and detours allow.
-use super::{HALF, NODE_RADIUS, Pose, Room, Vec2};
-use crate::layout::planner::expired;
+use super::{
+    HALF, NODE_RADIUS, Pose, Room, Vec2,
+    track::{self, around},
+};
+use crate::{layout::planner::expired, tile_planner::timing};
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 
 /// One directory's own part of a move.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -282,34 +285,60 @@ impl Move<'_> {
         best
     }
 
-    /// The room `flights` over `ticks` never leave.
-    pub(super) fn room(&self, flights: &[Flight], ticks: usize) -> Room {
+    /// The room at each of `ticks` ticks, counting each directory, or file in one, from the
+    /// tick at which it `arrives`, and easing towards it before.
+    pub(super) fn rooms(
+        &self,
+        flights: &[Flight],
+        ticks: usize,
+        arrives: impl Fn(usize, Option<usize>) -> usize,
+    ) -> Vec<Room> {
+        let none = (Vec2::INFINITY, Vec2::NEG_INFINITY);
         // Between two boxes round its files, a directory's files stay in the box between.
-        let boxes = |i: usize| {
-            let none = [(Vec2::INFINITY, Vec2::NEG_INFINITY); 2];
-            self.offsets(i).fold(none, |[a, b], (p, q)| {
-                [(a.0.min(p), a.1.max(p)), (b.0.min(q), b.1.max(q))]
-            })
-        };
-        let boxes: Vec<_> = (0..flights.len()).map(boxes).collect();
-        let (mut low, mut high) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
-        for tick in 0..=ticks {
-            let progress = crate::tile_planner::timing::progress(tick, ticks);
-            let scale = self.scale(progress);
-            let (node, pad) = (Vec2::splat(NODE_RADIUS * scale), self.pad * scale);
-            for (i, (flight, [a, b])) in flights.iter().zip(&boxes).enumerate() {
-                let (point, eased) = self.place(i, flight, progress);
-                (low, high) = (low.min(point - node), high.max(point + node));
-                if a.0.is_finite() {
-                    low = low.min(point + a.0.lerp(b.0, eased) - pad);
-                    high = high.max(point + a.1.lerp(b.1, eased) + pad);
-                }
+        let mut boxes = BTreeMap::new();
+        for i in 0..flights.len() {
+            boxes.entry((arrives(i, None), i)).or_insert([none; 2]);
+            for (k, (p, q)) in self.offsets(i).enumerate() {
+                let key = (arrives(i, Some(k)), i);
+                let [a, b] = boxes.entry(key).or_insert([none; 2]);
+                *a = around(*a, (p, p));
+                *b = around(*b, (q, q));
             }
         }
-        (low, high)
+        let boxes: Vec<_> = boxes.into_iter().collect();
+        let taken = |i: usize, [a, b]: [Room; 2], progress: f32| {
+            let scale = self.scale(progress);
+            let (radius, pad) = (Vec2::splat(NODE_RADIUS * scale), self.pad * scale);
+            let (point, eased) = self.place(i, &flights[i], progress);
+            let own = (point - radius, point + radius);
+            if a == none {
+                return own;
+            }
+            let (low, high) = track::between(a, b, eased);
+            around(own, (point + low - pad, point + high + pad))
+        };
+        let room = |tick: usize| {
+            let progress = timing::progress(tick, ticks);
+            let mut room = none;
+            for group in boxes.chunk_by(|a, b| a.0.0 == b.0.0) {
+                let wait = group[0].0.0.saturating_sub(tick);
+                if room != none && wait >= track::ramp() {
+                    break;
+                }
+                let own = group.iter().map(|&((_, i), ends)| taken(i, ends, progress));
+                let all = own.fold(room, around);
+                room = if room == none || wait == 0 {
+                    all
+                } else {
+                    let near = timing::progress(track::ramp() - wait, track::ramp());
+                    track::between(room, all, ease(near))
+                };
+            }
+            room
+        };
+        (0..=ticks).map(room).collect()
     }
 
-    /// The ticks the slowest directory takes on a straight path.
     fn longest(&self) -> usize {
         let each = (0..self.from.cells.len()).map(|i| self.ticks(i, 0.0));
         each.max().unwrap_or(1)
@@ -335,7 +364,7 @@ impl Move<'_> {
         ends.map(|(&p, &q)| (p * self.from.scale, q * self.to.scale))
     }
 
-    fn scale(&self, progress: f32) -> f32 {
+    pub(super) fn scale(&self, progress: f32) -> f32 {
         self.from.scale + (self.to.scale - self.from.scale) * ease(progress)
     }
 
