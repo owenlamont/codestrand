@@ -14,8 +14,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CODESTRAND_REQUIRE_SYSTEM_FONTS: 1
-  BASE_SHA: c86037d
-  HEAD_SHA: 01df874
+  BASE_SHA: 5e99857
+  HEAD_SHA: 7f60f9f
 
 jobs:
   audit-build:
@@ -87,15 +87,39 @@ jobs:
             --workspace-remap "$PWD" --no-capture \
             model::release_regressions::generated::generated_histories_keep_every_playback_invariant
 
+  build-only:
+    name: Build the timed revisions
+    if: contains(github.event.head_commit.message, '[build]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare the runner
+        run: bash .bench/setup.sh
+      - name: Build both revisions
+        run: |
+          python3 .bench/patch.py time "$RUNNER_TEMP/base"
+          python3 .bench/patch.py time "$RUNNER_TEMP/head"
+          python3 .bench/shared_patch.py "$RUNNER_TEMP/head"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          for build in base head; do
+            (cd "$RUNNER_TEMP/$build" && cargo build --locked --profile fast)
+            cp "$CARGO_TARGET_DIR/fast/codestrand" "$RUNNER_TEMP/codestrand-$build"
+          done
+
   planning:
     name: Planning time (${{ matrix.data }})
     if: contains(github.event.head_commit.message, '[planning]')
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        data: [eight, toga, ruff, ruff-2022]
+        data: [eighty, eight, toga, ruff, ruff-2022]
     env:
       DATA: ${{ matrix.data }}
     steps:
@@ -110,6 +134,7 @@ jobs:
         run: |
           python3 .bench/patch.py time "$RUNNER_TEMP/base"
           python3 .bench/patch.py time "$RUNNER_TEMP/head"
+          python3 .bench/shared_patch.py "$RUNNER_TEMP/head"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
           for build in base head; do
             (cd "$RUNNER_TEMP/$build" && cargo build --locked --profile fast)

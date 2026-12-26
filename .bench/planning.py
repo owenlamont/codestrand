@@ -1,4 +1,7 @@
-"""Alternates two builds planning one capture: `planning.py eight|toga|ruff WORK`."""
+"""Alternates two builds planning one capture: `planning.py CAPTURE WORK`.
+
+The eighty repositories run once, on the new build only.
+"""
 
 import os
 import re
@@ -8,9 +11,12 @@ import sys
 import time
 from pathlib import Path
 
+from curves import fetch, rows
+
 ROUNDS = 5
 BUDGET_SECONDS = 180 * 60
-RUN_SECONDS = 40 * 60
+RUN_SECONDS = 90 * 60
+EIGHTY_SECONDS = 300 * 60
 EIGHT = {
     "batavia": ("ecbdc21dc7e002415e6c0ea8654d2b8a8c7a85fa", True),
     "beeware-docs-tools": ("d7529d7cd032c0aa58e94758927aa293f2686339", False),
@@ -33,20 +39,18 @@ NUMBER = r"=([0-9.]+)"
 
 
 def capture(data: str, work: Path) -> Path:
-    owner, repositories = CAPTURES[data]
-    rows = []
+    eighty = data == "eighty"
+    owner, repositories = rows(data) if eighty else CAPTURES[data]
+    text = []
     for name, (sha, archived) in repositories.items():
         path = work / "repos" / name
-        url = f"https://github.com/{owner}/{name}"
-        subprocess.run(["git", "clone", "-q", url, path], check=True)
-        checkout = ["git", "-C", path, "checkout", "-q", "--detach", sha]
-        subprocess.run(checkout, check=True)
-        rows.append(
+        fetch(owner, name, sha, path)
+        text.append(
             f'[[repositories]]\npath = "{path}"\nlabel = "{name}"\n'
             f"archived = {str(archived).lower()}\n"
         )
     file = work / f"{data}.toml"
-    file.write_text("\n".join(rows), encoding="utf-8")
+    file.write_text("\n".join(text), encoding="utf-8")
     return file
 
 
@@ -66,12 +70,13 @@ def measure(binary: Path, source: list[str], log: Path) -> dict[str, float] | No
         "BENCH_ALL_WINDOWS": "1",
         "CODESTRAND_TRACE_PLANNING": "1",
     }
+    limit = EIGHTY_SECONDS if log.name.startswith("eighty") else RUN_SECONDS
     peak = 0.0
     done = False
     with log.open("w+", encoding="utf-8") as errors:
         started = time.monotonic()
         process = subprocess.Popen(command, stderr=errors, env=environment)
-        while process.poll() is None and time.monotonic() - started < RUN_SECONDS:
+        while process.poll() is None and time.monotonic() - started < limit:
             status = Path(f"/proc/{process.pid}/status").read_text(encoding="utf-8")
             if found := re.search(r"VmHWM:\s+(\d+)", status):
                 peak = int(found[1]) / 1024
@@ -85,6 +90,14 @@ def measure(binary: Path, source: list[str], log: Path) -> dict[str, float] | No
     if not done:
         print(f"UNFINISHED {log.name} rc={process.returncode}\n{text[-3000:]}")
         return None
+    split = {
+        name: sum(
+            float(line.split()[at])
+            for line in text.splitlines()
+            if line.startswith(tag)
+        )
+        for name, tag, at in (("drawing_s", "DRAW ", 7), ("moves_s", "MOVE ", 5))
+    }
     layout = r"build\.scheduled_layout_s"
     return {
         "plan_s": total(text, "total_s"),
@@ -93,6 +106,7 @@ def measure(binary: Path, source: list[str], log: Path) -> dict[str, float] | No
         "with_import_s": total(text, "load_plan_seconds"),
         "tiles_s": total(text, r"build\.plan_repositories\.plan_tiles_s"),
         "directories_s": total(text, layout) + total(text, "directory_plan_seconds"),
+        **split,
         "worst_tile_event_s": most(text, "worst_event_ms") / 1000,
         "worst_directory_change_s": most(text, "slowest_change_s"),
         "tile_limit_hits": total(text, "limit_hits"),
@@ -107,26 +121,29 @@ def main() -> None:
     logs = work / "logs"
     logs.mkdir()
     source = ["--repositories-file", str(capture(data, work)), *RANGES.get(data, [])]
-    results: dict[str, list[dict[str, float]]] = {"base": [], "head": []}
+    eighty = data == "eighty"
+    builds = ("head",) if eighty else ("base", "head")
+    results: dict[str, list[dict[str, float]]] = {build: [] for build in builds}
     began = time.monotonic()
-    measure(work / "codestrand-base", source, logs / "warm-up.err")
+    if not eighty:
+        measure(work / "codestrand-base", source, logs / "warm-up.err")
     longest = 0.0
-    for index in range(ROUNDS):
+    for index in range(1 if eighty else ROUNDS):
         spent = time.monotonic() - began
         if spent + longest > BUDGET_SECONDS:
             print(f"STOPPED after {index} rounds")
             break
-        for build in ("base", "head") if index % 2 == 0 else ("head", "base"):
-            log = logs / f"{index}-{build}.err"
+        for build in builds if index % 2 == 0 else builds[::-1]:
+            log = logs / f"{data}-{index}-{build}.err"
             result = measure(work / f"codestrand-{build}", source, log)
             fields = " ".join(f"{k}={v:.3f}" for k, v in (result or {}).items())
             print(f"RESULT data={data} round={index} build={build} {fields}")
             if result:
                 results[build].append(result)
         longest = max(longest, time.monotonic() - began - spent)
-    for build, rows in results.items():
-        for field in rows[0] if rows else ():
-            values = [row[field] for row in rows]
+    for build, runs in results.items():
+        for field in runs[0] if runs else ():
+            values = [run[field] for run in runs]
             print(
                 f"SUMMARY data={data} build={build} runs={len(values)} {field} "
                 f"median={statistics.median(values):.3f} "

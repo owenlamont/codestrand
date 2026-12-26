@@ -1,4 +1,7 @@
-"""Times drawings and moves, and lets them go unshared: `shared_patch.py CHECKOUT`."""
+"""Times drawings and moves, and lets them go unshared.
+
+`shared_patch.py CHECKOUT`, after `patch.py time CHECKOUT` where that is wanted too.
+"""
 
 import sys
 from pathlib import Path
@@ -74,7 +77,8 @@ def main() -> None:
     ):
         replace(epoch, old, new)
     replace(schedule, JOBS, JOBS_LOGGED)
-    replace(schedule, REFITS, TIMED)
+    if TIMED not in schedule.read_text(encoding="utf-8"):
+        replace(schedule, REFITS, TIMED)
 
 
 if __name__ == "__main__":
