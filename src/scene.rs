@@ -1849,6 +1849,7 @@ fn sync_directory_edges(
     let layout = simulation.layout();
     let theme = simulation.theme();
     let field_scale = simulation.field_space().scale();
+    let presence = layout.edge_presence();
     let edges: Vec<_> = neon::directory_edges(layout, field_scale)
         .filter_map(|(index, parent_index, width)| {
             let dir = layout.dir(index);
@@ -1866,6 +1867,7 @@ fn sync_directory_edges(
                 Palette::by_depth(&theme.edge, &theme.directories, slot, dir.depth)
                     .base_color
             };
+            let color = color.with_alpha(presence[index]);
             Some((from, to, color, width, dir.repository))
         })
         .flat_map(|(from, to, color, width, repository)| {
@@ -1894,6 +1896,7 @@ fn sync_directory_edges(
         }
         set_visible(world, *entity, true);
         set_mesh(world, *entity, &palette.neon_ribbon);
+        let alpha = alpha * color.alpha();
         let ribbon =
             neon::RibbonMaterial::new(color, theme.glowing_edges(), grey, alpha);
         let handle = pools.ribbon_materials.get(
