@@ -159,8 +159,11 @@ fn judge(sim: &Simulation) -> Result<(), TestCaseError> {
             Vec2::new(-1.0, 1.0),
         ]
         .map(|corner| centre + half * corner);
-        let home = layout.dir(own).position;
-        for (id, dir) in dirs.iter().filter(|(id, _)| *id != own) {
+        let (home, tile) = (layout.dir(own).position, layout.dir(own).repository);
+        let others = dirs
+            .iter()
+            .filter(|(id, dir)| *id != own && dir.repository == tile);
+        for (id, dir) in others {
             for corner in corners {
                 let (near, far) =
                     (corner.distance(home), corner.distance(dir.position));
@@ -215,4 +218,45 @@ fn a_changing_repository_comes_back_to_nearly_its_best_drawing() {
         Ok(())
     });
     played.unwrap();
+}
+
+#[test]
+fn a_repository_can_lose_every_file_and_get_them_back() {
+    for repository in 0..2 {
+        let all = |kind: Kind| -> Vec<_> {
+            let path = |i| format!("{}/{i}", i % 7);
+            (0..200).map(|i| change(&path(i), kind.clone())).collect()
+        };
+        let mut events = Vec::new();
+        for day in 0..120 {
+            events.push(write(1 - repository, day, ["kept".to_owned()]));
+            let changes = match day {
+                0 | 100 => all(Kind::Added),
+                20 => all(Kind::Deleted),
+                _ => continue,
+            };
+            let author = Identity::new("Ada", "ada@example.test");
+            events.push(namespaced_event(repository, day, author, changes));
+        }
+        let mut sim = Simulation::with_repositories(
+            events,
+            &Options::default(),
+            &Theme::neon(),
+            &Mappings::default(),
+            &["first".to_owned(), "second".to_owned()],
+        );
+        let shown = |sim: &Simulation| {
+            let files = sim.layout().files();
+            let dirs = files.map(|(_, file)| sim.layout().dir(file.dir).repository);
+            dirs.filter(|&of| of == repository).count()
+        };
+        let mut empty = 0;
+        for _ in 0..sim.end_tick() {
+            sim.tick_layout();
+            empty += usize::from(shown(&sim) == 0);
+        }
+        assert!(empty > 600, "empty for only {empty} ticks");
+        assert_eq!(shown(&sim), 200);
+        judge(&sim).unwrap();
+    }
 }

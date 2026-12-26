@@ -1225,13 +1225,15 @@ impl Layout {
             return;
         }
         // Parents come before their children, so one pass retires a whole branch.
-        for index in (1..self.dirs.len()).rev() {
+        for index in (0..self.dirs.len()).rev() {
             let dir = &mut self.dirs[index];
+            // A repository keeps its root, as its files can come back.
+            let Some(parent) = dir.parent else {
+                continue;
+            };
             if dir.live && dir.files == 0 && dir.children == 0 {
                 dir.live = false;
-                if let Some(parent) = dir.parent {
-                    self.dirs[parent].children -= 1;
-                }
+                self.dirs[parent].children -= 1;
                 if let Some(released) = &mut self.released {
                     released.push(Release::Dir(index));
                 }
