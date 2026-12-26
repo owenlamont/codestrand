@@ -6,7 +6,11 @@ use super::{
 };
 use glam::DVec2;
 use num_traits::ToPrimitive;
-use std::{cell::RefCell, f64::consts::TAU, time::Instant};
+use std::{
+    cell::RefCell,
+    f64::consts::{PI, TAU},
+    time::Instant,
+};
 
 /// How far a site may go, in slots, before the pairs near each other are found again.
 const SKIN: f64 = 1.0;
@@ -31,6 +35,9 @@ impl Random {
     }
 }
 
+/// The least angle, in radians, between two branches of a directory.
+const LEAST: f64 = 0.009;
+
 struct Turn {
     site: usize,
     from: usize,
@@ -41,12 +48,32 @@ struct Turn {
 }
 
 impl Turn {
+    /// Whether the branches, now along `first` and `second`, are plainly farther apart
+    /// than they need be, which is cheaper to tell than by how much.
+    fn open(&self, first: DVec2, second: DVec2) -> bool {
+        // Neither has turned by a quarter, so together they lost less than a half turn.
+        self.first.dot(first) > 0.0
+            && self.second.dot(second) > 0.0
+            && (self.span > PI + LEAST || {
+                let across = first.perp_dot(second);
+                across > 0.0
+                    && across * across
+                        > LEAST
+                            * LEAST
+                            * first.length_squared()
+                            * second.length_squared()
+            })
+    }
+
     fn penalty(&self, sites: &[DVec2], gradient: &mut [DVec2]) -> f64 {
         let first = sites[self.from] - sites[self.site];
         let second = sites[self.to] - sites[self.site];
+        if self.open(first, second) {
+            return 0.0;
+        }
         let angle =
             self.span + self.second.angle_to(second) - self.first.angle_to(first);
-        let gap = (angle - 0.009).min(0.0);
+        let gap = (angle - LEAST).min(0.0);
         let torque = 32.0 * gap;
         let a = torque * first.perp() / (first.length_squared() + 1e-12);
         let b = torque * second.perp() / (second.length_squared() + 1e-12);
@@ -346,12 +373,14 @@ impl Press<'_> {
             sites: if nudged { to } else { from },
             height: aim,
         };
+        // The nudge has used up some of the room to move that `near` allows.
+        let mut near = Nearby::new(self.tree, &pose.sites, &reach, SKIN);
         for _ in 0..ROUNDS {
-            self.relax(&mut pose, cells, &reach);
+            self.relax(&mut pose, cells, &reach, near);
             if super::expired(self.deadline) {
                 return None;
             }
-            let near = Nearby::new(self.tree, &pose.sites, &reach, SKIN);
+            near = Nearby::new(self.tree, &pose.sites, &reach, SKIN);
             let normals = cells::normals(&near, &pose.sites);
             let (cells, factor) = if cells.is_some() {
                 let reach: Vec<_> = reach.iter().map(|r| r + SKIN).collect();
@@ -383,7 +412,14 @@ impl Press<'_> {
     }
 
     /// Moves the sites apart where they press on each other, no edge crossing another.
-    fn relax(&self, pose: &mut Pose, cells: Option<&[Cell]>, reach: &[f64]) {
+    /// `near` must hold for `pose`.
+    fn relax(
+        &self,
+        pose: &mut Pose,
+        cells: Option<&[Cell]>,
+        reach: &[f64],
+        near: Nearby,
+    ) {
         const ITERATIONS: usize = 20;
         let cost = Cost {
             radii: self.radii,
@@ -391,7 +427,7 @@ impl Press<'_> {
             turns: turns(self.tree, &pose.sites),
             cells,
         };
-        let near = RefCell::new(Nearby::new(self.tree, &pose.sites, reach, SKIN));
+        let near = RefCell::new(near);
         let mend = |from: &Pose, to: &mut Pose| {
             if !near.borrow().holds(&to.sites) {
                 let mut ways = from.sites.iter().zip(&to.sites);
@@ -406,4 +442,28 @@ impl Press<'_> {
             cost.of(&near.borrow(), pose, gradient)
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn branches_told_to_be_open_have_the_angle_they_need() {
+    let mut random = Random(7);
+    let mut open = 0;
+    for _ in 0..2_000 {
+        let (first, second) = (random.point(), random.point());
+        let [a, b] = [first, second].map(|p| p + random.point());
+        let turn = Turn {
+            site: 0,
+            from: 1,
+            to: 2,
+            first,
+            second,
+            span: first.angle_to(second).rem_euclid(TAU),
+        };
+        if turn.open(a, b) {
+            open += 1;
+            assert!(turn.span + second.angle_to(b) - first.angle_to(a) > LEAST);
+        }
+    }
+    assert!(open > 500, "only {open} pairs of branches were open");
 }
