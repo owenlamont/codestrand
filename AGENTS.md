@@ -105,7 +105,7 @@ Assert causes and report measurements without inventing thresholds.
 | --- | --- | --- |
 | 1 | Full cover apart from gutters, disjoint tiles and connected gutters | Hard |
 | 2 | Settled tiles at most 5:1 wide or 2:1 tall; every side at least 16 px | Hard |
-| 3 | Straight, noncrossing edges clear of unrelated files | Hard |
+| 3 | Settled drawings: straight, noncrossing edges clear of unrelated files | Hard |
 | 4 | Settled area per live file or dir within ±20% of mean, floor-clamped | Target |
 | 5 | Largest glyphs the tile allows, with bounded look-ahead growth | Target |
 | — | Glyph coverage spread across settled tiles above their floor | Reported |
@@ -128,28 +128,27 @@ The generated rank 4 check is currently ignored. Report coverage spread across
 settled tiles above their floor. Coverage is the sum of squared live file glyph
 widths divided by tile area. Layouts never reserve space for a lifetime peak.
 
-Use one square glyph size per tile. Every corner of a file's floor slot must be
-strictly closer to its own directory node than to any other live node in that
-repository. This includes reserved landing slots and fading files. The airborne
-part of a ray follows the contributor. Straight edges may pass through other
-Voronoi cells if they keep positive clearance from those cells' file squares.
-While two sibling directories are both shown, never change the cyclic order of the
-branches around their parent, its own parent edge included. A new or returning directory
-may take any gap. Reuse free slots before growing a cell. Scale uniformly, including
-during transitions. At equal glyph size prefer even sibling angles and shorter edges to
-smaller subtrees.
+Use one square glyph size per tile, also while its tree moves. In a settled drawing,
+every corner of a file's floor slot must be strictly closer to its own directory node
+than to any other live node in that repository. This includes the slots of arriving and
+fading files. Straight edges may pass through other Voronoi cells if they keep positive
+clearance from those cells' file squares. Siblings may take any order.
 
-When a settled tile grows on either axis, try to fit its tree to the new space. Try one
-solve from the current positions, while commits arrive. Preserve vacant slot IDs and
-allow one waypoint for files that need a detour. Keep the old arrangement unless a
-larger glyph fits. Check every leg. Rays follow moving slots. A file that arrives during
-a refit joins its target and flies to its moving slot; a deleted file leaves the target.
-A new directory takes a certified site in the widest gap between its siblings, and a
-removed one leaves it. Land first only when no such site exists, or when a deletion
-makes a directory repack its slots.
+One planner draws every tree and one mover carries it, whatever its size. A drawing
+seats everything its span of history shows. The planner splits history into spans to
+lose the least size over time, and each move costs as much as two seconds at a factor e
+below the best size. Prefer fewer moves where the size gain is small: constant motion is
+worse than files slightly below their best size. Keep the old drawing where a new one
+gains too little.
 
-Settled files must stay distinct. Files in one directory may overlap only while
-repositioning within a tile. Keep their full local width as
+While a tree moves, its edges may cross and files may briefly cover each other. The
+mover keeps both short. A file holds its slot ID and its seat until it has gone, and
+rays end on the moving slot. A renamed file glides from its old directory to its new
+one, and both places hold until it lands. The glide and the tree's move each keep
+within the speed limit.
+
+Settled files must stay distinct. Files may overlap only while repositioning within a
+tile. Keep their full local width as
 they pass each other. A shared limit once made tiles that stayed too large for
 their contents easy to spot. Tiles now resize soon enough that a dense repository
 need not shrink the files on every other tile.
