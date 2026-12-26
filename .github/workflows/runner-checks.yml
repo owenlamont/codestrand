@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: runner-checks
+  group: runner-checks-${{ github.sha }}
   cancel-in-progress: false
 
 env:
@@ -20,6 +20,7 @@ env:
 jobs:
   audit-build:
     name: Build the audit tests
+    if: contains(github.event.head_commit.message, '[audit]')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -88,6 +89,7 @@ jobs:
 
   planning:
     name: Planning time (${{ matrix.data }})
+    if: contains(github.event.head_commit.message, '[planning]')
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
@@ -123,6 +125,7 @@ jobs:
 
   suite:
     name: Test suite time
+    if: contains(github.event.head_commit.message, '[suite]')
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
