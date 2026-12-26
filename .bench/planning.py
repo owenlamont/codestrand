@@ -21,14 +21,14 @@ EIGHT = {
     "travertino": ("4371d7586eaef929c519e80f4bdaacff40dd71d5", True),
     "voc": ("dd9f15a7d56d00d8c9e501a57194694e601ea401", True),
 }
+RUFF = {"ruff": ("ec86a4e960199b527b6645c40c7c4e7a56f70e6c", False)}
 CAPTURES = {
     "eight": ("beeware", EIGHT),
     "toga": ("beeware", {"toga": ("0bcd8e3aa47e6daa3620e08805f3b97b42b11fa6", False)}),
-    "ruff": (
-        "astral-sh",
-        {"ruff": ("ec86a4e960199b527b6645c40c7c4e7a56f70e6c", False)},
-    ),
+    "ruff": ("astral-sh", RUFF),
+    "ruff-2022": ("astral-sh", RUFF),
 }
+RANGES = {"ruff-2022": ["--end-date", "2022-12-11"]}
 NUMBER = r"=([0-9.]+)"
 
 
@@ -59,17 +59,18 @@ def most(text: str, field: str) -> float:
     return max(map(float, values), default=0.0)
 
 
-def measure(binary: Path, repositories: Path, log: Path) -> dict[str, float] | None:
+def measure(binary: Path, source: list[str], log: Path) -> dict[str, float] | None:
     """Plans the whole playback, then stops the process before it replays anything."""
-    command = [binary, "layout-quality", "/dev/null", "--repositories-file"]
-    environment = os.environ | {"CODESTRAND_TRACE_PLANNING": "1"}
+    command = [binary, "layout-quality", "/dev/null", *source]
+    environment = os.environ | {
+        "BENCH_ALL_WINDOWS": "1",
+        "CODESTRAND_TRACE_PLANNING": "1",
+    }
     peak = 0.0
     done = False
     with log.open("w+", encoding="utf-8") as errors:
         started = time.monotonic()
-        process = subprocess.Popen(
-            [*command, repositories], stderr=errors, env=environment
-        )
+        process = subprocess.Popen(command, stderr=errors, env=environment)
         while process.poll() is None and time.monotonic() - started < RUN_SECONDS:
             status = Path(f"/proc/{process.pid}/status").read_text(encoding="utf-8")
             if found := re.search(r"VmHWM:\s+(\d+)", status):
@@ -87,6 +88,8 @@ def measure(binary: Path, repositories: Path, log: Path) -> dict[str, float] | N
     layout = r"build\.scheduled_layout_s"
     return {
         "plan_s": total(text, "total_s"),
+        "contributor_windows": len(re.findall(r"window=\d+ commits", text)),
+        "contributors_s": total(text, r"window=\d+ commits=\d+ passes=\d+ total_s"),
         "with_import_s": total(text, "load_plan_seconds"),
         "tiles_s": total(text, r"build\.plan_repositories\.plan_tiles_s"),
         "directories_s": total(text, layout) + total(text, "directory_plan_seconds"),
@@ -103,10 +106,10 @@ def main() -> None:
     data, work = sys.argv[1], Path(sys.argv[2])
     logs = work / "logs"
     logs.mkdir()
-    repositories = capture(data, work)
+    source = ["--repositories-file", str(capture(data, work)), *RANGES.get(data, [])]
     results: dict[str, list[dict[str, float]]] = {"base": [], "head": []}
     began = time.monotonic()
-    measure(work / "codestrand-base", repositories, logs / "warm-up.err")
+    measure(work / "codestrand-base", source, logs / "warm-up.err")
     longest = 0.0
     for index in range(ROUNDS):
         spent = time.monotonic() - began
@@ -115,7 +118,7 @@ def main() -> None:
             break
         for build in ("base", "head") if index % 2 == 0 else ("head", "base"):
             log = logs / f"{index}-{build}.err"
-            result = measure(work / f"codestrand-{build}", repositories, log)
+            result = measure(work / f"codestrand-{build}", source, log)
             fields = " ".join(f"{k}={v:.3f}" for k, v in (result or {}).items())
             print(f"RESULT data={data} round={index} build={build} {fields}")
             if result:

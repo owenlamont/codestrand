@@ -19,6 +19,18 @@ fn audit_shard(run: usize) -> bool {
 SKIP = "if !audit_shard({}) {{\n                return Ok(());\n            }}\n"
 PLAIN = "|history| {\n            history.replay(CI_TICK_LIMIT).map(drop)"
 VARIED = ".run(&cases, |case| {\n            let (events, labels, options, settled)"
+STREAM = "        Stream::start(\n            self,\n            all_events,\n"
+WHOLE = f"""        if std::env::var_os("BENCH_ALL_WINDOWS").is_some() {{
+            return self.run_windows(
+                &all_events,
+                options,
+                repositories,
+                seconds,
+                Vec::new(),
+                None,
+            );
+        }}
+{STREAM}"""
 REFITS = "let rows = solve(&jobs, width, &mut available, progress)?;"
 TIMED = f"""let started = std::time::Instant::now();
         {REFITS}
@@ -35,8 +47,10 @@ def replace(path: Path, old: str, new: str) -> None:
 def main() -> None:
     kind, checkout = sys.argv[1], Path(sys.argv[2])
     if kind == "time":
+        replace(checkout / "src/model/windows.rs", STREAM, WHOLE)
         refits = checkout / "src/layout/packing/refit/schedule.rs"
-        replace(refits, REFITS, TIMED)
+        if refits.exists():
+            replace(refits, REFITS, TIMED)
         return
     generated = checkout / "src/model/release_regressions/generated.rs"
     for run, anchor in enumerate((PLAIN, VARIED)):

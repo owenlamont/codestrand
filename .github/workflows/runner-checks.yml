@@ -95,7 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        data: [eight, toga, ruff]
+        data: [eight, toga, ruff, ruff-2022]
     env:
       DATA: ${{ matrix.data }}
     steps:
@@ -108,6 +108,7 @@ jobs:
         run: bash .bench/setup.sh
       - name: Build both revisions
         run: |
+          python3 .bench/patch.py time "$RUNNER_TEMP/base"
           python3 .bench/patch.py time "$RUNNER_TEMP/head"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
           for build in base head; do
