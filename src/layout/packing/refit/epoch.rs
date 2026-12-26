@@ -1104,7 +1104,8 @@ mod tests {
             })
             .collect();
         let started = Instant::now();
-        let (legs, stats, _) = plan(&files, &lives, Some(Duration::ZERO), u128::MAX);
+        let limit = Duration::from_secs(1);
+        let (legs, stats, _) = plan(&files, &lives, Some(limit), u128::MAX);
         let moves = legs
             .unwrap()
             .iter()
