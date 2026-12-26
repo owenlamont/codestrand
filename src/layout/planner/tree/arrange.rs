@@ -51,8 +51,9 @@ impl Search {
         const PART: f64 = 0.1;
         /// One start alone is often poor on a large tree.
         const LEAST: usize = 4;
-        /// Seconds a start takes four threads, fitted to trees of over ten directories.
-        /// Only roots, which every machine rounds alike.
+        /// The seconds that a start is held to take four threads, fitted to trees of over
+        /// ten directories; one that takes less shortens the wait and buys no more
+        /// starts. Only roots, which every machine rounds alike.
         const COST: f64 = 0.000_44;
         let (dirs, files) = (count(dirs), count(files + 1));
         let cost = COST * dirs * dirs.sqrt() / files.sqrt().sqrt();
