@@ -421,15 +421,16 @@ impl Planner<'_> {
             Some(f64::max(*now, 1.0))
         });
         let live: Vec<f64> = live.collect();
-        let aspect = |&tick: &usize| {
-            let tile = self.tiles.partition_point(|resize| resize.tick <= tick);
+        // Changes that share a row come at its start, so its last tile is the one it shows.
+        let aspect = |&end: &usize| {
+            let tile = self.tiles.partition_point(|resize| resize.tick < end);
             let target = Target {
                 tile: self.tiles[tile.max(1) - 1].tile,
                 ..self.target
             };
             f64::from(target.size().x / target.size().y).ln()
         };
-        let aspect: Vec<f64> = ticks[..n].iter().map(aspect).collect();
+        let aspect: Vec<f64> = ticks[1..].iter().map(aspect).collect();
         let seconds: Vec<f64> = ticks
             .windows(2)
             .map(|pair| (pair[1] - pair[0]).to_f64().expect("ticks") / 60.0)
@@ -913,6 +914,17 @@ mod tests {
         let least = (2_800..3_200).map(size).fold(f32::INFINITY, f32::min);
         let ends = size(2_800).min(size(3_200));
         assert!(least > 0.7 * ends, "{least} on the way, {ends} at the ends");
+    }
+
+    #[test]
+    fn a_tile_that_changes_twice_in_a_moment_gets_a_drawing_for_what_it_becomes() {
+        let tiles = [
+            resize(0, 0, Vec2::new(2.0, 1.0)),
+            resize(2_000, 2_000, Vec2::new(2.0, 1.01)),
+            resize(2_000, 2_006, Vec2::new(0.5, 2.0)),
+        ];
+        let (_, stats, _) = plan_on(&tiles, &FILES, &burst(0), None, u128::MAX);
+        assert_eq!(stats.drawings, 2);
     }
 
     #[test]
