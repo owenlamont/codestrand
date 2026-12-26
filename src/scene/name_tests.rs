@@ -406,13 +406,16 @@ fn an_emptied_directory_name_fades_with_its_edge() {
         let (view, _) = close_view(ground(dir.position), dir.scale);
         let mut names = names::Names::default();
         names.sample(&sim, &view);
-        let name = names.labels.iter().find(|label| label.text == "src/");
-        let opacity = name.map_or(0.0, |label| label.opacity);
-        if dir.has_landed_file {
-            let presence = sim.layout().edge_presence()[index];
-            assert!((opacity - presence).abs() < 0.002, "frame {frame}");
-            shown.push(opacity);
+        if !dir.has_landed_file {
+            continue;
         }
+        let presence = sim.layout().edge_presence()[index];
+        for labels in [&names.labels, &sim.labels()] {
+            let name = labels.iter().find(|label| label.text == "src/");
+            let opacity = name.map_or(0.0, |label| label.opacity);
+            assert!((opacity - presence).abs() < 0.002, "frame {frame}");
+        }
+        shown.push(presence);
     }
     assert!(shown.is_sorted_by(|a, b| a >= b && a - b < 0.05));
     assert!(shown[0] > 0.99 && shown[shown.len() - 1] < 0.02);

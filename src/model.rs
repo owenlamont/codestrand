@@ -2796,10 +2796,13 @@ impl Simulation {
                 current = layout.dir(ancestor).parent;
             }
         }
+        let presence = layout.edge_presence();
         let mut dirs: Vec<_> = layout
             .dirs()
             .filter(|(index, dir)| {
-                dir.depth > 0 && !permanent.contains(&Target::Dir(*index))
+                dir.depth > 0
+                    && presence[*index] > 0.0
+                    && !permanent.contains(&Target::Dir(*index))
             })
             .collect();
         dirs.sort_by_key(|&(index, dir)| {
@@ -2836,7 +2839,7 @@ impl Simulation {
                     text,
                     kind: LabelKind::Landmark,
                     scale,
-                    opacity: self.repository_effect(dir.repository).1,
+                    opacity: self.repository_effect(dir.repository).1 * presence[index],
                     priority: 0.0,
                 }
             })
@@ -2849,7 +2852,15 @@ impl Simulation {
                 if permanent.contains(&target) {
                     continue;
                 }
-                labels.extend(self.activity_label(target));
+                let shown = match target {
+                    Target::Dir(index) => presence[index],
+                    Target::File(_) => 1.0,
+                };
+                let label = self.activity_label(target).filter(|_| shown > 0.0);
+                labels.extend(label.map(|label| Label {
+                    opacity: label.opacity * shown,
+                    ..label
+                }));
             }
         }
         for avatar in &self.state.avatars {
