@@ -584,6 +584,17 @@ impl Planner<'_> {
                 .or_insert((life.from, life.until));
             *span = (span.0.min(life.from), span.1.max(life.until));
         }
+        // What `landing` has no seat for must have gone by the time the move lands.
+        let seated = |&(id, slot): &(usize, Option<usize>)| {
+            let cell = landing.cell(id);
+            cell.is_some_and(|c| slot.is_none_or(|slot| c.offset(slot).is_some()))
+        };
+        let goes = spans.iter().filter(|(seat, _)| !seated(seat));
+        let clear = goes.map(|(_, span)| span.1.saturating_add(1)).max();
+        let clear = clear.unwrap_or(0);
+        if clear > latest {
+            return None;
+        }
         // The ticks after `depart` between which each file shows.
         let live = |depart: usize| -> Vec<Vec<[f32; 2]>> {
             let after =
@@ -622,7 +633,8 @@ impl Planner<'_> {
             way.rooms(&flights, ticks, arrives)
         });
         let depart = self.depart(epoch.start, &rooms, &way);
-        let depart = depart.max(earliest).min(latest - ticks);
+        let earliest_landing = clear.max(earliest + ticks);
+        let depart = depart.max(earliest_landing - ticks).min(latest - ticks);
         if depart > earliest {
             // Leaving later changes who is shown on the way.
             (cost, flights) = way.over(ticks, &live(depart), deadline);
@@ -901,6 +913,26 @@ mod tests {
         let least = (2_800..3_200).map(size).fold(f32::INFINITY, f32::min);
         let ends = size(2_800).min(size(3_200));
         assert!(least > 0.7 * ends, "{least} on the way, {ends} at the ends");
+    }
+
+    #[test]
+    fn a_file_keeps_its_seat_until_it_has_gone_as_the_tile_changes() {
+        let tiles = [
+            resize(0, 0, Vec2::new(2.0, 0.5)),
+            resize(1_000, 1_240, Vec2::new(0.5, 2.0)),
+        ];
+        // Two bursts close together leave little time to move once the first files go.
+        for gone in (1_180..1_240).step_by(10) {
+            let mut lives = burst(1_240);
+            for id in [1, 2, 3] {
+                lives.extend((1..4).map(|k| life(id, Some(k), 0, gone)));
+                lives.extend((4..20).map(|k| life(id, Some(k), 1_240, END)));
+                lives.extend((20..300).map(|k| life(id, Some(k), 1_350, END)));
+            }
+            let (legs, _, _) = plan_on(&tiles, &FILES, &lives, None, u128::MAX);
+            let landed = legs.unwrap().iter().any(|leg| leg.flights.is_some());
+            assert!(landed, "no move with files gone at {gone}");
+        }
     }
 
     #[test]
