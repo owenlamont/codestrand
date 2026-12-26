@@ -215,11 +215,12 @@ impl Planner<'_> {
         if self.tiles.is_empty() {
             return Ok(Vec::new());
         }
+        // The first change pays for the choice of all of them.
+        let mut started = Instant::now();
         let mut opens = self.spans(born);
         opens.push(self.exit);
         let mut journey: Option<Journey> = None;
         for window in opens.windows(2) {
-            let started = Instant::now();
             let mut cut = false;
             let deadline = self.limit.map(|limit| started + limit);
             let mut from = window[0];
@@ -242,6 +243,7 @@ impl Planner<'_> {
             }
             stats.timed += usize::from(cut || expired(deadline));
             stats.slowest = stats.slowest.max(started.elapsed());
+            started = Instant::now();
             done(window[1] - window[0]);
             let retained = journey.as_ref().map_or(0, |journey| journey.track.bytes());
             if retained > self.bytes {
@@ -308,6 +310,8 @@ impl Planner<'_> {
     /// tile changes there, when files lose the least size. Tick by tick, it takes the
     /// first of `rooms` before `start` and the second from then on.
     fn depart(&self, start: usize, rooms: &[Vec<Room>; 2], way: &Move<'_>) -> usize {
+        // Bounds the work on a slow change; at the usual speed every tick is tried.
+        const TRIES: usize = 256;
         let ticks = rooms[0].len() - 1;
         let resize = self.tiles.windows(2).find(|pair| {
             pair[1].start <= start && start <= pair[1].tick + Pace::least()
@@ -317,7 +321,9 @@ impl Planner<'_> {
         };
         let sides = [before, after].map(|resize| (resize.tile.low, resize.tile.high));
         let first = after.start.saturating_sub(ticks);
+        let every = (after.tick - first).div_ceil(TRIES).max(1);
         let targets: Vec<_> = (first..=after.tick + ticks)
+            .step_by(every)
             .map(|tick| {
                 // History can stand still while a tile changes.
                 let changed = if tick < after.start {
@@ -335,7 +341,7 @@ impl Planner<'_> {
             .collect();
         let lost = |depart: usize| -> f32 {
             let each = targets.iter().enumerate().map(|(index, target)| {
-                let tick = first + index;
+                let tick = first + index * every;
                 let gone = tick.saturating_sub(depart).min(ticks);
                 let rooms = &rooms[usize::from(tick >= start)];
                 let scale = way.scale(timing::progress(gone, ticks));
@@ -343,7 +349,7 @@ impl Planner<'_> {
             });
             each.sum()
         };
-        let departs = first..=after.tick;
+        let departs = (first..=after.tick).step_by(every);
         let least = departs.min_by(|&a, &b| lost(a).total_cmp(&lost(b)));
         least.expect("a tick to leave at")
     }
@@ -915,6 +921,18 @@ mod tests {
         let limit = Duration::from_millis(100);
         let (_, stats, _) = plan(&files, &lives, Some(limit), u128::MAX);
         assert_eq!(stats.timed, 1, "{stats}");
+    }
+
+    #[test]
+    fn a_long_tile_change_takes_little_time_to_plan() {
+        let tiles = [
+            resize(0, 0, Vec2::new(2.0, 0.5)),
+            resize(500, 7_500, Vec2::new(0.5, 2.0)),
+        ];
+        let started = Instant::now();
+        let (legs, ..) = plan_on(&tiles, &FILES, &burst(0), None, u128::MAX);
+        assert!(legs.unwrap().iter().any(|leg| leg.flights.is_some()));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
