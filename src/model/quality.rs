@@ -570,23 +570,20 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn cross_tree_rename_keeps_ownership_during_the_new_arrival() {
+    fn clearance_detects_cross_tree_transit() {
         let mut layout = crate::layout::Layout::planned_paths(&["a/file", "z/file"], 0);
         layout.add("a/file", 0.0, 0);
         layout.add("z/file", 0.0, 0);
         layout.settle(120, 1.0 / 60.0);
-        let clear = FileClearance::measure(&layout, false);
-        assert_eq!(clear.foreign_pair_ticks, 0);
-        assert_eq!(clear.outside_own_ticks, 0);
         layout.rename("a/file", "z/moved", 0);
-        layout.step(1.0 / 60.0);
-
-        let transit = FileClearance::measure(&layout, false);
-        assert_eq!(transit.foreign_pair_ticks, 0);
-        assert_eq!(transit.outside_own_ticks, 0);
-        let visible = FileClearance::measure(&layout, true);
-        assert_eq!(visible.foreign_pair_ticks, 0);
-        assert_eq!(visible.outside_own_ticks, 0);
+        for (ticks, crosses) in [(1, true), (180, false)] {
+            for _ in 0..ticks {
+                layout.step(1.0 / 60.0);
+            }
+            let transit = FileClearance::measure(&layout, true);
+            assert_eq!(transit.foreign_pair_ticks > 0, crosses);
+            assert_eq!(transit.outside_own_ticks > 0, crosses);
+        }
     }
 
     #[test]

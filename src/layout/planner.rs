@@ -292,14 +292,16 @@ mod probes {
         )
     }
 
-    pub(super) fn assert_separated(sim: &Simulation) {
+    /// Whether the tree stands still, and so its directories are clear of each other.
+    pub(super) fn assert_separated(sim: &Simulation) -> bool {
+        if sim.flies(0) {
+            return false;
+        }
         let dirs: Vec<_> = sim.layout().dirs().collect();
         for (index, (_, a)) in dirs.iter().enumerate() {
             for (_, b) in &dirs[index + 1..] {
                 assert!(
-                    sim.flies(0)
-                        || a.position.distance(b.position) + 0.0001
-                            >= a.radius() + b.radius(),
+                    a.position.distance(b.position) + 0.0001 >= a.radius() + b.radius(),
                     "{} overlaps {} at {}",
                     a.path,
                     b.path,
@@ -307,6 +309,7 @@ mod probes {
                 );
             }
         }
+        true
     }
 
     fn audit(_name: &str, events: Vec<Event>, ticks: u32) {
@@ -317,16 +320,20 @@ mod probes {
             &Mappings::default(),
         );
         let mut previous = std::collections::BTreeMap::new();
+        let mut settled = 0;
         for _ in 0..ticks {
             sim.tick_layout();
-            assert_separated(&sim);
+            let still = assert_separated(&sim);
+            settled += u32::from(still);
             for (id, file) in sim.layout().files() {
                 if file.presence == 0.0 {
-                    previous.remove(&id);
+                    let gone = previous.remove(&id).is_none()
+                        || file.state == crate::layout::Presence::Leaving;
+                    assert!(gone, "{} vanished at {}", file.path, sim.seconds());
                 } else if let Some(before) = previous.insert(id, file.local_position) {
                     assert!(file.local_position.distance(before) <= sim.step(0));
                 }
-                if sim.flies(0) {
+                if !still || sim.layout().glide(id).is_some() {
                     continue;
                 }
                 let own = sim.layout().dir(file.dir);
@@ -348,6 +355,7 @@ mod probes {
                 }
             }
         }
+        assert!(settled > 0, "the tree never stood still");
     }
     fn files(prefix: &str, n: usize, kind: &Kind) -> Vec<(String, Kind)> {
         (0..n)
@@ -468,16 +476,18 @@ mod rate_probe {
             );
             sim.change_rate(factor);
             let ticks = u32::try_from(sim.end_tick()).unwrap();
-            for _ in 0..ticks {
+            let settled = (0..ticks).filter(|_| {
                 sim.tick_layout();
-                super::probes::assert_separated(&sim);
-            }
+                super::probes::assert_separated(&sim)
+            });
+            assert!(settled.count() > 0);
             sim.restart();
             let ticks = u32::try_from(sim.end_tick()).unwrap();
-            for _ in 0..ticks {
+            let settled = (0..ticks).filter(|_| {
                 sim.tick_layout();
-                super::probes::assert_separated(&sim);
-            }
+                super::probes::assert_separated(&sim)
+            });
+            assert!(settled.count() > 0);
         }
     }
 }

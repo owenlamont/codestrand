@@ -17,6 +17,7 @@ struct DirectoryFrame {
 #[derive(Default)]
 pub(super) struct DirectoryAudit {
     previous: Vec<DirectoryFrame>,
+    pub(super) settled_files: usize,
 }
 
 fn frames(sim: &Simulation) -> Vec<DirectoryFrame> {
@@ -46,7 +47,7 @@ impl DirectoryAudit {
         freeze_transport: bool,
     ) -> Result<(usize, usize, usize), proptest::test_runner::TestCaseError> {
         let layout = sim.layout();
-        audit_cells(sim)?;
+        self.settled_files += audit_cells(sim)?;
         let mut current = frames(sim);
         if freeze_transport {
             self.freeze_transport(sim, previous_tiles, &mut current);
@@ -163,11 +164,16 @@ impl DirectoryAudit {
 /// directories can move the ownership margin by.
 const PLACEMENT_ULPS: f64 = 8.0;
 
-fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseError> {
+/// Judges each settled file against each other directory of its repository, and counts
+/// those files.
+fn audit_cells(
+    sim: &Simulation,
+) -> Result<usize, proptest::test_runner::TestCaseError> {
     let layout = sim.layout();
     let cores = crate::scene::core_radii(layout, sim.field_space().scale());
     let mut widths = vec![None; layout.repositories.len()];
     let tick = sim.state.tick;
+    let mut settled = 0;
     for (id, file) in layout.files() {
         let owner = layout.dir(file.dir);
         if owner.scale <= 0.0 {
@@ -182,9 +188,10 @@ fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseEr
             "tick {}: different file sizes in one tile",
             tick
         );
-        if sim.flies(owner.repository) {
+        if sim.flies(owner.repository) || layout.glide(id).is_some() {
             continue;
         }
+        settled += 1;
         let centre = file.position.as_dvec2();
         let own = owner.position.as_dvec2();
         let half = f64::from(width) * 0.5;
@@ -226,7 +233,7 @@ fn audit_cells(sim: &Simulation) -> Result<(), proptest::test_runner::TestCaseEr
             );
         }
     }
-    Ok(())
+    Ok(settled)
 }
 fn audit_footprints(
     sim: &Simulation,

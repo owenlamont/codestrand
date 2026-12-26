@@ -10,7 +10,7 @@ use crate::{
     progress::{Progress, Stage},
     tile_planner::Error,
 };
-use std::{sync::Arc, time::Duration};
+use std::{ops::Range, sync::Arc, time::Duration};
 
 /// Each repository's legs, in time order and without a gap, or none where it never
 /// shows.
@@ -26,6 +26,9 @@ impl Tracks {
             if let Some(leg) = legs.get(legs.partition_point(|leg| leg.end <= tick)) {
                 leg.apply(layout, tick, files);
             }
+        }
+        if files {
+            layout.glide_files();
         }
     }
 }
@@ -81,6 +84,46 @@ impl Resize {
 
         Some(targets)
     }
+
+    /// The area of the tile that makes the changes `tiles`, and the part of `ticks` that
+    /// has it. A change counts from its start.
+    fn areas(
+        tiles: &[Self],
+        ticks: Range<usize>,
+    ) -> impl Iterator<Item = (Range<usize>, f64)> {
+        let ends = tiles.iter().skip(1).map(|resize| resize.start);
+        let ends = ends.chain([usize::MAX]);
+        tiles.iter().zip(ends).filter_map(move |(resize, end)| {
+            let shown = resize.start.max(ticks.start)..end.min(ticks.end);
+            let size = resize.tile.high - resize.tile.low;
+            (!shown.is_empty()).then(|| (shown, f64::from(size.element_product())))
+        })
+    }
+}
+
+/// The area of all tiles on show at each tick.
+pub(super) struct Field(Vec<f64>);
+
+impl Field {
+    /// For the changes of each tile and the tick from which it goes, up to `end`.
+    pub(super) fn new(tiles: &[(&[Resize], usize)], end: usize) -> Self {
+        let mut areas = vec![0.0; end];
+        for (tiles, exit) in tiles {
+            for (ticks, area) in Resize::areas(tiles, 0..*exit) {
+                for all in &mut areas[ticks] {
+                    *all += area;
+                }
+            }
+        }
+        Self(areas)
+    }
+
+    /// The seconds of `ticks`, each by the share that the tile of `tiles` has of all.
+    pub(super) fn attention(&self, tiles: &[Resize], ticks: Range<usize>) -> f64 {
+        let shares = Resize::areas(tiles, ticks)
+            .flat_map(|(ticks, area)| self.0[ticks].iter().map(move |all| area / all));
+        shares.sum::<f64>() * f64::from(crate::model::tick_seconds())
+    }
 }
 
 struct Job<'a> {
@@ -102,9 +145,8 @@ fn solve(
     for &Job { repo, planner } in jobs {
         let scratch = planner.scratch();
         let planner = Planner {
-            bytes: available.checked_sub(scratch).ok_or(Error::MemoryLimit {
-                source_tick: 0,
-                retained: scratch,
+            bytes: available.checked_sub(scratch).ok_or(Error::WorkingMemory {
+                needed: scratch,
                 limit: *available,
             })?,
             ..planner
@@ -210,7 +252,9 @@ impl Packing {
             limit: memory,
         })?;
         let granted = available;
-        let jobs = self.jobs((survey, &targets), layout, geometry, (search, limit));
+        let field = self.shown_areas(&targets);
+        let shown = (survey, &targets[..], &field);
+        let jobs = self.jobs(shown, layout, geometry, (search, limit));
         let rows = solve(&jobs, width, &mut available, progress)?;
         if rows.iter().any(|legs| !legs.is_empty()) {
             self.show(rows, granted - available);
@@ -218,9 +262,28 @@ impl Packing {
         Ok(())
     }
 
+    /// The tick from which `repository` leaves.
+    fn exit(&self, repository: usize) -> usize {
+        let end = self.inputs.len();
+        let exit = self.exits.get(repository).copied().flatten();
+        exit.map_or(end, |exit| {
+            usize::try_from(exit.start)
+                .expect("bounded archive")
+                .min(end)
+        })
+    }
+
+    fn shown_areas(&self, targets: &[Vec<Resize>]) -> Field {
+        let rows = targets.iter().enumerate();
+        let rows: Vec<_> = rows
+            .map(|(repo, tiles)| (&tiles[..], self.exit(repo)))
+            .collect();
+        Field::new(&rows, self.inputs.len())
+    }
+
     fn jobs<'a>(
         &self,
-        (survey, targets): (&'a Survey, &'a [Vec<Resize>]),
+        (survey, targets, field): (&'a Survey, &'a [Vec<Resize>], &'a Field),
         layout: &'a Layout,
         geometry: crate::theme::Geometry,
         (search, limit): (Search, Option<Duration>),
@@ -229,10 +292,6 @@ impl Packing {
         let rows = survey.lives.iter().zip(targets).enumerate();
         rows.filter(|(_, (lives, tiles))| !lives.is_empty() && !tiles.is_empty())
             .map(|(repo, (lives, tiles))| {
-                let exit = self.exits.get(repo).copied().flatten();
-                let exit = exit.map_or(end, |exit| {
-                    usize::try_from(exit.start).expect("bounded archive")
-                });
                 let first = lives.iter().map(|life| life.from).min().unwrap_or(0);
                 let target = Target::new(
                     tiles[0].tile,
@@ -244,9 +303,10 @@ impl Packing {
                     layout,
                     lives,
                     tiles,
+                    field,
                     target,
                     end,
-                    exit: exit.min(end),
+                    exit: self.exit(repo),
                     limit,
                     search,
                     bytes: 0,
@@ -281,6 +341,37 @@ impl Packing {
 mod tests {
     use super::*;
     use crate::layout::packing::{RepositoryRegion, Vec2, outline};
+    use num_traits::ToPrimitive;
+
+    #[test]
+    fn every_second_is_shared_out_once_among_the_tiles_on_show() {
+        let end = 600;
+        let changes = |i: usize| -> Vec<_> {
+            let resize = |start: usize| Resize {
+                start,
+                tick: start + 20,
+                tile: Tile {
+                    low: Vec2::ZERO,
+                    high: Vec2::new(1.0 + (start + i).to_f32().unwrap(), 2.0),
+                },
+            };
+            [0, 7 * i + 1, 9 * i + 2].map(resize).into()
+        };
+        for tiles in [1, 9, 40] {
+            let rows: Vec<_> = (0..tiles).map(|i| (changes(i), end - 5 * i)).collect();
+            let each: Vec<_> =
+                rows.iter().map(|(row, exit)| (&row[..], *exit)).collect();
+            let field = Field::new(&each, end);
+            let spans = |&(row, exit): &(&[Resize], usize)| {
+                let half = [0..exit / 2, exit / 2..exit];
+                half.map(|span| field.attention(row, span))
+                    .iter()
+                    .sum::<f64>()
+            };
+            let all: f64 = each.iter().map(spans).sum();
+            assert!((all - 10.0).abs() < 1e-3, "{all} of 10 seconds");
+        }
+    }
 
     #[test]
     fn each_tile_changes_only_during_its_own_motions() {

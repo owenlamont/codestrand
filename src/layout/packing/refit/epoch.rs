@@ -3,7 +3,7 @@ use super::{
     Cell, Pose, Room, Slots, Target, Vec2,
     flight::{self, Flight, Move},
     history::{Life, Roster},
-    schedule::Resize,
+    schedule::{Field, Resize},
     seats,
     track::{self, Leg, Mark, Track},
 };
@@ -79,6 +79,7 @@ pub(super) struct Planner<'a> {
     pub(super) layout: &'a Layout,
     pub(super) lives: &'a [Life],
     pub(super) tiles: &'a [Resize],
+    pub(super) field: &'a Field,
     /// Fits a pose to a tile, whose own tile is not used.
     pub(super) target: Target,
     /// The first tick after playback.
@@ -173,30 +174,19 @@ impl Scene {
         Some(self.pose(cells.iter().map(|cell| cell.point), offsets, held.scale))
     }
 
-    /// `arrangement` brought nearest `held`, each file of which keeps its slot.
-    fn goal(
-        &self,
-        arrangement: Arrangement,
-        held: Option<&Pose>,
-        deadline: Option<Instant>,
-    ) -> Pose {
-        let Some(held) = held else {
-            let offsets = arrangement.slots.into_iter().map(Vec::into).collect();
-            return self.pose(arrangement.points.into_iter(), offsets, 1.0);
-        };
-        let cells = self.cells(held);
-        let offsets = arrangement
-            .slots
-            .iter()
-            .zip(&cells)
-            .zip(&self.roster.0)
-            .map(|((offers, cell), (_, slots))| {
-                let known: Vec<_> =
-                    slots.iter().map(|&s| cell.as_ref()?.offset(s)).collect();
-                seats::matched(&known, offers, deadline)
-            })
-            .collect();
+    fn goal(&self, arrangement: Arrangement) -> Pose {
+        let offsets = arrangement.slots.into_iter().map(Vec::into).collect();
         self.pose(arrangement.points.into_iter(), offsets, 1.0)
+    }
+
+    /// Gives each file of `pose` the place in its directory nearest to where `held` has it.
+    fn seat(&self, pose: &mut Pose, held: &Pose, deadline: Option<Instant>) {
+        let cells = pose.cells.iter_mut().zip(self.cells(held));
+        for ((cell, before), (_, slots)) in cells.zip(&self.roster.0) {
+            let known = slots.iter().map(|&slot| before?.offset(slot));
+            let known: Vec<_> = known.collect();
+            cell.offsets = seats::matched(&known, &cell.offsets, deadline);
+        }
     }
 }
 
@@ -215,16 +205,23 @@ impl Planner<'_> {
         if self.tiles.is_empty() {
             return Ok(Vec::new());
         }
+        // The first change pays for the choice of all of them.
+        let mut started = Instant::now();
         let mut opens = self.spans(born);
         opens.push(self.exit);
         let mut journey: Option<Journey> = None;
         for window in opens.windows(2) {
-            let started = Instant::now();
+            let mut cut = false;
             let deadline = self.limit.map(|limit| started + limit);
             let mut from = window[0];
             // A move that does not fit in the time before a span takes the span before
             // that in, and so on back to the opening.
-            while !self.enter(&mut journey, self.epoch(from, window[1]), deadline) {
+            while !self.enter(
+                &mut journey,
+                self.epoch(from, window[1]),
+                deadline,
+                &mut cut,
+            ) {
                 let mut before = journey.expect("the opening always fits");
                 let last = before.past.pop().expect("an epoch before");
                 stats.merged += 1;
@@ -234,8 +231,9 @@ impl Planner<'_> {
                     past: before.past,
                 });
             }
-            stats.timed += usize::from(expired(deadline));
+            stats.timed += usize::from(cut || expired(deadline));
             stats.slowest = stats.slowest.max(started.elapsed());
+            started = Instant::now();
             done(window[1] - window[0]);
             let retained = journey.as_ref().map_or(0, |journey| journey.track.bytes());
             if retained > self.bytes {
@@ -302,6 +300,8 @@ impl Planner<'_> {
     /// tile changes there, when files lose the least size. Tick by tick, it takes the
     /// first of `rooms` before `start` and the second from then on.
     fn depart(&self, start: usize, rooms: &[Vec<Room>; 2], way: &Move<'_>) -> usize {
+        // Bounds the work on a slow change; at the usual speed every tick is tried.
+        const TRIES: usize = 256;
         let ticks = rooms[0].len() - 1;
         let resize = self.tiles.windows(2).find(|pair| {
             pair[1].start <= start && start <= pair[1].tick + Pace::least()
@@ -311,7 +311,9 @@ impl Planner<'_> {
         };
         let sides = [before, after].map(|resize| (resize.tile.low, resize.tile.high));
         let first = after.start.saturating_sub(ticks);
+        let every = (after.tick - first).div_ceil(TRIES).max(1);
         let targets: Vec<_> = (first..=after.tick + ticks)
+            .step_by(every)
             .map(|tick| {
                 // History can stand still while a tile changes.
                 let changed = if tick < after.start {
@@ -329,7 +331,7 @@ impl Planner<'_> {
             .collect();
         let lost = |depart: usize| -> f32 {
             let each = targets.iter().enumerate().map(|(index, target)| {
-                let tick = first + index;
+                let tick = first + index * every;
                 let gone = tick.saturating_sub(depart).min(ticks);
                 let rooms = &rooms[usize::from(tick >= start)];
                 let scale = way.scale(timing::progress(gone, ticks));
@@ -337,7 +339,7 @@ impl Planner<'_> {
             });
             each.sum()
         };
-        let departs = first..=after.tick;
+        let departs = (first..=after.tick).step_by(every);
         let least = departs.min_by(|&a, &b| lost(a).total_cmp(&lost(b)));
         least.expect("a tick to leave at")
     }
@@ -451,12 +453,14 @@ impl Planner<'_> {
         begin.max(track.landed + track::ramp())..latest
     }
 
-    /// Draws what `epoch` shows and moves there. False when no move is short enough.
+    /// Draws what `epoch` shows and moves there. False when no move is short enough. Sets
+    /// `cut` when the time for a search in it runs out.
     fn enter(
         &self,
         journey: &mut Option<Journey>,
         epoch: Epoch,
         deadline: Option<Instant>,
+        cut: &mut bool,
     ) -> bool {
         if let Some(Journey { track, .. }) = journey {
             let begin = epoch.start.saturating_sub(LEAD);
@@ -478,17 +482,24 @@ impl Planner<'_> {
             counts: &scene.counts,
             aspect: scene.aspect(),
             deadline: left.map(|left| now + left.mul_f32(DRAWING)),
-            search: self.search,
+            search: self.search.shared(
+                self.field.attention(self.tiles, epoch.start..epoch.stop),
+                scene.counts.len(),
+                scene.counts.iter().sum(),
+            ),
         };
         let points = points.filter(|points| points.iter().any(Option::is_some));
-        let goals = branches.drawn(points.as_deref()).into_iter().map(|found| {
-            let pose = scene.goal(found, held.as_deref(), deadline);
+        let drawn = branches.drawn(points.as_deref());
+        // One directory has nothing to search for.
+        let searched = scene.counts.len() > 1;
+        *cut |= searched && expired(branches.deadline);
+        let goals = drawn.into_iter().map(|found| {
+            let pose = scene.goal(found);
             (scene.target.glyph(&pose), pose)
         });
         let goals: Vec<_> = goals.collect();
         let best = goals.iter().map(|goal| goal.0).fold(0.0, f32::max);
-        // One directory has nothing to search for.
-        let plain = scene.counts.len() > 1 && goals.len() == 1;
+        let plain = searched && goals.len() == 1;
         let Some((journey, held)) = journey.as_mut().zip(held) else {
             let largest = goals.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));
             let (_, pose) = largest.expect("a drawing of any tree");
@@ -517,9 +528,10 @@ impl Planner<'_> {
             (lasts * loss, pose, false)
         });
         let to = to.chain(kept).min_by(|a, b| a.0.total_cmp(&b.0));
-        let (_, to, plain) = to.expect("a drawing of any tree");
+        let (_, mut to, plain) = to.expect("a drawing of any tree");
+        scene.seat(&mut to, &held, deadline);
         let before = Some(journey.track.mark());
-        let flies = self.fly(&mut journey.track, epoch, to, deadline);
+        let flies = self.fly(&mut journey.track, epoch, to, deadline, cut);
         if flies {
             journey.past.push(Entry {
                 start: epoch.start,
@@ -538,6 +550,7 @@ impl Planner<'_> {
         epoch: Epoch,
         landing: Pose,
         deadline: Option<Instant>,
+        cut: &mut bool,
     ) -> bool {
         let early = epoch.start.saturating_sub(LEAD).max(track.landed);
         let gone = self.lives.iter().map(|life| life.until.saturating_add(1));
@@ -551,7 +564,7 @@ impl Planner<'_> {
             let share = |end: Instant| now + end.saturating_duration_since(now) / left;
             let deadline = deadline.map(share);
             left -= 1;
-            self.trip(track, epoch, &landing, begin, deadline)
+            self.trip(track, epoch, &landing, begin, deadline, cut)
         });
         let Some(trip) = trips.min_by(|a, b| a.cost.total_cmp(&b.cost)) else {
             return false;
@@ -569,6 +582,7 @@ impl Planner<'_> {
         landing: &Pose,
         begin: usize,
         deadline: Option<Instant>,
+        cut: &mut bool,
     ) -> Option<Trip> {
         let shown = Roster::during(self.lives, begin..=epoch.until - 1);
         let to = landing.carrying(&track.pose, &shown);
@@ -621,8 +635,9 @@ impl Planner<'_> {
         let now = Instant::now();
         let half = deadline.map(|end| now + end.saturating_duration_since(now) / 2);
         let most = latest.saturating_sub(earliest);
-        let (mut cost, mut flights, ticks) =
-            way.planned(&live(earliest), most, half)?;
+        let planned = way.planned(&live(earliest), most, half);
+        *cut |= expired(half);
+        let (mut cost, mut flights, ticks) = planned?;
         let arrival = |i: usize, k: Option<usize>| {
             let cell = &to.cells[i];
             let slot = k.map(|k| cell.slots.index(k));
@@ -639,6 +654,7 @@ impl Planner<'_> {
         if depart > earliest {
             // Leaving later changes who is shown on the way.
             (cost, flights) = way.over(ticks, &live(depart), deadline);
+            *cut |= expired(deadline);
         }
         Some(Trip {
             cost,
@@ -741,6 +757,7 @@ impl Pose {
             layout,
             lives: &lives,
             tiles: &tiles,
+            field: &Field::new(&[(&tiles, 2 * TURN)], 2 * TURN),
             target: Target::new(tiles[0].tile, false, geometry, geometry.file_max.y),
             end: 2 * TURN,
             exit: 2 * TURN,
@@ -777,6 +794,29 @@ mod tests {
         })
     }
 
+    /// Whether no two files of a directory that `leg` finds there would have a shorter way
+    /// with each other's seat.
+    fn goes_straight(leg: &Leg, lives: &[Life]) -> bool {
+        let there = Roster::during(lives, leg.start..=leg.start);
+        leg.from.cells.iter().all(|from| {
+            let Some(to) = leg.to.cell(from.id) else {
+                return true;
+            };
+            let slots = there.0.iter().filter(|(id, _)| *id == from.id);
+            let ways = slots
+                .flat_map(|(_, slots)| slots)
+                .filter_map(|&slot| Some((from.offset(slot)?, to.offset(slot)?)));
+            let ways: Vec<(Vec2, Vec2)> = ways.collect();
+            ways.iter().enumerate().all(|(i, (a, to_a))| {
+                ways[i + 1..].iter().all(|(b, to_b)| {
+                    let crossed = a.distance_squared(*to_b) + b.distance_squared(*to_a);
+                    let own = a.distance_squared(*to_a) + b.distance_squared(*to_b);
+                    own <= crossed + 1e-3
+                })
+            })
+        })
+    }
+
     /// The legs for `lives` of the directories that hold `files` on one small tile.
     fn plan(
         files: &[&str],
@@ -808,6 +848,7 @@ mod tests {
             layout: &Layout::planned_paths(files, 0),
             lives,
             tiles,
+            field: &Field::new(&[(tiles, END)], END),
             target,
             end: END,
             exit: END,
@@ -825,6 +866,11 @@ mod tests {
             for leg in legs {
                 let shown = Roster::during(lives, leg.start..=leg.end - 1);
                 assert!(seats(&leg.from, &shown) && seats(&leg.to, &shown));
+                assert!(
+                    limit.is_some() || goes_straight(leg, lives),
+                    "{}",
+                    leg.start
+                );
             }
         }
         (legs, stats, target)
@@ -885,6 +931,44 @@ mod tests {
         assert!(stats.timed > 0);
         assert_eq!(stats.plain, [0, 700]);
         assert!(0.0 < hurried && hurried < free, "{hurried} against {free}");
+    }
+
+    #[test]
+    fn a_search_that_stops_for_the_move_counts_as_cut_short() {
+        let files: Vec<_> = (0..400).map(|i| format!("{}/{i}/f", i % 20)).collect();
+        let files: Vec<_> = files.iter().map(String::as_str).collect();
+        let layout = Layout::planned_paths(&files, 0);
+        let slots = |id: usize| (layout.dirs[id].depth == 2).then_some(Some(0));
+        let lives: Vec<_> = (0..layout.dirs.len())
+            .flat_map(|id| std::iter::once(None).chain(slots(id)).map(move |s| (id, s)))
+            .map(|(id, slot)| life(id, slot, 0, END))
+            .collect();
+        let limit = Duration::from_millis(100);
+        let (_, stats, _) = plan(&files, &lives, Some(limit), u128::MAX);
+        assert_eq!(stats.timed, 1, "{stats}");
+    }
+
+    #[test]
+    fn files_go_straight_to_a_drawing_that_is_turned_over() {
+        let mut lives = vec![life(0, None, 0, END), life(0, Some(0), 0, END)];
+        for (dir, files, from) in [(1, 6, 0), (2, 12, 2_000)] {
+            let rows = std::iter::once(None).chain((0..files).map(Some));
+            lives.extend(rows.map(|slot| life(dir, slot, from, END)));
+        }
+        let (legs, ..) = plan(&["r", "a/f", "b/f"], &lives, None, u128::MAX);
+        assert!(legs.unwrap().iter().any(|leg| leg.flights.is_some()));
+    }
+
+    #[test]
+    fn a_long_tile_change_takes_little_time_to_plan() {
+        let tiles = [
+            resize(0, 0, Vec2::new(2.0, 0.5)),
+            resize(500, 7_500, Vec2::new(0.5, 2.0)),
+        ];
+        let started = Instant::now();
+        let (legs, ..) = plan_on(&tiles, &FILES, &burst(0), None, u128::MAX);
+        assert!(legs.unwrap().iter().any(|leg| leg.flights.is_some()));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
@@ -1056,7 +1140,8 @@ mod tests {
             })
             .collect();
         let started = Instant::now();
-        let (legs, stats, _) = plan(&files, &lives, Some(Duration::ZERO), u128::MAX);
+        let limit = Duration::from_secs(1);
+        let (legs, stats, _) = plan(&files, &lives, Some(limit), u128::MAX);
         let moves = legs
             .unwrap()
             .iter()

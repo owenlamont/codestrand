@@ -353,7 +353,7 @@ macOS discovers installed fonts through CoreText and Library/Fonts directories.
 | `,` / `.` | Previous or next theme |
 | W / S | Move forward / backward along camera aim; release contributor follow |
 | A / D | Strafe left / right horizontally relative to yaw; release contributor follow |
-| Right drag (released) | Orbit with world-Y yaw and pitch clamped to Â±90Â° |
+| Right drag (released) | Orbit with world-Y yaw and pitch clamped to ±90° |
 | Scroll wheel | Zoom; scroll the preset list when over the Display tab |
 | Tab | Follow or cycle visible contributors |
 | Space | Restore the fit-to-scene camera over half a second |
@@ -377,14 +377,14 @@ while playback continues. Export uses the command-line options.
 
 The Display tab has a scrollable preset list with a draggable scrollbar. Monitor native
 is first; other choices are grouped by aspect ratio, then ascending pixel size.
-Ratios use conventional display names: 3440Ã—1440 is labelled 21:9.
+Ratios use conventional display names: 3440×1440 is labelled 21:9.
 
 | Aspect | Presets (physical pixels) |
 | --- | --- |
-| 16:9 | 1280Ã—720, 1600Ã—900, 1920Ã—1080, 2560Ã—1440, 3840Ã—2160 |
-| 16:10 | 1280Ã—800, 1920Ã—1200, 2560Ã—1600 |
-| 21:9 | 2560Ã—1080, 3440Ã—1440, 3840Ã—1600 |
-| 32:9 | 3840Ã—1080, 5120Ã—1440 |
+| 16:9 | 1280×720, 1600×900, 1920×1080, 2560×1440, 3840×2160 |
+| 16:10 | 1280×800, 1920×1200, 2560×1600 |
+| 21:9 | 2560×1080, 3440×1440, 3840×1600 |
+| 32:9 | 3840×1080, 5120×1440 |
 
 Choices exceeding either dimension of the current monitor are greyed out with a reason
 and cannot be selected. Windowed choices resize the window after restoring normal
@@ -400,7 +400,7 @@ settings are open; mouse wheel input over the panel scrolls instead of zooming.
 The default camera looks straight down at the centre of the repository tile area.
 Repository tiles fit inside a fixed rectangle in world coordinates. Preview stores
 yaw and pitch explicitly, with no roll. Yaw rotates about world Y. Pitch rotates
-about the camera's local right axis and clamps to âˆ’90Â° through +90Â°, inclusive.
+about the camera's local right axis and clamps to −90° through +90°, inclusive.
 The camera can look exactly straight down or up. Yaw still rotates the view at either
 pole.
 Camera up never opposes world up. The eye stays at least 1.2 world units above the plane,
@@ -416,20 +416,21 @@ and follow orbit use the same yaw and pitch limits. At the floor, free orbit tur
 the eye instead of crossing the plane; zoom slides along the floor.
 Follow shortens its orbit radius at the floor while keeping its aim on the contributor.
 Space smoothly raises the eye and restores the
-overhead view with yaw 0Â°, pitch âˆ’90Â° and camera up pointing toward âˆ’Z.
+overhead view with yaw 0°, pitch −90° and camera up pointing toward −Z.
 
 Export defaults to the overhead perspective camera at explicit frame times;
 [scripted paths](https://codestrand.pages.dev/export/#scripted-camera) can override the view. Default
 framing reserves space for elevated avatars and labels; clearance guarantees apply to
 the fitted view. Free orbit and zoom can crop content. File glyphs lie flat with upright
 artwork in the overhead view. Each tile uses one size for all its square file icons.
-The directory tree fits the tile without stretching. Branches keep their order and
-never cross. Edges can cross empty space but stay clear of other directories’ files.
+The directory tree fits the tile without stretching. Once a tree settles, its branches
+never cross and its edges stay clear of other directories’ files.
 
 New files reuse vacant positions in their directory first. Each file has a square
-slot on the floor. All four corners stay closer to its directory than to any other
-in the tile, even while the file arrives or fades. Settled icons stay distinct.
-Files in the same directory may pass over one another at full size as they move.
+slot on the floor. Once the tree settles, all four corners are closer to its directory
+than to any other in the tile, and icons stay distinct. While the tree moves, branches
+can cross and files can pass over one another at full size. A file renamed into another
+directory glides there from its old place.
 
 Directory structures, membership rings and activity halos remain on the file plane.
 Avatar portraits face the camera. Co-authors seated in a shared circle retain their
@@ -546,7 +547,7 @@ The first commit enlarges the contributor avatar, settling over 1.2 playback sec
 New files and directories descend from the contributor along a visible ray to their
 place in the tree. Deleted files grey, rise and fade over 1.2 seconds.
 
-`--contributor-inactivity-days` accepts 1â€“36,500 calendar days, inclusive. At the
+`--contributor-inactivity-days` accepts 1–36,500 calendar days, inclusive. At the
 default of 60 days without a commit across the combined history, Codestrand assumes
 the contributor has left and releases their berth. An avatar still visible greys
 and fades over 1.2 playback seconds. Another commit revives the same contributor.
@@ -591,16 +592,14 @@ Each repository keeps file identity and one uniform scale. Its orientation stays
 fixed, with a possible quarter-turn chosen for its history. Zoom anticipates tree
 growth and changes gradually in the direction of tile motion.
 
-When a tile changes shape, its tree can spread into the extra space to make the
-icons larger. The planner also tries a new arrangement when the tree settles.
-It starts from the current directory positions and keeps file positions where
-they still fit. Gaps left by deleted files can stay open for later arrivals.
+Each repository’s tree gets a new layout when its files, directories or tile change
+enough to make the icons larger. A layout has room for everything it will show, so
+places can stay open for later arrivals. The tree keeps its layout when a new one would
+gain little, because constant motion is harder to follow than slightly smaller icons.
 
-Directories and files move together. A file can take a detour to stay on its side
-of a moving boundary. The planner leaves time to return before the next change
-to the tree. If there is too little time, zoom alone adjusts the icon size.
-An increase in one dimension can give little extra room when the other dimension
-limits the fit.
+Each directory carries its files to the new layout along its own path. The paths keep
+files from covering each other where time allows. When changes follow each other too
+closely to move between them, one layout covers them all.
 
 Each repository title fills the tile as far as its proportions and padding allow.
 A new tile shows its title as soon as the title fits, before its first commit.
@@ -710,8 +709,8 @@ Settled tiles are at most five times as wide as tall and at most twice as tall a
 inclusive, and every side is at least 16 reference pixels. Titles never change the
 minimum tile size. A title hides when its letters fall below four pixels in the
 current view and returns when it fits.
-`--gutter` sets spacing in 1280Ã—720 reference pixels. The default is `4` and the
-range is `0`â€“`20`, inclusive. Tiles touch at `0`. The camera fits the whole field.
+`--gutter` sets spacing in 1280×720 reference pixels. The default is `4` and the
+range is `0`–`20`, inclusive. Tiles touch at `0`. The camera fits the whole field.
 Contributor names prefer clear space outside the file and directory layout, with a
 small margin. Names may overlap content at tile edges when space is tight.
 Different content shapes can leave space inside a uniformly fitted tile.
@@ -940,7 +939,7 @@ fade, then fades out with the backing.
 Overlapping snippets may overlap freely without collision or viewport-edge hiding.
 
 Samples come from actual changed lines: up to three per file and twelve per commit,
-preferring lines of 16â€“60 bytes, inclusive. Lines over 72 bytes before trimming,
+preferring lines of 16–60 bytes, inclusive. Lines over 72 bytes before trimming,
 non-ASCII text, controls and trivial lines are omitted. Binary files and submodules
 have no samples.
 Selection is deterministic; crowded commits use path order to spend the budget.
@@ -1248,8 +1247,12 @@ preserving the settled hold and archive fade durations.
 each change to a repository’s directory layout. One allowance covers a change’s new
 layout and the move to it. The default is 5 seconds. The accepted range is
 0.01 through 86,400, both endpoints inclusive. Choosing a target and finding a legal
-layout can take longer. Codestrand uses any remaining time to improve the result.
+layout can take longer. Codestrand uses remaining time to improve the result.
 When the limit binds, the result can vary between machines.
+
+Directory layouts also share a fixed amount of work, about a tenth of the playback’s
+length. A layout gets more of it the longer it shows and the larger its tile is.
+Each layout gets a small minimum, so a history with very many layouts takes longer.
 
 For tile moves, Codestrand reports each limit hit, the move count, the lower bound
 and the gap. For directory layouts, Codestrand reports how many it made, how often

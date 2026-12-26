@@ -175,7 +175,8 @@ struct Audit {
     report: Replay,
     tile_geometry: crate::tile_planner::PlaybackAudit,
     directory_edges: DirectoryAudit,
-    file_positions: BTreeMap<u64, (usize, Option<Vec2>)>,
+    visible_files: BTreeMap<u64, (usize, Vec2)>,
+    glides: BTreeMap<u64, (u64, [Vec2; 2])>,
     files: BTreeMap<u64, u64>,
     contributors: Vec<ContributorFrame>,
     tiles: Vec<Option<Tile>>,
@@ -313,6 +314,7 @@ pub(super) fn replay_checked(
                 "settled glass does not fill its field around the gutters: {:?}",
                 audit.report
             );
+            prop_assert!(audit.directory_edges.settled_files > 0, "no settled files");
             let report = audit.finish(&mut sim);
             check(&mut sim)?;
             return Ok(report);
@@ -432,42 +434,36 @@ impl Audit {
         self.report.carried_directory_intervals += carried;
         self.measure_glyphs(sim);
         self.check_tiles(sim)?;
-        let files = layout
+        let visible_files = layout
             .files()
-            .map(|(id, file)| {
-                (
-                    id,
-                    (
-                        file.dir,
-                        (file.presence > 0.0).then(|| file.local_position()),
-                    ),
-                )
-            })
+            .filter(|(_, file)| file.presence > 0.0)
+            .map(|(id, file)| (id, (file.dir, file.local_position())))
             .collect::<BTreeMap<_, _>>();
-        for (&id, &(dir, position)) in &files {
+        let glides: BTreeMap<_, _> = visible_files
+            .keys()
+            .filter_map(|&id| Some((id, layout.glide(id)?)))
+            .collect();
+        for (&id, &(dir, position)) in &visible_files {
             if let Some(&(previous_dir, previous_position)) =
-                self.file_positions.get(&id)
+                self.visible_files.get(&id)
             {
-                if dir != previous_dir {
-                    self.report.reparented_files += 1;
-                    prop_assert!(
-                        position.is_none(),
-                        "tick {tick}: file {id} jumped between directories"
-                    );
-                }
-                let (Some(position), Some(previous_position)) =
-                    (position, previous_position)
-                else {
-                    continue;
-                };
+                self.report.reparented_files += usize::from(dir != previous_dir);
                 let movement = position.distance(previous_position);
+                // A glide adds to the way that its two ends went meanwhile.
+                let carried = glides.get(&id).map_or(0.0, |&(seat, ends)| {
+                    let before = self.glides.get(&id).filter(|glide| glide.0 == seat);
+                    let before =
+                        before.map_or([previous_position, ends[1]], |glide| glide.1);
+                    ends[0].distance(before[0]).max(ends[1].distance(before[1]))
+                });
                 prop_assert!(
-                    movement <= sim.step(sim.layout().dir(dir).repository),
+                    movement <= carried + sim.step(layout.dir(dir).repository),
                     "tick {tick}: retained file {id} moved {movement} units in one frame",
                 );
             }
         }
-        self.file_positions = files;
+        self.visible_files = visible_files;
+        self.glides = glides;
         let held = self.check_rays(sim, seam, fault)?;
         self.check_contributors(sim, &held, fault)?;
         self.check_circles(sim, seam)?;
