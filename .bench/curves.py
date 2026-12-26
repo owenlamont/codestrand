@@ -20,7 +20,8 @@ EIGHT = (
 )
 KINDS = {
     "quick": {"BENCH_QUICK": "1"},
-    "curves": {"BENCH_EXTRA_S": "16.5"},
+    "curves": {"BENCH_EXTRA_S": "16.5", "BENCH_LEAST": "400"},
+    "first": {"BENCH_EXTRA_S": "56.5", "BENCH_LEAST": "1"},
     "cores": {"BENCH_CORES": "1"},
     "today": {},
 }
@@ -68,7 +69,10 @@ def main() -> None:
     log = logs / f"{capture}-{kind}-{only or 'all'}.err"
     environment = os.environ | KINDS[kind]
     if only:
-        environment["BENCH_ONLY"] = only.replace("-", ",")
+        shard, _, shards = only.partition("of")
+        mine = range(int(shard), len(repositories), int(shards)) if shards else None
+        chosen = map(str, mine) if mine else only.split("-")
+        environment["BENCH_ONLY"] = ",".join(chosen)
     command = [binary, "layout-quality", "/dev/null", "--repositories-file", manifest]
     started = time.monotonic()
     with log.open("w", encoding="utf-8") as errors:

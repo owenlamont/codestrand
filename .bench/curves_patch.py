@@ -16,12 +16,36 @@ LOOP_LOGGED = """        let starts = self.starts(held.is_some());
         let began = Instant::now();
         let mut curve = Curve::default();
         let mut shown = None;
+        let least = std::env::var("BENCH_LEAST").map_or(0, |n| n.parse().unwrap());
         curve.bests.push(best[0].clone());
         let more = |idle: usize, turn: usize| match batches {
             Some(batches) => turn < batches * size,
-            None => idle < most || (today != self.deadline && turn < 400 * size),
+            None => (idle < most && !expired(today)) || turn < least * size,
         };
         while more(idle, turn) && !expired(self.deadline) {
+"""
+FOUND = """                let found = found.unwrap_or_default().into_iter();
+                found.filter(certified).collect::<Vec<_>>()
+            });
+            let batch: Vec<_> = batch.collect();
+            best.extend(batch.into_iter().flatten());
+"""
+FOUND_LOGGED = """                let found = found.unwrap_or_default().into_iter();
+                let found = found.filter(certified).collect::<Vec<_>>();
+                (found, started.elapsed().as_secs_f64())
+            });
+            let batch: Vec<_> = batch.collect();
+            for (found, seconds) in &batch {
+                if curve.tried.len() < 2 * size {
+                    let across = |found: &&Arrangement| self.across(found);
+                    let least =
+                        found.iter().min_by(|a, b| across(a).total_cmp(&across(b)));
+                    curve.tried.push((least.cloned(), *seconds));
+                }
+            }
+            best.extend(batch.into_iter().flat_map(|(found, _)| found));
+"""
+START = """                let found = self.started(&tree, start, held, &best, turn);
 """
 END = """                idle + 1
             };
@@ -124,6 +148,8 @@ pub(in crate::layout) struct Curve {
     pub(in crate::layout) today: usize,
     /// The seconds spent beyond that.
     pub(in crate::layout) extra: f64,
+    /// The best drawing and the seconds on one thread of each of the first starts.
+    pub(in crate::layout) tried: Vec<(Option<Arrangement>, f64)>,
 }
 
 thread_local! {
@@ -163,11 +189,17 @@ impl Planner<'_> {
     fn report(&self, curve: &Curve, scene: &Scene, epoch: Epoch, held: bool) {
         const VIEW: f32 = 13.3;
         const PITCH: f32 = 0.69;
-        let sizes = curve.bests.iter().map(|found| {
+        let shown = |found: &Arrangement| {
             let pose = scene.goal(found.clone(), None, None);
             VIEW * scene.target.glyph(&pose)
+        };
+        let sizes: Vec<_> = curve.bests.iter().map(shown).collect();
+        let tried = curve.tried.iter().map(|(found, seconds)| {
+            let size = found.as_ref().map_or(0.0, shown);
+            format!("[{:.2},{size:.3}]", seconds * 1000.0)
         });
-        let sizes: Vec<_> = sizes.collect();
+        let tried: Vec<_> = tried.collect();
+        let tile = scene.target.tile.pixels();
         let files: usize = scene.counts.iter().sum();
         let pad = scene.target.pad;
         let sized = |half: Vec2| VIEW * scene.target.fit((-half, half));
@@ -189,7 +221,8 @@ impl Planner<'_> {
         eprintln!(
             "CURVE {{\\"repo\\":{},\\"start\\":{},\\"stop\\":{},\\"dirs\\":{},\\"files\\":{files},\\
              \\"held\\":{held},\\"today\\":{},\\"bound\\":{bound:.3},\\"grid\\":{grid:.3},\\
-             \\"rows\\":{:.3},\\"ms\\":[{}],\\"px\\":[{}]}}",
+             \\"rows\\":{:.3},\\"ms\\":[{}],\\"px\\":[{}],\\
+             \\"tile\\":[{:.1},{:.1}],\\"tried\\":[{}]}}",
             REPO.load(std::sync::atomic::Ordering::Relaxed),
             epoch.start,
             epoch.stop,
@@ -198,6 +231,9 @@ impl Planner<'_> {
             sizes[0],
             ms.join(","),
             px.join(","),
+            tile.x,
+            tile.y,
+            tried.join(","),
         );
     }
 
@@ -240,6 +276,8 @@ def main() -> None:
         (DRAWN, DRAWN_LOGGED),
         (ONE, ONE_LOGGED),
         (LOOP, LOOP_LOGGED),
+        (START, f"                let started = Instant::now();\n{START}"),
+        (FOUND, FOUND_LOGGED),
         (END, END_LOGGED),
     ):
         replace(arrange, old, new)

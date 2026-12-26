@@ -158,16 +158,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { capture: eighty, kind: quick, only: '' }
-          - { capture: eighty, kind: today, only: '' }
-          - { capture: toga, kind: curves, only: '' }
-          - { capture: ruff, kind: curves, only: '' }
-          - { capture: eight, kind: curves, only: 0-1 }
-          - { capture: eight, kind: curves, only: 2-4 }
-          - { capture: eight, kind: curves, only: '3' }
-          - { capture: eight, kind: curves, only: 5-6-7 }
-          - { capture: toga, kind: cores, only: '' }
-          - { capture: ruff, kind: cores, only: '' }
+          - { capture: toga, kind: first, only: '' }
+          - { capture: ruff, kind: first, only: '' }
+          - { capture: eight, kind: first, only: 0of2 }
+          - { capture: eight, kind: first, only: 1of2 }
+          - { capture: eighty, kind: first, only: 0of8 }
+          - { capture: eighty, kind: first, only: 1of8 }
+          - { capture: eighty, kind: first, only: 2of8 }
+          - { capture: eighty, kind: first, only: 3of8 }
+          - { capture: eighty, kind: first, only: 4of8 }
+          - { capture: eighty, kind: first, only: 5of8 }
+          - { capture: eighty, kind: first, only: 6of8 }
+          - { capture: eighty, kind: first, only: 7of8 }
+          - { capture: toga, kind: today, only: '' }
+          - { capture: ruff, kind: today, only: '' }
+          - { capture: eight, kind: today, only: '' }
     env:
       CAPTURE: ${{ matrix.capture }}
       KIND: ${{ matrix.kind }}
