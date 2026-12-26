@@ -93,7 +93,6 @@ const ARRIVAL_FLIGHT: f32 = 0.8;
 const ARRIVAL_SPACING: f32 = 0.025;
 const MAX_ARRIVAL_OFFSET: f32 = 0.25;
 const FRAGMENT_TARGETS: usize = 24;
-const SETTLE_TICKS: u32 = 1200;
 const TRAVEL_PASSES: u32 = 32;
 /// Ticks of the global replay whose region samples are held before they become inputs.
 const REGION_BATCH: usize = 512;
@@ -146,6 +145,7 @@ pub(super) struct Options {
     pub available_memory: u64,
     pub memory_cap: Option<u64>,
     pub planning_time: Option<std::time::Duration>,
+    pub(crate) search: crate::layout::Search,
     pub contributor_inactivity_days: u32,
     pub repository_ends: Vec<Option<i64>>,
     pub repository_archived: Vec<bool>,
@@ -264,6 +264,7 @@ impl Default for Options {
             available_memory: 2 * 1024 * 1024 * 1024,
             memory_cap: None,
             planning_time: None,
+            search: crate::layout::Search::default(),
             contributor_inactivity_days: 60,
             repository_ends: Vec::new(),
             repository_archived: Vec::new(),
@@ -543,25 +544,6 @@ impl Avatar {
                     .inflate(margin)
                     .contains(slots::field_point(self.position))
             })
-    }
-
-    fn follow_dock(
-        &mut self,
-        translation: Vec3,
-        maximum: f32,
-        ring_seat: Option<Vec3>,
-    ) {
-        if let Some(seat) = ring_seat {
-            self.position = seat;
-        } else {
-            let destination = self.position + translation;
-            if self.transmitting
-                || (translation.length() <= maximum
-                    && self.position.distance(destination) <= maximum)
-            {
-                self.position = destination;
-            }
-        }
     }
 
     fn hold_for_rays(&mut self) {
@@ -1131,15 +1113,8 @@ impl Simulation {
         let events = windows::Events::from(events);
         let global_started = std::time::Instant::now();
         let trace = &options.trace;
-        let mut layout_cache = None;
-        let mut simulation = Self::build_shared(
-            &events,
-            options,
-            theme,
-            &[],
-            repositories,
-            &mut layout_cache,
-        )?;
+        let mut simulation =
+            Self::build_shared(&events, options, theme, &[], repositories)?;
         if let Some(seconds) = options.travel_window_seconds {
             simulation.report_global(0, global_started.elapsed());
             return simulation.plan_windows(events, options, repositories, seconds);
@@ -1336,7 +1311,6 @@ impl Simulation {
             self.clock = clock;
         }
         self.schedule = schedule;
-        self.replan_display_aspects();
         self.state = SharedState(self.initial.clone());
         self.plan_avatar_envelopes(None);
         self.travel = preferences;
@@ -1362,54 +1336,16 @@ impl Simulation {
             .collect()
     }
 
-    fn scheduled_layout(
-        events: &[Event],
-        layout_starts: &[Time],
-        repositories: &[String],
-        layout_cache: &mut Option<(Vec<Time>, Layout)>,
-        progress: &Progress,
-    ) -> Result<Layout, crate::layout::DirectoryMotionLimit> {
-        if let Some((starts, layout)) = layout_cache
-            && *starts == layout_starts
-        {
-            Ok(layout.clone())
-        } else {
-            #[cfg(test)]
-            tests::LAYOUT_COUNTS
-                .with(|counts| counts.set((counts.get().0 + 1, counts.get().1)));
-            let layout = Layout::scheduled_repositories(
-                events,
-                layout_starts,
-                repositories,
-                progress,
-            )?;
-            *layout_cache = Some((layout_starts.to_vec(), layout.clone()));
-            Ok(layout)
-        }
-    }
-
-    fn build_schedules(
+    fn build_schedule(
         events: &[Event],
         options: &Options,
         padding: &[(usize, u32)],
-    ) -> (Schedule, Schedule) {
+    ) -> Schedule {
         let start = options.start;
         let history = Schedule::for_replay(events, options);
-        let schedule = history.with_travel(history.starts.len(), |index| {
+        history.with_travel(history.starts.len(), |index| {
             schedule::padding_at(padding, start + index)
-        });
-        let layout_starts = Schedule::with_padding(
-            events,
-            options.seconds_per_day,
-            options.max_idle_seconds,
-            |index| {
-                index
-                    .checked_sub(start)
-                    .filter(|&i| i < schedule.starts.len())
-                    .map_or(0, |i| schedule.padding(i))
-            },
-        );
-        (schedule, layout_starts)
+        })
     }
 
     #[cfg(test)]
@@ -1420,19 +1356,11 @@ impl Simulation {
         mappings: &Mappings,
         padding: &[(usize, u32)],
         repositories: &[String],
-        layout_cache: &mut Option<(Vec<Time>, Layout)>,
     ) -> anyhow::Result<Self> {
         if events.iter().any(|event| event.contributor.is_none()) {
             mappings.apply(&mut events);
         }
-        Self::build_shared(
-            &events.into(),
-            options,
-            theme,
-            padding,
-            repositories,
-            layout_cache,
-        )
+        Self::build_shared(&events.into(), options, theme, padding, repositories)
     }
 
     /// Plays `events`, whose contributors are already mapped, sharing their storage.
@@ -1442,34 +1370,18 @@ impl Simulation {
         theme: &Theme,
         padding: &[(usize, u32)],
         repositories: &[String],
-        layout_cache: &mut Option<(Vec<Time>, Layout)>,
     ) -> anyhow::Result<Self> {
         let _phase = options.trace.phase(Phase::Build);
         let Range { start, end } = options.selected_range(events.len());
-        let (schedule, layout_starts) = Self::build_schedules(events, options, padding);
+        let schedule = Self::build_schedule(events, options, padding);
         let layout = {
             let _phase = options.trace.phase(Phase::ScheduledLayout);
-            Self::scheduled_layout(
-                events,
-                &layout_starts.starts,
-                repositories,
-                layout_cache,
-                &options.progress,
-            )?
+            Layout::scheduled_repositories(events, repositories, &options.progress)
         };
         let mut state = State::new(layout, theme.geometry(), options);
         state.apply_history(&events[..start]);
         if start > 0 {
-            state.layout.plan_time(
-                layout_starts.starts[start.min(layout_starts.starts.len() - 1)].since(
-                    schedule
-                        .starts
-                        .first()
-                        .copied()
-                        .unwrap_or(Time::seconds(LEAD_IN)),
-                ),
-            );
-            state.layout.settle(SETTLE_TICKS, tick_seconds());
+            state.layout.settle(1, tick_seconds());
             state.avatars.clear();
             state.authors.clear();
         }
@@ -1623,9 +1535,6 @@ impl Simulation {
         options: &Options,
     ) -> anyhow::Result<Option<slots::Snapshots>> {
         let threads = options.region_threads;
-        #[cfg(test)]
-        tests::LAYOUT_COUNTS
-            .with(|counts| counts.set((counts.get().0, counts.get().1 + 1)));
         let _phase = self.trace.phase(Phase::PlanRepositories);
         let mut snapshots = (!self.windowed)
             .then(|| slots::Snapshots::new(&self.events, self.state.fragment_pace));
@@ -1654,30 +1563,37 @@ impl Simulation {
             0,
         )?;
         let mut pending = vec![self.layout().region_sample(&active)];
-        let files = self.file_motion(FileMotion::Glide);
-        for tick in 0..ticks {
-            self.progress
-                .report(Stage::Layout, tick.into(), ticks.into());
-            self.tick_layout_with_files(files);
-            for event in &self.events[sampled_events..self.state.next_event] {
-                active[event.repository] = true;
-            }
-            sampled_events = self.state.next_event;
-            pending.push(self.layout().region_sample(&active));
-            if pending.len() >= REGION_BATCH {
-                self.push_regions(&mut samples, &mut pending, &labels, threads);
-            }
-            if let Some(snapshots) = &mut snapshots {
-                snapshots.capture(&self.state);
-            }
-        }
+        let (mut survey, mut releases) =
+            self.survey_replay(ticks, motion_memory, true, |sim, tick| {
+                sim.progress
+                    .report(Stage::Layout, tick.into(), ticks.into());
+                for event in &sim.events[sampled_events..sim.state.next_event] {
+                    active[event.repository] = true;
+                }
+                sampled_events = sim.state.next_event;
+                pending.push(sim.layout().region_sample(&active));
+                if pending.len() >= REGION_BATCH {
+                    sim.push_regions(&mut samples, &mut pending, &labels, threads);
+                }
+                if let Some(snapshots) = &mut snapshots {
+                    snapshots.capture(&sim.state);
+                }
+            });
         self.push_regions(&mut samples, &mut pending, &labels, threads);
         self.trace.add_ticks(&mut self.tick_times);
         self.progress.report(Stage::Tiles, 0, 1);
         self.packing = self.compile_packing(samples, motion_memory, options)?;
-        let pacing = self.packing.pacing();
-        self.schedule = self.schedule.paced(&pacing);
-        planning_memory::check(
+        let moved = self.pace();
+        if moved {
+            // Pacing moves commits on the content clock, so the survey is taken
+            // again from the replay that playback runs.
+            self.state = SharedState(self.initial.clone());
+            let ticks = frames_for_ticks(self.end_tick(), 60)
+                .expect("paced playback fits the supported frame range");
+            (survey, releases) =
+                self.survey_replay(ticks, motion_memory, false, |_, _| {});
+        }
+        let remaining = planning_memory::check(
             &self.events,
             options,
             &labels,
@@ -1688,8 +1604,38 @@ impl Simulation {
             )),
             self.packing.motion_bytes(),
         )?;
+        self.packing.plan_refits(
+            &survey,
+            &self.state.layout,
+            self.state.geometry,
+            (options.search, options.planning_time),
+            remaining,
+            &options.progress,
+        )?;
+        self.packing.finish_fit();
+        if self.packing.has_refits() {
+            snapshots = None;
+        }
+        self.progress.report(Stage::Tiles, 1, 1);
+        self.reset_placement(options);
+        // Playback keeps the structure this replay surveyed, whatever its own clock.
+        self.state.layout.follow_releases(releases.into());
+        self.initial = self.state.0.clone();
+        Ok(snapshots)
+    }
+
+    /// Paces the schedule to the tile plan and returns whether that moved a commit.
+    fn pace(&mut self) -> bool {
+        let pacing = self.packing.pacing();
+        let paced = self.schedule.paced(&pacing);
+        let moved = pacing.has_pauses()
+            || !paced.commit_ticks().eq(self.schedule.commit_ticks());
+        self.schedule = paced;
         self.clock = schedule::Clock::new(self.schedule.clone(), self.schedule.clone());
         self.clock.set_pacing(pacing, self.packing.rebalances());
+        let commits = self.schedule.commit_ticks();
+        self.packing
+            .set_commits(commits.map(|tick| self.clock.rows(tick).1).collect());
         self.departures = self
             .departures
             .iter()
@@ -1697,12 +1643,58 @@ impl Simulation {
             .collect();
         self.finals =
             lifecycle::finals(&self.events, &self.schedule.starts, &self.departures);
-        self.progress.report(Stage::Tiles, 1, 1);
+        moved
+    }
+
+    /// Replays `ticks` of layout, running `each` after every tick. Returns the survey
+    /// of the layout as each content tick last showed it, and the content tick at
+    /// which each file gave up its slot and each directory retired.
+    fn survey_replay(
+        &mut self,
+        ticks: u32,
+        memory: u128,
+        placed: bool,
+        mut each: impl FnMut(&mut Self, u32),
+    ) -> (
+        crate::layout::packing::Survey,
+        Vec<(u64, crate::layout::Release)>,
+    ) {
+        let mut survey = crate::layout::packing::Survey::new(self.layout(), memory);
+        survey.observe(self.layout(), 0);
+        let files = self.file_motion(FileMotion::Glide);
+        let mut releases = Vec::new();
+        self.state.layout.record_releases();
+        // A commit pause shows one content tick for many frames; its last counts.
+        let mut sampled = None;
+        for tick in 0..ticks {
+            let shown = if placed {
+                self.tick_layout_with_files(files)
+            } else {
+                self.tick_local_layout(files)
+            };
+            if let Some(before) = sampled.filter(|&before| before != shown) {
+                survey.mark(usize::try_from(before).expect("bounded content tick"));
+            }
+            sampled = Some(shown);
+            survey.sample(self.layout());
+            let due = self.state.layout.take_releases();
+            releases.extend(due.into_iter().map(|release| (shown, release)));
+            each(self, tick);
+        }
+        if let Some(last) = sampled {
+            survey.mark(usize::try_from(last).expect("bounded content tick"));
+        }
+        (survey, releases)
+    }
+
+    fn reset_placement(&mut self, options: &Options) {
         self.state = SharedState(self.initial.clone());
         self.state.field_growth = self.packing.overview_growth();
         self.state.avatar_max_speed =
             options.avatar_max_speed * self.state.field_growth;
         self.state.field = self.packing.field();
+        self.packing
+            .apply_refits(&mut self.state.layout, 0, FileMotion::Advance);
         if let Some((regions, offsets, scales)) = self.packing.sample(0) {
             self.state.layout.place_regions(
                 regions,
@@ -1712,7 +1704,6 @@ impl Simulation {
             );
         }
         self.initial = self.state.0.clone();
-        Ok(snapshots)
     }
     pub(super) fn duration(&self) -> Time {
         if self.ready_end.is_some() {
@@ -2036,18 +2027,6 @@ impl Simulation {
         (tiles, content, births)
     }
 
-    fn replan_display_aspects(&mut self) {
-        let end = self.window.as_ref().map_or_else(
-            || self.end_tick(),
-            |window| self.clock.present_layout(window.end).ticks(true),
-        );
-        let clock = &self.clock;
-        let births = &self.births;
-        self.packing.replan_display_aspects(end, |tick| {
-            Self::packing_rows(clock, births, tick)
-        });
-    }
-
     fn packing_sample(
         &self,
         tick: u64,
@@ -2114,9 +2093,9 @@ impl Simulation {
         self.tick_layout_with_files(files);
     }
 
-    fn tick_layout_with_files(&mut self, files: FileMotion) {
+    fn tick_layout_with_files(&mut self, files: FileMotion) -> u64 {
         self.tick_times.laps.begin(&self.trace);
-        self.tick_local_layout(files);
+        let shown = self.tick_local_layout(files);
         self.tick_times.laps.begin(&self.trace);
         let placement = self.packing_sample(self.state.tick, None);
         self.tick_times.laps.end(Phase::TickPacking);
@@ -2128,15 +2107,30 @@ impl Simulation {
                 .place_regions(regions, &offsets, &scales, files);
         }
         self.tick_times.laps.end(Phase::TickPlace);
+        shown
     }
 
-    fn tick_local_layout(&mut self, files: FileMotion) {
+    /// Whether the directories of `repository` fly between drawings right now.
+    #[cfg(test)]
+    pub(crate) fn flies(&self, repository: usize) -> bool {
+        let content = self.clock.rows(self.state.tick).1;
+        let shown = self.packing.shown(content, self.state.next_event);
+        self.packing.flies(repository, shown)
+    }
+
+    /// The most units anything in `repository` may have gone since the last tick.
+    #[cfg(test)]
+    pub(crate) fn step(&self, repository: usize) -> f32 {
+        let content = self.clock.rows(self.state.tick).1;
+        let shown = self.packing.shown(content, self.state.next_event);
+        self.packing.step(repository, shown)
+    }
+
+    /// Advances the layout one tick and returns the content tick it then shows.
+    fn tick_local_layout(&mut self, files: FileMotion) -> u64 {
         self.tick_times.laps.begin(&self.trace);
         let canonical = self.state.tick + 1;
-        let plan_time = self
-            .clock
-            .history
-            .layout_time(tick_time(self.clock.rows(canonical).1));
+        let content = self.clock.rows(canonical).1;
         let state = &mut *self.state;
         state.tick = canonical;
 
@@ -2189,8 +2183,10 @@ impl Simulation {
             state.next_event += 1;
         }
         self.tick_times.laps.end(Phase::TickEvents);
+        // A waiting commit holds the content clock on its own tick before it applies.
+        let shown = self.packing.shown(content, state.next_event);
         let dt = tick_seconds();
-        state.layout.sample_plan(plan_time, dt);
+        state.layout.release_through(shown);
         let laps = &mut self.tick_times.laps;
         state.layout.step_observed(
             dt,
@@ -2199,13 +2195,13 @@ impl Simulation {
             |part| {
                 laps.end(match part {
                     StepPart::Fade => Phase::TickFade,
-                    StepPart::Compact => Phase::TickCompact,
                     StepPart::Prune => Phase::TickPrune,
-                    StepPart::Relax => Phase::TickRelax,
                     StepPart::Files => Phase::TickFiles,
                 });
             },
         );
+        self.packing.apply_refits(&mut state.layout, shown, files);
+        shown
     }
 
     fn tick(&mut self) {
@@ -2800,10 +2796,13 @@ impl Simulation {
                 current = layout.dir(ancestor).parent;
             }
         }
+        let presence = layout.edge_presence();
         let mut dirs: Vec<_> = layout
             .dirs()
             .filter(|(index, dir)| {
-                dir.depth > 0 && !permanent.contains(&Target::Dir(*index))
+                dir.depth > 0
+                    && presence[*index] > 0.0
+                    && !permanent.contains(&Target::Dir(*index))
             })
             .collect();
         dirs.sort_by_key(|&(index, dir)| {
@@ -2840,7 +2839,7 @@ impl Simulation {
                     text,
                     kind: LabelKind::Landmark,
                     scale,
-                    opacity: self.repository_effect(dir.repository).1,
+                    opacity: self.repository_effect(dir.repository).1 * presence[index],
                     priority: 0.0,
                 }
             })
@@ -2853,7 +2852,15 @@ impl Simulation {
                 if permanent.contains(&target) {
                     continue;
                 }
-                labels.extend(self.activity_label(target));
+                let shown = match target {
+                    Target::Dir(index) => presence[index],
+                    Target::File(_) => 1.0,
+                };
+                let label = self.activity_label(target).filter(|_| shown > 0.0);
+                labels.extend(label.map(|label| Label {
+                    opacity: label.opacity * shown,
+                    ..label
+                }));
             }
         }
         for avatar in &self.state.avatars {
@@ -2954,9 +2961,6 @@ impl State {
             };
             if before.low == after.low && before.high == after.high
                 || avatar.presence <= 0.0
-                || avatar.travelling
-                || carried_seat.is_none()
-                    && (avatar.dock_walk.is_some() || avatar.settle.is_some())
                 || travel.travelling(index, self.tick)
             {
                 continue;
@@ -2968,16 +2972,17 @@ impl State {
             let to = slot.dock.on_network(after);
             let docked = avatar.position.distance_squared(slot.world()) < 1e-8;
             slot.point += to - from;
-            if docked || avatar.transmitting || carried_seat.is_some() {
-                let maximum = self.avatar_max_speed
-                    * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
-                    * tick_seconds();
-                let translation = if docked || carried_seat.is_some() {
-                    slots::world(to) - slots::world(from)
-                } else {
-                    slots::spot_carry(avatar.position, before, after)
-                };
-                avatar.follow_dock(translation, maximum, carried_seat);
+            // Off a planned trip an avatar rides its tile edge at the edge's own speed;
+            // the speed limit governs only its walk along that edge.
+            if let Some(seat) = carried_seat {
+                avatar.position = seat;
+            } else if docked {
+                avatar.position = slot.world();
+            } else {
+                avatar.position += slots::spot_carry(avatar.position, before, after);
+            }
+            if let Some((from, _)) = avatar.settle.as_mut() {
+                *from += slots::spot_carry(*from, before, after);
             }
         }
     }
@@ -3410,7 +3415,10 @@ impl State {
     ) -> f32 {
         let avatar = &self.avatars[author];
         let gutter = self.layout.repositories[repository].gutter;
-        if avatar.repository == repository
+        // A previous cast can hold a walker past the planned departure, so budget
+        // the remaining distance from its actual position.
+        let returning = avatar.repository == repository;
+        if (returning || avatar.travelling)
             && avatar.presence > 0.0
             && !avatar.beside_gutter(gutter, self.avatar_radius())
             && let Some(tile) = gutter
@@ -3420,7 +3428,13 @@ impl State {
                 .docks
                 .get(&(self.next_event, author))
                 .copied()
-                .or_else(|| avatar.slot.as_ref().map(|slot| slot.dock));
+                .or_else(|| {
+                    avatar
+                        .slot
+                        .as_ref()
+                        .filter(|_| returning)
+                        .map(|slot| slot.dock)
+                });
             let rect = travel::field_rect(tile);
             let target = dock.map_or_else(
                 || position.clamp(rect.min, rect.max),
@@ -4225,10 +4239,6 @@ fn prior_activity(events: &[Event], count: usize) -> Vec<bool> {
 
 #[cfg(test)]
 mod tests {
-    thread_local! {
-        pub(super) static LAYOUT_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-    }
-
     #[test]
     fn a_shallow_view_aims_at_the_target_as_seen_from_the_ring() {
         let view = super::RayView::new(Vec3::ZERO, Vec3::Z);
@@ -4801,24 +4811,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parked_author_rejects_a_dock_step_just_over_its_speed() {
-        let mut sim = Simulation::two_synthetic_repositories();
-        sim.advance_to(75, 60);
-        let avatar = &mut sim.state.avatars[0];
-        avatar.transmitting = false;
-        avatar.position = 16.0 * Vec3::X;
-        // Adding the offset first would round this step down to exactly one.
-        avatar.follow_dock(1.0_f32.next_up() * Vec3::X, 1.0, None);
-        assert_eq!(avatar.position, 16.0 * Vec3::X);
-        let below = 1.0_f32.next_down();
-        avatar.follow_dock(below * Vec3::X, below, None);
-        assert_eq!(avatar.position, 16.0 * Vec3::X);
-        avatar.follow_dock(Vec3::X, 1.0, None);
-        assert_eq!(avatar.position, 17.0 * Vec3::X);
-    }
-
-    #[test]
-    fn parked_avatars_follow_berths_without_exceeding_their_speed() {
+    fn parked_avatars_follow_berths_at_the_speed_of_the_tile_edge() {
         let mut simulation = Simulation::two_synthetic_repositories();
         simulation.advance_to(75, 60);
         for (translation, length_scale) in [
@@ -4867,17 +4860,10 @@ mod tests {
 
             assert_ne!(expected, previous);
             assert!(state.avatars[author].position.distance(expected) < 1e-5);
-            let maximum = state.avatar_max_speed
-                * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
-                * tick_seconds();
             let parked = &state.avatars[parked_id];
             assert!(parked.slot.as_ref().unwrap().world().distance(expected) < 1e-5);
-            if previous.distance(expected) <= maximum {
-                assert!(parked.position.distance(expected) < 1e-5);
-            } else {
-                assert_eq!(parked.position, previous);
-            }
-            assert_eq!(state.avatars[parked_id + 1].position, previous);
+            assert!(parked.position.distance(expected) < 1e-5);
+            assert!(state.avatars[parked_id + 1].position.distance(expected) < 1e-5);
             state.layout.repositories.clone_from(&regions);
             let repository = state.avatars[parked_id].repository;
             let gutter = regions[repository].gutter.as_mut().unwrap();
@@ -5127,13 +5113,16 @@ mod tests {
         let mut compared = 0;
         for frame in 0..simulation.frames(60).unwrap() {
             simulation.advance_to(frame, 60);
-            compared += assert_subtrees_clear(simulation.layout(), frame);
+            compared += assert_subtrees_clear(&simulation, frame);
         }
         assert!(compared > 0);
     }
 
-    fn assert_subtrees_clear(layout: &Layout, frame: u32) -> usize {
-        let dirs: Vec<_> = layout.dirs().map(|(_, dir)| dir).collect();
+    fn assert_subtrees_clear(simulation: &Simulation, frame: u32) -> usize {
+        let dirs = simulation.layout().dirs().map(|(_, dir)| dir);
+        let dirs: Vec<_> = dirs
+            .filter(|dir| !simulation.flies(dir.repository))
+            .collect();
         let mut compared = 0;
         let ancestor = |path: &str, sub: &str| {
             sub.strip_prefix(path)
@@ -5227,14 +5216,20 @@ mod tests {
             let region = &layout.repositories[0];
             let tile = simulation.visible_repository_tile(0).unwrap();
             let dirs: Vec<_> = layout.dirs().map(|(_, dir)| dir).collect();
-            let low = dirs.iter().fold(Vec2::splat(f32::INFINITY), |low, dir| {
-                low.min(dir.position - Vec2::splat(dir.radius()))
-            });
-            let high = dirs
+            let (low, high) = dirs
                 .iter()
-                .fold(Vec2::splat(f32::NEG_INFINITY), |high, dir| {
-                    high.max(dir.position + Vec2::splat(dir.radius()))
-                });
+                .map(|dir| (dir.position, dir.radius()))
+                .chain(layout.files().map(|(_, file)| {
+                    (
+                        file.position,
+                        0.5 * file.draw_scale(layout)
+                            * simulation.theme().glyph_transform().scale.x,
+                    )
+                }))
+                .fold(
+                    (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
+                    |(lo, hi), (p, r)| (lo.min(p - r), hi.max(p + r)),
+                );
             let size =
                 (framing::world_to_field(high) - framing::world_to_field(low)).abs();
             let fill = size.element_product() * 0.25 / tile.area();
@@ -5271,7 +5266,6 @@ mod tests {
             &Mappings::default(),
             &[],
             &labels,
-            &mut None,
         )
         .unwrap();
         let history = simulation.schedule.clone();
@@ -5357,7 +5351,6 @@ mod tests {
             &Mappings::default(),
             &[],
             &labels,
-            &mut None,
         )
         .unwrap();
         let write = simulation.schedule.commit_ticks().nth(1).unwrap();
@@ -5369,46 +5362,6 @@ mod tests {
         assert_eq!(before[0].gutter, now[0].gutter);
         assert_eq!(now[0].gutter, after[0].gutter);
         assert!(!now[1].live);
-    }
-
-    #[test]
-    fn unchanged_rebuild_reuses_layout_but_changed_times_replan() {
-        let mut events = crate::timeline::synthetic();
-        events.truncate(2);
-        crate::repositories::namespace(&mut events, 0);
-        let options = Options::default();
-        let theme = Theme::neon();
-        let mappings = Mappings::default();
-        let names = ["One".to_owned()];
-        let build = |padding: &[(usize, u32)],
-                     cache: &mut Option<(Vec<Time>, Layout)>| {
-            Simulation::build(
-                events.clone(),
-                &options,
-                &theme,
-                &mappings,
-                padding,
-                &names,
-                cache,
-            )
-            .unwrap()
-        };
-        let mut cache = None;
-        let first = build(&[], &mut cache);
-        let repeated = build(&[], &mut cache);
-        assert!(
-            first
-                .initial
-                .layout
-                .shares_repository_plan(&repeated.initial.layout)
-        );
-        let changed = build(&[(1, 60)], &mut cache);
-        assert!(
-            !first
-                .initial
-                .layout
-                .shares_repository_plan(&changed.initial.layout)
-        );
     }
 
     #[test]
@@ -5568,10 +5521,12 @@ mod tests {
         let file = simulation.layout().file(id).unwrap();
         let after_deletion = simulation.file_effect(id, file).2;
         simulation.state.layout.step(1.0 / 60.0);
-        assert!(simulation.layout().file(id).is_none());
+        // Its slot stays taken, unseen, until the release that planning surveyed.
+        let file = simulation.layout().file(id).unwrap();
+        let held = simulation.file_effect(id, file).2;
         assert!(
-            before_deletion <= 0.0 && after_deletion <= 0.0,
-            "file alpha before deletion: {before_deletion}, after: {after_deletion}"
+            before_deletion <= 0.0 && after_deletion <= 0.0 && held <= 0.0,
+            "file alpha before deletion: {before_deletion}, after: {after_deletion}, held: {held}"
         );
     }
 
@@ -6115,7 +6070,6 @@ mod tests {
             &Mappings::default(),
             &[],
             &labels,
-            &mut None,
         )
         .unwrap();
         simulation.advance_to(frames_for(simulation.duration(), 60).unwrap(), 60);
@@ -6137,7 +6091,6 @@ mod tests {
             &Mappings::default(),
             &[],
             &labels,
-            &mut None,
         )
         .unwrap();
         for frame in 0..=frames_for(simulation.duration(), 60).unwrap() {
@@ -6228,7 +6181,6 @@ mod tests {
                 &Mappings::default(),
                 &[],
                 &labels,
-                &mut None,
             )
             .unwrap();
             for tick in 0..=frames_for(simulation.duration(), 60).unwrap() {
@@ -6514,7 +6466,7 @@ mod tests {
             let layout = simulation.layout();
             let geometry = simulation.theme().geometry();
             for (_, file) in layout.files() {
-                let presence = file.visible_presence(layout.dir(file.dir));
+                let presence = file.visible_scale(layout.dir(file.dir));
                 if presence <= 0.0 {
                     continue;
                 }

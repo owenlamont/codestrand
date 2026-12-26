@@ -196,7 +196,7 @@ fn measure(layout: &Layout, growth: f32) -> Metrics {
             scale = layout.dir(file.dir).scale;
             current_low = current_low.min(point - Vec2::splat(scale));
             current_high = current_high.max(point + Vec2::splat(scale));
-            let radius = 0.27 * file.visible_presence(layout.dir(file.dir));
+            let radius = file.visible_half_width(layout.dir(file.dir));
             if radius <= 0.0 {
                 continue;
             }

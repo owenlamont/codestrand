@@ -147,6 +147,9 @@ pub(super) fn set_material(
 const REFERENCE_SIDE: f32 = 15.999_429;
 const REFERENCE_CORE: f32 = 0.114_578_57;
 
+/// The share of the room between files that an edge's core takes beside small ones.
+const EDGE_SHARE: f32 = 0.5;
+
 pub(super) fn core_width(planner_side: f32, field_scale: f32) -> f32 {
     REFERENCE_CORE * (planner_side * field_scale / REFERENCE_SIDE).sqrt().sqrt()
         / field_scale
@@ -164,6 +167,32 @@ pub(super) fn nominal_width(
         },
     );
     core_width(side, field_scale)
+}
+
+/// Child, parent and core width.
+pub(crate) fn directory_edges(
+    layout: &crate::layout::Layout,
+    field_scale: f32,
+) -> impl Iterator<Item = (usize, usize, f32)> + '_ {
+    let widths: Vec<_> = layout
+        .repositories
+        .iter()
+        .map(|region| nominal_width(region, field_scale))
+        .collect();
+    layout.dirs().filter_map(move |(index, dir)| {
+        // Close to the lesser of the two, so thin beside small files.
+        let (nominal, room) = (widths[dir.repository], EDGE_SHARE * dir.edge_room());
+        Some((index, dir.parent?, nominal * room / (nominal + room)))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn core_radii(layout: &crate::layout::Layout, field_scale: f32) -> Vec<f64> {
+    let mut radii = vec![0.0; layout.dir_count()];
+    for (id, _, width) in directory_edges(layout, field_scale) {
+        radii[id] = f64::from(width) * 0.5;
+    }
+    radii
 }
 
 #[cfg(test)]

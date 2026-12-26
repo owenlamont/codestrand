@@ -2,109 +2,7 @@ use super::*;
 use crate::layout::packing::Tile;
 use bevy::math::DVec2;
 
-#[derive(Clone, Copy)]
-struct Edge {
-    ids: [usize; 2],
-    from: [DVec2; 2],
-    to: [DVec2; 2],
-}
-
-impl Edge {
-    fn bounds(self) -> (DVec2, DVec2) {
-        let [a, b] = self.from;
-        let [c, d] = self.to;
-        (a.min(b).min(c).min(d), a.max(b).max(c).max(d))
-    }
-
-    fn vector(self, origin: usize) -> [DVec2; 2] {
-        let vector = |points: [DVec2; 2]| points[1 - origin] - points[origin];
-        [vector(self.from), vector(self.to)]
-    }
-
-    fn toward(self, other: Self, point: usize) -> [DVec2; 2] {
-        [
-            other.from[point] - self.from[0],
-            other.to[point] - self.to[0],
-        ]
-    }
-
-    fn half(self, first: bool) -> Self {
-        let middle = std::array::from_fn(|i| self.from[i].midpoint(self.to[i]));
-        if first {
-            Self { to: middle, ..self }
-        } else {
-            Self {
-                from: middle,
-                ..self
-            }
-        }
-    }
-
-    fn separated(self, other: Self, depth: u8) -> bool {
-        let (low, high) = self.bounds();
-        let (other_low, other_high) = other.bounds();
-        if high.cmplt(other_low).any() || other_high.cmplt(low).any() {
-            return true;
-        }
-
-        let shared = self.ids.iter().enumerate().find_map(|(index, id)| {
-            other
-                .ids
-                .iter()
-                .position(|other_id| id == other_id)
-                .map(|other_index| (index, other_index))
-        });
-        let certified = if let Some((index, other_index)) = shared {
-            let first = self.vector(index);
-            let second = other.vector(other_index);
-            let cross = quadratic(first, second, DVec2::perp_dot);
-            let dot = quadratic(first, second, DVec2::dot);
-            positive(&cross) || negative(&cross) || negative(&dot)
-        } else {
-            self.one_side(other) || other.one_side(self)
-        };
-        certified
-            || (depth > 0
-                && self.half(true).separated(other.half(true), depth - 1)
-                && self.half(false).separated(other.half(false), depth - 1))
-    }
-
-    fn one_side(self, other: Self) -> bool {
-        let axis = self.vector(0);
-        let first = quadratic(axis, self.toward(other, 0), DVec2::perp_dot);
-        let second = quadratic(axis, self.toward(other, 1), DVec2::perp_dot);
-        (positive(&first) && positive(&second))
-            || (negative(&first) && negative(&second))
-    }
-
-    fn nondegenerate(self) -> bool {
-        let [start, end] = self.vector(0);
-        start.length_squared() > 0.0
-            && end.length_squared() > 0.0
-            && (start.perp_dot(end) != 0.0 || start.dot(end) >= 0.0)
-    }
-}
-
-fn quadratic(
-    [a, b]: [DVec2; 2],
-    [c, d]: [DVec2; 2],
-    product: impl Fn(DVec2, DVec2) -> f64,
-) -> [f64; 3] {
-    // Bernstein coefficients bound the whole quadratic on the closed interval.
-    [
-        product(a, c),
-        product(a, d).midpoint(product(b, c)),
-        product(b, d),
-    ]
-}
-
-fn positive(coefficients: &[f64; 3]) -> bool {
-    coefficients.iter().all(|&value| value > 0.0)
-}
-
-fn negative(coefficients: &[f64; 3]) -> bool {
-    coefficients.iter().all(|&value| value < 0.0)
-}
+use crate::layout::sweep::Edge;
 
 #[derive(Clone, Copy)]
 struct DirectoryFrame {
@@ -112,12 +10,33 @@ struct DirectoryFrame {
     local: Vec2,
     scale: f32,
     visible_edge: bool,
+    /// Whether it flies between drawings, when only speed and size are bound.
+    flies: bool,
 }
 
 #[derive(Default)]
 pub(super) struct DirectoryAudit {
     previous: Vec<DirectoryFrame>,
-    stretches: Vec<Vec2>,
+    pub(super) settled_files: usize,
+}
+
+fn frames(sim: &Simulation) -> Vec<DirectoryFrame> {
+    let layout = sim.layout();
+    (0..layout.dir_count())
+        .map(|id| {
+            let dir = layout.dir(id);
+            DirectoryFrame {
+                position: dir.position.as_dvec2(),
+                local: dir.local_position(),
+                scale: dir.scale,
+                visible_edge: dir.live
+                    && dir.has_landed_file
+                    && dir.scale > 0.0
+                    && sim.repository_effect(dir.repository).1 > 0.0,
+                flies: sim.flies(dir.repository),
+            }
+        })
+        .collect()
 }
 
 impl DirectoryAudit {
@@ -128,21 +47,8 @@ impl DirectoryAudit {
         freeze_transport: bool,
     ) -> Result<(usize, usize, usize), proptest::test_runner::TestCaseError> {
         let layout = sim.layout();
-        self.audit_stretch(sim, previous_tiles)?;
-        let mut current: Vec<_> = (0..layout.dir_count())
-            .map(|id| {
-                let dir = layout.dir(id);
-                DirectoryFrame {
-                    position: dir.position.as_dvec2(),
-                    local: dir.local_position(),
-                    scale: dir.scale,
-                    visible_edge: dir.live
-                        && dir.has_landed_file
-                        && dir.scale > 0.0
-                        && sim.repository_effect(dir.repository).1 > 0.0,
-                }
-            })
-            .collect();
+        self.settled_files += audit_cells(sim)?;
+        let mut current = frames(sim);
         if freeze_transport {
             self.freeze_transport(sim, previous_tiles, &mut current);
         }
@@ -164,7 +70,7 @@ impl DirectoryAudit {
             {
                 let movement = before.local.distance(after.local);
                 proptest::prop_assert!(
-                    movement <= (crate::layout::MAX_SPEED + 0.001) * tick_seconds(),
+                    movement <= sim.step(dir.repository),
                     "tick {}: retained directory {} moved {} units in one frame",
                     sim.state.tick,
                     dir.path,
@@ -186,6 +92,9 @@ impl DirectoryAudit {
                                 != self.previous[parent].position,
                     );
                 }
+            }
+            if after.flies || before.is_some_and(|frame| frame.flies) {
+                continue;
             }
             let ids = [parent, child];
             let mut to = ids.map(|id| current[id].position);
@@ -249,35 +158,82 @@ impl DirectoryAudit {
             }
         }
     }
+}
 
-    fn audit_stretch(
-        &mut self,
-        sim: &Simulation,
-        previous_tiles: &[Option<Tile>],
-    ) -> Result<(), proptest::test_runner::TestCaseError> {
-        let layout = sim.layout();
-        for (repo, region) in layout.repositories.iter().enumerate() {
-            if let Some((old, new)) =
-                previous_tiles.get(repo).copied().flatten().zip(region.tile)
-                && ((old.low - new.low).abs().max_element() > 1e-5
-                    || (old.high - new.high).abs().max_element() > 1e-5)
-            {
-                proptest::prop_assert_eq!(
-                    self.stretches[repo],
-                    region.stretch,
-                    "tick {}: repo {} reshaped while its tile was moving",
-                    sim.state.tick,
-                    repo
+/// Single-precision ulps of a tile's coordinates that placing a file and two
+/// directories can move the ownership margin by.
+const PLACEMENT_ULPS: f64 = 8.0;
+
+/// Judges each settled file against each other directory of its repository, and counts
+/// those files.
+fn audit_cells(
+    sim: &Simulation,
+) -> Result<usize, proptest::test_runner::TestCaseError> {
+    let layout = sim.layout();
+    let cores = crate::scene::core_radii(layout, sim.field_space().scale());
+    let mut widths = vec![None; layout.repositories.len()];
+    let tick = sim.state.tick;
+    let mut settled = 0;
+    for (id, file) in layout.files() {
+        let owner = layout.dir(file.dir);
+        if owner.scale <= 0.0 {
+            continue;
+        }
+        let width = file.draw_scale(layout) * sim.theme().glyph_transform().scale.x;
+        proptest::prop_assert!(width.is_finite() && width > 0.0);
+        let expected = widths[owner.repository].get_or_insert(width);
+        proptest::prop_assert_eq!(
+            width.to_bits(),
+            expected.to_bits(),
+            "tick {}: different file sizes in one tile",
+            tick
+        );
+        if sim.flies(owner.repository) || layout.glide(id).is_some() {
+            continue;
+        }
+        settled += 1;
+        let centre = file.position.as_dvec2();
+        let own = owner.position.as_dvec2();
+        let half = f64::from(width) * 0.5;
+        for (i, other) in layout
+            .dirs()
+            .filter(|(_, d)| d.repository == owner.repository)
+        {
+            if i == file.dir {
+                continue;
+            }
+            if let Some(parent) = other.parent.filter(|&parent| parent != file.dir) {
+                proptest::prop_assert!(
+                    crate::layout::misses_square(
+                        other.position.as_dvec2(),
+                        layout.dir(parent).position.as_dvec2(),
+                        centre,
+                        half + cores[i]
+                    ),
+                    "tick {}: file {} under foreign edge to {}",
+                    tick,
+                    id,
+                    other.path
                 );
             }
+            let delta = other.position.as_dvec2() - own;
+            let span = delta.abs().element_sum();
+            let reach = (centre - own).dot(delta) + half * span;
+            let rounding = PLACEMENT_ULPS
+                * f64::from(f32::EPSILON)
+                * centre.abs().max(own.abs()).max_element()
+                * span;
+            proptest::prop_assert!(
+                2.0 * reach < delta.length_squared() + rounding,
+                "tick {}: file {} in {} has a corner outside its cell towards {}",
+                tick,
+                id,
+                owner.path,
+                other.path
+            );
         }
-        self.stretches = layout
-            .repositories
-            .iter()
-            .map(|region| region.stretch)
-            .collect();
-        Ok(())
     }
+    Ok(settled)
 }
 fn audit_footprints(
     sim: &Simulation,
@@ -289,7 +245,7 @@ fn audit_footprints(
             continue;
         };
         let usable = tile.usable();
-        let pad = region.stretch * dir.radius();
+        let pad = Vec2::splat(dir.radius());
         for corner in [dir.position - pad, dir.position + pad] {
             let point = framing::world_to_field(corner);
             proptest::prop_assert!(

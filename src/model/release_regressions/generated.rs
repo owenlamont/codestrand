@@ -1750,9 +1750,9 @@ fn a_pulse_shown_past_the_plan_duration_is_sampled_until_it_ends() {
 }
 
 /// From tick 3690, author 0's seat moves with its tile faster than the author may walk;
-/// left behind, the author must catch up along the gutters, not straight across tile 1.
+/// the author rides the seat and never crosses tile 1.
 #[test]
-fn an_author_left_behind_by_its_seat_catches_up_along_the_gutters() {
+fn an_author_keeps_a_seat_that_moves_faster_than_it_may_walk() {
     let history = History {
         repositories: 8,
         files_per_repo: 1,
@@ -1805,4 +1805,340 @@ fn an_author_left_behind_by_its_seat_catches_up_along_the_gutters() {
         Fault::None,
     )
     .unwrap();
+}
+
+/// Thirteen repositories trade rank without reorder lag, so playback animates while
+/// commits pause.
+fn replay_changing_ranks(tree: TreeShape) {
+    let history = History {
+        repositories: 13,
+        files_per_repo: 21,
+        skew: Skew::ChangingRank,
+        archive: 2,
+        shared_contributor: false,
+        writes: vec![
+            13, 0, 5, 13, 14, 9, 4, 8, 15, 13, 10, 8, 5, 2, 2, 14, 12, 3, 9, 11, 13, 1,
+            15, 0, 13, 13, 6, 13, 13, 1, 8, 0, 15, 0, 11, 6, 11, 5, 14, 14,
+        ],
+    };
+    let variation = Variation {
+        tree,
+        playback: PlaybackVariation {
+            contributors_per_repo: 12,
+            seconds_per_day: 0.35,
+            max_idle_seconds: 0.75,
+            avatar_max_speed: 480.0,
+            avatar_size: 0.5,
+            gutter: 20.0,
+            fragment_speed: 1.0,
+            bot_travel: BotTravel::Walk,
+            uncapped_walk: false,
+            shared_bot: true,
+        },
+        names: Names {
+            labels: (0..13).map(|i| format!("R{i}")).collect(),
+            segments: (0..6).map(|i| format!("s{i}")).collect(),
+            authors: (0..11).map(|i| format!("A{i}")).collect(),
+        },
+        simultaneous_births: false,
+        window_seconds: Some(8.0),
+        max_reorder_lag: 0,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+    replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
+}
+
+/// Files land one at a time and in a group while their repository turns half round with
+/// its files resized, as its tile gives way to a neighbour.
+#[test]
+fn arrivals_keep_their_rays_while_a_turning_repository_shrinks_its_files() {
+    use crate::layout::packing::refit::script::{SIZE, Turn, turn_next};
+    let files = |dir: &'static str, range: std::ops::Range<usize>| {
+        range.map(move |i| format!("{dir}/{i}.rs"))
+    };
+    let tree = ["root.rs".to_owned()].into_iter();
+    let tree = tree.chain(files("a", 0..4)).chain(files("b", 0..4));
+    let events = vec![
+        write(0, 0, tree.chain(files("b/c", 0..4))),
+        write(1, 0, files("near", 0..30)),
+        write(0, 20, files("a", 4..5)),
+        write(1, 20, files("near", 30..90)),
+        write(0, 40, files("b/c", 4..29)),
+        write(1, 40, files("near", 90..200)),
+        write(0, 60, ["root.rs".into()]),
+    ];
+    turn_next(&[
+        Turn {
+            commit: 2,
+            angle: 2.5,
+            scale: 0.5,
+        },
+        Turn {
+            commit: 4,
+            angle: 0.0,
+            scale: 0.8,
+        },
+    ]);
+    let options = Options {
+        seconds_per_day: 0.5,
+        max_idle_seconds: 20.0,
+        ..Options::default()
+    };
+    let labels = ["turning".into(), "near".into()];
+    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+    let report = replay_checked(events, &labels, &options, limit, |sim| {
+        let root = sim.layout().dir(0);
+        let file_scale = root.radius() / (root.scale * crate::layout::NODE_RADIUS);
+        prop_assert!(
+            (file_scale - 0.8 * SIZE).abs() < 1e-3,
+            "the script was not shown"
+        );
+        Ok(())
+    });
+    assert!(report.unwrap().rays_on_resizing_tiles > 0);
+}
+
+/// Files deleted while their repository turns go at their usual time, long before it
+/// lands.
+#[test]
+fn a_file_deleted_during_a_move_fades_before_the_move_lands() {
+    use crate::layout::packing::refit::script::{Turn, turn_next};
+    let names: Vec<_> = (0..8).map(|i| format!("a/{i}.rs")).collect();
+    let mut deletion = write(0, 10, names[..3].iter().cloned());
+    for change in &mut deletion.changes {
+        change.kind = Kind::Deleted;
+    }
+    let events = vec![
+        write(0, 0, names.clone()),
+        deletion,
+        write(0, 13, ["a/7.rs".to_owned()]),
+    ];
+    turn_next(&[Turn {
+        commit: 2,
+        angle: 3.0,
+        scale: 1.0,
+    }]);
+    let options = Options {
+        max_idle_seconds: 20.0,
+        ..Options::default()
+    };
+    let (theme, people) = (Theme::neon(), Mappings::default());
+    let mut sim = Simulation::new(events, &options, &theme, &people);
+    let shown = |sim: &Simulation| {
+        let files = sim.layout().files().filter(|(_, file)| file.presence > 0.0);
+        files.count()
+    };
+    let mut gone_in_flight = false;
+    let mut before = shown(&sim);
+    for tick in 0..4_000 {
+        sim.advance_to(tick, 60);
+        let now = shown(&sim);
+        gone_in_flight |= before == 8 && now == 5 && sim.flies(0);
+        before = now;
+    }
+    assert!(gone_in_flight, "deleted files stay until the move lands");
+}
+
+#[test]
+fn a_deep_tree_keeps_its_poses_through_changing_ranks() {
+    replay_changing_ranks(TreeShape {
+        branches: 15,
+        max_depth: 5,
+        suffix_offset: 10,
+    });
+}
+
+#[test]
+fn a_tiny_tile_keeps_file_ownership_within_placement_rounding() {
+    replay_changing_ranks(TreeShape {
+        branches: 4,
+        max_depth: 2,
+        suffix_offset: 0,
+    });
+}
+
+/// At tick 2540 tile 0 grows towards the bot seated on its top edge by 10 px a tick,
+/// faster than the bot may walk.
+#[test]
+fn a_seated_avatar_rides_a_tile_edge_that_outruns_its_walking_speed() {
+    let history = History {
+        repositories: 15,
+        files_per_repo: 5,
+        skew: Skew::Balanced,
+        archive: 2,
+        shared_contributor: true,
+        writes: vec![
+            6, 11, 2, 7, 9, 13, 14, 10, 7, 7, 11, 5, 12, 3, 13, 1, 6, 0, 14,
+        ],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 5,
+            max_depth: 11,
+            suffix_offset: 0,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 9,
+            seconds_per_day: 0.35,
+            max_idle_seconds: 0.5,
+            avatar_max_speed: 480.0,
+            avatar_size: 2.0,
+            gutter: 12.0,
+            fragment_speed: 0.75,
+            bot_travel: BotTravel::Fade,
+            uncapped_walk: true,
+            shared_bot: true,
+        },
+        names: Names {
+            labels: (0..40).map(|i| format!("R{i}")).collect(),
+            segments: (0..13).map(|i| format!("s{i}")).collect(),
+            authors: (0..13).map(|i| format!("A{i}")).collect(),
+        },
+        simultaneous_births: false,
+        window_seconds: None,
+        max_reorder_lag: 2,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+    replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
+}
+
+/// Windowed planning starts each window from files that the window before left
+/// waiting on a release.
+#[test]
+fn a_window_holds_the_shown_tick_below_a_commit_past_its_boundary() {
+    let history = History {
+        repositories: 13,
+        files_per_repo: 11,
+        skew: Skew::Dominant,
+        archive: 4,
+        shared_contributor: false,
+        writes: vec![
+            10, 3, 8, 0, 1, 4, 8, 0, 9, 11, 2, 10, 4, 15, 13, 12, 7, 14, 7, 13, 8, 10,
+            12, 12, 10, 4, 2, 8, 9, 5, 11, 10, 6, 5, 6, 14, 7, 7, 11, 12, 0, 7, 6, 14,
+            5, 7,
+        ],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 11,
+            max_depth: 2,
+            suffix_offset: 0,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 4,
+            seconds_per_day: 0.25,
+            max_idle_seconds: 0.75,
+            avatar_max_speed: 480.0,
+            avatar_size: 1.0,
+            gutter: 12.0,
+            fragment_speed: 1.0,
+            bot_travel: BotTravel::Walk,
+            uncapped_walk: false,
+            shared_bot: false,
+        },
+        names: Names {
+            labels: (0..40).map(|i| format!("R{i}")).collect(),
+            segments: (0..5).map(|i| format!("s{i}")).collect(),
+            authors: (0..10).map(|i| format!("A{i}")).collect(),
+        },
+        simultaneous_births: true,
+        window_seconds: Some(3.5),
+        max_reorder_lag: 0,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+    replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
+}
+
+#[test]
+fn a_party_keeps_the_dock_a_member_still_casts_from() {
+    let history = History {
+        repositories: 16,
+        files_per_repo: 6,
+        skew: Skew::Dominant,
+        archive: 3,
+        shared_contributor: true,
+        writes: vec![
+            10, 8, 4, 14, 0, 3, 12, 7, 13, 5, 10, 5, 8, 8, 2, 7, 7, 2, 14, 11, 1, 4, 0,
+            15, 4, 9, 14,
+        ],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 6,
+            max_depth: 10,
+            suffix_offset: 4,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 2,
+            seconds_per_day: 0.35,
+            max_idle_seconds: 0.25,
+            avatar_max_speed: 360.0,
+            avatar_size: 0.5,
+            gutter: 0.0,
+            fragment_speed: 1.5,
+            bot_travel: BotTravel::Walk,
+            uncapped_walk: true,
+            shared_bot: true,
+        },
+        names: Names {
+            labels: (0..40).map(|i| format!("R{i}")).collect(),
+            segments: (0..16).map(|i| format!("s{i}")).collect(),
+            authors: (0..15).map(|i| format!("A{i}")).collect(),
+        },
+        simultaneous_births: true,
+        window_seconds: Some(3.5),
+        max_reorder_lag: u32::MAX,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+    replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
+}
+
+#[test]
+fn a_file_deleted_mid_arrival_fades_before_its_directory_retires() {
+    let history = History {
+        repositories: 2,
+        files_per_repo: 8,
+        skew: Skew::Balanced,
+        archive: 2,
+        shared_contributor: false,
+        writes: vec![
+            10, 13, 13, 10, 0, 6, 12, 13, 15, 3, 4, 6, 15, 6, 9, 13, 2, 8, 6, 8, 13,
+            12, 0, 8, 8, 8, 1, 12, 4, 8, 8, 1, 9, 1, 6, 8, 14, 4, 8, 11, 7, 3, 9, 14,
+            4, 8,
+        ],
+    };
+    let variation = Variation {
+        tree: TreeShape {
+            branches: 7,
+            max_depth: 11,
+            suffix_offset: 11,
+        },
+        playback: PlaybackVariation {
+            contributors_per_repo: 6,
+            seconds_per_day: 0.2,
+            max_idle_seconds: 0.75,
+            avatar_max_speed: 480.0,
+            avatar_size: 1.0,
+            gutter: 0.0,
+            fragment_speed: 1.5,
+            bot_travel: BotTravel::Fade,
+            uncapped_walk: true,
+            shared_bot: false,
+        },
+        names: Names {
+            labels: (0..40).map(|i| format!("R{i}")).collect(),
+            segments: (0..15).map(|i| format!("s{i}")).collect(),
+            authors: (0..13).map(|i| format!("A{i}")).collect(),
+        },
+        simultaneous_births: false,
+        window_seconds: Some(3.5),
+        max_reorder_lag: u32::MAX,
+    };
+    let (events, labels, options) = history.scenario(Some(&variation));
+    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+    replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
 }

@@ -50,7 +50,6 @@ struct DirPoint {
 struct FilePoint {
     dir: usize,
     position: Vec2,
-    presence: f32,
     counted: bool,
 }
 
@@ -92,26 +91,11 @@ impl RegionSample {
             if file.counted {
                 counts[dir.repository] = counts[dir.repository].saturating_add(1);
             }
-            let presence = super::visible_presence(
-                file.presence,
-                file.position,
-                dir.radius,
-                dir.position,
-                dir.scale,
-            );
-            if presence > 0.0 {
-                for &point in &corners {
-                    super::outline::include(
-                        &mut supports[dir.repository],
-                        file.position + point * presence,
-                        0.0,
-                    );
-                }
-            } else {
-                // A gliding file remains a ray target outside its destination directory.
+            // Include the complete landing square throughout a flight or fade.
+            for &point in &corners {
                 super::outline::include(
                     &mut supports[dir.repository],
-                    file.position,
+                    file.position + point * dir.scale,
                     0.0,
                 );
             }
@@ -137,7 +121,6 @@ impl RegionSample {
                     outline,
                     height: geometry.file_max.y,
                     rotated: false,
-                    stretch: Vec2::ONE,
                 }
             })
             .collect()
@@ -147,10 +130,9 @@ impl RegionSample {
 impl Layout {
     pub(crate) fn scheduled_repositories(
         events: &[Event],
-        starts: &[crate::model::Time],
         names: &[String],
         progress: &crate::progress::Progress,
-    ) -> Result<Self, super::DirectoryMotionLimit> {
+    ) -> Self {
         let mut combined = Self::empty();
         combined.dirs.clear();
         combined.dir_index.clear();
@@ -164,37 +146,22 @@ impl Layout {
             let end = first.saturating_add(workers).min(names.len());
             let quiet = crate::progress::Progress::default();
             let detailed = if names.len() == 1 { progress } else { &quiet };
-            let layouts = Self::scheduled_batch(events, starts, first..end, detailed);
+            let repositories: Vec<_> = (first..end).collect();
+            let layouts = in_order(&repositories, 1, workers, |part| {
+                part.iter()
+                    .map(|&repository| {
+                        let local =
+                            events.iter().filter(|e| e.repository == repository);
+                        let skip = crate::repositories::prefix(repository).len();
+                        Self::scheduled(&local.collect::<Vec<_>>(), skip, detailed)
+                    })
+                    .collect()
+            });
             for (repository, layout) in (first..end).zip(layouts) {
-                combined.append_repository(repository, &names[repository], layout?);
+                combined.append_repository(repository, &names[repository], layout);
             }
         }
-        Ok(combined)
-    }
-
-    fn scheduled_batch(
-        events: &[Event],
-        starts: &[crate::model::Time],
-        repositories: std::ops::Range<usize>,
-        progress: &crate::progress::Progress,
-    ) -> Vec<Result<Self, super::DirectoryMotionLimit>> {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = repositories
-                .map(|repository| {
-                    scope.spawn(move || {
-                        Self::scheduled_repository(events, starts, repository, progress)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect::<Vec<_>>()
-        })
+        combined
     }
 
     fn append_repository(&mut self, repository: usize, label: &str, layout: Self) {
@@ -210,7 +177,6 @@ impl Layout {
             outline: Vec::new(),
             height: 0.0,
             rotated: false,
-            stretch: Vec2::ONE,
         };
         self.repositories.push(region);
         let base = self.dirs.len();
@@ -225,29 +191,6 @@ impl Layout {
             self.dir_index.insert(dir.path.clone(), base + index);
             self.dirs.push(dir);
         }
-        self.plan.add_part(base, layout.plan);
-    }
-
-    fn scheduled_repository(
-        events: &[Event],
-        starts: &[crate::model::Time],
-        repository: usize,
-        progress: &crate::progress::Progress,
-    ) -> Result<Self, super::DirectoryMotionLimit> {
-        let mut local = Vec::new();
-        let mut times = Vec::new();
-        for (event, &time) in events.iter().zip(starts) {
-            if event.repository == repository {
-                local.push(event);
-                times.push(time);
-            }
-        }
-        Self::scheduled(
-            &local,
-            &times,
-            crate::repositories::prefix(repository).len(),
-            progress,
-        )
     }
 
     pub(crate) fn region_labels(&self) -> Vec<String> {
@@ -265,16 +208,16 @@ impl Layout {
                     repository: dir.repository,
                     position: dir.position,
                     radius: dir.radius(),
-                    scale: dir.scale,
+                    scale: dir.glyph_scale(),
                     live: dir.live,
                 })
                 .collect(),
             files: self
-                .files()
-                .map(|(_, file)| FilePoint {
+                .files
+                .values()
+                .map(|file| FilePoint {
                     dir: file.dir,
                     position: file.position,
-                    presence: file.presence,
                     counted: file.state != super::Presence::Leaving,
                 })
                 .collect(),
@@ -288,7 +231,6 @@ impl Layout {
         for dir in &mut self.dirs {
             dir.position = dir.local_position;
             dir.scale = 1.0;
-            dir.stretch = Vec2::ONE;
         }
         for file in self.files.values_mut() {
             file.position = file.local_position;
@@ -313,19 +255,34 @@ impl Layout {
                 })
             })
             .collect();
-        for (_, dir) in self.dirs() {
-            let repo = dir.repository;
+        let nodes = self
+            .dirs()
+            .map(|(_, dir)| (dir.repository, dir.position, dir.radius()));
+        let square = |dir: &super::Dir, offset: Vec2| {
+            let local = dir.position + offset * dir.file_scale;
+            (dir.repository, local, super::GLYPH_HALF * dir.file_scale)
+        };
+        let mut include = |(repo, point, radius): (usize, Vec2, f32)| {
             let Some((center, half, fraction)) = &mut limits[repo] else {
-                continue;
+                return;
             };
-            let local = regions[repo].local_axes(dir.position);
+            let local = regions[repo].local_axes(point);
             let scale = scales[repo];
             let position = local * scale + origins[repo];
-            let extent = (position - *center).abs()
-                + regions[repo].stretch * (dir.radius() * scale);
+            let extent = (position - *center).abs() + Vec2::splat(radius * scale);
             if extent.cmpgt(*half).any() {
                 *fraction = fraction.min((*half / extent).min_element() * 0.999);
             }
+        };
+        nodes.for_each(&mut include);
+        // Every step from an offset to the room it takes keeps order, so the corners of
+        // what the files reach need as much room as the files do.
+        for dir in self.dirs.iter().filter(|dir| dir.files > 0) {
+            let drawn = dir.drawn.as_ref().filter(|_| self.posed);
+            let (low, high) =
+                drawn.map_or_else(|| dir.slot_reach(), |drawn| drawn.reach);
+            include(square(dir, low));
+            include(square(dir, high));
         }
         for (repo, limit) in limits.into_iter().enumerate() {
             let Some((center, _, fraction)) =
@@ -357,7 +314,6 @@ impl Layout {
         for dir in &mut self.dirs {
             dir.local_position = dir.position;
             dir.scale = scales[dir.repository];
-            dir.stretch = regions[dir.repository].stretch;
             let position = regions[dir.repository].local_axes(dir.position);
             dir.position = position * dir.scale + offsets[dir.repository];
         }
@@ -407,16 +363,13 @@ mod tests {
     }
 
     #[test]
-    fn planned_outline_contains_a_gliding_file_before_its_glyph_is_visible() {
+    fn planned_outline_reserves_the_full_square_before_landing() {
         let mut layout = Layout::planned_paths(&["relocated/file.rs"], 0);
         layout.add("relocated/file.rs", 0.0, 0);
-        let mut sample = layout.region_sample(&[true]);
-        // The file is still at its old position when its destination directory fits.
-        let old_position = Vec2::new(0.0, 20.0);
-        sample.files[0].presence = 1.0;
-        sample.files[0].position = old_position;
+        let sample = layout.region_sample(&[true]);
+        let target = sample.files[0].position;
         let regions = sample.regions(&["repo".to_owned()], Theme::neon().geometry());
-        assert!(regions[0].high.y >= old_position.y);
+        assert!(regions[0].high.y >= target.y + crate::layout::GLYPH_HALF);
     }
 
     fn snapshot(simulation: &Simulation) -> Vec<(u64, String, Vec2)> {
@@ -540,7 +493,7 @@ mod tests {
             }
             for (_, file) in layout
                 .files()
-                .filter(|(_, f)| f.visible_presence(layout.dir(f.dir)) > 0.0)
+                .filter(|(_, f)| f.visible_scale(layout.dir(f.dir)) > 0.0)
             {
                 let region = &layout.repositories[layout.dir(file.dir).repository];
                 assert!(
@@ -574,14 +527,11 @@ mod tests {
     #[test]
     fn same_paths_and_rename_identity_are_independent_per_repository() {
         let events = crate::repositories::merge(vec![history(0), history(1)]);
-        let starts = crate::model::schedule::Schedule::new(&events, 0.5, 1.0).starts;
         let mut layout = Layout::scheduled_repositories(
             &events,
-            &starts,
             &["Same".to_owned(), "Same".to_owned()],
             &crate::progress::Progress::default(),
-        )
-        .unwrap();
+        );
         let first = layout.add("0/src/layout.rs", 0.0, 0);
         let second = layout.add("1/src/layout.rs", 0.0, 0);
         assert_ne!(first, second);

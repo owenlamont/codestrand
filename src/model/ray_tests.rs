@@ -116,6 +116,7 @@ fn a_visible_contributor_never_steps_above_travel_speed() {
         position: super::Vec3,
         presence: f32,
         repository: usize,
+        gutter: Option<crate::layout::packing::Tile>,
         anchor: Option<(super::slots::Dock, super::Vec3)>,
     }
     let mut simulation = capped_motion_history(&[
@@ -145,12 +146,17 @@ fn a_visible_contributor_never_steps_above_travel_speed() {
                 && avatar.position.distance(before.position) > maximum + 0.0005
             {
                 let step = avatar.position - before.position;
+                // Off a trip a contributor rides its tile edge: a seat with its dock, any
+                // other spot in proportion along the edge.
                 let carried = before
-                    .anchor
+                    .gutter
                     .zip(gutter)
                     .filter(|_| before.repository == avatar.repository)
-                    .map(|((old, anchor), tile)| {
-                        super::slots::world(old.on_network(tile)) - anchor
+                    .map(|(old, tile)| match before.anchor {
+                        Some((dock, anchor)) => {
+                            super::slots::world(dock.on_network(tile)) - anchor
+                        }
+                        None => super::slots::spot_carry(before.position, old, tile),
                     });
                 assert!(
                     carried
@@ -159,18 +165,22 @@ fn a_visible_contributor_never_steps_above_travel_speed() {
                     avatar.name
                 );
             }
-            let casting_dock = simulation
+            let seated = avatar.slot.as_ref().is_some_and(|slot| {
+                avatar.position.distance_squared(slot.world()) < 1e-8
+            });
+            let seated_dock = simulation
                 .state
                 .casting_ring_seat(author)
                 .map(|(ring, _)| ring.dock)
-                .or_else(|| avatar.transmitting.then_some(dock).flatten());
-            let anchor = casting_dock
+                .or(dock.filter(|_| seated));
+            let anchor = seated_dock
                 .zip(gutter)
                 .map(|(dock, tile)| (dock, super::slots::world(dock.on_network(tile))));
             next.push(Sample {
                 position: avatar.position,
                 presence: avatar.presence,
                 repository: avatar.repository,
+                gutter,
                 anchor,
             });
         }

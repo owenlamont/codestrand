@@ -25,6 +25,10 @@ All notable changes to Codestrand are documented here, following
   disappearing and the caption bar stays on screen. Accents, emoji and other
   multi-character letters are never split.
   ([PR #279](https://github.com/owenlamont/codestrand/pull/279))
+- Files stay closest to their own directory and use one square icon size per tile.
+  As tiles resize, branches spread out to make the icons larger, even while commits
+  arrive. Directory edges stay clear of files in other directories.
+  ([PR #296](https://github.com/owenlamont/codestrand/pull/296))
 
 ## v0.3.1 - 2026-11-24
 

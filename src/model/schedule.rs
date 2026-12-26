@@ -628,6 +628,7 @@ impl Schedule {
         Self::with_padding(events, rate, idle, |_| 0)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_padding(
         events: &[Event],
         rate: f32,
@@ -725,20 +726,6 @@ impl Schedule {
 
     pub(crate) fn frame_tick(frame: u32, fps: u16) -> u64 {
         u64::from(frame) * u64::from(TICK_RATE) / u64::from(fps)
-    }
-
-    pub(crate) fn layout_time(&self, time: Time) -> Time {
-        let next = self.starts.partition_point(|&start| start <= time);
-        if next == 0 {
-            return time;
-        }
-        let previous = self.starts[next - 1];
-        // Preserve launch-timeline rounding so existing exports and quality reports stay identical.
-        if next == self.starts.len() {
-            return time.rounded_through(previous);
-        }
-        let gap = self.starts[next] - previous;
-        previous + (time - previous) / gap * gap
     }
 }
 
