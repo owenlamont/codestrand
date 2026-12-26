@@ -147,6 +147,9 @@ pub(super) fn set_material(
 const REFERENCE_SIDE: f32 = 15.999_429;
 const REFERENCE_CORE: f32 = 0.114_578_57;
 
+/// The share of the room between files that an edge's core takes beside small ones.
+const EDGE_SHARE: f32 = 0.5;
+
 pub(super) fn core_width(planner_side: f32, field_scale: f32) -> f32 {
     REFERENCE_CORE * (planner_side * field_scale / REFERENCE_SIDE).sqrt().sqrt()
         / field_scale
@@ -177,8 +180,9 @@ pub(crate) fn directory_edges(
         .map(|region| nominal_width(region, field_scale))
         .collect();
     layout.dirs().filter_map(move |(index, dir)| {
-        let width = widths[dir.repository].min(dir.edge_room());
-        Some((index, dir.parent?, width))
+        // Close to the lesser of the two, so thin beside small files.
+        let (nominal, room) = (widths[dir.repository], EDGE_SHARE * dir.edge_room());
+        Some((index, dir.parent?, nominal * room / (nominal + room)))
     })
 }
 

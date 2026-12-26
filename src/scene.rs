@@ -4166,10 +4166,7 @@ mod tests {
                         .scale
                         .x
                         * dir.scale;
-                    assert_eq!(
-                        world.get::<Transform>(edge).unwrap().scale.x,
-                        nominal.min(glyph_width)
-                    );
+                    assert!(width < nominal.min(glyph_width));
                 }
                 assert!(saw_flight);
                 return;
