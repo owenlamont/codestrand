@@ -843,10 +843,14 @@ impl Layout {
         }
     }
 
-    /// Whether file `id` is on its way between two directories.
+    /// The seat that file `id` glides from, with the two places it glides between.
     #[cfg(test)]
-    pub(super) fn glides(&self, id: u64) -> bool {
-        self.glides.iter().any(|&(glider, _)| glider == id)
+    pub(super) fn glide(&self, id: u64) -> Option<(u64, [Vec2; 2])> {
+        let &(_, seat) = self.glides.iter().find(|&&(glider, _)| glider == id)?;
+        let file = &self.files[&id];
+        let dir = &self.dirs[file.dir];
+        let to = dir.local_position + file.offset() * dir.file_scale;
+        Some((seat, [self.files[&seat].local_position, to]))
     }
 
     fn index_file(&mut self, path: &str, id: u64) {

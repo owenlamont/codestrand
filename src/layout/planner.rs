@@ -328,7 +328,7 @@ mod probes {
                 } else if let Some(before) = previous.insert(id, file.local_position) {
                     assert!(file.local_position.distance(before) <= sim.step(0));
                 }
-                if sim.flies(0) || sim.layout().glides(id) {
+                if sim.flies(0) || sim.layout().glide(id).is_some() {
                     continue;
                 }
                 let own = sim.layout().dir(file.dir);

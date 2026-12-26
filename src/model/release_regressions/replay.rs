@@ -176,6 +176,7 @@ struct Audit {
     tile_geometry: crate::tile_planner::PlaybackAudit,
     directory_edges: DirectoryAudit,
     visible_files: BTreeMap<u64, (usize, Vec2)>,
+    glides: BTreeMap<u64, (u64, [Vec2; 2])>,
     files: BTreeMap<u64, u64>,
     contributors: Vec<ContributorFrame>,
     tiles: Vec<Option<Tile>>,
@@ -437,23 +438,31 @@ impl Audit {
             .filter(|(_, file)| file.presence > 0.0)
             .map(|(id, file)| (id, (file.dir, file.local_position())))
             .collect::<BTreeMap<_, _>>();
+        let glides: BTreeMap<_, _> = visible_files
+            .keys()
+            .filter_map(|&id| Some((id, layout.glide(id)?)))
+            .collect();
         for (&id, &(dir, position)) in &visible_files {
             if let Some(&(previous_dir, previous_position)) =
                 self.visible_files.get(&id)
             {
                 self.report.reparented_files += usize::from(dir != previous_dir);
                 let movement = position.distance(previous_position);
-                let repository = layout.dir(dir).repository;
-                // A glide adds to the move that its two ends make meanwhile.
-                let both = layout.glides(id) && sim.flies(repository);
-                let motions = if both { 2.0 } else { 1.0 };
+                // A glide adds to the way that its two ends went meanwhile.
+                let carried = glides.get(&id).map_or(0.0, |&(seat, ends)| {
+                    let before = self.glides.get(&id).filter(|glide| glide.0 == seat);
+                    let before =
+                        before.map_or([previous_position, ends[1]], |glide| glide.1);
+                    ends[0].distance(before[0]).max(ends[1].distance(before[1]))
+                });
                 prop_assert!(
-                    movement <= motions * sim.step(repository),
+                    movement <= carried + sim.step(layout.dir(dir).repository),
                     "tick {tick}: retained file {id} moved {movement} units in one frame",
                 );
             }
         }
         self.visible_files = visible_files;
+        self.glides = glides;
         let held = self.check_rays(sim, seam, fault)?;
         self.check_contributors(sim, &held, fault)?;
         self.check_circles(sim, seam)?;
