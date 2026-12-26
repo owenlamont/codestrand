@@ -985,33 +985,58 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
-    #[test]
-    fn a_tree_moves_while_its_tile_changes_shape() {
-        let tiles = [
-            resize(0, 0, Vec2::new(2.0, 0.5)),
-            resize(3_000, 3_060, Vec2::new(0.5, 2.0)),
-        ];
-        let (legs, _, target) = plan_on(&tiles, &FILES, &burst(0), None, u128::MAX);
-        let legs = legs.unwrap();
-        let moves: Vec<_> = legs.iter().filter(|leg| leg.flights.is_some()).collect();
-        assert_eq!(moves.len(), 1);
-        assert!(moves[0].start < 3_060 && 3_000 < moves[0].end);
-        let size = |tick: usize| {
-            let changed = tick.saturating_sub(3_000).min(60);
-            let changed = flight::ease(timing::progress(changed, 60));
-            let high = tiles[0].tile.high.lerp(tiles[1].tile.high, changed);
-            let target = Target {
-                tile: resize(0, 0, high).tile,
-                ..target
+    proptest::proptest! {
+        #![proptest_config(crate::tile_planner::property_config(24))]
+        /// Files shrink on the way into a new shape, but leaving at any other time would
+        /// not save them as much as one tick at a factor e larger.
+        #[test]
+        fn a_move_into_a_new_shape_leaves_when_it_loses_the_least_size(
+            parents in proptest::collection::vec(0_usize..8, 1..12),
+            shapes in proptest::array::uniform2((0.5_f32..2.0, 0.5_f32..2.0)),
+            lasts in 16_usize..=60,
+        ) {
+            let mut dirs = vec![String::new()];
+            for (k, parent) in parents.iter().enumerate() {
+                dirs.push(format!("{}d{k}/", dirs[parent % dirs.len()]));
+            }
+            let paths: Vec<_> = dirs.iter().map(|dir| format!("{dir}f")).collect();
+            let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+            let lives: Vec<_> = (0..dirs.len())
+                .flat_map(|dir| {
+                    let slots = (0..=dir % 4).map(Some);
+                    let seats = std::iter::once(None).chain(slots);
+                    seats.map(move |slot| life(dir, slot, 0, END))
+                })
+                .collect();
+            let [before, after] = shapes.map(Vec2::from);
+            let tiles =
+                [resize(0, 0, before), resize(3_000, 3_000 + lasts, after)];
+            let (legs, _, target) = plan_on(&tiles, &paths, &lives, None, u128::MAX);
+            let legs = legs.unwrap();
+            let leaves = legs.iter().find(|leg| leg.flights.is_some());
+            proptest::prop_assume!(leaves.is_some());
+            let Range { start, end } = leaves.map(|leg| leg.start..leg.end).unwrap();
+            let lost = |later: isize| -> f32 {
+                let size = |tick: usize| {
+                    let changed = tick.saturating_sub(3_000).min(lasts);
+                    let changed = flight::ease(timing::progress(changed, lasts));
+                    let high = before.lerp(after, changed);
+                    let tile = resize(0, 0, high).tile;
+                    let tick = tick.checked_add_signed(-later).unwrap();
+                    let leg = legs.iter().find(|leg| tick < leg.end).unwrap();
+                    let eased = flight::ease(leg.progress(tick));
+                    let scale = leg.from.scale + (leg.to.scale - leg.from.scale) * eased;
+                    Target { tile, ..target }.fit(leg.room(tick)) * scale
+                };
+                (2_600..3_500).map(|tick| -size(tick).ln()).sum()
             };
-            let leg = legs.iter().find(|leg| tick < leg.end).unwrap();
-            let eased = flight::ease(leg.progress(tick));
-            let scale = leg.from.scale + (leg.to.scale - leg.from.scale) * eased;
-            target.fit(leg.room(tick)) * scale
-        };
-        let least = (2_800..3_200).map(size).fold(f32::INFINITY, f32::min);
-        let ends = size(2_800).min(size(3_200));
-        assert!(least > 0.7 * ends, "{least} on the way, {ends} at the ends");
+            let own = lost(0);
+            // From landing as the tile starts to change to leaving once it has.
+            for depart in 3_000 - (end - start)..=3_000 + lasts {
+                let other = lost(depart.checked_signed_diff(start).unwrap());
+                proptest::prop_assert!(own <= other + 1.0, "{own}, {other} at {depart}");
+            }
+        }
     }
 
     #[test]
