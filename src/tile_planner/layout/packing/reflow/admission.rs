@@ -504,7 +504,7 @@ impl Attempt<'_, '_> {
         candidates.sort_unstable();
         let mut deferred = None;
         let mut extra = 0;
-        for (_, _, action) in candidates {
+        'candidates: for (_, _, action) in candidates {
             let Some(action) = action else {
                 let choice = route.take().expect("ranked route was admitted");
                 if !unlimited || choice.step.is_some() {
@@ -525,17 +525,17 @@ impl Attempt<'_, '_> {
                 #[cfg(test)]
                 EXTRA_PROBES.set(EXTRA_PROBES.get() + 1);
             }
-            if budget
-                .deadline
-                .is_some_and(|limit| std::time::Instant::now() >= limit)
-            {
-                eprintln!(
-                    "tile pacing event={} decision=defer-independent-move limit=planning-time",
-                    self.ready
-                );
-                break;
-            }
             for shares in [Some(counts), None] {
+                if budget
+                    .deadline
+                    .is_some_and(|limit| std::time::Instant::now() >= limit)
+                {
+                    eprintln!(
+                        "tile pacing event={} decision=defer-independent-move limit=planning-time",
+                        self.ready
+                    );
+                    break 'candidates;
+                }
                 let Some(choice) =
                     self.single_move(action, shares, latest, remaining, debt)
                 else {

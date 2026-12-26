@@ -2694,7 +2694,11 @@ pub(crate) mod tests {
         );
         assert_eq!(plan.held, [0..=320, 1100..=2300]);
         assert!(plan.events.iter().any(|event| {
-            (320..1100).contains(&event.source) && !event.sequence.only_resizes()
+            let (before, after) = (&event.sequence.before, &event.sequence.after);
+            (320..1100).contains(&event.source)
+                && before.same_membership(after)
+                && before.order().eq([0, 3, 1])
+                && after.order().eq([0, 1, 3])
         }));
     }
 
