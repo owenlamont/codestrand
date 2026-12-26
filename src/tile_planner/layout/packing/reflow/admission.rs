@@ -1,9 +1,11 @@
 use super::super::{
     columns::Column,
+    construct::{Builder, fold_share_resizes},
     order_bound::Target,
-    search::{Budget, Plan, builder_bytes, constructive::held_route},
+    search::{Budget, Plan, builder_bytes, constructive::held_route, hold},
+    sequence::Group,
     successors,
-    topology::{CountRanks, Slots},
+    topology::{Action, CountRanks, Slots},
 };
 use super::{
     CastPolicy, Event, Layout, Sequence, Space, after_archive_fade, clock::Clock,
@@ -42,7 +44,6 @@ pub(crate) fn lifecycle_only<T>(run: impl FnOnce() -> T) -> T {
 }
 
 pub(super) struct Window {
-    pub fresh: bool,
     pub hold: bool,
     pub counts_at: usize,
     pub forecast_at: usize,
@@ -390,10 +391,10 @@ impl Attempt<'_, '_> {
                 budget,
                 debt,
             ) {
-                // Retrying the same counts during a hold can add a needless resize.
+                // A return swap after the hold can make a resize during the hold needless.
                 let event = event.filter(|step| {
                     lag != u32::MAX
-                        || (window.fresh && self.layout <= self.arrived)
+                        || (self.layout <= self.arrived && !self.blocks_archive(step))
                         || step.holds_order
                         || !step.sequence.before.same_membership(&step.sequence.after)
                         || !step.sequence.only_resizes()
@@ -534,18 +535,12 @@ impl Attempt<'_, '_> {
                 );
                 break;
             }
-            let Some(step) =
-                successors::construct(self.current, self.target, self.space, action)
-            else {
-                continue;
-            };
-            if builder_bytes(&step) > remaining || !geometry_is_legal(&step.current) {
-                continue;
-            }
-            let sequence =
-                Sequence::new(self.current.clone(), step.current, step.moves);
-            let event = self.schedule_sequence(sequence, None, true);
-            if let Some(choice) = self.admit(event, latest, remaining, debt) {
+            for shares in [Some(counts), None] {
+                let Some(choice) =
+                    self.single_move(action, shares, latest, remaining, debt)
+                else {
+                    continue;
+                };
                 if !unlimited || choice.step.is_some() {
                     return Some(choice);
                 }
@@ -554,6 +549,60 @@ impl Attempt<'_, '_> {
         }
         // Only fall back to a worse count rank when no better move or retry fits.
         deferred.or(route)
+    }
+
+    /// `action` as one admitted event, resized to `shares` when given.
+    fn single_move(
+        &self,
+        action: Action,
+        shares: Option<&[f32]>,
+        latest: usize,
+        remaining: u128,
+        debt: &Debt,
+    ) -> Option<Opportunity> {
+        let mut step =
+            successors::construct(self.current, self.target, self.space, action)?;
+        if shares.is_some_and(|counts| !self.carry_shares(&mut step, counts))
+            || builder_bytes(&step) > remaining
+            || !geometry_is_legal(&step.current)
+        {
+            return None;
+        }
+        let sequence = Sequence::new(self.current.clone(), step.current, step.moves);
+        self.admit(
+            self.schedule_sequence(sequence, None, true),
+            latest,
+            remaining,
+            debt,
+        )
+    }
+
+    /// Resizes `step`'s end to the shares `counts` give its order, inside its last move
+    /// where that move can carry them; `false` when there is nothing to resize.
+    fn carry_shares(&self, step: &mut Builder, counts: &[f32]) -> bool {
+        let Some(shares) = hold::layouts(
+            &step.current,
+            self.target,
+            &[],
+            self.space,
+            Some(counts),
+            None,
+        )
+        .into_iter()
+        .next()
+        .filter(|shares| {
+            *shares != step.current
+                && Slots::from_layout(shares) == Slots::from_layout(&step.current)
+        }) else {
+            return false;
+        };
+        step.resize(shares);
+        let group = Group::new(step.moves.len(), self.current, &step.current);
+        let mut edges = [(group, std::mem::take(&mut step.moves))];
+        fold_share_resizes(&mut edges);
+        let [(_, moves)] = edges;
+        step.moves = moves;
+        true
     }
 
     fn blocks_archive(&self, event: &Event) -> bool {
@@ -568,7 +617,7 @@ impl Attempt<'_, '_> {
                 let Some(tick) = exit(id).filter(|&tick| tick > self.ready) else {
                     return false;
                 };
-                if sequence.touches(id)
+                if (sequence.only_resizes() || sequence.touches(id))
                     && event.motion_end() + fade
                         > tick.saturating_add(self.arrived - self.ready)
                 {

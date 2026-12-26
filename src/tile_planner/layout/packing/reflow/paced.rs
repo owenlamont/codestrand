@@ -1117,7 +1117,6 @@ impl Program {
                     .then(|| next_event(states, cursor, source_end, None, &clock, lag))
             };
             let window = admission::Window {
-                fresh: cursor > first,
                 hold: window.holds(ready),
                 counts_at: states[selected].0,
                 forecast_at: horizon.min(source_end),
@@ -1912,6 +1911,79 @@ pub(crate) mod tests {
                 [0, 1, 3, 2]
             );
         }
+    }
+
+    /// Repository 0 commits too often to give up its place when its count falls, so
+    /// only the pair below it in its column can swap when their counts part.
+    fn swap_below_a_busy_tile(pair: [f32; 2]) -> Program {
+        let mut rows = vec![vec![190.0, 1000.0, pair[0], pair[1]]; 641];
+        rows[0] = vec![250.0, 1000.0, 200.0, 200.0];
+        rows[1..101].fill(vec![190.0, 1000.0, 200.0, 200.0]);
+        let commits: Vec<_> = (1..=601).step_by(40).collect();
+        let plan = inversion_with_services(u32::MAX, &rows, &commits);
+        let after = &plan.events[1].sequence.after;
+        assert_eq!(after.order().collect::<Vec<_>>(), [1, 0, 3, 2]);
+        plan
+    }
+
+    fn area_ratio(layout: &Layout) -> f32 {
+        layout.tiles[3].unwrap().area() / layout.tiles[2].unwrap().area()
+    }
+
+    #[test]
+    fn an_independent_swap_lands_in_its_resized_cells() {
+        // The pair's total stays 400, so the busy tile above it need not resize.
+        let plan = swap_below_a_busy_tile([120.0, 280.0]);
+        assert!(area_ratio(&plan.sample(plan.events[1].motion_end())) > 2.0);
+    }
+
+    #[test]
+    fn a_swap_that_cannot_resize_a_busy_tile_resizes_after_the_hold() {
+        // The pair's total grows, so the busy tile must resize too.
+        let plan = swap_below_a_busy_tile([120.0, 600.0]);
+        let (swap, resize) = (&plan.events[1], &plan.events[2]);
+        assert!(area_ratio(&swap.sequence.after) < 2.0);
+        assert!(resize.sequence.only_resizes());
+        assert_eq!(resize.start, swap.end);
+        assert!(area_ratio(&resize.sequence.after) > 2.0);
+    }
+
+    #[test]
+    fn a_resize_after_the_hold_does_not_delay_an_archive() {
+        let mut rows = vec![vec![190.0, 1000.0, 120.0, 600.0]; 641];
+        rows[0] = vec![250.0, 1000.0, 200.0, 200.0];
+        rows[1..101].fill(vec![190.0, 1000.0, 200.0, 200.0]);
+        let commits: Vec<_> = (1..=601)
+            .step_by(40)
+            .map(|tick| Service {
+                tick,
+                repository: 0,
+            })
+            .collect();
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let plan = Program::compile_with_services(
+            Timeline {
+                live_items: &rows,
+                births: &[(0, 0); 4],
+                archives: &[None, None, Some(exit_at(400)), None],
+            },
+            space,
+            128 << 20,
+            None,
+            Services {
+                commits: &commits,
+                lifetime: 12,
+                flight: 12,
+            },
+        )
+        .unwrap();
+        let closure = plan
+            .events
+            .iter()
+            .find(|event| event.sequence.after.tiles[2].is_none())
+            .unwrap();
+        assert_eq!(closure.start, 400);
     }
 
     /// At tick 61 the first pair must wait for a ray until tick 63, but the
