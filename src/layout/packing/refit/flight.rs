@@ -262,15 +262,19 @@ impl Move<'_> {
     ) -> Option<(f32, Vec<Flight>, usize)> {
         let longest = self.longest();
         let mut best: Option<(f32, Vec<Flight>, usize)> = None;
+        // A second of the move weighs as much as one file covered for a second.
+        let lasts = |ticks| float(ticks) * crate::model::tick_seconds();
         for factor in [1.25, 1.7, 2.5] {
             let ticks = (factor * float(longest)).ceil().to_usize();
             let ticks = ticks.expect("a bounded move").min(most);
-            if ticks < longest || best.as_ref().is_some_and(|best| best.2 >= ticks) {
+            // Even with nothing covered, a longer move has to cost less than the best.
+            let worse = best.as_ref().is_some_and(|best| {
+                best.2 >= ticks || lasts(ticks) >= best.0 + lasts(best.2)
+            });
+            if ticks < longest || worse {
                 break;
             }
             let (cover, flights) = self.over(ticks, live, deadline);
-            // A second of the move weighs as much as one file covered for a second.
-            let lasts = |ticks| float(ticks) * crate::model::tick_seconds();
             let cost = cover + lasts(ticks);
             if best
                 .as_ref()
@@ -707,6 +711,8 @@ impl<'a> Trial<'a> {
         let mut order: Vec<_> = (0..n)
             .filter(|&i| !self.way.from.cells[i].offsets.is_empty())
             .collect();
+        // The better paths found so far, and how many when each directory last found none.
+        let (mut gains, mut settled) = (0, vec![None; n]);
         for pass in 0..PASSES {
             order.sort_by(|&a, &b| self.costs[b].total_cmp(&self.costs[a]));
             let mut changed = false;
@@ -714,11 +720,17 @@ impl<'a> Trial<'a> {
                 if expired(self.deadline) {
                     return;
                 }
+                if settled[i] == Some(gains) {
+                    continue;
+                }
                 self.mark(i, false);
                 if let Some(better) = self.better(i) {
                     self.flights[i] = better;
                     self.pass(i);
                     changed = true;
+                    gains += 1;
+                } else {
+                    settled[i] = Some(gains);
                 }
                 self.mark(i, true);
             }
@@ -743,9 +755,11 @@ impl<'a> Trial<'a> {
     fn better(&self, i: usize) -> Option<Flight> {
         // Crossings only decide between the paths that cover least.
         const WEIGHED: usize = 16;
+        /// The least gain worth another path, in seconds.
+        const GAIN: f32 = 1e-3;
         let old = &self.flights[i];
         let now = self.cover(i, old, f32::INFINITY) + self.tangled(i, old);
-        if now <= 0.0 {
+        if now <= GAIN {
             return None;
         }
         let allowed = |flight: &Flight| {
@@ -765,7 +779,7 @@ impl<'a> Trial<'a> {
             .map(|(cost, flight)| (cost + self.tangled(i, &flight), flight))
             .collect();
         let best = found.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
-        (best.0 < now - 1e-3 && !expired(self.deadline)).then_some(best.1)
+        (best.0 < now - GAIN && !expired(self.deadline)).then_some(best.1)
     }
 
     /// Sends each directory without files along with the first below it that has some.
