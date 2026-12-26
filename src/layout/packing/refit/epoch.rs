@@ -173,30 +173,19 @@ impl Scene {
         Some(self.pose(cells.iter().map(|cell| cell.point), offsets, held.scale))
     }
 
-    /// `arrangement` brought nearest `held`, each file of which keeps its slot.
-    fn goal(
-        &self,
-        arrangement: Arrangement,
-        held: Option<&Pose>,
-        deadline: Option<Instant>,
-    ) -> Pose {
-        let Some(held) = held else {
-            let offsets = arrangement.slots.into_iter().map(Vec::into).collect();
-            return self.pose(arrangement.points.into_iter(), offsets, 1.0);
-        };
-        let cells = self.cells(held);
-        let offsets = arrangement
-            .slots
-            .iter()
-            .zip(&cells)
-            .zip(&self.roster.0)
-            .map(|((offers, cell), (_, slots))| {
-                let known: Vec<_> =
-                    slots.iter().map(|&s| cell.as_ref()?.offset(s)).collect();
-                seats::matched(&known, offers, deadline)
-            })
-            .collect();
+    fn goal(&self, arrangement: Arrangement) -> Pose {
+        let offsets = arrangement.slots.into_iter().map(Vec::into).collect();
         self.pose(arrangement.points.into_iter(), offsets, 1.0)
+    }
+
+    /// Gives each file of `pose` the place in its directory nearest to where `held` has it.
+    fn seat(&self, pose: &mut Pose, held: &Pose, deadline: Option<Instant>) {
+        let cells = pose.cells.iter_mut().zip(self.cells(held));
+        for ((cell, before), (_, slots)) in cells.zip(&self.roster.0) {
+            let known = slots.iter().map(|&slot| before?.offset(slot));
+            let known: Vec<_> = known.collect();
+            cell.offsets = seats::matched(&known, &cell.offsets, deadline);
+        }
     }
 }
 
@@ -500,7 +489,7 @@ impl Planner<'_> {
         let searched = scene.counts.len() > 1;
         *cut |= searched && expired(branches.deadline);
         let goals = drawn.into_iter().map(|found| {
-            let pose = scene.goal(found, held.as_deref(), deadline);
+            let pose = scene.goal(found);
             (scene.target.glyph(&pose), pose)
         });
         let goals: Vec<_> = goals.collect();
@@ -534,7 +523,8 @@ impl Planner<'_> {
             (lasts * loss, pose, false)
         });
         let to = to.chain(kept).min_by(|a, b| a.0.total_cmp(&b.0));
-        let (_, to, plain) = to.expect("a drawing of any tree");
+        let (_, mut to, plain) = to.expect("a drawing of any tree");
+        scene.seat(&mut to, &held, deadline);
         let before = Some(journey.track.mark());
         let flies = self.fly(&mut journey.track, epoch, to, deadline, cut);
         if flies {
@@ -798,6 +788,29 @@ mod tests {
         })
     }
 
+    /// Whether no two files of a directory that `leg` finds there would have a shorter way
+    /// with each other's seat.
+    fn goes_straight(leg: &Leg, lives: &[Life]) -> bool {
+        let there = Roster::during(lives, leg.start..=leg.start);
+        leg.from.cells.iter().all(|from| {
+            let Some(to) = leg.to.cell(from.id) else {
+                return true;
+            };
+            let slots = there.0.iter().filter(|(id, _)| *id == from.id);
+            let ways = slots
+                .flat_map(|(_, slots)| slots)
+                .filter_map(|&slot| Some((from.offset(slot)?, to.offset(slot)?)));
+            let ways: Vec<(Vec2, Vec2)> = ways.collect();
+            ways.iter().enumerate().all(|(i, (a, to_a))| {
+                ways[i + 1..].iter().all(|(b, to_b)| {
+                    let crossed = a.distance_squared(*to_b) + b.distance_squared(*to_a);
+                    let own = a.distance_squared(*to_a) + b.distance_squared(*to_b);
+                    own <= crossed + 1e-3
+                })
+            })
+        })
+    }
+
     /// The legs for `lives` of the directories that hold `files` on one small tile.
     fn plan(
         files: &[&str],
@@ -846,6 +859,11 @@ mod tests {
             for leg in legs {
                 let shown = Roster::during(lives, leg.start..=leg.end - 1);
                 assert!(seats(&leg.from, &shown) && seats(&leg.to, &shown));
+                assert!(
+                    limit.is_some() || goes_straight(leg, lives),
+                    "{}",
+                    leg.start
+                );
             }
         }
         (legs, stats, target)
@@ -921,6 +939,17 @@ mod tests {
         let limit = Duration::from_millis(100);
         let (_, stats, _) = plan(&files, &lives, Some(limit), u128::MAX);
         assert_eq!(stats.timed, 1, "{stats}");
+    }
+
+    #[test]
+    fn files_go_straight_to_a_drawing_that_is_turned_over() {
+        let mut lives = vec![life(0, None, 0, END), life(0, Some(0), 0, END)];
+        for (dir, files, from) in [(1, 6, 0), (2, 12, 2_000)] {
+            let rows = std::iter::once(None).chain((0..files).map(Some));
+            lives.extend(rows.map(|slot| life(dir, slot, from, END)));
+        }
+        let (legs, ..) = plan(&["r", "a/f", "b/f"], &lives, None, u128::MAX);
+        assert!(legs.unwrap().iter().any(|leg| leg.flights.is_some()));
     }
 
     #[test]
