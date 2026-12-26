@@ -73,10 +73,9 @@ layout can take longer. Codestrand uses any remaining time to improve the result
 When the limit binds, the result can vary between machines.
 
 For tile moves, Codestrand reports each limit hit, the move count, the lower bound
-and the gap. If a directory search hits its time or size limit, Codestrand reports
-the directory and file counts and whether it kept the initial layout.
-For later fits, Codestrand reports how often the tree changed, how often there
-was too little playback time to move and how often a planning limit applied.
+and the gap. For directory layouts, Codestrand reports how many it made, how often
+there was too little playback time to move and how often the limit applied. It lists
+by number each repository that shows a layout it had no time to improve.
 The current arrangement remains available throughout the search.
 
 `--max-memory` optionally caps planner memory in MiB. The accepted range is 1 through

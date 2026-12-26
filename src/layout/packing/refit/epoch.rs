@@ -28,13 +28,16 @@ const DRAWING: f32 = 0.7;
 /// What a move costs, in seconds of files shown at a factor e below their best.
 const PRICE: f64 = 2.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Stats {
     pub(super) drawings: usize,
     pub(super) legs: usize,
     pub(super) merged: usize,
     /// Changes the time limit cut short.
     pub(super) timed: usize,
+    /// The starts of the spans that show the drawing every search starts from, as nothing
+    /// better was found in time.
+    pub(super) plain: Vec<usize>,
     /// The longest move, in ticks.
     pub(super) longest: usize,
     /// The most time a change took to plan, with every span it took in.
@@ -47,6 +50,7 @@ impl Stats {
         self.legs += other.legs;
         self.merged += other.merged;
         self.timed += other.timed;
+        self.plain.extend(other.plain);
         self.longest = self.longest.max(other.longest);
         self.slowest = self.slowest.max(other.slowest);
     }
@@ -56,12 +60,14 @@ impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "drawings={} legs={} merged={} time_limits={} longest_ticks={} \
+            "drawings={} legs={} merged={} time_limits={} unimproved={} \
+             longest_ticks={} \
              slowest_change_s={:.2}",
             self.drawings,
             self.legs,
             self.merged,
             self.timed,
+            self.plain.len(),
             self.longest,
             self.slowest.as_secs_f32(),
         )
@@ -99,7 +105,16 @@ struct Epoch {
 /// one to take it in.
 struct Journey {
     track: Track,
-    past: Vec<(usize, Option<Mark>)>,
+    past: Vec<Entry>,
+}
+
+/// An epoch that has its drawing.
+struct Entry {
+    start: usize,
+    /// The track before it, for a later epoch to take it in.
+    before: Option<Mark>,
+    /// Whether its drawing is the one the search starts from.
+    plain: bool,
 }
 
 /// What an epoch must hold, and the tree it hangs on.
@@ -212,10 +227,10 @@ impl Planner<'_> {
             // that in, and so on back to the opening.
             while !self.enter(&mut journey, self.epoch(from, window[1]), deadline) {
                 let mut before = journey.expect("the opening always fits");
-                let (start, mark) = before.past.pop().expect("an epoch before");
+                let last = before.past.pop().expect("an epoch before");
                 stats.merged += 1;
-                from = start;
-                journey = mark.map(|mark| Journey {
+                from = last.start;
+                journey = last.before.map(|mark| Journey {
                     track: before.track.rewound(&mark),
                     past: before.past,
                 });
@@ -235,6 +250,8 @@ impl Planner<'_> {
         let Journey { mut track, past } = journey.expect("an opening pose");
         track.rest(self.end);
         stats.drawings = past.len();
+        let plain = past.iter().filter(|entry| entry.plain);
+        stats.plain = plain.map(|entry| entry.start).collect();
         stats.legs = track.legs.len();
         let moves = track.legs.iter().filter(|leg| leg.flights.is_some());
         stats.longest = moves.map(|leg| leg.end - leg.start).max().unwrap_or(0);
@@ -426,12 +443,18 @@ impl Planner<'_> {
         });
         let goals: Vec<_> = goals.collect();
         let best = goals.iter().map(|goal| goal.0).fold(0.0, f32::max);
+        // One directory has nothing to search for.
+        let plain = scene.counts.len() > 1 && goals.len() == 1;
         let Some((journey, held)) = journey.as_mut().zip(held) else {
             let largest = goals.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));
             let (_, pose) = largest.expect("a drawing of any tree");
             *journey = Some(Journey {
                 track: Track::new(self.target.pad, pose),
-                past: vec![(epoch.start, None)],
+                past: vec![Entry {
+                    start: epoch.start,
+                    before: None,
+                    plain,
+                }],
             });
             return true;
         };
@@ -442,28 +465,36 @@ impl Planner<'_> {
             let over = to.turned_over();
             [to, over].map(|to| {
                 let way = held.pace(&to).seconds(held.farthest(&to));
-                (lasts * (best / glyph).ln() + way, to)
+                (lasts * (best / glyph).ln() + way, to, plain)
             })
         });
         let kept = scene.kept(&held).map(|pose| {
             let loss = (best / scene.target.glyph(&pose)).ln();
-            (lasts * loss, pose)
+            (lasts * loss, pose, false)
         });
         let to = to.chain(kept).min_by(|a, b| a.0.total_cmp(&b.0));
-        let to = to.expect("a drawing of any tree").1;
-        self.fly(journey, epoch, to, deadline)
+        let (_, to, plain) = to.expect("a drawing of any tree");
+        let before = Some(journey.track.mark());
+        let flies = self.fly(&mut journey.track, epoch, to, deadline);
+        if flies {
+            journey.past.push(Entry {
+                start: epoch.start,
+                before,
+                plain,
+            });
+        }
+        flies
     }
 
     /// Moves from the last pose to `landing`, if that fits into `epoch`: early, among
     /// what goes before the epoch, or once that has gone, whichever covers fewer files.
     fn fly(
         &self,
-        journey: &mut Journey,
+        track: &mut Track,
         epoch: Epoch,
         landing: Pose,
         deadline: Option<Instant>,
     ) -> bool {
-        let track = &mut journey.track;
         let early = epoch.start.saturating_sub(LEAD).max(track.landed);
         let gone = self.lives.iter().map(|life| life.until.saturating_add(1));
         let gone = gone
@@ -481,7 +512,6 @@ impl Planner<'_> {
         let Some(trip) = trips.min_by(|a, b| a.cost.total_cmp(&b.cost)) else {
             return false;
         };
-        journey.past.push((epoch.start, Some(track.mark())));
         track.fly(trip.flights, trip.room, trip.ends, landing, trip.ticks);
         track.settle(epoch.stop.min(self.exit).saturating_sub(track::ramp()));
         true
@@ -765,8 +795,10 @@ mod tests {
         };
         let (free, stats) = smallest(None);
         assert_eq!(stats.timed, 0);
+        assert_eq!(stats.plain.len(), 0);
         let (hurried, stats) = smallest(Some(Duration::ZERO));
         assert!(stats.timed > 0);
+        assert_eq!(stats.plain, [0, 700]);
         assert!(0.0 < hurried && hurried < free, "{hurried} against {free}");
     }
 

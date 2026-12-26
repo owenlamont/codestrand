@@ -107,6 +107,12 @@ fn solve(
             done.set(done.get() + ticks);
             progress.report(Stage::DirectoryPacking, done.get() as u64, total as u64);
         })?;
+        if !own.plain.is_empty() {
+            eprintln!(
+                "directory drawings left unimproved repository={repo} source_ticks={:?}",
+                own.plain
+            );
+        }
         stats.include(own);
         done.set(before + planner.exit);
         *available -= Leg::total(&rows[repo]);
