@@ -141,10 +141,13 @@ impl Pose {
         Self::new(cells, self.scale * factor)
     }
 
-    /// `to` moved and resized so that both take as much room.
-    fn matched(&self, to: &Self, pad: Vec2) -> Self {
-        let [(a, b), (c, d)] = [self, to].map(|pose| pose.outline(pad));
+    /// `to` moved and resized so that both take as much room, as far as the largest
+    /// file a tile may show allows.
+    fn matched(&self, to: &Self, target: Target) -> Self {
+        let [(a, b), (c, d)] = [self, to].map(|pose| pose.outline(target.pad));
+        let most = target.score(to) / fit::inset(target.tile.usable(), f32::INFINITY);
         let factor = ((b - a) / (d - c)).element_product().sqrt();
+        let factor = factor.clamp(most, most.recip());
         let mut to = to.resized(factor);
         let shift = a.midpoint(b) - c.midpoint(d) * factor;
         for cell in &mut to.cells {
@@ -173,6 +176,7 @@ impl Pose {
     }
 
     /// How far anything travels to `to`, which holds the same, by straight ways.
+    #[cfg(test)]
     fn widest(&self, to: &Self) -> f32 {
         let cells = self.cells.iter().zip(&to.cells);
         let ways = cells.map(|(a, b)| {

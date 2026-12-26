@@ -266,6 +266,38 @@ fn a_single_file_still_grows_when_the_shorter_side_stays_fixed() {
     assert!(check(&mut layout, Vec2::new(3840.0, 2160.0)).unwrap() > original);
 }
 
+/// The glyph areas of `tree` as it settles in tiles of `sizes` in turn.
+fn areas(tree: &Tree, sizes: [Vec2; 2]) -> [f64; 2] {
+    let mut layout = tree.settle();
+    let poses = super::refit::Pose::resting_on(&layout, sizes.map(rectangle));
+    std::array::from_fn(|i| {
+        poses[i].show(&mut layout);
+        check(&mut layout, sizes[i]).unwrap()
+    })
+}
+
+#[test]
+fn a_few_files_at_their_largest_keep_their_size_in_a_wider_tile() {
+    let tree = Tree {
+        parents: vec![0; 5],
+        files: vec![1, 1, 1, 2, 1, 1],
+    };
+    let sizes = [2481.0, 3806.0].map(|width| Vec2::new(width, 993.0));
+    let [narrow, wide] = areas(&tree, sizes);
+    assert!(wide >= narrow, "glyph area {narrow} to {wide}");
+}
+
+#[test]
+fn a_tree_stands_still_rather_than_move_to_smaller_files() {
+    let tree = Tree {
+        parents: (0..18).map(|i| i * 5 % (i + 1)).collect(),
+        files: vec![1; 19],
+    };
+    let sizes = [2400.0, 3100.0].map(|height| Vec2::new(1800.0, height));
+    let [low, high] = areas(&tree, sizes);
+    assert!(high >= low, "glyph area {low} to {high}");
+}
+
 #[test]
 fn growing_either_side_increases_settled_square_area() {
     let mut runner = TestRunner::new(crate::tile_planner::property_config(16));

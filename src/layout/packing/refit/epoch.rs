@@ -138,6 +138,17 @@ impl Scene {
         self.roster.0.iter().map(cell).collect()
     }
 
+    /// `held` with only what this shows, if it holds all of that.
+    fn kept(&self, held: &Pose) -> Option<Pose> {
+        let cells: Option<Vec<_>> = self.cells(held).into_iter().collect();
+        let cells = cells?;
+        let offsets = cells.iter().zip(&self.roster.0).map(|(cell, (_, slots))| {
+            slots.iter().map(|&slot| cell.offset(slot)).collect()
+        });
+        let offsets = offsets.collect::<Option<Vec<_>>>()?;
+        Some(self.pose(cells.iter().map(|cell| cell.point), offsets, held.scale))
+    }
+
     /// `arrangement` brought nearest `held`, each file of which keeps its slot.
     fn goal(
         &self,
@@ -404,14 +415,18 @@ impl Planner<'_> {
         // A smaller drawing is worth it where its files have less far to go.
         let lasts = (epoch.stop - epoch.start).to_f32().expect("ticks") / 60.0;
         let to = goals.iter().flat_map(|(glyph, pose)| {
-            let to = held.matched(pose, scene.target.pad);
+            let to = held.matched(pose, scene.target);
             let over = to.turned_over();
             [to, over].map(|to| {
                 let way = held.pace(&to).seconds(held.farthest(&to));
                 (lasts * (best / glyph).ln() + way, to)
             })
         });
-        let to = to.min_by(|a, b| a.0.total_cmp(&b.0));
+        let kept = scene.kept(&held).map(|pose| {
+            let loss = (best / scene.target.glyph(&pose)).ln();
+            (lasts * loss, pose)
+        });
+        let to = to.chain(kept).min_by(|a, b| a.0.total_cmp(&b.0));
         let to = to.expect("a drawing of any tree").1;
         self.fly(journey, epoch, to, deadline)
     }

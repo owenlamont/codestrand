@@ -142,25 +142,13 @@ impl Track {
         self.pose = Arc::new(landing);
     }
 
-    /// Gives up the room that nothing in the current pose needs, and then brings an
-    /// enlarged pose back to its own size, which looks still on the tile and leaves less
-    /// way for the next move: each if it ends before `stop`.
+    /// Gives up the room that nothing in the current pose needs, if that ends before
+    /// `stop`.
     pub(super) fn settle(&mut self, stop: usize) {
         let room = self.pose.outline(self.pad);
         let end = self.landed + ramp();
         if room != self.room && end < stop {
             self.push(self.pose.clone(), self.pose.clone(), end, room);
-        }
-        let factor = self.pose.scale.recip();
-        if factor >= 1.0 {
-            return;
-        }
-        let small = Arc::new(self.pose.resized(factor));
-        let end = self.landed + self.pose.pace(&small).ticks(self.pose.widest(&small));
-        if end < stop {
-            let room = (self.room.0 * factor, self.room.1 * factor);
-            self.push(self.pose.clone(), small.clone(), end, room);
-            self.pose = small;
         }
     }
 
