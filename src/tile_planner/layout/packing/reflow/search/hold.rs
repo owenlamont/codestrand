@@ -444,7 +444,7 @@ fn rank_births(
     cuts.sort_by_cached_key(priority);
 }
 
-pub(super) fn layouts(
+pub(in super::super) fn layouts(
     survivors: &Layout,
     goal: &Layout,
     arriving: &[usize],

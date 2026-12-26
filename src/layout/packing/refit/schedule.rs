@@ -46,12 +46,18 @@ impl Resize {
         available: &mut u128,
     ) -> Option<Vec<Vec<Self>>> {
         let mut targets = vec![Vec::<Resize>::new(); width];
-        let events = std::iter::once((0, 0)).chain(program.motion_intervals());
-        for (start, end) in events {
-            let [start, tick] =
-                [start, end].map(|tick| program.source_tick(tick).min(ticks - 1));
-            for (row, tile) in targets.iter_mut().zip(program.sample(end).tiles) {
-                let Some(tile) = tile else { continue };
+        let opening = (0..width).map(|repository| (0, 0, repository));
+        let mut motions: Vec<_> = opening.chain(program.member_motions()).collect();
+        motions.sort_unstable();
+        for together in motions.chunk_by(|a, b| a.0 == b.0) {
+            let tiles = program.sample(together[0].0).tiles;
+            for &(end, start, repository) in together {
+                let [start, tick] =
+                    [start, end].map(|tick| program.source_tick(tick).min(ticks - 1));
+                let row = &mut targets[repository];
+                let Some(tile) = tiles[repository] else {
+                    continue;
+                };
                 if let Some(previous) =
                     row.last_mut().filter(|previous| previous.tick == tick)
                 {
@@ -268,5 +274,50 @@ impl Packing {
             rows: rows.into(),
             bytes,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::packing::{RepositoryRegion, Vec2, outline};
+
+    #[test]
+    fn each_tile_changes_only_during_its_own_motions() {
+        let row = |live: [f32; 5]| -> Vec<_> {
+            let region = |(i, items)| RepositoryRegion {
+                label: format!("Repository {i}"),
+                low: -Vec2::ONE,
+                high: Vec2::ONE,
+                live: true,
+                items,
+                tile: None,
+                gutter: None,
+                outline: outline::rectangle(-Vec2::ONE, Vec2::ONE),
+                height: 0.105,
+                rotated: false,
+            };
+            live.into_iter().enumerate().map(region).collect()
+        };
+        let mut rows = vec![row([50.0, 40.0, 30.0, 20.0, 10.0]); 600];
+        rows.extend(vec![row([10.0, 40.0, 30.0, 20.0, 50.0]); 1_400]);
+        let packing = Packing::before_service(&rows);
+        let program = packing.lifecycle.as_deref().unwrap();
+        let mut memory = u128::MAX;
+        let tiles = Resize::collect(program, rows.len(), 5, &mut memory).unwrap();
+        let mut late = 0;
+        for (repository, resizes) in tiles.iter().enumerate() {
+            let at = |tick: usize| program.sample(tick).tiles[repository].unwrap();
+            for pair in resizes.windows(2) {
+                let [before, after] = [pair[0], pair[1]];
+                assert_eq!(at(after.start).pixels(), before.tile.pixels());
+                assert_eq!(at(after.tick).pixels(), after.tile.pixels());
+                let mut events = program.motion_intervals();
+                late += usize::from(events.all(|(start, _)| start != after.start));
+            }
+            let last = resizes[resizes.len() - 1].tile;
+            assert_eq!(at(rows.len() - 1).pixels(), last.pixels());
+        }
+        assert!(late > 0, "no tile starts to move after its event does");
     }
 }

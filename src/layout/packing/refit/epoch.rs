@@ -421,15 +421,16 @@ impl Planner<'_> {
             Some(f64::max(*now, 1.0))
         });
         let live: Vec<f64> = live.collect();
-        let aspect = |&tick: &usize| {
-            let tile = self.tiles.partition_point(|resize| resize.tick <= tick);
+        // Changes that share a row come at its start, so its last tile is the one it shows.
+        let aspect = |&end: &usize| {
+            let tile = self.tiles.partition_point(|resize| resize.tick < end);
             let target = Target {
                 tile: self.tiles[tile.max(1) - 1].tile,
                 ..self.target
             };
             f64::from(target.size().x / target.size().y).ln()
         };
-        let aspect: Vec<f64> = ticks[..n].iter().map(aspect).collect();
+        let aspect: Vec<f64> = ticks[1..].iter().map(aspect).collect();
         let seconds: Vec<f64> = ticks
             .windows(2)
             .map(|pair| (pair[1] - pair[0]).to_f64().expect("ticks") / 60.0)
@@ -584,6 +585,17 @@ impl Planner<'_> {
                 .or_insert((life.from, life.until));
             *span = (span.0.min(life.from), span.1.max(life.until));
         }
+        // What `landing` has no seat for must have gone by the time the move lands.
+        let seated = |&(id, slot): &(usize, Option<usize>)| {
+            let cell = landing.cell(id);
+            cell.is_some_and(|c| slot.is_none_or(|slot| c.offset(slot).is_some()))
+        };
+        let goes = spans.iter().filter(|(seat, _)| !seated(seat));
+        let clear = goes.map(|(_, span)| span.1.saturating_add(1)).max();
+        let clear = clear.unwrap_or(0);
+        if clear > latest {
+            return None;
+        }
         // The ticks after `depart` between which each file shows.
         let live = |depart: usize| -> Vec<Vec<[f32; 2]>> {
             let after =
@@ -622,7 +634,8 @@ impl Planner<'_> {
             way.rooms(&flights, ticks, arrives)
         });
         let depart = self.depart(epoch.start, &rooms, &way);
-        let depart = depart.max(earliest).min(latest - ticks);
+        let earliest_landing = clear.max(earliest + ticks);
+        let depart = depart.max(earliest_landing - ticks).min(latest - ticks);
         if depart > earliest {
             // Leaving later changes who is shown on the way.
             (cost, flights) = way.over(ticks, &live(depart), deadline);
@@ -901,6 +914,37 @@ mod tests {
         let least = (2_800..3_200).map(size).fold(f32::INFINITY, f32::min);
         let ends = size(2_800).min(size(3_200));
         assert!(least > 0.7 * ends, "{least} on the way, {ends} at the ends");
+    }
+
+    #[test]
+    fn a_tile_that_changes_twice_in_a_moment_gets_a_drawing_for_what_it_becomes() {
+        let tiles = [
+            resize(0, 0, Vec2::new(2.0, 1.0)),
+            resize(2_000, 2_000, Vec2::new(2.0, 1.01)),
+            resize(2_000, 2_006, Vec2::new(0.5, 2.0)),
+        ];
+        let (_, stats, _) = plan_on(&tiles, &FILES, &burst(0), None, u128::MAX);
+        assert_eq!(stats.drawings, 2);
+    }
+
+    #[test]
+    fn a_file_keeps_its_seat_until_it_has_gone_as_the_tile_changes() {
+        let tiles = [
+            resize(0, 0, Vec2::new(2.0, 0.5)),
+            resize(1_000, 1_240, Vec2::new(0.5, 2.0)),
+        ];
+        // Two bursts close together leave little time to move once the first files go.
+        for gone in (1_180..1_240).step_by(10) {
+            let mut lives = burst(1_240);
+            for id in [1, 2, 3] {
+                lives.extend((1..4).map(|k| life(id, Some(k), 0, gone)));
+                lives.extend((4..20).map(|k| life(id, Some(k), 1_240, END)));
+                lives.extend((20..300).map(|k| life(id, Some(k), 1_350, END)));
+            }
+            let (legs, _, _) = plan_on(&tiles, &FILES, &lives, None, u128::MAX);
+            let landed = legs.unwrap().iter().any(|leg| leg.flights.is_some());
+            assert!(landed, "no move with files gone at {gone}");
+        }
     }
 
     #[test]
