@@ -15,7 +15,7 @@ env:
   CARGO_TERM_COLOR: never
   CODESTRAND_REQUIRE_SYSTEM_FONTS: 1
   BASE_SHA: 5e99857bd64138fea87150c5ce298e6a863eab2a
-  HEAD_SHA: 7f60f9f07b2f0f12459037a04ad526891ef7ff39
+  HEAD_SHA: 135b6dcad33238fc444d849683fc52ad0bbe5452
 
 jobs:
   audit-build:
@@ -227,6 +227,51 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: planning-${{ matrix.data }}
+          path: ${{ runner.temp }}/logs
+
+  final:
+    name: Final ${{ matrix.item }} ${{ matrix.data }}
+    if: contains(github.event.head_commit.message, '[final]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { item: directories, data: eight, windows: 0, rounds: 2 }
+          - { item: directories, data: toga, windows: 0, rounds: 2 }
+          - { item: directories, data: ruff, windows: 0, rounds: 2 }
+          - { item: contributors, data: eight, windows: 16, rounds: 2 }
+          - { item: start, data: eighty, windows: 1, rounds: 1 }
+    env:
+      DATA: ${{ matrix.data }}
+      WINDOWS: ${{ matrix.windows }}
+      ROUNDS: ${{ matrix.rounds }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare the runner
+        run: bash .bench/setup.sh
+      - name: Build both revisions
+        run: |
+          python3 .bench/patch.py live "$RUNNER_TEMP/base"
+          python3 .bench/patch.py live "$RUNNER_TEMP/head"
+          python3 .bench/shared_patch.py "$RUNNER_TEMP/head"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          for build in base head; do
+            (cd "$RUNNER_TEMP/$build" && cargo build --locked --profile fast)
+            cp "$CARGO_TARGET_DIR/fast/codestrand" "$RUNNER_TEMP/codestrand-$build"
+          done
+      - name: Alternate the builds
+        run: python3 -u .bench/final.py "$DATA" "$WINDOWS" "$ROUNDS" "$RUNNER_TEMP"
+      - name: Upload the planning logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: final-${{ matrix.item }}-${{ matrix.data }}
           path: ${{ runner.temp }}/logs
 
   shared-build:
