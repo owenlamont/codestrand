@@ -220,11 +220,17 @@ impl Planner<'_> {
         let mut journey: Option<Journey> = None;
         for window in opens.windows(2) {
             let started = Instant::now();
+            let mut cut = false;
             let deadline = self.limit.map(|limit| started + limit);
             let mut from = window[0];
             // A move that does not fit in the time before a span takes the span before
             // that in, and so on back to the opening.
-            while !self.enter(&mut journey, self.epoch(from, window[1]), deadline) {
+            while !self.enter(
+                &mut journey,
+                self.epoch(from, window[1]),
+                deadline,
+                &mut cut,
+            ) {
                 let mut before = journey.expect("the opening always fits");
                 let last = before.past.pop().expect("an epoch before");
                 stats.merged += 1;
@@ -234,7 +240,7 @@ impl Planner<'_> {
                     past: before.past,
                 });
             }
-            stats.timed += usize::from(expired(deadline));
+            stats.timed += usize::from(cut || expired(deadline));
             stats.slowest = stats.slowest.max(started.elapsed());
             done(window[1] - window[0]);
             let retained = journey.as_ref().map_or(0, |journey| journey.track.bytes());
@@ -451,12 +457,14 @@ impl Planner<'_> {
         begin.max(track.landed + track::ramp())..latest
     }
 
-    /// Draws what `epoch` shows and moves there. False when no move is short enough.
+    /// Draws what `epoch` shows and moves there. False when no move is short enough. Sets
+    /// `cut` when the time for a search in it runs out.
     fn enter(
         &self,
         journey: &mut Option<Journey>,
         epoch: Epoch,
         deadline: Option<Instant>,
+        cut: &mut bool,
     ) -> bool {
         if let Some(Journey { track, .. }) = journey {
             let begin = epoch.start.saturating_sub(LEAD);
@@ -481,14 +489,17 @@ impl Planner<'_> {
             search: self.search,
         };
         let points = points.filter(|points| points.iter().any(Option::is_some));
-        let goals = branches.drawn(points.as_deref()).into_iter().map(|found| {
+        let drawn = branches.drawn(points.as_deref());
+        // One directory has nothing to search for.
+        let searched = scene.counts.len() > 1;
+        *cut |= searched && expired(branches.deadline);
+        let goals = drawn.into_iter().map(|found| {
             let pose = scene.goal(found, held.as_deref(), deadline);
             (scene.target.glyph(&pose), pose)
         });
         let goals: Vec<_> = goals.collect();
         let best = goals.iter().map(|goal| goal.0).fold(0.0, f32::max);
-        // One directory has nothing to search for.
-        let plain = scene.counts.len() > 1 && goals.len() == 1;
+        let plain = searched && goals.len() == 1;
         let Some((journey, held)) = journey.as_mut().zip(held) else {
             let largest = goals.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));
             let (_, pose) = largest.expect("a drawing of any tree");
@@ -519,7 +530,7 @@ impl Planner<'_> {
         let to = to.chain(kept).min_by(|a, b| a.0.total_cmp(&b.0));
         let (_, to, plain) = to.expect("a drawing of any tree");
         let before = Some(journey.track.mark());
-        let flies = self.fly(&mut journey.track, epoch, to, deadline);
+        let flies = self.fly(&mut journey.track, epoch, to, deadline, cut);
         if flies {
             journey.past.push(Entry {
                 start: epoch.start,
@@ -538,6 +549,7 @@ impl Planner<'_> {
         epoch: Epoch,
         landing: Pose,
         deadline: Option<Instant>,
+        cut: &mut bool,
     ) -> bool {
         let early = epoch.start.saturating_sub(LEAD).max(track.landed);
         let gone = self.lives.iter().map(|life| life.until.saturating_add(1));
@@ -551,7 +563,7 @@ impl Planner<'_> {
             let share = |end: Instant| now + end.saturating_duration_since(now) / left;
             let deadline = deadline.map(share);
             left -= 1;
-            self.trip(track, epoch, &landing, begin, deadline)
+            self.trip(track, epoch, &landing, begin, deadline, cut)
         });
         let Some(trip) = trips.min_by(|a, b| a.cost.total_cmp(&b.cost)) else {
             return false;
@@ -569,6 +581,7 @@ impl Planner<'_> {
         landing: &Pose,
         begin: usize,
         deadline: Option<Instant>,
+        cut: &mut bool,
     ) -> Option<Trip> {
         let shown = Roster::during(self.lives, begin..=epoch.until - 1);
         let to = landing.carrying(&track.pose, &shown);
@@ -621,8 +634,9 @@ impl Planner<'_> {
         let now = Instant::now();
         let half = deadline.map(|end| now + end.saturating_duration_since(now) / 2);
         let most = latest.saturating_sub(earliest);
-        let (mut cost, mut flights, ticks) =
-            way.planned(&live(earliest), most, half)?;
+        let planned = way.planned(&live(earliest), most, half);
+        *cut |= expired(half);
+        let (mut cost, mut flights, ticks) = planned?;
         let arrival = |i: usize, k: Option<usize>| {
             let cell = &to.cells[i];
             let slot = k.map(|k| cell.slots.index(k));
@@ -639,6 +653,7 @@ impl Planner<'_> {
         if depart > earliest {
             // Leaving later changes who is shown on the way.
             (cost, flights) = way.over(ticks, &live(depart), deadline);
+            *cut |= expired(deadline);
         }
         Some(Trip {
             cost,
@@ -885,6 +900,21 @@ mod tests {
         assert!(stats.timed > 0);
         assert_eq!(stats.plain, [0, 700]);
         assert!(0.0 < hurried && hurried < free, "{hurried} against {free}");
+    }
+
+    #[test]
+    fn a_search_that_stops_for_the_move_counts_as_cut_short() {
+        let files: Vec<_> = (0..400).map(|i| format!("{}/{i}/f", i % 20)).collect();
+        let files: Vec<_> = files.iter().map(String::as_str).collect();
+        let layout = Layout::planned_paths(&files, 0);
+        let slots = |id: usize| (layout.dirs[id].depth == 2).then_some(Some(0));
+        let lives: Vec<_> = (0..layout.dirs.len())
+            .flat_map(|id| std::iter::once(None).chain(slots(id)).map(move |s| (id, s)))
+            .map(|(id, slot)| life(id, slot, 0, END))
+            .collect();
+        let limit = Duration::from_millis(100);
+        let (_, stats, _) = plan(&files, &lives, Some(limit), u128::MAX);
+        assert_eq!(stats.timed, 1, "{stats}");
     }
 
     #[test]
