@@ -337,6 +337,12 @@ mod probes {
                     continue;
                 }
                 let own = sim.layout().dir(file.dir);
+                let place = own.local_position() + file.offset() * own.file_scale;
+                assert!(
+                    file.local_position.distance(place) < 1e-4,
+                    "file {id} stands beside its slot at {}",
+                    sim.seconds()
+                );
                 let half = 0.5
                     * file.draw_scale(sim.layout())
                     * sim.theme().glyph_transform().scale.x;

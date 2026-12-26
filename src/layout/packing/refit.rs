@@ -1,6 +1,8 @@
 //! Draws each repository's tree for its tile and moves it from drawing to drawing.
 use super::{Packing, Tile, fit};
-use crate::layout::{Dir, GLYPH_SCALE, Layout, NODE_RADIUS, Pace};
+use crate::layout::{
+    Dir, Drawn, GLYPH_SCALE, Layout, NODE_RADIUS, NOWHERE, Pace, reaching,
+};
 use glam::Vec2;
 use std::sync::Arc;
 
@@ -95,7 +97,7 @@ impl Cell {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Pose {
+pub(in crate::layout) struct Pose {
     cells: Box<[Cell]>,
     scale: f32,
     low: Vec2,
@@ -264,13 +266,16 @@ impl Pose {
     /// it has one; `files` false moves only directories, for a replay that holds its
     /// files.
     fn show_between(
-        &self,
-        to: &Self,
+        self: &Arc<Self>,
+        to: &Arc<Self>,
         flights: Option<&[flight::Flight]>,
         progress: f32,
         files: bool,
         layout: &mut Layout,
     ) {
+        // A rest shows one drawing exactly, so its files can stay as they are.
+        let rests = Arc::ptr_eq(self, to);
+        let progress = if rests { 1.0 } else { progress };
         let scale = self.scale + (to.scale - self.scale) * flight::ease(progress);
         layout.posed |= files;
         for (i, (a, b)) in self.cells.iter().zip(&to.cells).enumerate() {
@@ -286,6 +291,16 @@ impl Pose {
             if !files {
                 continue;
             }
+            if let Some(drawn) = &mut dir.drawn
+                && drawn
+                    .rest
+                    .as_ref()
+                    .is_some_and(|rest| Arc::ptr_eq(rest, self))
+            {
+                drawn.shown = true;
+                continue;
+            }
+            let mut reach = NOWHERE;
             for (slot, id) in dir.slots.iter().enumerate() {
                 let Some(id) = id else { continue };
                 let index = a.slots.position(a.offsets.len(), slot);
@@ -298,7 +313,13 @@ impl Pose {
                 file.slot_offset = end;
                 file.previous_slot = (own < 1.0 && from != end).then_some((from, own));
                 file.position = dir.position + from.lerp(end, eased) * scale;
+                reach = reaching(reach, file.offset());
             }
+            dir.drawn = Some(Drawn {
+                rest: rests.then(|| self.clone()),
+                reach,
+                shown: true,
+            });
         }
     }
 
@@ -321,7 +342,8 @@ impl Pose {
     pub(super) fn show(&self, layout: &mut Layout) {
         layout.remove_offsets();
         layout.restore_refits();
-        self.show_between(self, None, 1.0, true, layout);
+        let pose = Arc::new(self.clone());
+        pose.show_between(&pose, None, 1.0, true, layout);
     }
 }
 

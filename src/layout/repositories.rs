@@ -275,19 +275,14 @@ impl Layout {
             }
         };
         nodes.for_each(&mut include);
-        if self.posed {
-            for file in self.files.values() {
-                include(square(&self.dirs[file.dir], file.offset()));
-            }
-        } else {
-            // A replay that holds its files needs only the slots they take.
-            for dir in &self.dirs {
-                for (slot, _) in
-                    dir.slots.iter().enumerate().filter(|(_, id)| id.is_some())
-                {
-                    include(square(dir, super::planner::offset(slot)));
-                }
-            }
+        // Every step from an offset to the room it takes keeps order, so the corners of
+        // what the files reach need as much room as the files do.
+        for dir in self.dirs.iter().filter(|dir| dir.files > 0) {
+            let drawn = dir.drawn.as_ref().filter(|_| self.posed);
+            let (low, high) =
+                drawn.map_or_else(|| dir.slot_reach(), |drawn| drawn.reach);
+            include(square(dir, low));
+            include(square(dir, high));
         }
         for (repo, limit) in limits.into_iter().enumerate() {
             let Some((center, _, fraction)) =

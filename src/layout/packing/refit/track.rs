@@ -208,6 +208,7 @@ mod tests {
         flight::{Move, straight},
     };
     use super::*;
+    use crate::layout::{FileMotion, NOWHERE, Release, reaching};
 
     fn cell(id: usize, parent: Option<usize>, x: f32, offsets: &[Vec2]) -> Cell {
         Cell {
@@ -326,6 +327,44 @@ mod tests {
                 }
             },
         );
+    }
+
+    #[test]
+    fn a_resting_drawing_keeps_its_files_where_showing_them_again_would_put_them() {
+        let pose =
+            |offsets: &[Vec2]| Pose::new([cell(0, None, 0.0, offsets)].into(), 1.0);
+        let legs = moved(&pose(&row(3)), &pose(&column(3)));
+        let mut kept = holds(&["a", "b", "c"]);
+        let mut again = kept.clone();
+        let b = kept.file_identity("b").unwrap();
+        for tick in 0..400 {
+            for layout in [&mut kept, &mut again] {
+                layout.begin_tick(1.0 / 60.0, 1.0, FileMotion::Glide);
+                if tick == 300 {
+                    layout.follow_releases(vec![(0, Release::File(b))].into());
+                    layout.release_through(0);
+                }
+                if tick == 310 {
+                    layout.add("b", 0.0, 0);
+                }
+            }
+            again.dirs[0].unsettle();
+            let leg = legs.iter().find(|leg| tick < leg.end).unwrap();
+            for layout in [&mut kept, &mut again] {
+                leg.apply(layout, tick, true);
+                layout.leave_drawings();
+            }
+            assert_eq!(kept.exact_state(), again.exact_state(), "tick {tick}");
+            let offsets = kept.files().map(|(_, file)| file.offset());
+            let reach = offsets.fold(NOWHERE, reaching);
+            assert_eq!(kept.dirs[0].drawn.as_ref().unwrap().reach, reach);
+        }
+        kept.begin_tick(1.0 / 60.0, 1.0, FileMotion::Glide);
+        kept.leave_drawings();
+        assert!(kept.dirs[0].drawn.is_none());
+        for (id, file) in kept.files() {
+            assert_eq!(Some(file.position), kept.target(id));
+        }
     }
 
     #[test]

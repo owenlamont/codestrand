@@ -28,6 +28,7 @@ impl Tracks {
             }
         }
         if files {
+            layout.leave_drawings();
             layout.glide_files();
         }
     }
