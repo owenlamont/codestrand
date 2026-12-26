@@ -367,6 +367,58 @@ fn a_directory_has_no_name_until_its_first_file_lands() {
 }
 
 #[test]
+fn an_emptied_directory_name_fades_with_its_edge() {
+    use crate::timeline::{Event, FileChange, Kind};
+    let change = |path: &str, kind| FileChange {
+        path: path.into(),
+        kind,
+        insertions: 1,
+        removals: 0,
+        samples: Vec::new(),
+    };
+    let sources = |kind: Kind| {
+        ["src/a", "src/b"]
+            .map(|path| change(path, kind.clone()))
+            .to_vec()
+    };
+    let mut first = sources(Kind::Added);
+    first.push(change("root", Kind::Added));
+    let mut sim = Simulation::new(
+        vec![
+            Event::at(0, first),
+            Event::at(86_400, sources(Kind::Deleted)),
+        ],
+        &model::Options {
+            seconds_per_day: 6.0,
+            max_idle_seconds: 6.0,
+            ..model::Options::default()
+        },
+        &Theme::neon(),
+        &crate::contributors::Mappings::default(),
+    );
+    let mut shown = Vec::new();
+    for frame in 0..model::frames_for(sim.duration(), 60).unwrap() {
+        sim.advance_to(frame, 60);
+        let Some((index, dir)) = sim.layout().dirs().find(|(_, d)| d.name() == "src")
+        else {
+            continue;
+        };
+        let (view, _) = close_view(ground(dir.position), dir.scale);
+        let mut names = names::Names::default();
+        names.sample(&sim, &view);
+        let name = names.labels.iter().find(|label| label.text == "src/");
+        let opacity = name.map_or(0.0, |label| label.opacity);
+        if dir.has_landed_file {
+            let presence = sim.layout().edge_presence()[index];
+            assert!((opacity - presence).abs() < 0.002, "frame {frame}");
+            shown.push(opacity);
+        }
+    }
+    assert!(shown.is_sorted_by(|a, b| a >= b && a - b < 0.05));
+    assert!(shown[0] > 0.99 && shown[shown.len() - 1] < 0.02);
+}
+
+#[test]
 fn review_directory_bounds_include_visible_sides() {
     let sim = fixture();
     let (index, dir) = sim.layout().dirs().find(|(_, d)| d.depth > 0).unwrap();
