@@ -975,6 +975,17 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_commit_holds_the_tick_before_it_but_not_before_the_last() {
+        let mut packing = two_tiles_with_birth_at(20);
+        packing.set_commits([10, 30, 30].into());
+        assert_eq!([5, 12].map(|tick| packing.shown(tick, 0)), [5, 9]);
+        assert_eq!([12, 40].map(|tick| packing.shown(tick, 1)), [12, 29]);
+        // The third commit shares the tick of the second, which has applied.
+        assert_eq!([30, 40].map(|tick| packing.shown(tick, 2)), [30, 30]);
+        assert_eq!(packing.shown(40, 3), 40);
+    }
+
+    #[test]
     fn count_planner_coordinates_match_the_renderer() {
         let tile = Tile::viewport();
         let horizontal = 1.0 - 2.0 * framing::MARGIN / framing::VIEWPORT.x;

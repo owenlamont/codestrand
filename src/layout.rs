@@ -133,6 +133,8 @@ pub(super) struct File {
     slot: usize,
     slot_offset: Vec2,
     previous_slot: Option<(Vec2, f32)>,
+    /// The seat it last glided from.
+    seat: Option<u64>,
     pub position: Vec2,
     pub presence: f32,
     pub state: Presence,
@@ -154,7 +156,7 @@ impl File {
 
     fn replay_bytes(&self) -> u128 {
         let (path,) = retained_fields!(self, Self {
-            path; local_position, dir, slot, slot_offset, previous_slot, position,
+            path; local_position, dir, slot, slot_offset, previous_slot, seat, position,
             presence, state, delay, heat, activity, author, arrival_author,
             arrival_revision, flight, arrival_cancelled,
         });
@@ -401,8 +403,8 @@ pub(super) struct Layout {
     files: BTreeMap<u64, File>,
     /// Files with a delay or fade pending; every other file is present and still.
     fading: BTreeSet<u64>,
-    /// Each renamed file with the seat it glides from, a seat's own glide first.
-    glides: Vec<(u64, u64)>,
+    /// The renamed file that glides from each seat, a seat's own glide first.
+    glides: BTreeMap<u64, u64>,
     /// The content tick shown, and whether the last frame already showed it.
     shown: Option<u64>,
     held: bool,
@@ -465,7 +467,7 @@ impl Layout {
             + tree_bytes::<u64, File>(files.len())
             + files.values().map(File::replay_bytes).sum::<u128>()
             + tree_bytes::<u64, ()>(fading.len())
-            + buffer_bytes::<(u64, u64)>(glides.capacity())
+            + tree_bytes::<u64, u64>(glides.len())
             + hash_table_bytes::<String, u64>(*file_index_capacity)
             + file_index
                 .keys()
@@ -536,7 +538,7 @@ impl Layout {
             dir_index: HashMap::from([(String::new(), 0)]),
             files: BTreeMap::new(),
             fading: BTreeSet::new(),
-            glides: Vec::new(),
+            glides: BTreeMap::new(),
             shown: None,
             held: false,
             file_index: HashMap::new(),
@@ -720,6 +722,7 @@ impl Layout {
                 slot,
                 slot_offset: planner::offset(slot),
                 previous_slot: None,
+                seat: None,
                 position: self.dirs[dir].position
                     + planner::offset(slot) * self.dirs[dir].file_scale,
                 presence: 0.0,
@@ -848,24 +851,23 @@ impl Layout {
         file.slot = slot;
         file.slot_offset = planner::offset(slot);
         file.previous_slot = None;
+        file.seat = Some(seat);
         self.dirs[old.dir].slots[old.slot] = Some(seat);
+        // A glide under way goes on under the seat that the next one leaves from.
+        if let Some(glider) = old.seat.and_then(|from| self.glides.get_mut(&from)) {
+            *glider = seat;
+        }
+        self.glides.insert(seat, id);
         self.files.insert(seat, old);
         self.fading.insert(seat);
-        // A glide under way goes on under the seat that the next one leaves from.
-        for (glider, _) in &mut self.glides {
-            if *glider == id {
-                *glider = seat;
-            }
-        }
-        self.glides.push((id, seat));
     }
 
     /// Moves each renamed file between the places that its two directories give it.
     fn glide_files(&mut self) {
         let files = &mut self.files;
         self.glides
-            .retain(|(id, seat)| files.contains_key(id) && files.contains_key(seat));
-        for (id, seat) in &self.glides {
+            .retain(|seat, id| files.contains_key(id) && files.contains_key(seat));
+        for (seat, id) in &self.glides {
             let (from, left) = (files[seat].position, files[seat].delay);
             let file = files.get_mut(id).expect("a gliding file");
             let dir = &mut self.dirs[file.dir];
@@ -904,8 +906,8 @@ impl Layout {
     /// The seat that file `id` glides from, with the two places it glides between.
     #[cfg(test)]
     pub(super) fn glide(&self, id: u64) -> Option<(u64, [Vec2; 2])> {
-        let &(_, seat) = self.glides.iter().find(|&&(glider, _)| glider == id)?;
         let file = &self.files[&id];
+        let seat = file.seat.filter(|seat| self.glides.contains_key(seat))?;
         let dir = &self.dirs[file.dir];
         let to = dir.local_position + file.offset() * dir.file_scale;
         Some((seat, [self.files[&seat].local_position, to]))
@@ -1246,7 +1248,8 @@ impl Layout {
         dir.reach = None;
         dir.unsettle();
         let slots = &mut dir.slots;
-        if let Some(free) = slots.iter().position(Option::is_none) {
+        let free = || slots.iter().position(Option::is_none);
+        if let Some(free) = (dir.files < slots.len()).then(free).flatten() {
             free
         } else {
             slots.push(None);

@@ -202,10 +202,13 @@ impl Packing {
     }
 
     /// The content tick shown at content tick `content` while commit `next` has yet
-    /// to apply: a commit that waits holds the layout on the tick before its own.
+    /// to apply: a commit that waits holds the layout on the tick before its own, or on
+    /// that tick where the commit before it shares it.
     pub(crate) fn shown(&self, content: u64, next: usize) -> u64 {
-        let due = self.commits.get(next);
-        due.map_or(content, |due| content.min(due.saturating_sub(1)))
+        let commit = |index: usize| self.commits.get(index).copied();
+        let applied = next.checked_sub(1).and_then(commit).unwrap_or(0);
+        let held = commit(next).map_or(content, |due| due.saturating_sub(1));
+        content.min(held.max(applied))
     }
 
     pub(crate) fn apply_refits(
