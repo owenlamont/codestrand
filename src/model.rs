@@ -1773,9 +1773,9 @@ impl Simulation {
         (u.min(0.2) * 5.0, 1.0 - u, u * self.scale() * 1.5)
     }
 
-    /// Drawn scale of `file`: an arrival leaves no larger than its avatar and grows to
-    /// its landed size along its ray.
-    pub(super) fn file_scale(&self, file: &crate::layout::File) -> f32 {
+    /// Drawn scale of `file`, given [`Self::disc_scales`]: an arrival leaves no larger
+    /// than its avatar and grows to its landed size along its ray.
+    pub(super) fn file_scale(&self, file: &crate::layout::File, discs: &[f32]) -> f32 {
         let landed = file.draw_scale(self.layout());
         if file.state != crate::layout::Presence::Arriving {
             return landed;
@@ -1783,7 +1783,7 @@ impl Simulation {
         let progress = file
             .flight
             .map_or(file.presence, |flight| flight.progress(file.presence));
-        let avatar = self.theme.avatar_radius * self.scale() * self.avatar_disc_scale();
+        let avatar = self.theme.avatar_radius * discs[file.arrival_author];
         let start = landed.min(avatar / self.theme.membership_radii.y);
         start + (landed - start) * progress
     }
@@ -2458,6 +2458,21 @@ impl Simulation {
 
     pub(super) fn member_scales(&self) -> Vec<f32> {
         self.state.member_scales()
+    }
+
+    /// Drawn scale of every avatar once fully faded in.
+    pub(super) fn disc_scales(&self) -> Vec<f32> {
+        self.avatars()
+            .iter()
+            .zip(self.member_scales())
+            .map(|(avatar, member)| {
+                self.scale()
+                    * self.avatar_disc_scale()
+                    * member
+                    * avatar.projection_scale
+                    * avatar.lifecycle_scale.max(0.001)
+            })
+            .collect()
     }
 
     pub(super) fn avatar_disc_scale(&self) -> f32 {

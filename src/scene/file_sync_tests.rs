@@ -111,38 +111,48 @@ fn files_keep_full_width_while_they_close_up() {
     assert!(distinct, "the survivors must settle in separate slots");
 }
 
-/// One file fills its tile, so it lands far larger than the contributor.
+/// One file fills its tile, so it lands far larger than its contributor.
 #[test]
-fn a_large_file_grows_from_its_contributors_size_as_it_flies() {
-    let (mut world, palette, mut pools, mut simulation) =
-        fixture(vec![Event::at(0, vec![added("main.rs")])]);
-    let theme = Theme::neon();
-    let mut flying = Vec::new();
-    for frame in 0..600 {
-        simulation.advance_to(frame, 60);
-        sync_names(&mut world, &mut pools, &simulation);
-        sync_files(&mut world, &palette, &mut pools, &simulation);
-        let layout = simulation.layout();
-        let Some(file) = layout.file(0) else { continue };
-        let drawn = world.get::<Transform>(pools.files[&0]).unwrap().scale.x;
-        if file.state == crate::layout::Presence::Arriving {
-            flying.push((file.presence, drawn / file.draw_scale(layout)));
-        } else {
-            assert_eq!(drawn, file.draw_scale(layout));
+fn a_large_file_grows_from_its_drawn_avatars_size_as_it_flies() {
+    for partners in [0, 1] {
+        let mut event = Event::at(0, vec![added("main.rs")]);
+        event.co_authors = (0..partners)
+            .map(|index| crate::timeline::Identity {
+                name: format!("Partner {index}").into(),
+                email: format!("{index}@example.com").into(),
+            })
+            .collect();
+        let (mut world, palette, mut pools, mut simulation) = fixture(vec![event]);
+        let theme = Theme::neon();
+        let mut flying = 0;
+        for frame in 0..600 {
+            simulation.advance_to(frame, 60);
+            sync_files(&mut world, &palette, &mut pools, &simulation);
+            sync_activity(&mut world, &palette, &mut pools, &simulation);
+            let layout = simulation.layout();
+            let Some(file) = layout.file(0) else { continue };
+            let circle = |scale: f32| scale * theme.membership_radii.y;
+            let drawn =
+                circle(world.get::<Transform>(pools.files[&0]).unwrap().scale.x);
+            let landed = circle(file.draw_scale(layout));
+            if file.state != crate::layout::Presence::Arriving {
+                assert_eq!(drawn, landed);
+                continue;
+            }
+            let avatar = &simulation.avatars()[file.arrival_author];
+            let disc = world
+                .get::<Transform>(pools.avatars[file.arrival_author])
+                .unwrap()
+                .scale
+                .x
+                * theme.avatar_radius
+                / avatar.display_presence();
+            assert!(disc < 0.5 * landed);
+            let expected = disc + (landed - disc) * file.presence;
+            assert!((drawn / expected - 1.0).abs() < 1e-3, "{partners} partners");
+            flying += 1;
         }
-    }
-    let avatar =
-        theme.avatar_radius * simulation.scale() * simulation.avatar_disc_scale();
-    let landed = simulation.layout().file(0).unwrap();
-    let landed = landed.draw_scale(simulation.layout()) * theme.membership_radii.y;
-    let start = avatar / landed;
-    assert!(
-        start < 0.5,
-        "the file must land larger than its contributor"
-    );
-    assert!(flying.len() > 10);
-    for (progress, share) in flying {
-        assert!((share - (start + (1.0 - start) * progress)).abs() < 1e-3);
+        assert!(flying > 10);
     }
 }
 

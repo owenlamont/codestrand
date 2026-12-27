@@ -2062,7 +2062,7 @@ fn sync_activity(
         attach_portrait(world, palette, entity, &avatars[index]);
         pools.avatars.push(entity);
     }
-    let scales = simulation.member_scales();
+    let scales = simulation.disc_scales();
     let groups = simulation.groups();
     let rotation = world
         .query_filtered::<&Transform, With<SceneCamera>>()
@@ -2088,14 +2088,7 @@ fn sync_activity(
                 rings[simulation.avatar_group_lead(index)],
                 rotation,
             );
-            transform.scale = Vec3::splat(
-                (presence
-                    * simulation.scale()
-                    * simulation.avatar_disc_scale()
-                    * scales[index]
-                    * avatar.projection_scale)
-                    * avatar.lifecycle_scale.max(0.001),
-            );
+            transform.scale = Vec3::splat(presence * scales[index]);
         }
         set_visible(world, entity, presence > 0.0);
         if let Some(avatar) = avatar {
