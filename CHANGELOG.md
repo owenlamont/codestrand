@@ -51,6 +51,9 @@ All notable changes to Codestrand are documented here, following
   disappearing and the caption bar stays on screen. Accents, emoji and other
   multi-character letters are never split.
   ([PR #279](https://github.com/owenlamont/codestrand/pull/279))
+- A touched file's activity ring thickens inwards instead of spreading over its
+  neighbours, and a new file leaves its contributor at the avatar's size and grows on
+  the way. ([PR #302](https://github.com/owenlamont/codestrand/pull/302))
 
 ### Fixed
 
