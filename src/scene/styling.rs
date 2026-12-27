@@ -22,6 +22,8 @@ pub(super) fn label_font(primary: Handle<Font>, fallback: Handle<Font>) -> FontS
 }
 
 const MAX_FONT_ATLAS_PAGES: usize = 64;
+/// Shared ring meshes between a cold and a just-touched file.
+const ACTIVITY_LEVELS: u8 = 32;
 
 #[derive(Default, Resource)]
 pub(super) struct FontAtlasBudget {
@@ -413,6 +415,25 @@ pub(super) fn avatar_mesh(theme: &Theme) -> Mesh {
             mesh
         }
     }
+}
+
+/// Rings that thicken inwards from a file's circle as its activity rises.
+pub(super) fn activity_rings(theme: &Theme) -> Vec<Mesh> {
+    let Vec2 { x: cold, y: outer } = theme.membership_radii;
+    (1..=ACTIVITY_LEVELS)
+        .map(|level| {
+            let activity = f32::from(level) / f32::from(ACTIVITY_LEVELS);
+            let inner = cold.lerp(theme.activity_inner, activity);
+            ring_mesh(theme, Vec2::new(inner, outer))
+        })
+        .collect()
+}
+
+/// Index into [`activity_rings`] for `activity`, from 0 through 1, both inclusive.
+pub(super) fn activity_level(activity: f32) -> usize {
+    (1..ACTIVITY_LEVELS)
+        .take_while(|&level| activity * f32::from(ACTIVITY_LEVELS) > f32::from(level))
+        .count()
 }
 
 pub(super) fn ring_mesh(theme: &Theme, radii: Vec2) -> Mesh {
