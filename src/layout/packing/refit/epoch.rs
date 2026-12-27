@@ -1003,7 +1003,8 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(crate::tile_planner::property_config(24))]
         /// Files shrink on the way into a new shape, but leaving at any other time would
-        /// not save them as much as one tick at a factor e larger.
+        /// not save them as much as two ticks at a factor e larger: a move of over 256
+        /// ticks is timed on every second one.
         #[test]
         fn a_move_into_a_new_shape_leaves_when_it_loses_the_least_size(
             parents in proptest::collection::vec(0_usize..8, 1..12),
@@ -1049,7 +1050,7 @@ mod tests {
             // From landing as the tile starts to change to leaving once it has.
             for depart in 3_000 - (end - start)..=3_000 + lasts {
                 let other = lost(depart.checked_signed_diff(start).unwrap());
-                proptest::prop_assert!(own <= other + 1.0, "{own}, {other} at {depart}");
+                proptest::prop_assert!(own <= other + 2.0, "{own}, {other} at {depart}");
             }
         }
     }
