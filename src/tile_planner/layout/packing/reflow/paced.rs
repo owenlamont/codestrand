@@ -13,6 +13,8 @@ mod overdue;
 
 const COALESCE_TICKS: usize = 60;
 const MEMBERSHIP_LOOK_AHEAD_TICKS: usize = 600;
+/// How long playback runs once the last tile lands, for directories to fit their tiles.
+const REST_TICKS: usize = 180;
 /// How far before a late commit to hold discretionary moves, tried in order.
 const HOLD_TICKS: [usize; 2] =
     [MEMBERSHIP_LOOK_AHEAD_TICKS, 2 * MEMBERSHIP_LOOK_AHEAD_TICKS];
@@ -1197,7 +1199,8 @@ impl Program {
         let check_starts = debt.check_starts;
         let retained = retained - debt.forecast.bytes();
         drop(debt);
-        let pacing = clock.finish(self.source_end, &self.events);
+        let (pacing, end) = clock.finish(self.source_end, REST_TICKS, &self.events);
+        self.source_end = end;
         self.archive_fades = (0..self.opening.tiles.len())
             .map(|repository| self.archive_fade_interval(repository))
             .collect();
@@ -3537,7 +3540,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn padding_holds_source_without_skipping_layout_ticks() {
+    fn history_runs_on_until_directories_can_fit_the_last_tiles() {
         let rows = vec![vec![4.0, 3.0, 2.0, 1.0], vec![1.0, 2.0, 3.0, 4.0]];
         let plan = Program::compile(
             Timeline {
@@ -3549,12 +3552,14 @@ pub(crate) mod tests {
         );
         assert_eq!(plan.events.len(), 1);
         let event = &plan.events[0];
-        assert!(event.end > event.start);
-        for tick in event.start..event.end {
+        let landed = event.start + event.sequence.ticks;
+        for tick in event.start..=landed {
             assert_eq!(plan.source_tick(tick), 1);
         }
-        assert_eq!(plan.layout_tick(1), event.end);
-        assert_eq!(plan.source_tick(event.end + 1), 2);
+        assert!(plan.last_tick() >= landed + REST_TICKS);
+        for tick in landed..=plan.last_tick() {
+            assert_eq!(plan.source_tick(tick), 1 + tick - landed);
+        }
     }
 
     #[test]
@@ -4031,7 +4036,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             services.map(|service| plan.layout_tick(service.tick)),
-            [0, 30, 60, event.end]
+            [0, 30, 60, event.start + event.sequence.ticks]
         );
         for tick in 0..plan.layout_tick(91) {
             assert!(plan.source_tick(tick + 1) - plan.source_tick(tick) <= 1);

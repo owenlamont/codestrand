@@ -27,6 +27,8 @@ const LEAD: usize = 240;
 const DRAWING: f32 = 0.7;
 /// What a move costs, in seconds of files shown at a factor e below their best.
 const PRICE: f64 = 2.0;
+/// The seconds the last drawing counts for after playback, which stays on its last frame.
+const HELD: f64 = 10.0;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Stats {
@@ -439,10 +441,13 @@ impl Planner<'_> {
             f64::from(target.size().x / target.size().y).ln()
         };
         let aspect: Vec<f64> = ticks[1..].iter().map(aspect).collect();
-        let seconds: Vec<f64> = ticks
+        let mut seconds: Vec<f64> = ticks
             .windows(2)
             .map(|pair| (pair[1] - pair[0]).to_f64().expect("ticks") / 60.0)
             .collect();
+        if self.exit == self.end {
+            seconds[n - 1] += HELD;
+        }
         let more = |a: usize, b: usize| {
             let back = again[b].partition_point(|&(left, _)| left <= a);
             comes[b] + back.checked_sub(1).map_or(0.0, |k| again[b][k].1)
@@ -971,6 +976,16 @@ mod tests {
         }
         let (legs, ..) = plan(&["r", "a/f", "b/f"], &lives, None, u128::MAX);
         assert!(legs.unwrap().iter().any(|leg| leg.flights.is_some()));
+    }
+
+    #[test]
+    fn a_tile_that_grows_a_little_just_before_the_end_gets_a_new_drawing() {
+        let tiles = [
+            resize(0, 0, Vec2::new(2.0, 0.5)),
+            resize(END - 240, END - 180, Vec2::new(2.0, 0.6)),
+        ];
+        let (_, stats, _) = plan_on(&tiles, &FILES, &burst(0), None, u128::MAX);
+        assert_eq!(stats.drawings, 2);
     }
 
     #[test]
