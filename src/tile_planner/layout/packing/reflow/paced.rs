@@ -602,9 +602,7 @@ fn search_event(
             retained: baseline + retained,
             limit,
         },
-        other @ Error::InvalidTimeline(_) => other,
-        #[cfg(test)]
-        other @ Error::Captured => other,
+        other => other,
     })?;
     let Some(plan) = route else {
         eprintln!(
@@ -1351,6 +1349,17 @@ impl Program {
             .iter()
             .filter(|event| event.sequence.ticks > 0)
             .map(|event| (event.start, event.start + event.sequence.ticks))
+    }
+
+    /// The end, start and member of each motion that a tile takes part in.
+    pub fn member_motions(&self) -> impl Iterator<Item = (usize, usize, usize)> {
+        self.events.iter().flat_map(|event| {
+            let motions = event.sequence.motions.iter();
+            motions.flat_map(|motion| {
+                let ticks = (event.start + motion.end, event.start + motion.start);
+                motion.members.iter().map(move |&id| (ticks.0, ticks.1, id))
+            })
+        })
     }
 
     #[cfg(test)]

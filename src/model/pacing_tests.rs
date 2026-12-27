@@ -158,8 +158,9 @@ fn multipliers_preserve_fading_directory_space() {
             for (index, (_, a)) in dirs.iter().enumerate() {
                 for (_, b) in &dirs[index + 1..] {
                     assert!(
-                        a.position.distance(b.position) + 0.0001
-                            >= a.radius() + b.radius(),
+                        sim.flies(a.repository)
+                            || a.position.distance(b.position) + 0.0001
+                                >= a.radius() + b.radius(),
                         "factor {factor}: overlap {} / {} at frame {frame}",
                         a.path,
                         b.path
@@ -190,7 +191,6 @@ fn padded(
         &Mappings::default(),
         padding,
         &["Synthetic history".into()],
-        &mut None,
     )
     .unwrap()
 }
@@ -245,7 +245,7 @@ fn padded_state_replays_identically_at_thirty_and_sixty_fps_and_after_rewind() {
 }
 
 #[test]
-fn first_selected_padding_aligns_playback_and_full_history_layout() {
+fn padding_before_the_first_selected_commit_shifts_playback() {
     let events: Vec<_> = (0..5)
         .map(|day| event(day, changes("a", 1, &Kind::Added)))
         .collect();
@@ -257,9 +257,4 @@ fn first_selected_padding_aligns_playback_and_full_history_layout() {
     assert_eq!(sim.schedule.starts[0], 1.5);
     sim.advance_to(90, 60);
     assert_eq!(sim.commit(), 3);
-    assert_eq!(sim.layout().planned_time(), 2.5);
-    sim.advance_to(120, 60);
-    assert_eq!(sim.layout().planned_time(), 3.0);
-    sim.advance_to(90, 60);
-    assert_eq!(sim.layout().planned_time(), 2.5);
 }

@@ -688,7 +688,19 @@ impl Simulation {
         let mut preludes = std::mem::take(&mut self.envelope_preludes);
         preludes.resize(self.events.len(), f32::NAN);
         self.prelude_override.clone_from(&self.walk_in);
-        let mut lingering = std::collections::BTreeMap::new();
+        // A pulse from the preceding window can end on this window's first tick, so
+        // keep its service before the local replay drops it.
+        let mut lingering: std::collections::BTreeMap<_, _> = self
+            .state
+            .pulses
+            .iter()
+            .filter(|p| {
+                until
+                    .get(p.commit)
+                    .is_some_and(|&last| super::tick_time(self.state.tick) < last)
+            })
+            .map(|p| (p.commit, Service::of(p)))
+            .collect();
         for _ in self.state.tick..u64::from(frames) {
             let files = self.file_motion(crate::layout::FileMotion::Glide);
             self.tick_local_layout(files);
@@ -1093,7 +1105,7 @@ impl State {
             let held = avatar.slot.as_ref().and_then(|slot| {
                 choice.held_dock(
                     slot.dock,
-                    avatar.transmitting,
+                    self.casts_from(&party, slot.dock),
                     choosing && plan.has_dock_rejection(commit, index),
                 )
             });
@@ -1120,6 +1132,14 @@ impl State {
             }
         }
         self.capacities = self.compute_capacities();
+    }
+
+    /// Whether a member of `party` still casts from `dock`, which holds the party there.
+    fn casts_from(&self, party: &[usize], dock: Dock) -> bool {
+        party.iter().any(|&member| {
+            let member = &self.avatars[member];
+            member.transmitting && member.slot.as_ref().is_some_and(|s| s.dock == dock)
+        })
     }
 
     /// Re-projects idle avatars onto their moving tiles and returns the space they hold.
@@ -3721,8 +3741,9 @@ pub(super) mod tests {
         for (index, name) in names.iter().enumerate() {
             let (angle, _) = preferred[index].expect("each member sits in the ring");
             let turn = labels::difference(name.angle, angle).abs();
+            // Tile outlines may push a name two of the 32 candidate angles further on.
             assert!(
-                turn < 0.8,
+                turn < 0.8 + 2.0 * std::f32::consts::TAU / 32.0,
                 "name {index} turned {turn} from its nearest point"
             );
         }
@@ -4124,7 +4145,6 @@ pub(super) mod tests {
             &Mappings::default(),
             &[],
             &labels,
-            &mut None,
         )
         .unwrap();
         let build = start.elapsed();

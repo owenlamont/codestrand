@@ -4,6 +4,7 @@ use crate::timeline::{FileChange, Identity};
 mod directory_edges;
 mod generated;
 mod replay;
+mod stages;
 
 fn write(
     repository: usize,

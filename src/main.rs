@@ -203,8 +203,10 @@ impl ContributorTravel {
 
 #[derive(clap::Args, serde::Serialize)]
 struct Source {
-    /// Seconds allowed per tile event (0.01–86400, both endpoints inclusive).
-    /// Target selection and the baseline spend it first and may overrun; improvement gets the rest. Results can vary between machines when reached.
+    /// Seconds to plan each tile event, and each change to a repository's directory
+    /// layout with the move to it (0.01–86400, both endpoints inclusive). Finding a
+    /// legal layout can take longer. Time left goes to improvements; directory layouts
+    /// share a fixed amount of work. Results can vary between machines at the limit.
     #[arg(long, default_value_t = 5.0, value_parser = positive_seconds, help_heading = "Advanced settings")]
     max_planning_time: f32,
     /// Planner memory limit in MiB (1–1048576, both endpoints inclusive).
@@ -579,6 +581,7 @@ impl Source {
             names.join(" | ")
         };
         let mut options = model::Options {
+            search: crate::layout::Search::default(),
             available_memory: self.max_memory.map_or(available_memory, |limit| {
                 available_memory.min(limit * 1024 * 1024)
             }),
@@ -958,6 +961,7 @@ mod single_source_tests {
         let options = crate::model::Options {
             seconds_per_day: 2.0,
             max_idle_seconds: 6.0,
+            search: crate::layout::Search::FULL,
             ..Default::default()
         };
         let mut sim = super::Source::playback(
@@ -1108,10 +1112,6 @@ fn dispatch(cli: Cli, launched: Instant) -> anyhow::Result<()> {
             let started = std::time::Instant::now();
             let (mut simulation, _) = source.load(&Progress::default())?;
             eprintln!("load_plan_seconds={:.6}", started.elapsed().as_secs_f64());
-            eprintln!(
-                "region_plan_seconds={:.6}",
-                simulation.layout().planning_seconds()
-            );
             let started = std::time::Instant::now();
             let mut writer = std::io::BufWriter::new(std::fs::File::create(output)?);
             serde_json::to_writer(

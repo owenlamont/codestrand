@@ -127,14 +127,6 @@ impl Replay {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Carry {
-    Casting,
-    None,
-    Parked,
-    Ring,
-}
-
 #[derive(Clone, Copy)]
 struct ContributorFrame {
     repository: usize,
@@ -144,7 +136,6 @@ struct ContributorFrame {
     /// Whether the contributor sits on its dock rather than casting away from it.
     docked: bool,
     gutter: Option<crate::layout::packing::Tile>,
-    carry: Carry,
     travelling: bool,
     fading_lifecycle: bool,
 }
@@ -172,26 +163,6 @@ impl ContributorFrame {
                     avatar.position.distance_squared(slot.world()) < 1e-8
                 }),
             gutter,
-            carry: if ring_dock.is_some() {
-                Carry::Ring
-            } else if avatar.transmitting
-                && !avatar.travelling
-                && avatar.dock_walk.is_none()
-                && avatar.settle.is_none()
-            {
-                Carry::Casting
-            } else if !avatar.travelling
-                && avatar.dock_walk.is_none()
-                && avatar.settle.is_none()
-                && avatar.slot.as_ref().is_some_and(|slot| {
-                    avatar.transmitting
-                        || avatar.position.distance_squared(slot.world()) < 1e-8
-                })
-            {
-                Carry::Parked
-            } else {
-                Carry::None
-            },
             travelling: avatar.travelling
                 || sim.travel.travelling(author, sim.state.tick),
             fading_lifecycle: avatar.dismissed || sim.seconds() >= avatar.expires,
@@ -205,6 +176,7 @@ struct Audit {
     tile_geometry: crate::tile_planner::PlaybackAudit,
     directory_edges: DirectoryAudit,
     visible_files: BTreeMap<u64, (usize, Vec2)>,
+    glides: BTreeMap<u64, (u64, [Vec2; 2])>,
     files: BTreeMap<u64, u64>,
     contributors: Vec<ContributorFrame>,
     tiles: Vec<Option<Tile>>,
@@ -342,6 +314,7 @@ pub(super) fn replay_checked(
                 "settled glass does not fill its field around the gutters: {:?}",
                 audit.report
             );
+            prop_assert!(audit.directory_edges.settled_files > 0, "no settled files");
             let report = audit.finish(&mut sim);
             check(&mut sim)?;
             return Ok(report);
@@ -466,19 +439,31 @@ impl Audit {
             .filter(|(_, file)| file.presence > 0.0)
             .map(|(id, file)| (id, (file.dir, file.local_position())))
             .collect::<BTreeMap<_, _>>();
+        let glides: BTreeMap<_, _> = visible_files
+            .keys()
+            .filter_map(|&id| Some((id, layout.glide(id)?)))
+            .collect();
         for (&id, &(dir, position)) in &visible_files {
             if let Some(&(previous_dir, previous_position)) =
                 self.visible_files.get(&id)
             {
                 self.report.reparented_files += usize::from(dir != previous_dir);
                 let movement = position.distance(previous_position);
+                // A glide adds to the way that its two ends went meanwhile.
+                let carried = glides.get(&id).map_or(0.0, |&(seat, ends)| {
+                    let before = self.glides.get(&id).filter(|glide| glide.0 == seat);
+                    let before =
+                        before.map_or([previous_position, ends[1]], |glide| glide.1);
+                    ends[0].distance(before[0]).max(ends[1].distance(before[1]))
+                });
                 prop_assert!(
-                    movement <= (crate::layout::MAX_SPEED + 0.001) * tick_seconds(),
+                    movement <= carried + sim.step(layout.dir(dir).repository),
                     "tick {tick}: retained file {id} moved {movement} units in one frame",
                 );
             }
         }
         self.visible_files = visible_files;
+        self.glides = glides;
         let held = self.check_rays(sim, seam, fault)?;
         self.check_contributors(sim, &held, fault)?;
         self.check_circles(sim, seam)?;
@@ -498,7 +483,9 @@ impl Audit {
                 .iter()
                 .any(|&(birth, ready, _)| birth == repo && tick <= ready)
                 || sim.packing.exchanging(tile_tick, repo);
-            let visible = layout.repositories[repo].tile.is_some();
+            // The closing rectangle outlives the archived repository's last glyph.
+            let visible = layout.repositories[repo].tile.is_some()
+                && sim.repository_effect(repo).1 > 0.0;
             state.sample(tick, visible, placing, &mut self.report);
         }
         let mut minimum = (f32::INFINITY, 0);
@@ -528,8 +515,10 @@ impl Audit {
             }
             files[repo] += 1;
             if self.settlement[repo].settled() && dir.scale > 0.0 {
-                let width = dir.scale / (eye.y - mesh.translation.y * dir.scale);
-                glyph_area[repo] += width * width;
+                let scale = file.draw_scale(layout);
+                let width = mesh.scale.x * scale
+                    / ((eye.y - mesh.translation.y * scale) * projection);
+                glyph_area[repo] += width * width * 0.25 / aspect;
                 comparable |= *first_repository.get_or_insert(repo) != repo;
                 if width < minimum.0 {
                     minimum = (width, repo);
@@ -539,7 +528,7 @@ impl Audit {
                 }
                 let (low, high) = &mut bounds[repo];
                 for corner in corners {
-                    let world = ground(file.position) + corner * dir.scale;
+                    let world = ground(file.position) + corner * scale;
                     let offset = world.xz() - focus;
                     let point = Vec2::new(offset.x / aspect, -offset.y)
                         / (projection * (eye.y - world.y));
@@ -879,25 +868,19 @@ impl Audit {
                 let cap = sim.state.avatar_max_speed
                     * framing::WORLD_UNITS_PER_REFERENCE_PIXEL
                     * tick_seconds();
-                let mut carried = before
+                let carried = before
                     .dock
                     .zip(sim.layout().repositories[before.repository].gutter)
                     .filter(|_| {
                         before.repository == after.repository
-                            && before.carry != Carry::None
                             && !sim.travel.travelling(author, tick)
                     })
                     .map_or(Vec3::ZERO, |((dock, anchor), tile)| match before.gutter {
-                        Some(old)
-                            if before.carry == Carry::Casting && !before.docked =>
-                        {
+                        Some(old) if !before.docked => {
                             slots::spot_carry(before.position, old, tile)
                         }
                         _ => slots::world(dock.on_network(tile)) - anchor,
                     });
-                if before.carry == Carry::Parked && carried.length() > cap {
-                    carried = Vec3::ZERO;
-                }
                 self.report.max_carried_step =
                     self.report.max_carried_step.max(carried.length());
                 let relative_step =
@@ -1100,6 +1083,28 @@ fn swept_tile_overlap((a0, a1): (Tile, Tile), (b0, b1): (Tile, Tile)) -> bool {
 fn ground_rect(tile: Tile) -> Rect {
     let corners = tile.ground();
     Rect::from_corners(corners[0], corners[2])
+}
+
+#[test]
+fn an_invisible_archive_does_not_count_towards_glyph_coverage() {
+    let events = vec![
+        write(0, 0, ["departing.rs".into()]),
+        write(1, 0, ["staying.rs".into()]),
+    ];
+    let mut sim = playback(events, [true, false]);
+    let mut audit = Audit::default();
+    let mut closing = 0;
+    for frame in 0..=u32::try_from(sim.end_tick()).unwrap() {
+        sim.advance_to(frame, 60);
+        audit.measure_glyphs(&sim);
+        if sim.layout().repositories[0].tile.is_some()
+            && sim.repository_effect(0).1 == 0.0
+        {
+            closing += 1;
+            assert!(!audit.settlement[0].settled(), "closing frame {frame}");
+        }
+    }
+    assert!(closing > 0);
 }
 
 #[test]

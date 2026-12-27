@@ -440,7 +440,6 @@ mod tests {
             &crate::contributors::Mappings::default(),
             &[],
             &labels,
-            &mut None,
         )
         .unwrap();
         sim.repository_ends = [1.500_050_1, 5.500_05].map(Time::seconds).to_vec();

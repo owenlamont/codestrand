@@ -334,7 +334,6 @@ impl Route {
 #[derive(Clone, Debug)]
 struct GutterWalk {
     rect: Rect,
-    leave_seat: Option<(Vec2, f32)>,
     enter_seat: Option<(Vec2, f32)>,
 }
 
@@ -359,9 +358,8 @@ impl DockWalk {
         let target = *points.last()?;
         let follows_gutter = !gutter.is_empty()
             && points.iter().all(|&point| on_network(point, &[gutter]));
-        let leaves_seat = source.distance(from) > 0.001;
         let enters_seat = target.distance(seat) > 0.001;
-        if leaves_seat {
+        if source.distance(from) > 0.001 {
             points.insert(0, from);
         }
         if enters_seat {
@@ -373,7 +371,6 @@ impl DockWalk {
         }
         let gutter = follows_gutter.then(|| GutterWalk {
             rect: gutter,
-            leave_seat: leaves_seat.then(|| (source, route.legs[0].duration)),
             enter_seat: enters_seat.then(|| (target, route.legs.last().unwrap().start)),
         });
         Some(Self {
@@ -400,13 +397,11 @@ impl DockWalk {
             let fraction = (position - walk.rect.min) / walk.rect.size();
             now.min + fraction * now.size()
         };
-        let connector = walk
-            .leave_seat
-            .filter(|&(_, end)| elapsed < end)
-            .or_else(|| walk.enter_seat.filter(|&(_, start)| elapsed >= start));
+        // A seat keeps its distance from its dock; everything else keeps its spot.
+        let entered = walk.enter_seat.filter(|&(_, start)| elapsed >= start);
         Some(
-            connector
-                .map_or_else(|| carry(point), |(dock, _)| point + (carry(dock) - dock)),
+            entered
+                .map_or_else(|| carry(point), |(dock, _)| point + carry(dock) - dock),
         )
     }
 
@@ -848,7 +843,8 @@ fn capture_poses(capture: &mut Capture, state: &super::State) {
         let visible = avatar.slot_presence > 0.0;
         let actual = slots::field_point(avatar.position);
         let seated = avatar.slot.as_ref().is_some_and(|slot| {
-            slots::field_point(avatar.position).distance(slot.point) < NETWORK_EPSILON
+            state.casting_ring_seat(index).is_some()
+                || actual.distance(slot.point) < NETWORK_EPSILON
         });
         if let Some(slot) = &avatar.slot
             && capture.poses[index].last().is_none_or(|last| {
@@ -1579,7 +1575,7 @@ pub(super) fn join_gutter(
     let path = Router::default().route(entrance, target, cells).ok()?;
     let next = std::iter::once(entrance)
         .chain(path)
-        .find(|point| point.distance_squared(from) > 0.00001)
+        .find(|point| point.distance_squared(from) >= JUNCTION_EPSILON.powi(2))
         .unwrap_or(target);
     Some((
         from.move_towards(next, step),
@@ -1935,8 +1931,11 @@ mod tests {
         let slot = sim.state.avatars[1].slot.as_ref().unwrap();
         let normal = slots::world(slot.centre()) - slots::world(slot.point);
         assert!(normal.length() > 0.0);
-        let source = slot.centre();
-        let destination = source + slot.offset.normalize() * 80.0;
+        let gutter = field_rect(sim.state.layout.repositories[0].gutter.unwrap());
+        let source = nearest_gutter_edge(slot.point, gutter);
+        let destination =
+            nearest_gutter_edge(source + slot.offset.normalize() * 80.0, gutter);
+        assert!(destination.distance(source) > 0.0);
         let departure = first + 65;
         sim.travel.trips.push(Trip {
             author: 1,
@@ -1989,6 +1988,32 @@ mod tests {
             (captured, conflicts, sim.travel.round_state(None))
         });
         assert_eq!(held, advanced);
+    }
+
+    #[test]
+    fn a_cast_waits_for_the_rest_of_a_walk_between_repositories() {
+        let (events, labels) = super::super::tests::short_repository_history(2);
+        let mut sim = Simulation::with_repositories(
+            events,
+            &super::super::Options::default(),
+            &crate::theme::Theme::neon(),
+            &crate::contributors::Mappings::default(),
+            &labels,
+        );
+        sim.advance_to(60, 60);
+        let state = &mut *sim.state;
+        state.layout.repositories[1].gutter = Some(crate::layout::packing::Tile {
+            low: Vec2::ZERO,
+            high: Vec2::ONE,
+        });
+        let walker = &mut state.avatars[0];
+        walker.repository = 0;
+        walker.position = slots::world(Vec2::new(-300.0, 0.0));
+        walker.presence = 1.0;
+        walker.travelling = true;
+
+        let seconds = state.return_to_cast_seconds(1, 0, &Plan::default());
+        assert!(seconds * state.avatar_max_speed >= 299.99);
     }
 
     #[test]
@@ -2142,7 +2167,6 @@ mod tests {
                 &crate::contributors::Mappings::default(),
                 &[],
                 &["first".into(), "second".into()],
-                &mut None,
             )
             .unwrap();
             let captured = capture(&mut simulation);
@@ -2192,7 +2216,6 @@ mod tests {
             &crate::contributors::Mappings::default(),
             &[],
             &["first".into(), "second".into()],
-            &mut None,
         )
         .unwrap();
         let captured = capture(&mut simulation);
@@ -2221,6 +2244,34 @@ mod tests {
             captured.pose(0, route.departure).unwrap().point
         );
         assert!(captured.poses[0].len() < captured.radii.len() / 2);
+    }
+
+    #[test]
+    fn a_walk_from_one_edge_ignores_how_far_the_seat_it_left_has_moved() {
+        let gutter = Rect::new(0.0, 0.0, 400.0, 400.0);
+        let left = Vec2::new(100.0, 400.0);
+        let from = Vec2::new(100.0, 0.0);
+        let to = Vec2::new(300.0, 400.0);
+        let cells = [gutter];
+        let walk =
+            DockWalk::new(0, [from, left], [to, to], &cells, gutter, 60.0).unwrap();
+        let shrunk = Rect::new(0.0, 0.0, 400.0, 200.0);
+        let now = walk.sample(1, Some(shrunk)).unwrap();
+        assert!(now.distance(from) <= 1.0, "{now}");
+    }
+
+    #[test]
+    fn a_walker_just_off_the_gutter_joins_it_before_turning() {
+        let tile = crate::layout::packing::Tile {
+            low: Vec2::ZERO,
+            high: Vec2::ONE,
+        };
+        let cells = [field_rect(tile)];
+        let from = Vec2::new(1.5 * JUNCTION_EPSILON, 240.0);
+        let target = Vec2::new(0.0, 20.0);
+        assert!(!on_network(from, &cells));
+        let (next, _) = join_gutter(from, target, Some(tile), &cells, 8.0).unwrap();
+        assert!(on_network(next, &cells));
     }
 
     #[test]

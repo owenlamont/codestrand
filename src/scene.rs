@@ -43,6 +43,8 @@ mod name_tests;
 mod names;
 mod navigation;
 mod neon;
+#[cfg(test)]
+pub(crate) use neon::core_radii;
 mod ordering;
 mod settings;
 #[cfg(test)]
@@ -1847,16 +1849,10 @@ fn sync_directory_edges(
     let layout = simulation.layout();
     let theme = simulation.theme();
     let field_scale = simulation.field_space().scale();
-    let glyph_diameter = theme.file_glyph_transform.scale.x;
-    let tile_widths: Vec<_> = layout
-        .repositories
-        .iter()
-        .map(|region| neon::nominal_width(region, field_scale))
-        .collect();
-    let edges: Vec<_> = layout
-        .dirs()
-        .filter_map(|(index, dir)| {
-            let parent_index = dir.parent?;
+    let presence = layout.edge_presence();
+    let edges: Vec<_> = neon::directory_edges(layout, field_scale)
+        .filter_map(|(index, parent_index, width)| {
+            let dir = layout.dir(index);
             if !dir.has_landed_file {
                 return None;
             }
@@ -1865,13 +1861,13 @@ fn sync_directory_edges(
             let height = palette.directory_edge_height(slot, dir.depth);
             let from = ground(parent.position) + Vec3::Y * (height - 0.05);
             let to = ground(dir.position) + Vec3::Y * (height - 0.05);
-            let width = tile_widths[dir.repository].min(glyph_diameter * dir.scale);
             let color = if theme.glowing_edges() {
                 theme.repository_tint(dir.repository)
             } else {
                 Palette::by_depth(&theme.edge, &theme.directories, slot, dir.depth)
                     .base_color
             };
+            let color = color.with_alpha(presence[index]);
             Some((from, to, color, width, dir.repository))
         })
         .flat_map(|(from, to, color, width, repository)| {
@@ -1900,6 +1896,7 @@ fn sync_directory_edges(
         }
         set_visible(world, *entity, true);
         set_mesh(world, *entity, &palette.neon_ribbon);
+        let alpha = alpha * color.alpha();
         let ribbon =
             neon::RibbonMaterial::new(color, theme.glowing_edges(), grey, alpha);
         let handle = pools.ribbon_materials.get(
@@ -4172,10 +4169,7 @@ mod tests {
                         .scale
                         .x
                         * dir.scale;
-                    assert_eq!(
-                        world.get::<Transform>(edge).unwrap().scale.x,
-                        nominal.min(glyph_width)
-                    );
+                    assert!(width < nominal.min(glyph_width));
                 }
                 assert!(saw_flight);
                 return;

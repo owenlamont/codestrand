@@ -505,7 +505,7 @@ pub(super) fn select(
         .expect("valid live counts have a legal endpoint")
 }
 
-fn select_order(
+pub(super) fn select_order(
     space: Space,
     counts: &[f32],
     order: &[usize],

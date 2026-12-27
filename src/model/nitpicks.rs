@@ -33,7 +33,8 @@ fn beam_finishes_the_last_emitted_flight_before_fading() {
 }
 
 pub(super) fn assert_labels_and_beams(sim: &Simulation) {
-    for avatar in sim.avatars().iter().filter(|a| a.presence > 0.0) {
+    let avatars = sim.avatars().iter().zip(sim.member_scales());
+    for (avatar, scale) in avatars.filter(|(a, _)| a.presence > 0.0) {
         {
             let point = project(
                 sim.state.focus + view_direction() * sim.state.distance,
@@ -43,7 +44,7 @@ pub(super) fn assert_labels_and_beams(sim: &Simulation) {
             .next()
             .flatten()
             .unwrap();
-            let radius = sim.state.avatar_radius();
+            let radius = sim.state.avatar_radius() * scale;
             let centre = Vec2::new((point.x + 1.0) * 640.0, (1.0 - point.y) * 360.0);
             assert!(
                 centre.cmpge(Vec2::splat(radius)).all()

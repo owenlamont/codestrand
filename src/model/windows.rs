@@ -38,7 +38,6 @@ impl Simulation {
             .map(|&t| self.clock.present_layout(t))
             .collect();
         self.births = self.births_for(&self.schedule);
-        self.replan_display_aspects();
     }
 
     /// Replays the window to its boundary, returning the boundary tick and how each
@@ -121,11 +120,6 @@ impl Simulation {
         #[cfg(test)]
         shown.assert_sampled_through_last_pulse(&self.envelope_sampled);
         drop(shown);
-        let clock = &self.clock;
-        let births = &self.births;
-        self.packing.checkpoint_display_aspects(boundary, |tick| {
-            Self::packing_rows(clock, births, tick)
-        });
         self.boundaries.push(self.state.0.clone());
         if self.trace.on() {
             eprintln!(
@@ -410,7 +404,7 @@ impl Simulation {
             repository_exits: self.repository_exits.clone(),
             caption_style: self.caption_style,
             caption_plan: self.caption_plan.clone(),
-            packing: self.packing.for_playback(),
+            packing: self.packing.clone(),
             envelopes: self.envelopes.clone(),
             pulse_until: Vec::new(),
             envelope_sampled: Vec::new(),
@@ -667,17 +661,13 @@ mod tests {
             assert!(window.counter(&[], Counter::Files) > 0);
             let capture = [Phase::PlanTravel, Phase::Capture];
             assert_eq!(
-                window.calls(&[Phase::PlanTravel, Phase::Capture, Phase::TickRelax]),
+                window.calls(&[Phase::PlanTravel, Phase::Capture, Phase::TickPrune]),
                 passes
             );
             assert_eq!(
                 window.counter(&capture, Counter::DirectoryTicks),
                 window.counter(&[], Counter::Directories)
                     * window.counter(&capture, Counter::TicksReplayed)
-            );
-            assert!(
-                window.counter(&capture, Counter::StillDirectoryTicks)
-                    <= window.counter(&capture, Counter::DirectoryTicks)
             );
             assert_eq!(window.counter(&capture, Counter::FileTicks), 0);
             let checkpoint = [Phase::CheckpointReplay];
@@ -940,16 +930,9 @@ mod tests {
                 ..Options::default()
             };
             let theme = crate::theme::Theme::neon();
-            let sim = Simulation::build(
-                events,
-                &options,
-                &theme,
-                &mappings,
-                &[],
-                &labels,
-                &mut None,
-            )
-            .unwrap();
+            let sim =
+                Simulation::build(events, &options, &theme, &mappings, &[], &labels)
+                    .unwrap();
             sim.report_global(0, std::time::Duration::ZERO);
             (sim.packing.exact_state(), trace.reports()[0].counts())
         };
@@ -1157,7 +1140,6 @@ mod tests {
                 &mappings,
                 &[],
                 &labels,
-                &mut None,
             )
             .unwrap();
             if changed == 1 {

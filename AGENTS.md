@@ -73,11 +73,16 @@ When qualities conflict, earlier wins; a later one still counts in a lesser form
    never executes code, writes outside the cache and the chosen output, follows a
    symlink out of them, or grows memory or time without bound. Network access needs
    an explicit opt-in. Analysis that hits a bound stops and reports less.
-2. **Runtime speed.** A speed claim names its baseline, workload and run-to-run
+2. **Viewing experience.** Playback stays clear and comfortable to watch, judged by how
+   well exported videos meet the [layout targets](#layout-targets) and
+   [motion budget](#motion-budget): glyphs as large as those rules allow, readable
+   structure and smooth motion. Speed never buys a less legible, more distracting or
+   nauseating animation.
+3. **Runtime speed.** A speed claim names its baseline, workload and run-to-run
    variance on a release build; added code must buy more speed than it adds.
-3. **Low peak memory.** When speed wins, report the memory cost.
-4. **Simple, idiomatic code.** Less code and fewer branches wherever the above hold.
-5. **Fast CI and local feedback.**
+4. **Low peak memory.** When speed wins, report the memory cost.
+5. **Simple, idiomatic code.** Less code and fewer branches wherever the above hold.
+6. **Fast CI and local feedback.**
 
 ryl's [priorities](https://github.com/owenlamont/ryl/blob/main/docs/design/decisions.md#priorities)
 are the fuller model this follows.
@@ -100,7 +105,7 @@ Assert causes and report measurements without inventing thresholds.
 | --- | --- | --- |
 | 1 | Full cover apart from gutters, disjoint tiles and connected gutters | Hard |
 | 2 | Settled tiles at most 5:1 wide or 2:1 tall; every side at least 16 px | Hard |
-| 3 | Crossing-free directory edges that keep their separation geometry | Hard |
+| 3 | Settled drawings: straight, noncrossing edges clear of unrelated files | Hard |
 | 4 | Settled area per live file or dir within ±20% of mean, floor-clamped | Target |
 | 5 | Largest glyphs the tile allows, with bounded look-ahead growth | Target |
 | — | Glyph coverage spread across settled tiles above their floor | Reported |
@@ -123,8 +128,28 @@ The generated rank 4 check is currently ignored. Report coverage spread across
 settled tiles above their floor. Coverage is the sum of squared live file glyph
 widths divided by tile area. Layouts never reserve space for a lifetime peak.
 
-Size file glyphs to their own tile. Settled files must stay distinct. Files may
-overlap only while repositioning within a tile. Keep their full local width as
+Use one square glyph size per tile, also while its tree moves. In a settled drawing,
+every corner of a file's floor slot must be strictly closer to its own directory node
+than to any other live node in that repository. This includes the slots of arriving and
+fading files. Straight edges may pass through other Voronoi cells if they keep positive
+clearance from those cells' file squares. Siblings may take any order.
+
+One planner draws every tree and one mover carries it, whatever its size. A drawing
+seats everything its span of history shows. The planner splits history into spans to
+lose the least size over time, and each move costs as much as two seconds at a factor e
+below the best size. Prefer fewer moves where the size gain is small: constant motion is
+worse than files slightly below their best size. Keep the old drawing where a new one
+gains too little.
+
+While a tree moves, its edges may cross and files may briefly cover each other. The
+mover keeps both short. A file holds its slot ID and its seat until it has gone, and
+rays end on the moving slot. A renamed file glides from its old directory to its new
+one, and both places hold until it lands. The glide and the tree's move each keep
+within the speed limit. An emptied directory's edge and name fade with its last file,
+and its room is free once that file has gone.
+
+Settled files must stay distinct. Files may overlap only while repositioning within a
+tile. Keep their full local width as
 they pass each other. A shared limit once made tiles that stayed too large for
 their contents easy to spot. Tiles now resize soon enough that a dense repository
 need not shrink the files on every other tile.
@@ -135,11 +160,11 @@ with the route's move count, lower bound and gap. If no route to the sorted layo
 found within the work bound, the event keeps the current order, logged; its new tiles
 join after the survivors unless maximum lag admits a birth near its forecast rank.
 A later layout event retries the reorder. Planning stops
-with an error in two cases only. `retained motion plan … exceeds remaining RAM budget`
-reports the memory limit the plan cannot fit. `the field cannot fit another repository
-column at the minimum tile side` means a kept order has no room for a new tile. Full
-cover, disjoint finite geometry and the minimum side stay hard. No tile appears before
-its displayed birth begins.
+with an error in two cases only. `retained motion plan …` and `drawing the directories
+needs … bytes of working memory` report the memory limit that planning cannot fit. `the
+field cannot fit another repository column at the minimum tile side` means a kept order
+has no room for a new tile. Full cover, disjoint finite geometry and the minimum side
+stay hard. No tile appears before its displayed birth begins.
 
 Tiles change place only by swap, transfer or insert; births, archives and share changes
 resize them. Every swap lands both tiles directly in their final cells. A share change
@@ -201,7 +226,8 @@ rules 3 and 4 are soft. Apply them in order.
    limiting event if the hard constraints cannot fit within the planning bounds.
    A co-author circle casts only at full radius and holds it until its last ray
    finishes. Prefer the closest visible point on the circle that keeps the ray local.
-2. Keep motion smooth and within the configured speed. Never teleport between
+2. Keep motion smooth and within the configured speed. A directory takes 2.5 s to
+   cross its whole tile, however large its tree. Never teleport between
    consecutive commits to the same repository. Avoid fast reversals,
    repeated seat swaps and jitter. Keep names and titles steady and whole-view
    motion slow and rare.

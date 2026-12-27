@@ -88,7 +88,7 @@ fn assert_icons(sim: &Simulation) {
     );
     for (_, file) in sim.layout().files() {
         let dir = sim.layout().dir(file.dir);
-        let scale = file.visible_presence(dir);
+        let scale = file.visible_scale(dir);
         if scale <= 0.001 {
             continue;
         }
@@ -178,7 +178,7 @@ fn local_framing_trace() {
             let mut aspects = Vec::new();
             let mut incidence = Vec::new();
             for (_, file) in sim.layout().files().filter(|(_, f)| sim.layout().dir(f.dir).repository == i) {
-                let scale = file.visible_presence(sim.layout().dir(file.dir));
+                let scale = file.visible_scale(sim.layout().dir(file.dir));
                 if scale <= 0.001 { continue; }
                 let parent = Transform::from_translation(ground(file.position)).with_scale(Vec3::splat(scale));
                 let glyph = theme.glyph_transform();

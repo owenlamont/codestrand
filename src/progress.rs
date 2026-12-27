@@ -11,7 +11,6 @@ use std::{
 pub(crate) enum Stage {
     History,
     Directories,
-    DirectoryOccupancy,
     DirectoryPacking,
     Layout,
     Tiles,
@@ -25,7 +24,6 @@ impl Stage {
         match self {
             Self::History => "reading history",
             Self::Directories => "planning directories",
-            Self::DirectoryOccupancy => "measuring directory occupancy",
             Self::DirectoryPacking => "arranging directories",
             Self::Layout => "replaying layout",
             Self::Tiles => "planning repository tiles",

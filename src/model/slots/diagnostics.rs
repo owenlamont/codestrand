@@ -31,6 +31,7 @@ pub(crate) struct MovingBeams {
     avatar_overlap_max_px: f32,
     worst_overlap_tick: u64,
     travelling_centre_interior: u64,
+    seated_centre_interior: u64,
     first_interior: Option<serde_json::Value>,
     travelling_off_network: u64,
     maximum_travel_speed_world_per_second: f32,
@@ -71,6 +72,11 @@ impl MovingBeams {
         assert_eq!(
             self.travelling_centre_interior, 0,
             "route cut across tile interior: {:?}",
+            self.first_interior
+        );
+        assert_eq!(
+            self.seated_centre_interior, 0,
+            "seated avatar inside its own tile: {:?}",
             self.first_interior
         );
         assert_eq!(
@@ -388,12 +394,33 @@ impl MovingBeams {
                 }
             }
         }
-        for (author, avatar) in state.avatars.iter().enumerate().filter(|(i, a)| {
-            a.presence > 0.0 && simulation.travel.travelling(*i, state.tick)
-        }) {
+        self.observe_interiors(simulation, &planner, radius, units_per_pixel);
+    }
+
+    /// Counts avatars centred inside a tile: any tile on a trip, their own while in
+    /// their seat.
+    fn observe_interiors(
+        &mut self,
+        simulation: &Simulation,
+        planner: &[Option<Vec2>],
+        radius: f32,
+        units_per_pixel: f32,
+    ) {
+        let state = &simulation.state;
+        for (author, avatar) in state
+            .avatars
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.presence > 0.0)
+        {
             let Some(point) = planner[author].map(|p| p * HALF) else {
                 continue;
             };
+            let travelling = simulation.travel.travelling(author, state.tick);
+            let seated = avatar
+                .slot
+                .as_ref()
+                .is_some_and(|slot| avatar.position.distance(slot.world()) < 1e-4);
             for (index, tile) in state
                 .layout
                 .repositories
@@ -401,8 +428,20 @@ impl MovingBeams {
                 .enumerate()
                 .filter_map(|(i, r)| r.tile.map(|t| (i, t)))
             {
-                if crate::model::travel::in_guard(tile, radius + 0.05, point) {
-                    self.travelling_centre_interior += 1;
+                let own = index == avatar.repository;
+                // A seat counts only where the tile is deep enough to hold the disc.
+                let deep =
+                    crate::model::travel::field_rect(tile).inflate(-2.0 * radius - 0.2);
+                let inside = if travelling {
+                    crate::model::travel::in_guard(tile, radius + 0.05, point)
+                } else {
+                    own && seated
+                        && deep.min.cmplt(deep.max).all()
+                        && deep.contains(point)
+                };
+                if inside {
+                    self.travelling_centre_interior += u64::from(travelling);
+                    self.seated_centre_interior += u64::from(!travelling);
                     self.first_interior.get_or_insert_with(|| serde_json::json!({
                         "tick": state.tick, "author": author, "commit": avatar.commit,
                         "point": point.to_array(), "radius": radius, "tile": index,
@@ -410,7 +449,7 @@ impl MovingBeams {
                         "sample": simulation.travel.sample(author, state.tick).map(|(p,a)| (p.to_array(),a)),
                     }));
                 }
-                if index == avatar.repository {
+                if own || !travelling {
                     continue;
                 }
                 let nearest = point.clamp(tile.low * HALF, tile.high * HALF);
@@ -464,7 +503,7 @@ impl MovingBeams {
             let footprint = match target {
                 Target::File(id) => {
                     let file = state.layout.file(id).expect("existing beam file");
-                    let scale = file.visible_presence(state.layout.dir(file.dir));
+                    let scale = file.visible_scale(state.layout.dir(file.dir));
                     let low = state.geometry.file_min;
                     let high = state.geometry.file_max;
                     Rect::from_corners(

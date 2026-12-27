@@ -939,13 +939,13 @@ mod tests {
             )
         };
         let corner = |directory: &Path, index: u32| {
-            *image::open(directory.join(format!("frame-{index:05}.png")))
+            let image = image::open(directory.join(format!("frame-{index:05}.png")))
                 .unwrap()
-                .to_rgb8()
-                .get_pixel(0, 0)
+                .to_rgb8();
+            *image.get_pixel(image.width() - 1, 0)
         };
-        // The corner shows each theme's ground, so a theme rendered from the start
-        // is the reference for the frames switched to it.
+        // Only a directory's faint territory reaches the top right corner, so each frame
+        // is nearest to the theme it shows.
         let references: Vec<_> = ThemeName::ALL
             .into_iter()
             .map(|name| {
@@ -972,9 +972,16 @@ mod tests {
         render(&output, (app, target), Some(70), 5, None, None).unwrap();
         for index in 0..70 {
             let theme = usize::try_from(index / 10).unwrap();
+            let shown = corner(&output, index);
+            let nearest = (0..references.len()).min_by_key(|&i| {
+                let channels = shown.0.into_iter().zip(references[i].0);
+                channels
+                    .map(|(a, b)| u32::from(a.abs_diff(b)).pow(2))
+                    .sum::<u32>()
+            });
             assert_eq!(
-                corner(&output, index),
-                references[theme],
+                nearest,
+                Some(theme),
                 "{} must replace the previous camera target at frame {index}",
                 ThemeName::ALL[theme].title()
             );

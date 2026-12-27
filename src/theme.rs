@@ -1,5 +1,7 @@
 use bevy::prelude::*;
 
+pub(crate) const GLYPH_WIDTH: f32 = 0.48;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Geometry {
     pub file_min: Vec3,
@@ -285,7 +287,7 @@ impl Theme {
             },
             file_glyph_transform: Transform::from_xyz(0.0, 0.05, 0.0)
                 .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
-                .with_scale(Vec3::new(0.48, 0.48, 1.0)),
+                .with_scale(Vec3::new(GLYPH_WIDTH, GLYPH_WIDTH, 1.0)),
             file_tile: None,
             membership_radii: Vec2::new(0.255, 0.27),
             membership_transform: Transform::from_xyz(0.0, 0.015, 0.0)
