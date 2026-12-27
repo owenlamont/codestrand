@@ -307,7 +307,8 @@ impl<'a> Clock<'a> {
     }
 
     /// The pacing, and the source tick that playback ends on: `source_end`, or `rest`
-    /// ticks after the last tile lands where that is later.
+    /// ticks after the last tile lands where that is later. Longer waits between those
+    /// moves hold the source clock.
     pub fn finish(
         mut self,
         source_end: usize,
@@ -315,11 +316,12 @@ impl<'a> Clock<'a> {
         events: &[Event],
     ) -> (Pacing, usize) {
         self.advance(source_end + 1, events);
-        let landed = events
-            .iter()
-            .map(|event| event.start + event.sequence.ticks + rest);
-        let settled = landed.max().unwrap_or(0);
-        let end = source_end.max(settled.saturating_sub(self.padding));
+        let mut settled = source_end + self.padding;
+        for event in events {
+            self.pause(settled - self.padding, settled, event.start);
+            settled = settled.max(event.start + event.sequence.ticks + rest);
+        }
+        let end = settled - self.padding;
         let pacing = Pacing::new(self.pauses.into_iter());
         (pacing.with_services(self.scheduled), end)
     }

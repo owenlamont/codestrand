@@ -3565,6 +3565,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_long_hold_before_the_last_move_adds_no_history() {
+        let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 501];
+        rows[1..62].fill(vec![3.0, 4.0, 2.0, 1.0]);
+        rows[62..].fill(vec![3.0, 4.0, 1.0, 2.0]);
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.order_hold_ticks = 100_000;
+        let plan = Program::compile(
+            Timeline {
+                live_items: &rows,
+                births: &[(0, 0); 4],
+                archives: &[None; 4],
+            },
+            space,
+        );
+        let last = plan.events.last().unwrap();
+        assert!(last.start > 100_000);
+        assert_eq!(plan.source_tick(last.start), 500);
+        assert_eq!(plan.source_end, 500 + last.sequence.ticks + REST_TICKS);
+        assert_eq!(
+            plan.last_tick(),
+            last.start + last.sequence.ticks + REST_TICKS
+        );
+    }
+
+    #[test]
     fn a_target_change_during_the_last_primitive_keeps_the_settled_hold() {
         let mut rows = vec![vec![4.0, 3.0, 2.0, 1.0]; 501];
         for row in &mut rows[1..62] {
