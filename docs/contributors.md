@@ -166,13 +166,13 @@ file lists always keeps its entry. A commit email can claim any noreply address,
 forged one merges with that account, just as GitHub attributes it.
 
 `GH_TOKEN` or `GITHUB_TOKEN`, when present, authenticates only GitHub API requests.
-Public repositories work without a token; private repositories need a token with
-repository access. Unauthenticated, GitHub allows about 60 API requests an hour, so a
-history with many authors needs a token, or several runs, to find every account; the
-summary line reports `unresolved_emails`. Archive lookups go first and share that
-allowance. Rate limits and network failures leave
-playback available. HTTPS uses Rustls with ring and the operating system trust store on
-Linux, macOS and Windows.
+Public repositories work without a token; private repositories need a token with read
+access to them. Use a [read-only, short-lived token](security.md#requests-to-github).
+Unauthenticated, GitHub allows about 60 API requests an hour, so a history with many
+authors needs a token, or several runs, to find every account; the summary line reports
+`unresolved_emails`. Archive lookups go first and share that allowance. Rate limits and
+network failures leave playback available. HTTPS uses Rustls with ring and the operating
+system trust store on Linux, macOS and Windows.
 
 ## Privacy and network settings
 

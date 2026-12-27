@@ -477,7 +477,8 @@ mod tests {
         clippy::disallowed_methods,
         reason = "local HTTP test server"
     )]
-    fn the_graphql_query_carries_the_token_over_local_http() {
+    fn the_graphql_query_carries_a_token_the_cache_never_holds() {
+        let root = crate::cache::test_directory().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -488,9 +489,14 @@ mod tests {
             assert!(head.contains("Bearer secret-token"));
         });
         let mut network = Local::new(base, "secret-token");
-        let archives = look_up(&mut network, None, true, 100, &["own/a"]);
+        let archives = look_up(&mut network, Some(&root), true, 100, &["own/a"]);
         server.join().unwrap();
         assert_eq!(archives, [Some(answer(true, None))]);
+        let path = cache(Some(&root)).path(&key("own/a")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            r#"{"checked":100,"archived":true,"ended":null}"#
+        );
     }
 
     fn commit(repository: usize, seconds: i64) -> Event {
@@ -521,6 +527,23 @@ mod tests {
             .unwrap();
             assert_eq!((dates[0], flags[0]), expected, "{archived:?} {ended:?}");
         }
+    }
+
+    #[test]
+    fn a_reply_time_ends_the_repository_with_its_utc_day() {
+        let reply = r#"{"data":{"r0":{"isArchived":true,"archivedAt":"2026-04-18T09:04:52Z"}}}"#;
+        let mut network = online(true, vec![found(reply)]);
+        let archives = look_up(&mut network, None, true, 100, &["own/a"]);
+        let (dates, _) = endings(
+            &[repository(None, None)],
+            &archives,
+            &[commit(0, 0)],
+            &Unread::default(),
+        )
+        .unwrap();
+        let ending = dates[0].unwrap();
+        assert_eq!(crate::model::date(ending - 1), "2026-04-18");
+        assert_eq!(crate::model::date(ending), "2026-04-19");
     }
 
     #[test]

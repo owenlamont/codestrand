@@ -9,6 +9,7 @@ use std::{
 
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+use ureq::http::HeaderValue;
 
 pub(super) const TTL: u64 = 7 * 24 * 60 * 60;
 pub(super) const MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -49,7 +50,7 @@ struct Lost {
 pub(super) struct Http {
     #[expect(clippy::disallowed_types, reason = "opt-in GitHub HTTP client")]
     client: ureq::Agent,
-    token: Option<String>,
+    authorization: Option<HeaderValue>,
     deadline: Instant,
     /// Hosts, or the GraphQL URL, that failed once and are not asked again.
     dead: HashSet<String>,
@@ -83,10 +84,11 @@ impl Http {
                 ))
                 .build()
                 .into(),
-            token: std::env::var("GH_TOKEN")
+            authorization: std::env::var("GH_TOKEN")
                 .or_else(|_| std::env::var("GITHUB_TOKEN"))
                 .ok()
-                .filter(|value| !value.is_empty()),
+                .filter(|value| !value.is_empty())
+                .and_then(|token| bearer(&token)),
             deadline: Instant::now() + FETCH_BUDGET,
             dead: HashSet::new(),
             lost: Lost::default(),
@@ -115,8 +117,8 @@ impl Http {
             request = request
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28");
-            if let Some(token) = &self.token {
-                request = request.header("Authorization", format!("Bearer {token}"));
+            if let Some(authorization) = &self.authorization {
+                request = request.header("Authorization", authorization);
             }
         }
         let result = request
@@ -161,7 +163,7 @@ impl Network for Http {
     }
 
     fn authenticated(&self) -> bool {
-        self.token.is_some()
+        self.authorization.is_some()
     }
 
     fn remaining(&self) -> Duration {
@@ -202,6 +204,14 @@ impl Network for Option<Http> {
             http.summary(text);
         }
     }
+}
+
+/// The `Authorization` value, which `Debug` prints as `Sensitive`, or `None` for a token
+/// no header can hold.
+fn bearer(token: &str) -> Option<HeaderValue> {
+    let mut value = HeaderValue::try_from(format!("Bearer {token}")).ok()?;
+    value.set_sensitive(true);
+    Some(value)
 }
 
 fn response_body(status: u16, body: impl Read) -> Response {
@@ -390,7 +400,7 @@ pub(crate) mod tests {
         )]
         pub(crate) fn new(base: String, token: &str) -> Self {
             let mut http = Http::new();
-            http.token = Some(token.to_owned());
+            http.authorization = bearer(token);
             http.client = ureq::Agent::config_builder()
                 .http_status_as_error(false)
                 .proxy(None)
@@ -506,7 +516,7 @@ pub(crate) mod tests {
             "https://github.com/owner/repo.git",
             "git@github.com:owner/repo.git",
             "ssh://git@github.com/owner/repo",
-            "https://user@GITHUB.COM/owner/repo.git",
+            "https://user:secret@GITHUB.COM/owner/repo.git",
             "git@GITHUB.COM:owner/repo.git",
         ] {
             assert_eq!(github_remote(url).as_deref(), Some("owner/repo"));
@@ -643,9 +653,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_token_is_hidden_from_debug_and_dropped_when_no_header_can_hold_it() {
+        let value = bearer("secret-token").unwrap();
+        assert_eq!(value, "Bearer secret-token");
+        assert_eq!(format!("{value:?}"), "Sensitive");
+        assert_eq!(bearer("secret\ntoken"), None);
+    }
+
+    #[test]
     fn a_graphql_failure_leaves_the_rest_api_reachable() {
         let mut http = Http::new();
-        http.token = None;
+        http.authorization = None;
         let _ = http.post("http://127.0.0.1/graphql", "{}");
         let _ = http.post("http://127.0.0.1/graphql", "{}");
         assert_eq!((http.lost.failures, http.lost.skipped), (1, 1));

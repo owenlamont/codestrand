@@ -17,8 +17,19 @@ date of each repository. Requests can disclose:
 
 API authentication uses `GH_TOKEN`, or `GITHUB_TOKEN` when `GH_TOKEN` is unset or not
 valid Unicode. An empty `GH_TOKEN` disables authentication without falling back to
-`GITHUB_TOKEN`; empty tokens are ignored. The token goes only to `api.github.com`, and a
-redirect drops it.
+`GITHUB_TOKEN`; a token that is empty, or that an HTTP header cannot hold, is ignored.
+The token goes only to `api.github.com`, and a redirect drops it. Codestrand never writes
+the token to its cache, messages or logs, at any `RUST_LOG` level.
+
+Use a [fine-grained personal access token][token] that can only read:
+
+- Set a short **Expiration**.
+- For public repositories, grant no private repositories and no permissions. Every
+  fine-grained token can already read all public repositories.
+- For private repositories, choose **Only select repositories** under **Repository
+  access**, pick the ones you play, and grant read-only **Contents** and **Metadata**.
+
+[token]: https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token
 
 No email address, email hash or author name is sent, and GitHub is the only service
 contacted unless a configured avatar URL names another.
