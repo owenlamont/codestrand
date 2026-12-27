@@ -221,17 +221,21 @@ impl Planner<'_> {
         if self.tiles.is_empty() {
             return Ok(Vec::new());
         }
+        let share = || {
+            let others = self.others?;
+            Some(others.read().unwrap_or_else(PoisonError::into_inner))
+        };
         // The first change pays for the choice of all of them.
-        let started = Instant::now();
-        let mut opens = self.spans(born);
-        let mut spent = started.elapsed();
+        let (mut opens, mut spent) = {
+            let _sharing = share();
+            let started = Instant::now();
+            (self.spans(born), started.elapsed())
+        };
         opens.push(self.exit);
         let mut journey: Option<Journey> = None;
         for window in opens.windows(2) {
             let mut change = {
-                let _sharing = self.others.map(|others| {
-                    others.read().unwrap_or_else(PoisonError::into_inner)
-                });
+                let _sharing = share();
                 self.change(journey.clone(), window, spent)
             };
             if change.timed
