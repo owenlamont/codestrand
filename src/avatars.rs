@@ -3,22 +3,19 @@ use std::{
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     contributors::{Avatar, Key},
+    github::{Cache, MAX_BYTES, Network, Response, TTL},
     timeline::Event,
 };
 
-const TTL: u64 = 7 * 24 * 60 * 60;
-const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PORTRAITS: usize = 512;
 const CACHE_BYTES: u64 = 128 * 1024;
-const FETCH_BUDGET: Duration = Duration::from_secs(30);
 /// Account lookups stop while this much of the fetch budget remains, so images for
 /// the accounts already found still get a share.
 const IMAGE_RESERVE: Duration = Duration::from_secs(15);
@@ -135,194 +132,6 @@ struct ApiCommit {
 /// A lookup whose answer is not known: the network failed or was rate limited.
 struct Unknown;
 
-pub(super) enum Response {
-    Found(Vec<u8>),
-    Missing,
-    Unavailable,
-    RateLimited,
-}
-
-pub(super) trait Network {
-    fn get(&mut self, url: &str, github_api: bool) -> Response;
-
-    /// Time left in the fetch budget.
-    fn remaining(&self) -> Duration {
-        Duration::MAX
-    }
-
-    fn summary(&self, _summary: &Summary) {}
-}
-
-pub(super) struct Summary {
-    pub contributors: usize,
-    pub portraits: usize,
-    pub unresolved: usize,
-    pub unsupported_remotes: usize,
-}
-
-pub(super) struct Http {
-    #[expect(clippy::disallowed_types, reason = "opt-in avatar HTTP client")]
-    client: ureq::Agent,
-    token: Option<String>,
-    deadline: Instant,
-    dead: HashSet<String>,
-    failures: usize,
-    limited: usize,
-    skipped: usize,
-}
-
-impl Http {
-    #[expect(
-        clippy::disallowed_types,
-        clippy::disallowed_methods,
-        reason = "construct the opt-in avatar HTTP client"
-    )]
-    pub(super) fn new() -> Self {
-        Self {
-            client: ureq::Agent::config_builder()
-                .https_only(true)
-                .tls_config(
-                    ureq::tls::TlsConfig::builder()
-                        .provider(ureq::tls::TlsProvider::Rustls)
-                        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                        .build(),
-                )
-                .http_status_as_error(false)
-                .timeout_connect(Some(Duration::from_secs(2)))
-                .timeout_resolve(Some(Duration::from_secs(2)))
-                .timeout_global(Some(Duration::from_secs(5)))
-                .user_agent(concat!(
-                    "codestrand/",
-                    env!("CARGO_PKG_VERSION"),
-                    " avatar-fetch"
-                ))
-                .build()
-                .into(),
-            token: std::env::var("GH_TOKEN")
-                .or_else(|_| std::env::var("GITHUB_TOKEN"))
-                .ok()
-                .filter(|value| !value.is_empty()),
-            deadline: Instant::now() + FETCH_BUDGET,
-            dead: HashSet::new(),
-            failures: 0,
-            limited: 0,
-            skipped: 0,
-        }
-    }
-}
-
-impl Network for Http {
-    fn get(&mut self, url: &str, github_api: bool) -> Response {
-        let host = url
-            .split('/')
-            .nth(2)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let remaining = self.remaining();
-        if self.dead.contains(&host) || remaining.is_zero() {
-            self.skipped += 1;
-            return Response::Unavailable;
-        }
-        let mut request = self
-            .client
-            .get(url)
-            .config()
-            .timeout_global(Some(remaining.min(Duration::from_secs(5))))
-            .build();
-        if github_api {
-            request = request
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28");
-            if let Some(token) = &self.token {
-                request = request.header("Authorization", format!("Bearer {token}"));
-            }
-        }
-        let Ok(mut response) = request.call() else {
-            self.dead.insert(host);
-            self.failures += 1;
-            return Response::Unavailable;
-        };
-        let result =
-            response_body(response.status().as_u16(), response.body_mut().as_reader());
-        match &result {
-            Response::RateLimited => {
-                self.dead.insert(host);
-                self.limited += 1;
-            }
-            Response::Unavailable => {
-                self.dead.insert(host);
-                self.failures += 1;
-            }
-            Response::Found(_) | Response::Missing => {}
-        }
-        result
-    }
-
-    fn remaining(&self) -> Duration {
-        self.deadline.saturating_duration_since(Instant::now())
-    }
-
-    fn summary(&self, summary: &Summary) {
-        eprintln!(
-            "avatars: contributors={} portraits={} unresolved_emails={} failures={} limited={} skipped={} unsupported_remotes={}",
-            summary.contributors,
-            summary.portraits,
-            summary.unresolved,
-            self.failures,
-            self.limited,
-            self.skipped,
-            summary.unsupported_remotes
-        );
-    }
-}
-
-impl Network for Option<Http> {
-    fn get(&mut self, url: &str, github_api: bool) -> Response {
-        self.as_mut()
-            .map_or(Response::Unavailable, |http| http.get(url, github_api))
-    }
-
-    fn remaining(&self) -> Duration {
-        self.as_ref().map_or(Duration::ZERO, Network::remaining)
-    }
-
-    fn summary(&self, summary: &Summary) {
-        if let Some(http) = self {
-            http.summary(summary);
-        }
-    }
-}
-
-fn response_body(status: u16, body: impl Read) -> Response {
-    match status {
-        401 | 403 | 429 => Response::RateLimited,
-        404 | 422 => Response::Missing,
-        200 => {
-            let mut bytes = Vec::new();
-            if body.take(MAX_BYTES + 1).read_to_end(&mut bytes).is_err()
-                || u64::try_from(bytes.len()).expect("length fits u64") > MAX_BYTES
-            {
-                Response::Unavailable
-            } else {
-                Response::Found(bytes)
-            }
-        }
-        _ => Response::Unavailable,
-    }
-}
-
-/// Names a cache file; never sent anywhere.
-fn hash(value: impl AsRef<[u8]>) -> String {
-    use std::fmt::Write as _;
-
-    Sha256::digest(value)
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
-            hex
-        })
-}
-
 /// The account in a GitHub noreply address, `<id>+<login>@users.noreply.github.com`
 /// or the older `<login>@users.noreply.github.com`.
 pub(super) fn noreply(email: &str) -> Option<Account> {
@@ -355,54 +164,6 @@ pub(super) fn valid_login(login: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
-pub(super) fn github_remote(url: &str) -> Option<String> {
-    let (host, path) = if let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("ssh://"))
-    {
-        rest.split_once('/')?
-    } else {
-        url.split_once(':')?
-    };
-    if !host.rsplit('@').next()?.eq_ignore_ascii_case("github.com") {
-        return None;
-    }
-    let path = path.trim_end_matches('/').trim_suffix(".git");
-    let (owner, repo) = path.split_once('/')?;
-    if [owner, repo].iter().any(|part| {
-        part.is_empty()
-            || !part
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-    }) {
-        return None;
-    }
-    Some(format!("{owner}/{repo}"))
-}
-
-pub(super) fn repository(path: &Path) -> Option<String> {
-    let repo = gix::open(path).ok()?;
-    let config = repo.config_snapshot();
-    if let Some(url) = config.string("remote.origin.url")
-        && let Some(remote) = github_remote(&url.to_string())
-    {
-        return Some(remote);
-    }
-    repo.remote_names().into_iter().find_map(|name| {
-        let key = format!("remote.{name}.url");
-        config
-            .string(key.as_str())
-            .and_then(|url| github_remote(&url.to_string()))
-    })
-}
-
-pub(super) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 /// The commit email as matched everywhere: trimmed and lowercased.
 pub(super) fn email_key(email: &[u8]) -> String {
     String::from_utf8_lossy(email).trim().to_ascii_lowercase()
@@ -419,7 +180,7 @@ struct Choice {
 
 pub(super) struct Resolver<N> {
     pub network: N,
-    pub root: Option<PathBuf>,
+    cache: Cache,
     pub fetch: bool,
     pub now: u64,
     limited: bool,
@@ -440,7 +201,10 @@ impl<N: Network> Resolver<N> {
     ) -> Self {
         Self {
             network,
-            root,
+            cache: Cache {
+                root,
+                folder: "avatars-v3",
+            },
             fetch,
             now,
             limited: false,
@@ -533,7 +297,7 @@ impl<N: Network> Resolver<N> {
             !self.fetch || self.now.saturating_sub(record.checked) < TTL
         };
         let found_key = format!("account\n{email}");
-        let found = self.read::<Lookup>(&found_key).filter(|record| {
+        let found = self.cache.read::<Lookup>(&found_key).filter(|record| {
             record
                 .account
                 .as_ref()
@@ -552,7 +316,11 @@ impl<N: Network> Resolver<N> {
             return stale;
         };
         let miss_key = format!("miss\n{email}\n{remote}");
-        if self.read::<Lookup>(&miss_key).as_ref().is_some_and(fresh)
+        if self
+            .cache
+            .read::<Lookup>(&miss_key)
+            .as_ref()
+            .is_some_and(fresh)
             || !self.fetch
             || self.limited
             || commit.is_empty()
@@ -567,9 +335,9 @@ impl<N: Network> Resolver<N> {
                     account: account.clone(),
                 };
                 // A confirmed miss also clears the account, which GitHub no longer links.
-                let _ = self.store(&found_key, &record);
+                let _ = self.cache.store(&found_key, &record);
                 if account.is_none() {
-                    let _ = self.store(&miss_key, &record);
+                    let _ = self.cache.store(&miss_key, &record);
                 }
                 account
             }
@@ -674,12 +442,12 @@ impl<N: Network> Resolver<N> {
                 portraits.insert(key, portrait);
             }
         }
-        self.network.summary(&Summary {
-            contributors: total,
-            portraits: portraits.len(),
-            unresolved: self.unresolved.len(),
-            unsupported_remotes: self.unsupported_remotes,
-        });
+        self.network.summary(&format!(
+            "avatars: contributors={total} portraits={} unresolved_emails={} unsupported_remotes={}",
+            portraits.len(),
+            self.unresolved.len(),
+            self.unsupported_remotes
+        ));
         for event in events {
             for contributor in event
                 .contributor
@@ -719,7 +487,7 @@ impl<N: Network> Resolver<N> {
             return portrait.clone();
         }
         let key = format!("image\n{url}");
-        let cached = self.read::<Image>(&key);
+        let cached = self.cache.read::<Image>(&key);
         let stale = cached
             .as_ref()
             .filter(|record| record.image)
@@ -768,44 +536,22 @@ impl<N: Network> Resolver<N> {
         if let Some(png) = &png {
             let _ = self.store_png(key, png);
         }
-        let _ = self.store(key, &record);
+        let _ = self.cache.store(key, &record);
         png.as_deref().and_then(Portrait::decode).map(Arc::new)
     }
 
-    fn read<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        let path = self.path(key)?;
-        let file = crate::cache::ConfinedFile::at(&path, false)
-            .ok()?
-            .open()
-            .ok()?;
-        serde_json::from_reader(file.take(4096)).ok()
-    }
-
-    fn path(&self, key: &str) -> Option<PathBuf> {
-        Some(
-            self.root
-                .as_ref()?
-                .join("avatars-v3")
-                .join(format!("{}.json", hash(key))),
-        )
-    }
-
-    fn store(&self, key: &str, record: &impl Serialize) -> Option<()> {
-        crate::cache::ConfinedFile::at(&self.path(key)?, true)
-            .ok()?
-            .write(|file| Ok(serde_json::to_writer(file, record)?))
-            .ok()
-    }
-
     fn store_png(&self, key: &str, png: &[u8]) -> Option<()> {
-        crate::cache::ConfinedFile::at(&self.path(key)?.with_extension("png"), true)
-            .ok()?
-            .write(|file| file.write_all(png))
-            .ok()
+        crate::cache::ConfinedFile::at(
+            &self.cache.path(key)?.with_extension("png"),
+            true,
+        )
+        .ok()?
+        .write(|file| file.write_all(png))
+        .ok()
     }
 
     fn cached_portrait(&self, key: &str) -> Option<Arc<Portrait>> {
-        let path = self.path(key)?.with_extension("png");
+        let path = self.cache.path(key)?.with_extension("png");
         let file = crate::cache::ConfinedFile::at(&path, false)
             .ok()?
             .open()
@@ -834,10 +580,16 @@ impl<N: Network> Resolver<N> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, fs};
+    use std::fs;
 
     use super::*;
-    use crate::contributors::{Accounts, Contributor};
+    use crate::{
+        contributors::{Accounts, Contributor},
+        github::{
+            hash,
+            tests::{Fake, Local, serve_body},
+        },
+    };
 
     const COMMIT: &str = "0123456789012345678901234567890123456789";
     const EXPLICIT: &str = "https://github.com/explicit.png?size=128";
@@ -861,7 +613,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), root.path().join("avatars-v3"))
             .unwrap();
         let resolver = resolver(Some(root.path().to_owned()), false, vec![]);
-        resolver.store(
+        resolver.cache.store(
             "test",
             &Image {
                 checked: 0,
@@ -869,90 +621,6 @@ mod tests {
             },
         );
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn hash_is_lowercase_sha256_hex() {
-        assert_eq!(
-            hash("abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    struct Fake {
-        replies: VecDeque<Response>,
-        calls: Vec<(String, bool)>,
-        remaining: Duration,
-    }
-
-    impl Network for Fake {
-        fn get(&mut self, url: &str, api: bool) -> Response {
-            self.calls.push((url.to_owned(), api));
-            self.replies
-                .pop_front()
-                .expect("each network call has a scripted response")
-        }
-
-        fn remaining(&self) -> Duration {
-            self.remaining
-        }
-    }
-
-    struct Broken;
-
-    impl Read for Broken {
-        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::other("transport failed"))
-        }
-    }
-
-    #[expect(clippy::disallowed_types, reason = "local HTTP test server")]
-    fn serve_once(listener: &std::net::TcpListener, status: u16) {
-        let _ = serve_body(listener, status, b"ok");
-    }
-
-    #[expect(clippy::disallowed_types, reason = "local HTTP test server")]
-    fn serve_body(
-        listener: &std::net::TcpListener,
-        status: u16,
-        body: &[u8],
-    ) -> String {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let (mut socket, _) = loop {
-            match listener.accept() {
-                Ok(connection) => break connection,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "local request arrived within five seconds"
-                    );
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("local listener failed: {error}"),
-            }
-        };
-        socket.set_nonblocking(false).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        socket
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut request = Vec::new();
-        while !request.ends_with(b"\r\n\r\n") {
-            assert!(request.len() < 8192, "local headers fit eight KiB");
-            let mut byte = [0];
-            socket.read_exact(&mut byte).unwrap();
-            request.push(byte[0]);
-        }
-        write!(
-            socket,
-            "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .unwrap();
-        socket.write_all(body).unwrap();
-        String::from_utf8(request).unwrap()
     }
 
     fn png() -> Vec<u8> {
@@ -1009,16 +677,7 @@ mod tests {
         fetch: bool,
         replies: Vec<Response>,
     ) -> Resolver<Fake> {
-        Resolver::new(
-            Fake {
-                replies: replies.into(),
-                calls: vec![],
-                remaining: Duration::MAX,
-            },
-            root,
-            fetch,
-            100,
-        )
+        Resolver::new(Fake::new(replies), root, fetch, 100)
     }
 
     /// Account lookup then portraits, without merging contributors.
@@ -1039,22 +698,9 @@ mod tests {
     #[expect(
         clippy::disallowed_types,
         clippy::disallowed_methods,
-        reason = "exercise the avatar HTTP client against a local test server"
+        reason = "exercise the GitHub HTTP client against a local test server"
     )]
     fn token_reaches_only_the_github_api_over_local_http() {
-        struct Local {
-            http: Http,
-            base: String,
-        }
-        impl Network for Local {
-            fn get(&mut self, url: &str, github_api: bool) -> Response {
-                let uri: ureq::http::Uri = url.parse().unwrap();
-                self.http.get(
-                    &format!("{}{}", self.base, uri.path_and_query().unwrap()),
-                    github_api,
-                )
-            }
-        }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1075,15 +721,8 @@ mod tests {
             assert!(image.starts_with("GET /u/5?s=128 "));
             assert!(!image.to_ascii_lowercase().contains("authorization:"));
         });
-        let mut http = Http::new();
-        http.token = Some("secret-token".to_owned());
-        http.client = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .proxy(None)
-            .timeout_global(Some(Duration::from_secs(2)))
-            .build()
-            .into();
-        let mut resolver = Resolver::new(Local { http, base }, None, true, 100);
+        let mut resolver =
+            Resolver::new(Local::new(base, "secret-token"), None, true, 100);
         let mut events = [event("a@b", None)];
         resolve(&mut resolver, &mut events, Some("owner/repo"));
         server.join().unwrap();
@@ -1312,27 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn github_remote_requires_exact_host_and_repository() {
-        for url in [
-            "https://github.com/owner/repo.git",
-            "git@github.com:owner/repo.git",
-            "ssh://git@github.com/owner/repo",
-            "https://user@GITHUB.COM/owner/repo.git",
-            "git@GITHUB.COM:owner/repo.git",
-        ] {
-            assert_eq!(github_remote(url).as_deref(), Some("owner/repo"));
-        }
-        for url in [
-            "https://github.com.evil/owner/repo",
-            "https://github.com/owner/repo/extra",
-            "https://gitlab.com/owner/repo",
-            "https://github.com/owner/repo?x=1",
-        ] {
-            assert!(github_remote(url).is_none());
-        }
-    }
-
-    #[test]
     fn explicit_github_precedes_noreply_and_commit_api() {
         let mut events = vec![event(
             "123+inferred@users.noreply.github.com",
@@ -1462,7 +1080,7 @@ mod tests {
     fn a_cached_login_that_is_not_a_login_is_ignored() {
         let root = crate::cache::test_directory().unwrap();
         let resolver = resolver(Some(root.path().to_owned()), false, vec![]);
-        resolver.store(
+        resolver.cache.store(
             "account\nauthor@example.invalid",
             &Lookup {
                 checked: 100,
@@ -1661,7 +1279,7 @@ mod tests {
         resolve(&mut initial, &mut events, None);
         let original_portrait =
             events[0].contributor.as_ref().unwrap().portrait.clone();
-        let path = initial.path(&key).unwrap();
+        let path = initial.cache.path(&key).unwrap();
         let original_record = fs::read(&path).unwrap();
         let original_png = fs::read(path.with_extension("png")).unwrap();
         let mut expired = resolver(
@@ -1685,7 +1303,7 @@ mod tests {
         retry.now += TTL + 1;
         resolve(&mut retry, &mut [source], None);
         assert_eq!(retry.network.calls.len(), 1);
-        assert_eq!(retry.read::<Image>(&key).unwrap().checked, retry.now);
+        assert_eq!(retry.cache.read::<Image>(&key).unwrap().checked, retry.now);
     }
 
     #[test]
@@ -1720,98 +1338,11 @@ mod tests {
         let mut events = [event("author@example.invalid", Some("explicit"))];
         resolve(&mut resolver, &mut events, None);
         assert!(visible(&events[0]));
-        let path = resolver.path(&format!("image\n{EXPLICIT}")).unwrap();
+        let path = resolver.cache.path(&format!("image\n{EXPLICIT}")).unwrap();
         assert!(fs::metadata(&path).unwrap().len() < 4096);
         let png = fs::read(path.with_extension("png")).unwrap();
         assert!(u64::try_from(png.len()).unwrap() < CACHE_BYTES);
         let image = image::load_from_memory(&png).unwrap();
         assert_eq!((image.width(), image.height()), (128, 128));
-    }
-
-    #[test]
-    fn http_maps_statuses_and_caps_response_bodies() {
-        for status in [401, 403, 429] {
-            assert!(matches!(
-                response_body(status, Cursor::new([])),
-                Response::RateLimited
-            ));
-        }
-        for status in [404, 422] {
-            assert!(matches!(
-                response_body(status, Cursor::new([])),
-                Response::Missing
-            ));
-        }
-        assert!(matches!(
-            response_body(500, Cursor::new([])),
-            Response::Unavailable
-        ));
-        assert!(
-            matches!(response_body(200, Cursor::new(b"ok")), Response::Found(bytes) if bytes == b"ok")
-        );
-        let bytes = vec![0; usize::try_from(MAX_BYTES).unwrap()];
-        assert!(matches!(
-            response_body(200, Cursor::new(&bytes)),
-            Response::Found(_)
-        ));
-        assert!(matches!(
-            response_body(200, Cursor::new(vec![0; bytes.len() + 1])),
-            Response::Unavailable
-        ));
-        assert!(matches!(response_body(200, Broken), Response::Unavailable));
-    }
-
-    #[test]
-    #[expect(
-        clippy::disallowed_types,
-        clippy::disallowed_methods,
-        reason = "exercise the avatar HTTP client against a local test server"
-    )]
-    fn http_get_uses_status_mapping_with_local_server() {
-        use std::{net::TcpListener, thread};
-
-        for status in [200, 401, 403, 404, 422, 429, 500] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = thread::spawn(move || serve_once(&listener, status));
-            let mut http = Http::new();
-            http.client = ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .proxy(None)
-                .timeout_global(Some(Duration::from_secs(2)))
-                .build()
-                .into();
-            let response = http.get(&format!("http://{address}/"), true);
-            server.join().unwrap();
-            assert!(match status {
-                200 => matches!(response, Response::Found(bytes) if bytes == b"ok"),
-                401 | 403 | 429 => matches!(response, Response::RateLimited),
-                404 | 422 => matches!(response, Response::Missing),
-                _ => matches!(response, Response::Unavailable),
-            });
-        }
-    }
-
-    #[test]
-    fn http_disables_failed_hosts_and_obeys_overall_deadline() {
-        let mut http = Http::new();
-        assert!(matches!(
-            http.get("http://127.0.0.1/", false),
-            Response::Unavailable
-        ));
-        assert_eq!(http.failures, 1);
-        assert!(matches!(
-            http.get("http://127.0.0.1/", false),
-            Response::Unavailable
-        ));
-        assert_eq!(http.skipped, 1);
-        http.deadline = Instant::now();
-        assert!(matches!(
-            http.get("https://example.invalid/", false),
-            Response::Unavailable
-        ));
-        assert_eq!(http.skipped, 2);
-        assert_eq!(http.failures, 1);
     }
 }

@@ -502,7 +502,7 @@ mod tests {
             .unwrap();
             let mut history = events(&[("Author", "a@b")]);
             mappings.apply(&mut history);
-            crate::avatars::Resolver::new(None::<crate::avatars::Http>, None, false, 0)
+            crate::avatars::Resolver::new(None::<crate::github::Http>, None, false, 0)
                 .portraits(&mut history);
             assert!(
                 history[0].contributor.as_ref().unwrap().portrait.is_none(),
