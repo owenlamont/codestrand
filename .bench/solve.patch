@@ -110,22 +110,25 @@ index b7757dd..a5d51cc 100644
 @@ -871,0 +921 @@ mod tests {
 +            others: None,
 diff --git a/src/layout/packing/refit/schedule.rs b/src/layout/packing/refit/schedule.rs
-index b8013d4..1e8173d 100644
+index b8013d4..573acf7 100644
 --- a/src/layout/packing/refit/schedule.rs
 +++ b/src/layout/packing/refit/schedule.rs
-@@ -13 +13,10 @@ use crate::{
+@@ -13 +13,13 @@ use crate::{
 -use std::{ops::Range, sync::Arc, time::Duration};
 +use std::{
 +    cell::Cell,
 +    cmp::Reverse,
++    collections::VecDeque,
 +    ops::Range,
++    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
 +    sync::{
-+        Arc, Mutex, PoisonError, RwLock,
++        Arc, RwLock,
 +        atomic::{AtomicUsize, Ordering},
++        mpsc,
 +    },
 +    time::Duration,
 +};
-@@ -135 +144,64 @@ struct Job<'a> {
+@@ -135 +147,45 @@ struct Job<'a> {
 -/// Each repository's legs. Every plan uses all cores, so they run in turn.
 +impl Job<'_> {
 +    /// The repository's legs within `memory` bytes. `done` counts ticks planned over all
@@ -162,41 +165,22 @@ index b8013d4..1e8173d 100644
 +    }
 +}
 +
-+/// The jobs that wait for a thread, and the memory left to share among `idle` threads.
-+struct Queue<'a, 'j> {
-+    waiting: std::vec::IntoIter<&'j Job<'a>>,
-+    free: u128,
-+    idle: u128,
++/// How many repositories to plan at once after one whose slowest change took `slowest`:
++/// as many as could share its time and stay within `limit`, up to `most`.
++fn room(limit: Option<Duration>, slowest: Duration, most: usize) -> usize {
++    let times = limit.map_or(u128::MAX, |limit| {
++        limit.as_nanos() / slowest.as_nanos().max(1)
++    });
++    usize::try_from(times).unwrap_or(most).clamp(1, most)
 +}
 +
-+impl<'a, 'j> Queue<'a, 'j> {
-+    /// The next job, and the memory it may take until `finish`.
-+    fn start(&mut self) -> Option<(&'j Job<'a>, u128)> {
-+        let job = self.waiting.next()?;
-+        let memory = self.free / self.idle;
-+        self.free -= memory;
-+        self.idle -= 1;
-+        Some((job, memory))
-+    }
-+
-+    fn finish(&mut self, memory: u128, kept: u128) {
-+        self.free += memory - kept;
-+        self.idle += 1;
-+    }
-+}
-+
-+/// How many repositories to plan at once: one keeps about four threads busy.
-+fn together() -> usize {
-+    (rayon::current_num_threads() / 4).max(1)
-+}
-+
-+/// Each repository's legs, planned `together` at once.
-@@ -139,0 +212 @@ fn solve(
-+    together: usize,
-@@ -143 +216 @@ fn solve(
++/// Each repository's legs, at most `most` planned at once.
+@@ -139,0 +196 @@ fn solve(
++    most: usize,
+@@ -143 +200 @@ fn solve(
 -    let mut stats = Stats::default();
 +    let mut stats = vec![Stats::default(); width];
-@@ -145,9 +218,29 @@ fn solve(
+@@ -145,16 +202,56 @@ fn solve(
 -    let done = std::cell::Cell::new(0);
 -    for &Job { repo, planner } in jobs {
 -        let scratch = planner.scratch();
@@ -206,83 +190,87 @@ index b8013d4..1e8173d 100644
 -                limit: *available,
 -            })?,
 -            ..planner
-+    let done = AtomicUsize::new(0);
-+    let report = |done: usize| {
-+        progress.report(Stage::DirectoryPacking, done as u64, total as u64);
-+    };
-+    let mut waiting: Vec<_> = jobs.iter().collect();
-+    // The largest would otherwise run on alone at the end.
-+    waiting.sort_by_key(|job| Reverse(job.planner.lives.len()));
-+    // What does not fit in a share of the memory gets all that is left.
-+    for together in [together, 1] {
-+        let queue = Mutex::new(Queue {
-+            waiting: std::mem::take(&mut waiting).into_iter(),
-+            free: *available,
-+            idle: together as u128,
-+        });
-+        let turns = RwLock::new(());
-+        let others = (together > 1).then_some(&turns);
-+        let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
-+        let work = || {
-+            let mut planned = Vec::new();
-+            loop {
-+                let next = lock().start();
-+                let Some((job, memory)) = next else {
-+                    return planned;
-+                };
-+                let plan = job.run(memory, others, &done, report);
-+                let kept = plan.as_ref().map_or(0, |(legs, _)| Leg::total(legs));
-+                lock().finish(memory, kept);
-+                planned.push((job, plan));
-+            }
-@@ -155,6 +248,25 @@ fn solve(
+-        };
 -        let before = done.get();
 -        let mut own = Stats::default();
 -        rows[repo] = planner.plan(&mut own, |ticks| {
 -            done.set(done.get() + ticks);
 -            progress.report(Stage::DirectoryPacking, done.get() as u64, total as u64);
 -        })?;
-+        // Threads outside rayon's pool wait for their own work without taking on more, so
-+        // no change is held up by another whole repository.
-+        let planned: Vec<_> = std::thread::scope(|scope| {
-+            let threads: Vec<_> = (0..together).map(|_| scope.spawn(work)).collect();
-+            let join = |thread: std::thread::ScopedJoinHandle<'_, _>| {
-+                thread
-+                    .join()
-+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-+            };
-+            threads.into_iter().flat_map(join).collect()
-+        });
-+        for (job, plan) in planned {
-+            match plan {
++    let done = AtomicUsize::new(0);
++    let report = |done: usize| {
++        progress.report(Stage::DirectoryPacking, done as u64, total as u64);
++    };
++    // The largest trees have the slowest changes, so those get the machine to themselves.
++    let mut waiting: Vec<_> = jobs.iter().collect();
++    waiting.sort_by_cached_key(|job| Reverse(job.planner.scratch()));
++    let mut waiting = VecDeque::from(waiting);
++    let turns = RwLock::new(());
++    std::thread::scope(|scope| {
++        let (sender, finished) = mpsc::channel();
++        let (mut at_once, mut running) = (1, 0);
++        loop {
++            while running < at_once
++                && let Some(job) = waiting.pop_front()
++            {
++                let memory = *available / (at_once - running) as u128;
++                *available -= memory;
++                running += 1;
++                let others = (at_once > 1).then_some(&turns);
++                let (sender, done) = (sender.clone(), &done);
++                // A thread outside rayon's pool waits for its own work without taking on
++                // more, so no change is held up by another whole repository.
++                scope.spawn(move || {
++                    let run = || job.run(memory, others, done, report);
++                    let plan = catch_unwind(AssertUnwindSafe(run));
++                    sender
++                        .send((job, memory, plan))
++                        .expect("a waiting receiver");
++                });
++            }
++            if running == 0 {
++                return Ok(());
++            }
++            let (job, memory, plan) = finished.recv().expect("a sender kept here");
++            running -= 1;
++            let had_all = running == 0 && *available == 0;
++            *available += memory;
++            match plan.unwrap_or_else(|panic| resume_unwind(panic)) {
 +                Ok((legs, own)) => {
 +                    *available -= Leg::total(&legs);
++                    at_once = room(job.planner.limit, own.slowest, most);
 +                    rows[job.repo] = legs;
 +                    stats[job.repo] = own;
 +                }
-+                Err(_) if together > 1 => waiting.push(job),
-+                Err(error) => return Err(error),
++                Err(error) if had_all => return Err(error),
++                // What does not fit in a share of the memory gets all that is left.
++                Err(_) => {
++                    waiting.push_front(job);
++                    at_once = 1;
++                }
 +            }
 +        }
-+    }
++    })?;
 +    let mut all = Stats::default();
 +    for (repo, own) in stats.into_iter().enumerate() {
-@@ -167,3 +279 @@ fn solve(
+@@ -167,3 +264 @@ fn solve(
 -        stats.include(own);
 -        done.set(before + planner.exit);
 -        *available -= Leg::total(&rows[repo]);
 +        all.include(own);
-@@ -171 +281 @@ fn solve(
+@@ -171 +266 @@ fn solve(
 -    eprintln!("directory epochs repositories={} {stats}", jobs.len());
 +    eprintln!("directory epochs repositories={} {all}", jobs.len());
-@@ -259 +369 @@ impl Packing {
+@@ -259 +354,3 @@ impl Packing {
 -        let rows = solve(&jobs, width, &mut available, progress)?;
-+        let rows = solve(&jobs, width, &mut available, together(), progress)?;
-@@ -313,0 +424 @@ impl Packing {
++        // One repository keeps more than half of a small machine's threads busy.
++        let most = (rayon::current_num_threads() / 2).max(1);
++        let rows = solve(&jobs, width, &mut available, most, progress)?;
+@@ -313,0 +411 @@ impl Packing {
 +                    others: None,
-@@ -342,0 +454 @@ mod tests {
+@@ -342,0 +441 @@ mod tests {
 +    use super::super::history::Life;
-@@ -346,0 +459,90 @@ mod tests {
+@@ -346,0 +446,103 @@ mod tests {
 +    #[test]
 +    fn repositories_planned_at_once_come_out_as_in_turn() {
 +        const END: usize = 4_000;
@@ -340,37 +328,50 @@ index b8013d4..1e8173d 100644
 +                },
 +            })
 +            .collect();
-+        let planned = |together, limit, mut memory: u128| {
-+            let jobs = jobs.iter().map(|&Job { repo, planner }| Job {
-+                repo,
-+                planner: Planner { limit, ..planner },
-+            });
-+            let jobs: Vec<_> = jobs.collect();
++        let planned = |most, mut memory: u128| {
 +            let all = memory;
 +            let quiet = Progress::default();
-+            let rows = solve(&jobs, jobs.len(), &mut memory, together, &quiet)?;
++            let rows = solve(&jobs, jobs.len(), &mut memory, most, &quiet)?;
 +            let kept: u128 = rows.iter().map(|legs| Leg::total(legs)).sum();
 +            assert_eq!(all - memory, kept);
 +            Ok::<_, Error>(format!("{rows:?}"))
 +        };
++        let in_turn = planned(1, 1 << 40).unwrap();
++        assert!(in_turn.contains("flights: Some"), "nothing moves");
 +        let scratch = jobs.iter().map(|job| job.planner.scratch()).max().unwrap();
-+        // No time at all cuts every change short, on any machine.
-+        for limit in [None, Some(Duration::ZERO)] {
-+            let in_turn = planned(1, limit, 1 << 40).unwrap();
-+            assert!(
-+                limit.is_some() || in_turn.contains("flights: Some"),
-+                "no moves"
-+            );
-+            // The second leaves no room to share.
-+            for memory in [1 << 40, scratch + (1 << 20)] {
-+                for together in [2, 4] {
-+                    let rows = planned(together, limit, memory).unwrap();
-+                    assert!(rows == in_turn, "{together} at once, {limit:?}, {memory}");
-+                }
++        // The second leaves no memory to share.
++        for memory in [1 << 40, scratch + (1 << 20)] {
++            for most in [2, 4] {
++                let rows = planned(most, memory).unwrap();
++                assert!(rows == in_turn, "{most} at once in {memory} bytes differ");
 +            }
 +        }
-+        let refused = planned(4, None, scratch - 1);
++        let refused = planned(4, scratch - 1);
 +        assert!(matches!(refused, Err(Error::WorkingMemory { .. })));
++
++        // No time at all cuts every change short, on any machine.
++        let Job { repo, planner } = jobs[5];
++        let limit = Some(Duration::ZERO);
++        let hurried = Job {
++            repo,
++            planner: Planner { limit, ..planner },
++        };
++        let turns = RwLock::new(());
++        let [alone, again] = [None, Some(&turns)].map(|others| {
++            let run = hurried.run(1 << 40, others, &AtomicUsize::new(0), |_| ());
++            let (legs, stats) = run.unwrap();
++            assert!(stats.timed > 0);
++            (format!("{legs:?}"), stats.timed, stats.merged)
++        });
++        assert!(alone == again);
++    }
++
++    #[test]
++    fn more_repositories_share_the_machine_the_quicker_the_last_was() {
++        let limit = Some(Duration::from_secs(5));
++        let at_once = |millis| room(limit, Duration::from_millis(millis), 8);
++        assert_eq!([0, 100, 2_000, 5_000, 6_000].map(at_once), [8, 8, 2, 1, 1]);
++        assert_eq!(room(None, Duration::from_secs(9), 8), 8);
 +    }
 +
 diff --git a/src/layout/packing/refit/track.rs b/src/layout/packing/refit/track.rs

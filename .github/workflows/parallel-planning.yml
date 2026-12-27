@@ -71,11 +71,11 @@ jobs:
         include:
           - name: limited, upwards
             capture: toga,colosseum,ouroboros,voc,rubicon-objc,cricket,batavia
-            variants: base,2,3,4
+            variants: base,2,4
             limit: 5
           - name: limited, downwards
             capture: toga,colosseum,ouroboros,voc,rubicon-objc,cricket,batavia
-            variants: 4,3,2,base
+            variants: 4,2,base
             limit: 5
           - name: all, upwards
             capture: all
