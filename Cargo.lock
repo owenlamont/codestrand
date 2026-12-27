@@ -2008,6 +2008,7 @@ dependencies = [
  "glam",
  "image",
  "libc",
+ "log",
  "lyon_tessellation",
  "num-traits",
  "parley",

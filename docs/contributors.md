@@ -64,7 +64,7 @@ Remote overrides require an HTTPS URL without credentials.
 
 Coding agents sign commits with fixed emails that GitHub links to their own accounts.
 Codestrand does not build these in, so map the ones you use; a `github` login gives the
-agent its portrait under `--fetch-avatars`. Agents that commit as a GitHub noreply
+agent its portrait under `--fetch github`. Agents that commit as a GitHub noreply
 address, such as Copilot, Jules and Devin, need no entry.
 
 | Agent | Email | `github` | Source |
@@ -127,13 +127,14 @@ Name placement uses the default fitted view, including when preview is orbited o
 Playback time drives crowd scaling and placement, so export speed does not change them.
 
 Preview and export stay offline by default: local overrides and cached portraits are
-used, with the coloured sphere as the fallback. Add `--fetch-avatars` to either command
-to opt in to requests to GitHub before playback starts. Export never fetches during
-frame capture.
+used, with the coloured sphere as the fallback. Add `--fetch github` to either command
+to opt in to requests to GitHub before playback starts. The option also looks up when
+[archived repositories](playback.md#archive-dates-from-github) ended. Export never
+fetches during frame capture.
 
 ```sh
-codestrand preview --repository /path/to/repo --fetch-avatars
-codestrand export frames --repository /path/to/repo --fetch-avatars
+codestrand preview --repository /path/to/repo --fetch github
+codestrand export frames --repository /path/to/repo --fetch github
 ```
 
 Resolution stops at the first usable portrait, in the following order:
@@ -152,7 +153,7 @@ Codestrand finds the GitHub account behind a commit email, without a contributor
 - A GitHub noreply address, `<id>+<login>@users.noreply.github.com` or
   `<login>@users.noreply.github.com`, names its account. No request is needed, so this
   works offline.
-- With `--fetch-avatars`, when a remote points to github.com (`origin` preferred),
+- With `--fetch github`, when a remote points to github.com (`origin` preferred),
   GitHub's commit API names the author account of one commit by that email. Busiest
   emails go first, and each email is looked up at most once per run. An email seen only
   as a co-author is not looked up, since a commit names only its author's account.
@@ -165,20 +166,22 @@ file lists always keeps its entry. A commit email can claim any noreply address,
 forged one merges with that account, just as GitHub attributes it.
 
 `GH_TOKEN` or `GITHUB_TOKEN`, when present, authenticates only GitHub API requests.
-Public repositories work without a token; private repositories need a token with
-repository access. Unauthenticated, GitHub allows about 60 API requests an hour, so a
-history with many authors needs a token, or several runs, to find every account; the
-summary line reports `unresolved_emails`. Rate limits and network failures leave
-playback available. HTTPS uses Rustls with ring and the operating system trust store on
-Linux, macOS and Windows.
+Public repositories work without a token; private repositories need a token with read
+access to them. Use a [read-only, short-lived token](security.md#requests-to-github).
+Unauthenticated, GitHub allows about 60 API requests an hour, so a history with many
+authors needs a token, or several runs, to find every account; the summary line reports
+`unresolved_emails`. Archive lookups go first and share that allowance. Rate limits and
+network failures leave playback available. HTTPS uses Rustls with ring and the operating
+system trust store on Linux, macOS and Windows.
 
 ## Privacy and network settings
 
 Codestrand never sends a commit email, an email hash or an author name. GitHub is the
-only service it contacts on its own, and only with `--fetch-avatars`:
+only service it contacts on its own, and only with `--fetch github`:
 
 - No flag: no requests; local overrides and cache only.
-- GitHub API: receives the repository owner and name and a commit SHA.
+- GitHub API: receives the repository owner and name, and a commit SHA for account
+  lookups.
 - GitHub image hosts: receive a login or numeric account ID in the image URL.
 - Remote `avatar`: the override host receives the configured URL, including path and
   query, which can carry whatever its author put in it.
@@ -194,13 +197,13 @@ directory. An account found for an email is reused for every repository; an emai
 no account is rechecked for a different remote, and a commit GitHub does not have, such
 as an unpushed one, is rechecked next run. Images are keyed by URL. Earlier
 releases used `avatars-v2`, which Codestrand leaves on disk but no longer reads; after
-upgrading, run once with `--fetch-avatars` to get portraits back.
+upgrading, run once with `--fetch github` to get portraits back.
 Portraits are resized to 128-pixel PNG files beside small JSON account records.
 Fetching covers only contributors in the selected playback window, with a 30-second
-total network budget; account lookups stop with 15 seconds left so portraits still
-load. Entries refresh after seven days when fetching is enabled;
+total network budget. Archive lookups stop with 20 seconds left and account lookups with
+15, so portraits still load. Entries refresh after seven days when fetching is enabled;
 offline playback can reuse expired images. Failed refreshes retain cached images.
-`--no-cache` disables avatar cache reads and writes too; local overrides still work.
+`--no-cache` disables these reads and writes too; local overrides still work.
 Delete the directory to clear saved avatars. Circular portraits retain the contributor
 colour as a ring; contributors without images keep the coloured sphere.
 

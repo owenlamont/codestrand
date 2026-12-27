@@ -50,10 +50,17 @@ An explicitly selected `--contributors` file must exist. Unknown TOML keys,
 malformed TOML and duplicate emails are errors. A missing default file is allowed.
 See the [configuration example](contributors.md).
 
-Portraits stay offline unless `--fetch-avatars` is supplied. Network errors and
+Portraits stay offline unless `--fetch github` is supplied. Network errors and
 rate limits leave coloured spheres or previously cached images available.
 `--no-cache` disables portrait reuse as well as history caching. Private GitHub
 repositories need an API token with access.
+
+## An archived repository stays or ends on the wrong day
+
+Run with `--fetch github` and a `GH_TOKEN` or `GITHUB_TOKEN`: without a token GitHub
+gives no archive date, so the repository ends after its last commit. Set `ended` in the
+[repositories file](playback.md#multiple-repositories) to choose the last visible UTC day
+yourself, inclusive, or `archived = false` to keep the repository visible.
 
 ## Report a problem
 

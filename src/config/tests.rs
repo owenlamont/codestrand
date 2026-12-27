@@ -5,7 +5,7 @@ use std::{
 
 use clap::Parser;
 
-use crate::{Cli, Command, Source, repositories};
+use crate::{Cli, Command, FetchService, Source, repositories};
 
 fn config(directory: &Path, text: &str) -> PathBuf {
     let path = directory.join("codestrand.toml");
@@ -151,6 +151,25 @@ fn tile_pacing_config_uses_the_shared_preview_and_export_bounds() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn fetch_lists_services_and_a_bare_flag_names_them() {
+    let scratch = tempfile::tempdir().unwrap();
+    let github = [FetchService::Github];
+    for text in ["fetch = 'github'\n", "fetch = ['github']\n"] {
+        assert_eq!(preview(&config(scratch.path(), text), &[]).fetch, github);
+    }
+    let empty = config(scratch.path(), "");
+    assert_eq!(preview(&empty, &[]).fetch, []);
+    assert_eq!(
+        preview(&empty, &["--fetch", "github,github"]).fetch,
+        [FetchService::Github; 2]
+    );
+    let Err(bare) = Cli::try_parse_from(["codestrand", "preview", "--fetch"]) else {
+        panic!("a bare --fetch is refused")
+    };
+    assert!(bare.to_string().contains("[possible values: github]"));
 }
 
 #[test]

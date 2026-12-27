@@ -78,7 +78,7 @@ hooks = [
   },
   {
     id = "dependency-graph",
-    name = "Only the avatar client reaches the network",
+    name = "Only the fetch client reaches the network",
     entry = "uv run --script scripts/check_dependency_graph.py",
     language = "system",
     files = '^(Cargo\.(toml|lock)|scripts/check_dependency_graph\.py)$',
