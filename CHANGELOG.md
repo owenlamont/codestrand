@@ -20,9 +20,15 @@ All notable changes to Codestrand are documented here, following
   ([PR #254](https://github.com/owenlamont/codestrand/pull/254))
 - `--tile-labels counts` shows each tile's file and directory count and its rank.
   ([PR #290](https://github.com/owenlamont/codestrand/pull/290))
+- `--fetch github` ends each repository archived on GitHub on its archive date (UTC,
+  inclusive) when `GH_TOKEN` or `GITHUB_TOKEN` is set, or after its last commit without
+  one. `ended` or `archived = false` in the repositories file overrides it.
+  ([PR #306](https://github.com/owenlamont/codestrand/pull/306))
 
 ### Changed
 
+- **Breaking:** `--fetch github` replaces `--fetch-avatars`.
+  ([PR #306](https://github.com/owenlamont/codestrand/pull/306))
 - One planner now draws every directory tree. Files stay closest to their own directory
   and use one square icon size per tile, and trees glide to a new layout when that makes
   the icons larger. Settled branches never cross and stay clear of files in other
@@ -54,11 +60,17 @@ All notable changes to Codestrand are documented here, following
 - A touched file's activity ring thickens inwards instead of spreading over its
   neighbours, and a new file leaves its contributor at the avatar's size and grows on
   the way. ([PR #302](https://github.com/owenlamont/codestrand/pull/302))
+- The planner draws several repositories' directories at once, after the largest.
+  ([PR #304](https://github.com/owenlamont/codestrand/pull/304))
 
 ### Fixed
 
 - A contributor shared between repositories stays in place until all of its files and
   directories have arrived. ([PR #294](https://github.com/owenlamont/codestrand/pull/294))
+- Playback runs on until files fill the last tiles, instead of ending with them small in
+  a corner. ([PR #305](https://github.com/owenlamont/codestrand/pull/305))
+- FFmpeg no longer receives `GH_TOKEN` or `GITHUB_TOKEN`, and no log level prints the
+  token. ([PR #306](https://github.com/owenlamont/codestrand/pull/306))
 
 ## v0.3.1 - 2026-11-24
 
