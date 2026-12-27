@@ -675,7 +675,7 @@ fn count_cases() -> impl Strategy<Value = CountCase> {
 }
 
 /// Plans a changing history with one repository's services and checks its certified
-/// geometry, its edge speed on every tick and that it ends on the last source tick.
+/// geometry, its edge speed on every tick and that every tile lands before it ends.
 fn check_changing(
     history: &History,
     (lag, speed, visit, instant): (u32, f32, u8, bool),
@@ -719,8 +719,11 @@ fn check_changing(
         }
         previous = frame;
     }
-    let end = planned.plan.source_tick(planned.plan.last_tick());
-    prop_assert_eq!(end, timeline.live_items.len() - 1);
+    let last = planned.plan.last_tick();
+    prop_assert!(planned.plan.source_tick(last) >= timeline.live_items.len() - 1);
+    for (_, landed) in planned.plan.motion_intervals() {
+        prop_assert!(landed < last, "{} is no rest before {}", landed, last);
+    }
     Ok(())
 }
 
