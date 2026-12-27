@@ -83,6 +83,7 @@ impl Leg {
 }
 
 /// Poses under construction. Every leg leaves from the exact pose the last reached.
+#[derive(Clone)]
 pub(super) struct Track {
     pad: Vec2,
     pub(super) legs: Vec<Leg>,
@@ -94,6 +95,7 @@ pub(super) struct Track {
 }
 
 /// How far a [`Track`] had come, to drop what followed.
+#[derive(Clone)]
 pub(super) struct Mark {
     legs: usize,
     pose: Arc<Pose>,
