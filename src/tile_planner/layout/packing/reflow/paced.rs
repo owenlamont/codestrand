@@ -995,16 +995,16 @@ impl Program {
             drop(plan);
             return hold_through(last.tick);
         };
-        let limits: Vec<_> = commits
+        let starts = commits
             .iter()
             .enumerate()
-            .map(|(index, commit)| latest.service_tick(index, commit.tick))
-            .collect();
-        drop(latest);
-        let Some(late) = plan.first_late(commits, &limits) else {
+            .map(|(index, commit)| latest.service_tick(index, commit.tick));
+        let Some(late) = plan.first_late(commits, starts.clone()) else {
             return Ok(plan);
         };
         drop(plan);
+        let limits: Vec<_> = starts.collect();
+        drop(latest);
         let available =
             memory_limit.saturating_sub(std::mem::size_of_val(&limits[..]) as u128);
         let retry = |held: &[RangeInclusive<usize>], limits: &[usize]| {
@@ -1043,7 +1043,8 @@ impl Program {
                 }
                 held.extend(hold);
                 let retry = plan(&held, &limits)?;
-                let Some(next) = retry.first_late(commits, &limits) else {
+                let Some(next) = retry.first_late(commits, limits.iter().copied())
+                else {
                     return Ok(retry);
                 };
                 if next.0 > index {
@@ -1061,7 +1062,7 @@ impl Program {
     fn first_late(
         &self,
         commits: &[crate::tile_planner::Service],
-        limits: &[usize],
+        limits: impl Iterator<Item = usize>,
     ) -> Option<(usize, usize)> {
         let starts = commits
             .iter()
