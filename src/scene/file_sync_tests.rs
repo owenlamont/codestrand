@@ -85,11 +85,13 @@ fn files_keep_full_width_while_they_close_up() {
             let transform = world.get::<Transform>(pools.files[&id]).unwrap();
             let file = layout.file(id).unwrap();
             let scale = file.draw_scale(layout);
-            assert_eq!(
-                transform.scale,
-                Vec3::splat(scale),
-                "file {id}, frame {frame}"
-            );
+            if file.state != crate::layout::Presence::Arriving {
+                assert_eq!(
+                    transform.scale,
+                    Vec3::splat(scale),
+                    "file {id}, frame {frame}"
+                );
+            }
             let centre = transform.transform_point(glyph.translation) - focus;
             let depth = distance - centre.y;
             let width = glyph.scale.x * transform.scale.x / depth;
@@ -107,6 +109,49 @@ fn files_keep_full_width_while_they_close_up() {
         .filter(|pair| (pair[0] - pair[1]).abs() > 0.01);
     assert!(changes.count() > 5, "the survivors never move");
     assert!(distinct, "the survivors must settle in separate slots");
+}
+
+/// One file fills its tile, so it lands far larger than its contributor.
+#[test]
+fn a_large_file_grows_from_its_drawn_avatars_size_as_it_flies() {
+    for partners in [0, 1] {
+        let mut event = Event::at(0, vec![added("main.rs")]);
+        event.co_authors = (0..partners)
+            .map(|index| crate::timeline::Identity {
+                name: format!("Partner {index}").into(),
+                email: format!("{index}@example.com").into(),
+            })
+            .collect();
+        let (mut world, palette, mut pools, mut simulation) = fixture(vec![event]);
+        let theme = Theme::neon();
+        let mut flying = 0;
+        for frame in 0..600 {
+            simulation.advance_to(frame, 60);
+            sync_files(&mut world, &palette, &mut pools, &simulation);
+            sync_activity(&mut world, &palette, &mut pools, &simulation);
+            let layout = simulation.layout();
+            let Some(file) = layout.file(0) else { continue };
+            let circle = |scale: f32| scale * theme.membership_radii.y;
+            let drawn =
+                circle(world.get::<Transform>(pools.files[&0]).unwrap().scale.x);
+            let landed = circle(file.draw_scale(layout));
+            if file.state != crate::layout::Presence::Arriving {
+                assert_eq!(drawn, landed);
+                continue;
+            }
+            let disc = world
+                .get::<Transform>(pools.avatars[file.arrival_author])
+                .unwrap()
+                .scale
+                .x
+                * theme.avatar_radius;
+            assert!(disc < 0.5 * landed);
+            let expected = disc + (landed - disc) * file.presence;
+            assert!((drawn / expected - 1.0).abs() < 1e-3, "{partners} partners");
+            flying += 1;
+        }
+        assert!(flying > 10);
+    }
 }
 
 #[test]
@@ -185,28 +230,45 @@ fn hidden_halo_stays_untouched_and_updates_when_glowing() {
     sync_names(&mut world, &mut pools, &simulation);
     sync_files(&mut world, &palette, &mut pools, &simulation);
     assert_eq!(world.get::<Visibility>(halo), Some(&Visibility::Hidden));
-    let sentinel = Transform::from_xyz(10.0, 20.0, 30.0);
-    world.entity_mut(halo).insert(sentinel);
     world.clear_trackers();
     sync_names(&mut world, &mut pools, &simulation);
     sync_files(&mut world, &palette, &mut pools, &simulation);
-    assert_eq!(world.get::<Transform>(halo), Some(&sentinel));
-    assert!(
-        !world
-            .entity(halo)
-            .get_ref::<Transform>()
-            .unwrap()
-            .is_changed()
-    );
+    assert!(!world.entity(halo).get_ref::<Mesh3d>().unwrap().is_changed());
     simulation.advance_to(18, 30);
     sync_names(&mut world, &mut pools, &simulation);
     sync_files(&mut world, &palette, &mut pools, &simulation);
     let file = simulation.layout().file(0).unwrap();
-    let grow = 1.0 + simulation.theme().activity_growth * file.activity;
-    let mut expected = simulation.theme().activity_transform;
-    expected.scale *= Vec3::new(grow, grow, 1.0);
+    let level = styling::activity_level(file.activity);
     assert_eq!(world.get::<Visibility>(halo), Some(&Visibility::Inherited));
-    assert_eq!(world.get::<Transform>(halo), Some(&expected));
+    assert_eq!(
+        world.get::<Mesh3d>(halo).unwrap().0,
+        palette.activity_rings[level]
+    );
+}
+
+#[test]
+fn an_activity_ring_thickens_inwards_and_never_leaves_the_file_circle() {
+    for name in crate::theme::ThemeName::ALL {
+        let theme = name.build();
+        let reach = |mesh: &Mesh| {
+            let points = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
+            let radii = points.as_float3().unwrap().iter().map(|&[x, y, _]| {
+                if theme.round_rings() {
+                    x.hypot(y)
+                } else {
+                    x.abs().max(y.abs())
+                }
+            });
+            radii.fold((f32::MAX, 0.0_f32), |(low, high), r| {
+                (low.min(r), high.max(r))
+            })
+        };
+        let (_, circle) = reach(&styling::ring_mesh(&theme, theme.membership_radii));
+        let rings: Vec<_> = styling::activity_rings(&theme).iter().map(reach).collect();
+        assert!(rings.iter().all(|(_, outer)| (outer - circle).abs() < 1e-5));
+        assert!(rings.is_sorted_by(|cooler, hotter| cooler.0 > hotter.0));
+    }
+    assert_eq!([0.03, 0.5, 1.0].map(styling::activity_level), [0, 15, 31]);
 }
 
 #[test]

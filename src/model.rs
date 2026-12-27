@@ -91,7 +91,7 @@ const SEAT_DRIFT: f32 = 1.0;
 const BEAM_LIMIT: usize = 24;
 const ARRIVAL_FLIGHT: f32 = 0.8;
 const ARRIVAL_SPACING: f32 = 0.025;
-const MAX_ARRIVAL_OFFSET: f32 = 0.25;
+pub(crate) const MAX_ARRIVAL_OFFSET: f32 = 0.25;
 const FRAGMENT_TARGETS: usize = 24;
 const TRAVEL_PASSES: u32 = 32;
 /// Ticks of the global replay whose region samples are held before they become inputs.
@@ -1773,6 +1773,21 @@ impl Simulation {
         (u.min(0.2) * 5.0, 1.0 - u, u * self.scale() * 1.5)
     }
 
+    /// Drawn scale of `file`, given [`Self::disc_scales`]: an arrival leaves no larger
+    /// than its avatar and grows to its landed size along its ray.
+    pub(super) fn file_scale(&self, file: &crate::layout::File, discs: &[f32]) -> f32 {
+        let landed = file.draw_scale(self.layout());
+        if file.state != crate::layout::Presence::Arriving {
+            return landed;
+        }
+        let progress = file
+            .flight
+            .map_or(file.presence, |flight| flight.progress(file.presence));
+        let avatar = self.theme.avatar_radius * discs[file.arrival_author];
+        let start = landed.min(avatar / self.theme.membership_radii.y);
+        start + (landed - start) * progress
+    }
+
     pub(super) fn file_effect(
         &self,
         id: u64,
@@ -1835,8 +1850,7 @@ impl Simulation {
             let dir = self.layout().dir(flight.directory);
             to = ground(dir.position)
                 + Vec3::Y * self.repository_effect(dir.repository).2;
-            progress = ((progress - flight.offset) / (1.0 - MAX_ARRIVAL_OFFSET))
-                .clamp(0.0, 1.0);
+            progress = flight.progress(progress);
         }
         let repository = match target {
             Target::File(id) => self
@@ -2444,6 +2458,22 @@ impl Simulation {
 
     pub(super) fn member_scales(&self) -> Vec<f32> {
         self.state.member_scales()
+    }
+
+    /// Drawn scale of every avatar.
+    pub(super) fn disc_scales(&self) -> Vec<f32> {
+        self.avatars()
+            .iter()
+            .zip(self.member_scales())
+            .map(|(avatar, member)| {
+                avatar.display_presence()
+                    * self.scale()
+                    * self.avatar_disc_scale()
+                    * member
+                    * avatar.projection_scale
+                    * avatar.lifecycle_scale.max(0.001)
+            })
+            .collect()
     }
 
     pub(super) fn avatar_disc_scale(&self) -> f32 {
