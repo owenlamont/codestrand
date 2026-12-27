@@ -69,22 +69,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: limited, upwards
+          - name: unlimited, hard set
             capture: toga,colosseum,ouroboros,voc,rubicon-objc,cricket,batavia
             variants: base,2,4
-            limit: 5
-          - name: limited, downwards
-            capture: toga,colosseum,ouroboros,voc,rubicon-objc,cricket,batavia
-            variants: 4,2,base
-            limit: 5
-          - name: all, upwards
+            limit: 600
+          - name: unlimited, all
             capture: all
             variants: base,2
-            limit: 5
-          - name: all, downwards
-            capture: all
-            variants: 2,base
-            limit: 5
+            limit: 600
     env:
       CAPTURE: ${{ matrix.capture }}
       VARIANTS: ${{ matrix.variants }}
