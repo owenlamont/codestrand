@@ -63,6 +63,7 @@ The cache is under `codestrand` in the operating system's user cache directory:
 portrait data uses `avatars-v3` and archive dates use `archives-v1`.
 
 Video export starts FFmpeg and sends it rendered frames through standard input.
+FFmpeg does not receive `GH_TOKEN` or `GITHUB_TOKEN`.
 Codestrand's production import and renderer do not launch Git, repository hooks,
 external diff drivers or other subprocesses.
 
