@@ -11,76 +11,14 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  test:
-    name: Test the change
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Prepare the runner
-        run: bash .bench/setup.sh
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960  # v2.90.13
-        with:
-          tool: cargo-nextest
-      - name: Test
-        run: |
-          git apply --unidiff-zero .bench/solve.patch
-          cargo nextest run --locked --bin codestrand refit
-          cargo clippy --locked --all-targets --all-features -- -D warnings
-
-  build:
-    name: Build both planners
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Prepare the runner
-        run: bash .bench/setup.sh
-      - name: Build
-        run: |
-          mkdir "$RUNNER_TEMP/program"
-          git apply --unidiff-zero .bench/probe.patch
-          cargo build --locked --profile fast
-          cp target/fast/codestrand "$RUNNER_TEMP/program/codestrand-base"
-          git apply --unidiff-zero -R .bench/probe.patch
-          git apply --unidiff-zero .bench/head.patch
-          cargo build --locked --profile fast
-          cp target/fast/codestrand "$RUNNER_TEMP/program/codestrand-head"
-          tar -czf "$RUNNER_TEMP/program.tar.gz" -C "$RUNNER_TEMP/program" .
-      - name: Upload the programs
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: program
-          path: ${{ runner.temp }}/program.tar.gz
-
-  arrange:
-    name: Arrange ${{ matrix.name }}
-    needs: build
+  replay:
+    name: Profile the replays (${{ matrix.attempt }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: unlimited, hard set
-            capture: toga,colosseum,ouroboros,voc,rubicon-objc,cricket,batavia
-            variants: base,2,4
-            limit: 600
-          - name: unlimited, all
-            capture: all
-            variants: base,2
-            limit: 600
-    env:
-      CAPTURE: ${{ matrix.capture }}
-      VARIANTS: ${{ matrix.variants }}
-      LIMIT: ${{ matrix.limit }}
+        attempt: [1, 2]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -88,19 +26,25 @@ jobs:
           persist-credentials: false
       - name: Prepare the runner
         run: bash .bench/setup.sh
-      - name: Download the programs
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: program
-          path: ${{ runner.temp }}
-      - name: Arrange
+      - name: Install perf
         run: |
-          tar -xzf "$RUNNER_TEMP/program.tar.gz" -C "$RUNNER_TEMP"
-          python3 -u .bench/measure.py "$CAPTURE" "$VARIANTS" "$RUNNER_TEMP" \
-            --max-planning-time "$LIMIT"
-      - name: Upload the logs
+          sudo apt-get install --no-install-recommends -y -qq "linux-tools-$(uname -r)"
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf --version
+      - name: Build
+        env:
+          RUSTFLAGS: -C force-frame-pointers=yes
+          CARGO_PROFILE_FAST_DEBUG: line-tables-only
+          CARGO_PROFILE_FAST_STRIP: none
+        run: |
+          git apply --unidiff-zero .bench/probe.patch
+          cargo build --locked --profile fast
+          cp target/fast/codestrand "$RUNNER_TEMP/codestrand-base"
+      - name: Profile
+        run: python3 -u .bench/replay.py all "$RUNNER_TEMP"
+      - name: Upload the reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: logs-${{ strategy.job-index }}
+          name: replay-${{ matrix.attempt }}
           path: ${{ runner.temp }}/logs
