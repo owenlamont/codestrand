@@ -18,6 +18,7 @@ use num_traits::ToPrimitive;
 use std::{
     collections::HashMap,
     ops::Range,
+    sync::{PoisonError, RwLock},
     time::{Duration, Instant},
 };
 
@@ -93,6 +94,8 @@ pub(super) struct Planner<'a> {
     pub(super) search: Search,
     /// The most memory the poses may keep.
     pub(super) bytes: u128,
+    /// Held to read while a change shares the machine with those of other repositories.
+    pub(super) others: Option<&'a RwLock<()>>,
 }
 
 /// The span of ticks one drawing stands for: up to `stop`, exclusive.
@@ -105,18 +108,29 @@ struct Epoch {
 }
 
 /// The poses so far, and the epochs they are for.
+#[derive(Clone)]
 struct Journey {
     track: Track,
     past: Vec<Entry>,
 }
 
 /// An epoch that has its drawing.
+#[derive(Clone)]
 struct Entry {
     start: usize,
     /// The track before it, for a later epoch to take it in.
     before: Option<Mark>,
     /// Whether its drawing is the one the search starts from.
     plain: bool,
+}
+
+/// A journey taken one change further.
+struct Change {
+    journey: Journey,
+    merged: usize,
+    /// Whether the time limit cut it short.
+    timed: bool,
+    took: Duration,
 }
 
 /// What an epoch must hold, and the tree it hangs on.
@@ -207,35 +221,35 @@ impl Planner<'_> {
         if self.tiles.is_empty() {
             return Ok(Vec::new());
         }
+        let share = || {
+            let others = self.others?;
+            Some(others.read().unwrap_or_else(PoisonError::into_inner))
+        };
         // The first change pays for the choice of all of them.
-        let mut started = Instant::now();
-        let mut opens = self.spans(born);
+        let (mut opens, mut spent) = {
+            let _sharing = share();
+            let started = Instant::now();
+            (self.spans(born), started.elapsed())
+        };
         opens.push(self.exit);
         let mut journey: Option<Journey> = None;
         for window in opens.windows(2) {
-            let mut cut = false;
-            let deadline = self.limit.map(|limit| started + limit);
-            let mut from = window[0];
-            // A move that does not fit in the time before a span takes the span before
-            // that in, and so on back to the opening.
-            while !self.enter(
-                &mut journey,
-                self.epoch(from, window[1]),
-                deadline,
-                &mut cut,
-            ) {
-                let mut before = journey.expect("the opening always fits");
-                let last = before.past.pop().expect("an epoch before");
-                stats.merged += 1;
-                from = last.start;
-                journey = last.before.map(|mark| Journey {
-                    track: before.track.rewound(&mark),
-                    past: before.past,
-                });
+            let mut change = {
+                let _sharing = share();
+                self.change(journey.clone(), window, spent)
+            };
+            if change.timed
+                && let Some(others) = self.others
+            {
+                // The others may have cost it the time, so it goes again without them.
+                let _alone = others.write().unwrap_or_else(PoisonError::into_inner);
+                change = self.change(journey, window, spent);
             }
-            stats.timed += usize::from(cut || expired(deadline));
-            stats.slowest = stats.slowest.max(started.elapsed());
-            started = Instant::now();
+            spent = Duration::ZERO;
+            stats.merged += change.merged;
+            stats.timed += usize::from(change.timed);
+            stats.slowest = stats.slowest.max(change.took);
+            journey = Some(change.journey);
             done(window[1] - window[0]);
             let retained = journey.as_ref().map_or(0, |journey| journey.track.bytes());
             if retained > self.bytes {
@@ -255,6 +269,44 @@ impl Planner<'_> {
         let moves = track.legs.iter().filter(|leg| leg.flights.is_some());
         stats.longest = moves.map(|leg| leg.end - leg.start).max().unwrap_or(0);
         Ok(track.legs)
+    }
+
+    /// Takes `journey` through the change that opens `window`, with `spent` of its time
+    /// gone.
+    fn change(
+        &self,
+        mut journey: Option<Journey>,
+        window: &[usize],
+        spent: Duration,
+    ) -> Change {
+        let started = Instant::now();
+        let deadline = self
+            .limit
+            .map(|limit| started + limit.saturating_sub(spent));
+        let (mut cut, mut merged, mut from) = (false, 0, window[0]);
+        // A move that does not fit in the time before a span takes the span before that
+        // in, and so on back to the opening.
+        while !self.enter(
+            &mut journey,
+            self.epoch(from, window[1]),
+            deadline,
+            &mut cut,
+        ) {
+            let mut before = journey.expect("the opening always fits");
+            let last = before.past.pop().expect("an epoch before");
+            merged += 1;
+            from = last.start;
+            journey = last.before.map(|mark| Journey {
+                track: before.track.rewound(&mark),
+                past: before.past,
+            });
+        }
+        Change {
+            journey: journey.expect("an opening pose"),
+            merged,
+            timed: cut || expired(deadline),
+            took: spent + started.elapsed(),
+        }
     }
 
     /// The most working memory planning takes, beside the poses it keeps: one batch of
@@ -783,6 +835,7 @@ impl Pose {
             limit: None,
             search: Search::default(),
             bytes: u128::MAX,
+            others: None,
         };
         let legs = planner.plan(&mut Stats::default(), |_| ());
         let legs = legs.expect("a settled layout");
@@ -874,6 +927,7 @@ mod tests {
             limit,
             search: Search::default(),
             bytes,
+            others: None,
         };
         let mut stats = Stats::default();
         let legs = planner.plan(&mut stats, |_| ());
