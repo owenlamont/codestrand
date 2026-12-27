@@ -3542,13 +3542,15 @@ pub(crate) mod tests {
     #[test]
     fn history_runs_on_until_directories_can_fit_the_last_tiles() {
         let rows = vec![vec![4.0, 3.0, 2.0, 1.0], vec![1.0, 2.0, 3.0, 4.0]];
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.order_hold_ticks = 10 * REST_TICKS;
         let plan = Program::compile(
             Timeline {
                 live_items: &rows,
                 births: &[(0, 0); 4],
                 archives: &[None; 4],
             },
-            Space::new(4.0, 1.0),
+            space,
         );
         assert_eq!(plan.events.len(), 1);
         let event = &plan.events[0];
@@ -3556,7 +3558,7 @@ pub(crate) mod tests {
         for tick in event.start..=landed {
             assert_eq!(plan.source_tick(tick), 1);
         }
-        assert!(plan.last_tick() >= landed + REST_TICKS);
+        assert_eq!(plan.last_tick(), landed + REST_TICKS);
         for tick in landed..=plan.last_tick() {
             assert_eq!(plan.source_tick(tick), 1 + tick - landed);
         }

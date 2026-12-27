@@ -318,8 +318,7 @@ impl<'a> Clock<'a> {
         let landed = events
             .iter()
             .map(|event| event.start + event.sequence.ticks + rest);
-        let held = events.last().map_or(0, |event| event.end);
-        let settled = landed.max().unwrap_or(0).max(held);
+        let settled = landed.max().unwrap_or(0);
         let end = source_end.max(settled.saturating_sub(self.padding));
         let pacing = Pacing::new(self.pauses.into_iter());
         (pacing.with_services(self.scheduled), end)
