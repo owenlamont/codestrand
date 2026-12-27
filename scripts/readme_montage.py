@@ -219,9 +219,9 @@ def main(
     output: Annotated[
         Path, typer.Argument(help="New output directory; must not exist.")
     ],
-    fetch_avatars: Annotated[
-        bool, typer.Option(help="Fetch portraits before each export.")
-    ] = False,
+    fetch: Annotated[
+        str | None, typer.Option(help="Service to fetch portraits from, as in github.")
+    ] = None,
 ) -> None:
     """Render the README montage to OUTPUT/montage.webp; needs FFmpeg with libwebp.
 
@@ -229,7 +229,7 @@ def main(
     out at that commit: owenlamont/{uv-secure,ryl,aiomoto,pyglobegl,codestrand},
     astral-sh/{ruff,uv,ty} and microsoft/vscode. Every export uses the contributor
     manifest beside the camera paths. Portraits come from the avatar cache unless
-    --fetch-avatars is passed. Frames stay in OUTPUT for inspection.
+    --fetch github is passed. Frames stay in OUTPUT for inspection.
     """
     binary = binary.resolve(strict=True)
     repositories = repositories.resolve(strict=True)
@@ -261,8 +261,8 @@ def main(
         },
     }
     shared: list[str | Path] = ["--contributors", _CAMERAS / "contributors.toml"]
-    if fetch_avatars:
-        shared.append("--fetch-avatars")
+    if fetch is not None:
+        shared.append(f"--fetch={fetch}")
     inputs: list[str | Path] = []
     for shot in _SHOTS:
         frames = output / shot.name

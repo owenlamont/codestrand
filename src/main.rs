@@ -16,6 +16,7 @@
 
 #[cfg(test)]
 mod agent_skill;
+mod archives;
 mod avatars;
 mod cache;
 mod camera;
@@ -26,6 +27,7 @@ mod diff_samples;
 mod display_name;
 mod encoder;
 mod export;
+mod github;
 mod history;
 mod layout;
 mod model;
@@ -186,6 +188,12 @@ enum WindowOverride {
     Seconds(f32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum FetchService {
+    Github,
+}
+
 #[derive(Clone, Copy, clap::ValueEnum, serde::Serialize)]
 enum ContributorTravel {
     Auto,
@@ -241,7 +249,7 @@ struct Source {
     /// Revision resolved independently in every repository.
     #[arg(long, default_value = "HEAD")]
     revision: String,
-    /// Skip history and avatar cache reads and writes.
+    /// Skip reads and writes of the history cache and the cache of fetched data.
     #[arg(long)]
     no_cache: bool,
     /// Hide changed source lines in preview and exported frames.
@@ -250,9 +258,9 @@ struct Source {
     /// Contributor TOML file; defaults to the Codestrand user configuration directory.
     #[arg(long)]
     contributors: Option<PathBuf>,
-    /// Fetch contributor avatars and GitHub accounts from GitHub before playback.
-    #[arg(long)]
-    fetch_avatars: bool,
+    /// Services to fetch from before playback; github supplies contributor avatars and repository archive dates.
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "SERVICE")]
+    fetch: Vec<FetchService>,
     /// Begin at the first commit on or after this UTC date, inclusive, from the tree before it.
     #[arg(long, value_name = "YYYY-MM-DD", value_parser = start_date)]
     start_date: Option<i64>,
@@ -491,28 +499,42 @@ impl Source {
         Ok((ranges, range))
     }
 
-    /// Merges commit emails of one GitHub account into one contributor and sets
-    /// portraits for the selected commits.
-    fn resolve_avatars(
+    /// Merges commit emails of one GitHub account into one contributor, sets portraits
+    /// for the selected commits and returns what GitHub says about archiving.
+    fn resolve_github(
         &self,
         events: &mut [timeline::Event],
         mappings: &mut contributors::Mappings,
         repositories: &[repositories::Repository],
         range: std::ops::Range<usize>,
-    ) {
-        let fetch = self.fetch_avatars && !repositories.is_empty();
-        let mut resolver = avatars::Resolver::new(
-            fetch.then(avatars::Http::new),
-            cache::root().filter(|_| !self.no_cache),
+    ) -> Vec<Option<archives::Archive>> {
+        let fetch =
+            self.fetch.contains(&FetchService::Github) && !repositories.is_empty();
+        let mut network = fetch.then(github::Http::new);
+        let root = cache::root().filter(|_| !self.no_cache);
+        let now = github::now();
+        let remotes: Vec<_> = repositories
+            .iter()
+            .map(|repository| github::repository(&repository.path))
+            .collect();
+        // Few requests that change the playback go before many that decorate it.
+        let archives = archives::find(
+            &mut network,
+            &github::Cache {
+                root: root.clone(),
+                folder: "archives-v1",
+            },
             fetch,
-            avatars::now(),
+            now,
+            repositories,
+            &remotes,
         );
+        let mut resolver = avatars::Resolver::new(network, root, fetch, now);
         let selected = range.start.min(events.len())..range.end.min(events.len());
         if repositories.is_empty() {
             resolver.accounts(&events[selected.clone()], None);
         }
-        for (index, repository) in repositories.iter().enumerate() {
-            let remote = avatars::repository(&repository.path);
+        for (index, remote) in remotes.iter().enumerate() {
             resolver.accounts(
                 events[selected.clone()]
                     .iter()
@@ -523,6 +545,7 @@ impl Source {
         mappings.infer(resolver.found());
         mappings.apply(events);
         resolver.portraits(&mut events[selected]);
+        archives
     }
 
     /// The `--repository` paths, or the repository holding the current directory when
@@ -570,7 +593,14 @@ impl Source {
         let mut mappings = contributors::load(self.contributors.as_deref())?;
         let (mut events, range, unread) = self.load_events(&repositories, progress)?;
         mappings.apply(&mut events);
-        self.resolve_avatars(&mut events, &mut mappings, &repositories, range.clone());
+        let archives = self.resolve_github(
+            &mut events,
+            &mut mappings,
+            &repositories,
+            range.clone(),
+        );
+        let (repository_ends, repository_archived) =
+            archives::endings(&repositories, &archives, &events, &unread)?;
         let names: Vec<_> = repositories
             .iter()
             .map(repositories::Repository::name)
@@ -594,17 +624,8 @@ impl Source {
                 Some(std::time::Duration::from_secs_f32(self.max_planning_time))
             },
             contributor_inactivity_days: self.contributor_inactivity_days,
-            repository_ends: repositories
-                .iter()
-                .map(|repository| {
-                    repository
-                        .ended
-                        .as_deref()
-                        .map(repositories::parse_ended)
-                        .transpose()
-                })
-                .collect::<anyhow::Result<_>>()?,
-            repository_archived: repositories.iter().map(|r| r.archived).collect(),
+            repository_ends,
+            repository_archived,
             heat_half_life: self.heat_half_life,
             seconds_per_day: self.seconds_per_day,
             max_idle_seconds: self.max_idle_seconds,

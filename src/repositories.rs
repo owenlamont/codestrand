@@ -32,8 +32,8 @@ pub(super) enum Boundary {
 pub(super) struct Repository {
     pub path: PathBuf,
     pub label: Option<String>,
-    #[serde(default)]
-    pub archived: bool,
+    /// `false` also stops GitHub's archive state from ending the repository.
+    pub archived: Option<bool>,
     pub ended: Option<String>,
 }
 
@@ -100,7 +100,7 @@ pub(super) fn inputs_with(
                 Repository {
                     path: path.clone(),
                     label: None,
-                    archived: false,
+                    archived: None,
                     ended: None,
                 },
             )
@@ -176,6 +176,21 @@ pub(super) fn parse_ended(value: &str) -> anyhow::Result<i64> {
         "ended must be a valid UTC date YYYY-MM-DD"
     );
     Ok((low + 1) * 86_400)
+}
+
+/// The latest date reached in history order by each repository's last commit, which an
+/// ending of that repository must exceed.
+/// Synthetic events belong to no listed repository.
+pub(super) fn last_dates(events: &[Event], repositories: usize) -> Vec<i64> {
+    let mut latest = i64::MIN;
+    let mut last = vec![i64::MIN; repositories];
+    for event in events {
+        latest = latest.max(event.seconds);
+        if let Some(last) = last.get_mut(event.repository) {
+            *last = latest;
+        }
+    }
+    last
 }
 
 pub(super) fn prefix(index: usize) -> String {
@@ -268,8 +283,10 @@ mod tests {
         );
         let repository: Repository =
             toml::from_str("path='repo'\narchived=true\nended='2026-05-01'").unwrap();
-        assert!(repository.archived);
+        assert_eq!(repository.archived, Some(true));
         assert_eq!(repository.ended.as_deref(), Some("2026-05-01"));
+        let repository: Repository = toml::from_str("path='repo'").unwrap();
+        assert_eq!(repository.archived, None);
     }
 
     #[test]
