@@ -156,7 +156,7 @@ than to any other in the tile, and icons stay distinct. While the tree moves, br
 can cross and files can pass over one another at full size. A file renamed into another
 directory glides there from its old place.
 
-Directory structures, membership rings and activity halos remain on the file plane.
+Directory structures, membership rings and activity rings remain on the file plane.
 Avatar portraits face the camera. Co-authors seated in a shared circle retain their
 relative positions in the circle as the camera orbits.
 The plane cannot be viewed from underneath; glass and file surfaces use backface culling.
@@ -201,9 +201,10 @@ damping keeps large changes from overwhelming small ones; repeated touches
 accumulate up to a cap.
 
 Neon and Phosphor brighten file icons through 32 shared brightness levels while
-cold icons remain readable. Heat below 0.001 settles to zero. Activity halos pulse
-on every touch and decay independently with a 1.6-second time constant, unaffected
-by diff size or the heat half-life.
+cold icons remain readable. Heat below 0.001 settles to zero. Every touch thickens a
+file's activity ring inwards from the file's circle, so the ring never covers a
+neighbour. The ring thins again with a 1.6-second time constant, unaffected by diff
+size or the heat half-life.
 
 Forge maps the same 32 heat buckets from dark iron through red and orange to
 white heat. Only warm plates contribute to thresholded bloom. Blueprint, Atlas
@@ -618,7 +619,8 @@ timeline seconds. Changing live speed preserves the current position.
 Commits that would draw more than 24 beams group them by parent directory. If there are
 still more than 24 targets, the deepest groups move up to their parents until the
 beam count fits. New files stream down each shared beam, then settle into their own
-positions. The spacing tightens for large groups to keep the stream within the
+positions. A new file leaves no larger than its contributor's avatar and grows to its
+full size on the way. The spacing tightens for large groups to keep the stream within the
 arrival animation. When a commit creates more than 24 directories, each new directory
 keeps its own arrival beam. A new directory edge appears when its first file lands,
 including edges to parent directories. Commit timing stays the same.

@@ -107,9 +107,9 @@ pub(super) struct Theme {
     pub(super) file_tile: Option<FileTile>,
     pub(super) membership_radii: Vec2,
     pub(super) membership_transform: Transform,
-    pub(super) activity_radii: Vec2,
+    /// Inner radius of a just-touched file's ring, whose outer edge is the file's circle.
+    pub(super) activity_inner: f32,
     pub(super) activity_transform: Transform,
-    pub(super) activity_growth: f32,
     pub(super) clear: Color,
     pub(super) edge: StandardMaterial,
     pub(super) descending: StandardMaterial,
@@ -190,7 +190,7 @@ impl Theme {
             glyph_style, beam_style, avatar_style, font, blackbody, edge_dash,
             label_style, territories, name, glyph_ink, glyphs, glyph_material, heat_gain,
             glyph_texture, file_glyph_transform, file_tile, membership_radii, membership_transform,
-            activity_radii, activity_transform, activity_growth, clear, edge, descending,
+            activity_inner, activity_transform, clear, edge, descending,
             rising, avatars, glass, directory_label_box, directory_edge_height,
             label, diff_added, diff_removed, label_shadow, heading, label_emphasis,
             label_landmark, avatar_radius, label_height,
@@ -292,10 +292,9 @@ impl Theme {
             membership_radii: Vec2::new(0.255, 0.27),
             membership_transform: Transform::from_xyz(0.0, 0.015, 0.0)
                 .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
-            activity_radii: Vec2::new(0.29, 0.32),
+            activity_inner: 0.17,
             activity_transform: Transform::from_xyz(0.0, 0.035, 0.0)
                 .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
-            activity_growth: 0.45,
             clear: Color::srgb(0.012, 0.023, 0.04),
             edge: solid(Color::srgb(0.09, 0.2, 0.28)),
             descending: solid(Color::srgb(0.25, 0.85, 0.42)),

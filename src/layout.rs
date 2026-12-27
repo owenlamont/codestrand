@@ -219,6 +219,14 @@ pub(super) struct DirectoryFlight {
     pub offset: f32,
 }
 
+impl DirectoryFlight {
+    /// How far a file is along its own flight when its arrival is `presence` done.
+    pub fn progress(self, presence: f32) -> f32 {
+        ((presence - self.offset) / (1.0 - crate::model::MAX_ARRIVAL_OFFSET))
+            .clamp(0.0, 1.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DirectoryArrival {
     pub author: usize,
@@ -1322,7 +1330,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_flies_at_its_landed_size() {
+    fn a_file_keeps_its_layout_size_while_it_arrives_or_leaves() {
         let mut layout = Layout::empty();
         let id = layout.add("tree/file", 0.0, 0);
         let file = layout.files.get_mut(&id).unwrap();

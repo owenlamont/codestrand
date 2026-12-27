@@ -143,7 +143,7 @@ struct Palette {
     rising: Handle<StandardMaterial>,
     membership_mesh: Handle<Mesh>,
     directory_rings: Vec<Vec<Handle<Mesh>>>,
-    activity_mesh: Handle<Mesh>,
+    activity_rings: Vec<Handle<Mesh>>,
     group_ring: Handle<Mesh>,
     tile: Option<(Handle<StandardMaterial>, Transform)>,
     glyph_mesh: Handle<Mesh>,
@@ -166,7 +166,10 @@ impl Palette {
         let glyph_mesh = meshes.add(Rectangle::default());
         let ring = styling::ring_mesh(theme, theme.membership_radii);
         let membership_mesh = meshes.add(ring.clone());
-        let activity_mesh = meshes.add(styling::ring_mesh(theme, theme.activity_radii));
+        let activity_rings = styling::activity_rings(theme)
+            .into_iter()
+            .map(|ring| meshes.add(ring))
+            .collect();
         let group_ring = meshes.add(Annulus::new(0.9, 1.0));
         // Export sorts opaque mesh bins, but instances within a bin retain insertion order.
         let root_cube = meshes.add(Cuboid::default());
@@ -239,7 +242,7 @@ impl Palette {
             rising,
             membership_mesh,
             directory_rings,
-            activity_mesh,
+            activity_rings,
             group_ring,
             tile,
             glyph_mesh,
@@ -1312,10 +1315,13 @@ fn reshape_meshes(world: &mut World, palette: &Palette, theme: &Theme) {
             .chain(palette.directory_rings.iter().flatten()),
         styling::ring_mesh(theme, theme.membership_radii),
     );
-    reshape(
-        &mut std::iter::once(&palette.activity_mesh),
-        styling::ring_mesh(theme, theme.activity_radii),
-    );
+    for (handle, ring) in palette
+        .activity_rings
+        .iter()
+        .zip(styling::activity_rings(theme))
+    {
+        reshape(&mut std::iter::once(handle), ring);
+    }
 }
 
 pub(super) fn switch_theme(world: &mut World, name: crate::theme::ThemeName) {
@@ -1647,10 +1653,9 @@ fn sync_files(
                 .expect("file entities are visuals")
                 .author = Some(file.author);
         }
-        if glowing && let Some(mut transform) = world.get_mut::<Transform>(halo) {
-            let grow = 1.0 + simulation.theme().activity_growth * file.activity;
-            *transform = simulation.theme().activity_transform;
-            transform.scale *= Vec3::new(grow, grow, 1.0);
+        if glowing {
+            let level = styling::activity_level(file.activity);
+            set_mesh(world, halo, &palette.activity_rings[level]);
         }
         set_visible(world, halo, glowing);
         if alpha > 0.0 {
@@ -1787,7 +1792,7 @@ fn spawn_file(
         .id();
     let halo = world
         .spawn((
-            Mesh3d(palette.activity_mesh.clone()),
+            Mesh3d(palette.activity_rings[0].clone()),
             MeshMaterial3d(palette.glass[0].clone()),
             theme.activity_transform,
             Visibility::Hidden,

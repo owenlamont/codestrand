@@ -13,7 +13,7 @@ pub(super) fn fit(simulation: &Simulation, draws: &mut Vec<Draw>) {
     let layout = simulation.layout();
     draws.clear();
     for (id, file) in layout.files() {
-        let scale = file.draw_scale(layout);
+        let scale = simulation.file_scale(file);
         let (position, grey, alpha) = simulation.file_effect(id, file);
         draws.push(Draw {
             transform: Transform::from_translation(position)

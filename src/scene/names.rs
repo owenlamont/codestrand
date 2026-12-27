@@ -264,6 +264,7 @@ impl Names {
             let opacity = draw.alpha;
             let center = draw.transform.transform_point(glyph.translation);
             let half = glyph.scale * draw.transform.scale.x * 0.5;
+            let grown = draw.transform.scale.x / file.draw_scale(layout);
             if opacity <= 0.001 || broad.rejects(center, half.truncate().length()) {
                 continue;
             }
@@ -276,7 +277,7 @@ impl Names {
                 (
                     Target::File(id),
                     dir.repository,
-                    point + Vec3::new(-0.2, 0.0, 0.45) * dir.scale,
+                    point + Vec3::new(-0.2, 0.0, 0.45) * dir.scale * grown,
                     opacity,
                 ),
                 view.footprint([bounds]),
