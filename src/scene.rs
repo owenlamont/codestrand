@@ -2088,7 +2088,7 @@ fn sync_activity(
                 rings[simulation.avatar_group_lead(index)],
                 rotation,
             );
-            transform.scale = Vec3::splat(presence * scales[index]);
+            transform.scale = Vec3::splat(scales[index]);
         }
         set_visible(world, entity, presence > 0.0);
         if let Some(avatar) = avatar {

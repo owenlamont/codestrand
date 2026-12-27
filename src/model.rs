@@ -2460,13 +2460,14 @@ impl Simulation {
         self.state.member_scales()
     }
 
-    /// Drawn scale of every avatar once fully faded in.
+    /// Drawn scale of every avatar.
     pub(super) fn disc_scales(&self) -> Vec<f32> {
         self.avatars()
             .iter()
             .zip(self.member_scales())
             .map(|(avatar, member)| {
-                self.scale()
+                avatar.display_presence()
+                    * self.scale()
                     * self.avatar_disc_scale()
                     * member
                     * avatar.projection_scale

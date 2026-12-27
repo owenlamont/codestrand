@@ -139,14 +139,12 @@ fn a_large_file_grows_from_its_drawn_avatars_size_as_it_flies() {
                 assert_eq!(drawn, landed);
                 continue;
             }
-            let avatar = &simulation.avatars()[file.arrival_author];
             let disc = world
                 .get::<Transform>(pools.avatars[file.arrival_author])
                 .unwrap()
                 .scale
                 .x
-                * theme.avatar_radius
-                / avatar.display_presence();
+                * theme.avatar_radius;
             assert!(disc < 0.5 * landed);
             let expected = disc + (landed - disc) * file.presence;
             assert!((drawn / expected - 1.0).abs() < 1e-3, "{partners} partners");
