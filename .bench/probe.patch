@@ -26,7 +26,7 @@ index f2e08a9..b3d6e9f 100644
 @@ -31,0 +32 @@ mod model;
 +mod probe;
 diff --git a/src/model.rs b/src/model.rs
-index a9acae4..95b773d 100644
+index 4d8002a..0febb95 100644
 --- a/src/model.rs
 +++ b/src/model.rs
 @@ -1565,0 +1566 @@ impl Simulation {

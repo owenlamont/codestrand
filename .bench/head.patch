@@ -1,17 +1,17 @@
 diff --git a/src/layout/packing/refit/epoch.rs b/src/layout/packing/refit/epoch.rs
-index b7757dd..62e9100 100644
+index a28639b..d2223b1 100644
 --- a/src/layout/packing/refit/epoch.rs
 +++ b/src/layout/packing/refit/epoch.rs
 @@ -20,0 +21 @@ use std::{
 +    sync::{PoisonError, RwLock},
-@@ -93,0 +95,2 @@ pub(super) struct Planner<'a> {
+@@ -95,0 +97,2 @@ pub(super) struct Planner<'a> {
 +    /// Held to read while a change shares the machine with those of other repositories.
 +    pub(super) others: Option<&'a RwLock<()>>,
-@@ -105,0 +109 @@ struct Epoch {
+@@ -107,0 +111 @@ struct Epoch {
 +#[derive(Clone)]
-@@ -111,0 +116 @@ struct Journey {
+@@ -113,0 +118 @@ struct Journey {
 +#[derive(Clone)]
-@@ -119,0 +125,9 @@ struct Entry {
+@@ -121,0 +127,9 @@ struct Entry {
 +/// A journey taken one change further.
 +struct Change {
 +    journey: Journey,
@@ -21,12 +21,12 @@ index b7757dd..62e9100 100644
 +    took: Duration,
 +}
 +
-@@ -209 +223 @@ impl Planner<'_> {
+@@ -211 +225 @@ impl Planner<'_> {
 -        let mut started = Instant::now();
 +        let started = Instant::now();
-@@ -210,0 +225 @@ impl Planner<'_> {
+@@ -212,0 +227 @@ impl Planner<'_> {
 +        let mut spent = started.elapsed();
-@@ -214,18 +229,3 @@ impl Planner<'_> {
+@@ -216,18 +231,3 @@ impl Planner<'_> {
 -            let mut cut = false;
 -            let deadline = self.limit.map(|limit| started + limit);
 -            let mut from = window[0];
@@ -48,7 +48,7 @@ index b7757dd..62e9100 100644
 +            let mut change = {
 +                let _sharing = self.others.map(|others| {
 +                    others.read().unwrap_or_else(PoisonError::into_inner)
-@@ -232,0 +233,10 @@ impl Planner<'_> {
+@@ -234,0 +235,10 @@ impl Planner<'_> {
 +                self.change(journey.clone(), window, spent)
 +            };
 +            if change.timed
@@ -59,7 +59,7 @@ index b7757dd..62e9100 100644
 +                let first = change.took;
 +                change = self.change(journey, window, spent);
 +                eprintln!("RETRY first={:.3} again={:.3} timed={}", first.as_secs_f64(), change.took.as_secs_f64(), change.timed);
-@@ -234,3 +244,5 @@ impl Planner<'_> {
+@@ -236,3 +246,5 @@ impl Planner<'_> {
 -            stats.timed += usize::from(cut || expired(deadline));
 -            stats.slowest = stats.slowest.max(started.elapsed());
 -            started = Instant::now();
@@ -68,7 +68,7 @@ index b7757dd..62e9100 100644
 +            stats.timed += usize::from(change.timed);
 +            stats.slowest = stats.slowest.max(change.took);
 +            journey = Some(change.journey);
-@@ -257,0 +270,38 @@ impl Planner<'_> {
+@@ -259,0 +272,38 @@ impl Planner<'_> {
 +    /// Takes `journey` through the change that opens `window`, with `spent` of its time
 +    /// gone.
 +    fn change(
@@ -107,9 +107,9 @@ index b7757dd..62e9100 100644
 +        }
 +    }
 +
-@@ -780,0 +831 @@ impl Pose {
+@@ -785,0 +836 @@ impl Pose {
 +            others: None,
-@@ -871,0 +923 @@ mod tests {
+@@ -876,0 +928 @@ mod tests {
 +            others: None,
 diff --git a/src/layout/packing/refit/schedule.rs b/src/layout/packing/refit/schedule.rs
 index b8013d4..82ebfcd 100644
@@ -405,7 +405,7 @@ index f2e08a9..b3d6e9f 100644
 @@ -31,0 +32 @@ mod model;
 +mod probe;
 diff --git a/src/model.rs b/src/model.rs
-index a9acae4..95b773d 100644
+index 4d8002a..0febb95 100644
 --- a/src/model.rs
 +++ b/src/model.rs
 @@ -1565,0 +1566 @@ impl Simulation {

@@ -48,6 +48,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: unlimited, hard set
+            capture: toga,colosseum,ouroboros,voc,rubicon-objc,cricket,batavia
+            variants: base,2,4
+            limit: 600
           - name: unlimited, group 1
             capture: rest-0
             variants: base,2,4
@@ -72,6 +76,18 @@ jobs:
             capture: rest-5
             variants: base,2,4
             limit: 600
+          - name: all, upwards
+            capture: all
+            variants: base,2
+            limit: 5
+          - name: all, downwards
+            capture: all
+            variants: 2,base
+            limit: 5
+          - name: all, unchanged
+            capture: all
+            variants: base,base
+            limit: 5
     env:
       CAPTURE: ${{ matrix.capture }}
       VARIANTS: ${{ matrix.variants }}
