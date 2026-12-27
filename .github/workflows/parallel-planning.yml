@@ -30,6 +30,7 @@ jobs:
         run: |
           git apply --unidiff-zero .bench/solve.patch
           cargo nextest run --locked --bin codestrand refit
+          cargo clippy --locked --all-targets --all-features -- -D warnings
 
   build:
     name: Build both planners
@@ -70,21 +71,20 @@ jobs:
         include:
           - name: limited, upwards
             capture: toga,colosseum,ouroboros,voc,rubicon-objc,cricket,batavia
-            variants: base,1,2,4
+            variants: base,2,3,4
             limit: 5
           - name: limited, downwards
             capture: toga,colosseum,ouroboros,voc,rubicon-objc,cricket,batavia
-            variants: 4,2,1,base
+            variants: 4,3,2,base
             limit: 5
-          - name: unlimited, larger
-            capture: briefcase,voc,batavia,rubicon-objc,cricket,yorkshire4,mobile-forge
-            variants: base,1,2,4
-            limit: 600
-          - name: unlimited, smaller
-            capture: >-
-              beeware,beeware-tutorial,beeware.github.io,toga-chart,travertino,gbulb,podium,galley,rubicon-java,website,beeware-docs-tools,briefcase-template
-            variants: base,1,2,4
-            limit: 600
+          - name: all, upwards
+            capture: all
+            variants: base,2
+            limit: 5
+          - name: all, downwards
+            capture: all
+            variants: 2,base
+            limit: 5
     env:
       CAPTURE: ${{ matrix.capture }}
       VARIANTS: ${{ matrix.variants }}

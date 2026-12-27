@@ -95,6 +95,7 @@ def main() -> None:
             f"RESULT {variant} {ended} wall={wall:.1f} cpu={cpu:.1f} "
             f"cores={cpu / max(wall, 1e-3):.2f} hits={sum(hits.values())} "
             f"slowest={max((s for *_, s in rows), default=0.0)} "
+            f"retries={text.count(chr(10) + 'RETRY ')} "
             f"digests={len(digests)} differ={differ} by_repository={hits}",
             flush=True,
         )
