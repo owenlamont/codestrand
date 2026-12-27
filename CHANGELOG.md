@@ -3,12 +3,38 @@
 All notable changes to Codestrand are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## v0.4.0 - 2026-12-27
+
+### Added
+
+- Tiles stay sorted by size as repositories grow, by swapping, moving between columns
+  or inserting into a new place. Commits keep playing while they move.
+  `--max-reorder-lag`, `--min-tile-order-hold`, `--overdue-tile-commits`,
+  `--min-stable-rank-commits`, `--max-overdue-tile-pause` and `--tile-motion-speed`
+  set the pace.
+  ([PR #254](https://github.com/owenlamont/codestrand/pull/254)),
+  ([PR #266](https://github.com/owenlamont/codestrand/pull/266)),
+  ([PR #290](https://github.com/owenlamont/codestrand/pull/290))
+- `--max-planning-time` limits the planning time for each layout change, and
+  `--max-memory` limits the planner's memory.
+  ([PR #254](https://github.com/owenlamont/codestrand/pull/254))
+- `--tile-labels counts` shows each tile's file and directory count and its rank.
+  ([PR #290](https://github.com/owenlamont/codestrand/pull/290))
 
 ### Changed
 
+- One planner now draws every directory tree. Files stay closest to their own directory
+  and use one square icon size per tile, and trees glide to a new layout when that makes
+  the icons larger. Settled branches never cross and stay clear of files in other
+  directories. Large histories take longer to plan before playback starts.
+  ([PR #296](https://github.com/owenlamont/codestrand/pull/296))
+- The repository field keeps one size, and tiles, files and contributors shrink
+  together to fit it. ([PR #249](https://github.com/owenlamont/codestrand/pull/249))
+- An ending tile and its title fade away completely before its neighbours close the gap.
+  ([PR #254](https://github.com/owenlamont/codestrand/pull/254))
 - Preview and export draw the full directory hierarchy at every zoom. Remove
   `--collapse-directories` from commands and `collapse-directories` from config files.
+  ([PR #273](https://github.com/owenlamont/codestrand/pull/273))
 - Outrun gives each repository tile its own synthwave tint and draws its directory
   edges in a brighter shade of that tint. Every theme now draws directory edges at
   Neon's width, and no theme draws directory node markers, including the tile root.
@@ -25,10 +51,11 @@ All notable changes to Codestrand are documented here, following
   disappearing and the caption bar stays on screen. Accents, emoji and other
   multi-character letters are never split.
   ([PR #279](https://github.com/owenlamont/codestrand/pull/279))
-- Files stay closest to their own directory and use one square icon size per tile.
-  As tiles resize, branches spread out to make the icons larger, even while commits
-  arrive. Directory edges stay clear of files in other directories.
-  ([PR #296](https://github.com/owenlamont/codestrand/pull/296))
+
+### Fixed
+
+- A contributor shared between repositories stays in place until all of its files and
+  directories have arrived. ([PR #294](https://github.com/owenlamont/codestrand/pull/294))
 
 ## v0.3.1 - 2026-11-24
 
