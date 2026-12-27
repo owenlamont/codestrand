@@ -271,13 +271,12 @@ impl<'a> Clock<'a> {
         source + self.padding
     }
 
-    /// Whether a commit scheduled from index `served` on starts later than in `latest`.
-    pub fn starts_later(&self, served: usize, latest: &Pacing) -> bool {
-        (served..)
-            .zip(&self.scheduled[served..])
-            .any(|(index, &start)| {
-                start > latest.service_tick(index, self.services[index].tick)
-            })
+    /// Whether a commit scheduled from index `served` on starts after its limit.
+    pub fn starts_later(&self, served: usize, limits: &[usize]) -> bool {
+        self.scheduled[served..]
+            .iter()
+            .zip(&limits[served..])
+            .any(|(start, limit)| start > limit)
     }
 
     pub fn drain(

@@ -13,6 +13,11 @@ mod overdue;
 
 const COALESCE_TICKS: usize = 60;
 const MEMBERSHIP_LOOK_AHEAD_TICKS: usize = 600;
+/// How far before a late commit to hold discretionary moves, tried in order.
+const HOLD_TICKS: [usize; 2] =
+    [MEMBERSHIP_LOOK_AHEAD_TICKS, 2 * MEMBERSHIP_LOOK_AHEAD_TICKS];
+/// Late commits to plan around, each at the cost of up to three whole plans.
+const MAX_LATE_COMMITS: usize = 16;
 
 #[derive(Debug, PartialEq, Eq)]
 enum CastPolicy {
@@ -315,8 +320,8 @@ struct PlanningWindow<'a> {
     look_ahead: usize,
     /// Source ticks, both ends inclusive, whose decisions make no discretionary move.
     held: &'a [RangeInclusive<usize>],
-    /// Planning stops once a commit starts later than here.
-    latest: Option<&'a crate::tile_planner::Pacing>,
+    /// Planning stops once a commit starts after its limit here.
+    limits: Option<&'a [usize]>,
 }
 
 impl PlanningWindow<'_> {
@@ -326,15 +331,15 @@ impl PlanningWindow<'_> {
 
     /// When a retry can reconsider the order its windows hold at `ready`.
     fn release(&self, ready: usize) -> Option<usize> {
-        self.latest?;
+        self.limits?;
         let windows = self.held.iter().filter(|held| held.contains(&ready));
         windows.map(|held| held.end().saturating_add(1)).max()
     }
 
     /// Whether a commit scheduled from index `served` on starts too late.
     fn is_late(&self, clock: &clock::Clock<'_>, served: usize) -> bool {
-        self.latest
-            .is_some_and(|latest| clock.starts_later(served, latest))
+        self.limits
+            .is_some_and(|limits| clock.starts_later(served, limits))
     }
 }
 
@@ -927,38 +932,37 @@ impl Program {
         let counts = landed_counts(timeline);
         let opening = opening_layout(space, &counts(0), &active(timeline, 0));
         let states = changed_states(timeline);
-        let build = |held: &[RangeInclusive<usize>],
-                     latest: Option<&crate::tile_planner::Pacing>,
-                     limit| {
-            let mut program = Self {
-                opening: opening.clone(),
-                events: Events::default(),
-                archive_fades: Vec::new(),
-                reach: Vec::new(),
-                source_end: timeline.live_items.len() - 1,
-                worst_planning: Duration::ZERO,
-                search_cost: super::search::SearchCost::default(),
-                pacing: crate::tile_planner::Pacing::default(),
-                #[cfg(test)]
-                space,
-                #[cfg(test)]
-                held: held.to_vec(),
+        let build =
+            |held: &[RangeInclusive<usize>], limits: Option<&[usize]>, limit| {
+                let mut program = Self {
+                    opening: opening.clone(),
+                    events: Events::default(),
+                    archive_fades: Vec::new(),
+                    reach: Vec::new(),
+                    source_end: timeline.live_items.len() - 1,
+                    worst_planning: Duration::ZERO,
+                    search_cost: super::search::SearchCost::default(),
+                    pacing: crate::tile_planner::Pacing::default(),
+                    #[cfg(test)]
+                    space,
+                    #[cfg(test)]
+                    held: held.to_vec(),
+                };
+                let check_starts = program.plan_events(
+                    timeline,
+                    space,
+                    &PlanningWindow {
+                        states: &states,
+                        look_ahead,
+                        held,
+                        limits,
+                    },
+                    (limit, planning_time),
+                    clock::Clock::new(timeline, services),
+                    &counts,
+                )?;
+                Ok::<_, crate::tile_planner::Error>((program, check_starts))
             };
-            let check_starts = program.plan_events(
-                timeline,
-                space,
-                &PlanningWindow {
-                    states: &states,
-                    look_ahead,
-                    held,
-                    latest,
-                },
-                (limit, planning_time),
-                clock::Clock::new(timeline, services),
-                &counts,
-            )?;
-            Ok::<_, crate::tile_planner::Error>((program, check_starts))
-        };
         let hold_through = |tick| {
             build(&[RangeInclusive::new(0, tick)], None, memory_limit)
                 .map(|(plan, _)| plan)
@@ -991,50 +995,83 @@ impl Program {
             drop(plan);
             return hold_through(last.tick);
         };
-        let Some(mut late) = plan.first_late(commits, &latest) else {
+        let limits: Vec<_> = commits
+            .iter()
+            .enumerate()
+            .map(|(index, commit)| latest.service_tick(index, commit.tick))
+            .collect();
+        drop(latest);
+        let Some(late) = plan.first_late(commits, &limits) else {
             return Ok(plan);
         };
         drop(plan);
-        let available = memory_limit.saturating_sub(latest.retained_bytes());
-        let mut held = Vec::new();
-        let mut width = MEMBERSHIP_LOOK_AHEAD_TICKS;
-        loop {
-            held.push(late.saturating_sub(width)..=late);
-            let Ok((retry, _)) = build(&held, Some(&latest), available) else {
-                break;
-            };
-            let Some(next) = retry.first_late(commits, &latest) else {
-                return Ok(retry);
-            };
-            if width >= last.tick {
-                break;
-            }
-            late = next;
-            // Doubling for every conflict bounds the retries however many there are.
-            width *= 2;
-        }
-        drop(latest);
-        eprintln!(
-            "tile pacing decision=hold-every-reorder retries={}",
-            held.len()
-        );
-        hold_through(last.tick)
+        let available =
+            memory_limit.saturating_sub(std::mem::size_of_val(&limits[..]) as u128);
+        let retry = |held: &[RangeInclusive<usize>], limits: &[usize]| {
+            build(held, Some(limits), available).map(|(plan, _)| plan)
+        };
+        Self::plan_around(late, commits, limits, retry).or_else(|_| {
+            eprintln!("tile pacing decision=hold-every-reorder limit=memory");
+            hold_through(last.tick)
+        })
     }
 
-    /// Source tick of the first commit that starts later than in `latest`.
+    /// Holds moves before each late commit, or accepts its wait where that never helps.
+    fn plan_around(
+        mut late: (usize, usize),
+        commits: &[crate::tile_planner::Service],
+        mut limits: Vec<usize>,
+        plan: impl Fn(
+            &[RangeInclusive<usize>],
+            &[usize],
+        ) -> Result<Self, crate::tile_planner::Error>,
+    ) -> Result<Self, crate::tile_planner::Error> {
+        let mut held = Vec::new();
+        'late: for _ in 0..MAX_LATE_COMMITS {
+            let (index, wait) = late;
+            let tick = commits[index].tick;
+            let holds = HOLD_TICKS.map(|width| Some(tick.saturating_sub(width)..=tick));
+            let earlier = held.len();
+            for hold in holds.into_iter().chain([None]) {
+                held.truncate(earlier);
+                if hold.is_none() {
+                    // Settled order alone can cause this wait, beside an archive say.
+                    eprintln!(
+                        "tile pacing commit_tick={tick} decision=accept-wait ticks={wait}"
+                    );
+                    limits[index..].iter_mut().for_each(|limit| *limit += wait);
+                }
+                held.extend(hold);
+                let retry = plan(&held, &limits)?;
+                let Some(next) = retry.first_late(commits, &limits) else {
+                    return Ok(retry);
+                };
+                if next.0 > index {
+                    late = next;
+                    continue 'late;
+                }
+            }
+        }
+        eprintln!("tile pacing decision=accept-waits limit=late-commits");
+        limits.fill(usize::MAX);
+        plan(&held, &limits)
+    }
+
+    /// Index of the first commit that starts after its limit, and by how many ticks.
     fn first_late(
         &self,
         commits: &[crate::tile_planner::Service],
-        latest: &crate::tile_planner::Pacing,
-    ) -> Option<usize> {
-        commits
+        limits: &[usize],
+    ) -> Option<(usize, usize)> {
+        let starts = commits
             .iter()
             .enumerate()
-            .find(|&(index, commit)| {
-                self.pacing.service_tick(index, commit.tick)
-                    > latest.service_tick(index, commit.tick)
-            })
-            .map(|(_, commit)| commit.tick)
+            .map(|(index, commit)| self.pacing.service_tick(index, commit.tick));
+        starts
+            .zip(limits)
+            .enumerate()
+            .find(|(_, (start, limit))| start > limit)
+            .map(|(index, (start, limit))| (index, start - limit))
     }
 
     fn plan_events(
@@ -2527,6 +2564,17 @@ pub(crate) mod tests {
         timeline: Timeline<'_>,
         commits: &[Service],
     ) -> Program {
+        check_added_wait(space, timeline, commits, 0)
+    }
+
+    /// Checks that no commit starts over `added` ticks later than it would if tiles
+    /// never made a discretionary move.
+    fn check_added_wait(
+        space: Space,
+        timeline: Timeline<'_>,
+        commits: &[Service],
+        added: usize,
+    ) -> Program {
         let compile = || {
             Program::compile_with_services(
                 timeline,
@@ -2548,7 +2596,7 @@ pub(crate) mod tests {
         }
         for (index, commit) in commits.iter().enumerate() {
             let actual = full.pacing.service_tick(index, commit.tick);
-            let expected = lifecycle.pacing.service_tick(index, commit.tick);
+            let expected = lifecycle.pacing.service_tick(index, commit.tick) + added;
             assert!(
                 actual <= expected,
                 "lag {} commit {index} at {} started at {actual} vs {expected}",
@@ -2643,6 +2691,7 @@ pub(crate) mod tests {
         mut next: [f32; N],
         archive: usize,
         commit: Service,
+        added_wait: usize,
     ) -> Program {
         let mut rows = vec![next.to_vec(); archive];
         rows[0] = opening.to_vec();
@@ -2657,7 +2706,7 @@ pub(crate) mod tests {
         };
         let mut space = Space::new(4.0, 1.0);
         space.motion.max_reorder_lag = u32::MAX;
-        check_service_history(space, timeline, &[commit])
+        check_added_wait(space, timeline, &[commit], added_wait)
     }
 
     fn archive_third_tile<const N: usize>(
@@ -2666,7 +2715,7 @@ pub(crate) mod tests {
         archive: usize,
         commit: Service,
     ) -> Program {
-        let plan = plan_third_archive(opening, next, archive, commit);
+        let plan = plan_third_archive(opening, next, archive, commit, 0);
         assert!(plan.held.is_empty(), "refuse the swap at admission");
         plan
     }
@@ -2682,8 +2731,28 @@ pub(crate) mod tests {
                 tick: 900,
                 repository: 0,
             },
+            0,
         );
-        assert_eq!(plan.held, [300..=900, 0..=900]);
+        assert_eq!(plan.held, [RangeInclusive::new(0, 900)]);
+    }
+
+    /// Growth puts busy tile 4 beside tile 2, which archives long after that reorder.
+    #[test]
+    fn a_wait_beside_an_archive_keeps_a_distant_reorder() {
+        let archive = 3000;
+        let plan = plan_third_archive(
+            [19.0, 18.0, 20.0, 17.0, 4.0],
+            [19.0, 18.0, 20.0, 17.0, 19.5],
+            archive,
+            Service {
+                tick: archive,
+                repository: 4,
+            },
+            20,
+        );
+        assert_eq!(plan.held, []);
+        assert_eq!(plan.pacing.service_tick(0, archive), archive + 20);
+        assert!(plan.independent_move_at(61));
     }
 
     /// Tiles 0 and 1 trade places from tick 60. Tile 3 is born at tick 300 beside tile
@@ -2744,7 +2813,7 @@ pub(crate) mod tests {
             ],
             &[2300, 2320, 2340],
         );
-        assert_eq!(plan.held, [0..=320, 1100..=2300]);
+        assert_eq!(plan.held, [0..=320, 1700..=2300]);
         assert!(plan.events.iter().any(|event| {
             let (before, after) = (&event.sequence.before, &event.sequence.after);
             (320..1100).contains(&event.source)
