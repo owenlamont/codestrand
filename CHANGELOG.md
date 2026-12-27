@@ -29,10 +29,6 @@ All notable changes to Codestrand are documented here, following
   As tiles resize, branches spread out to make the icons larger, even while commits
   arrive. Directory edges stay clear of files in other directories.
   ([PR #296](https://github.com/owenlamont/codestrand/pull/296))
-- Preview and export plan the directory layouts of repositories with quick changes
-  together. A layout change that hits `--max-planning-time` while sharing the machine
-  is planned again alone.
-  ([PR #304](https://github.com/owenlamont/codestrand/pull/304))
 
 ## v0.3.1 - 2026-11-24
 
