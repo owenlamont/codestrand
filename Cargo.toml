@@ -57,6 +57,8 @@ thiserror = "2"
 tempfile = "3"
 resvg = { version = "=0.50.0", default-features = false }
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
+# ureq-proto traces raw request bytes, token included, and only a compile-time cap overrules RUST_LOG.
+log = { version = "0.4", features = ["max_level_debug"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier"] }
 sha2 = "0.11"
 unicode-segmentation = "1"

@@ -610,6 +610,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "local HTTP test server"
+    )]
+    fn full_logging_never_prints_the_token() {
+        struct Capture(std::sync::Mutex<String>);
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                self.0.lock().unwrap().push_str(&record.args().to_string());
+            }
+            fn flush(&self) {}
+        }
+        static CAPTURE: Capture = Capture(std::sync::Mutex::new(String::new()));
+        log::set_logger(&CAPTURE).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || serve_body(&listener, 200, b"{}"));
+        // Raw bytes are logged 16 to a row, so a long token fills at least one.
+        let token = "Z".repeat(64);
+        let _ = Local::new(base, &token).graphql("{}");
+        assert!(server.join().unwrap().contains(&token));
+        let logged = CAPTURE.0.lock().unwrap();
+        assert!(logged.contains("REDACTED"), "{logged}");
+        assert!(!logged.contains(&token[..16]), "{logged}");
+    }
+
+    #[test]
     fn a_graphql_failure_leaves_the_rest_api_reachable() {
         let mut http = Http::new();
         http.token = None;
