@@ -306,12 +306,24 @@ impl<'a> Clock<'a> {
             .max(earliest)
     }
 
-    pub fn finish(mut self, source_end: usize, events: &[Event]) -> Pacing {
+    /// The pacing, and the source tick that playback ends on: `source_end`, or `rest`
+    /// ticks after the last tile lands where that is later. Longer waits between those
+    /// moves hold the source clock.
+    pub fn finish(
+        mut self,
+        source_end: usize,
+        rest: usize,
+        events: &[Event],
+    ) -> (Pacing, usize) {
         self.advance(source_end + 1, events);
-        let end = source_end + self.padding;
-        let settled = events.last().map_or(end, |event| event.end.max(end));
-        self.pause(source_end, end, settled);
-        Pacing::new(self.pauses.into_iter()).with_services(self.scheduled)
+        let mut settled = source_end + self.padding;
+        for event in events {
+            self.pause(settled - self.padding, settled, event.start);
+            settled = settled.max(event.start + event.sequence.ticks + rest);
+        }
+        let end = settled - self.padding;
+        let pacing = Pacing::new(self.pauses.into_iter());
+        (pacing.with_services(self.scheduled), end)
     }
 
     /// Reserve room for remaining service and pause records while keeping a retry route.

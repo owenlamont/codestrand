@@ -28,6 +28,8 @@ const LEAD: usize = 240;
 const DRAWING: f32 = 0.7;
 /// What a move costs, in seconds of files shown at a factor e below their best.
 const PRICE: f64 = 2.0;
+/// The seconds the last drawing counts for after playback, which stays on its last frame.
+const HELD: f64 = 10.0;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Stats {
@@ -487,10 +489,13 @@ impl Planner<'_> {
             f64::from(target.size().x / target.size().y).ln()
         };
         let aspect: Vec<f64> = ticks[1..].iter().map(aspect).collect();
-        let seconds: Vec<f64> = ticks
+        let mut seconds: Vec<f64> = ticks
             .windows(2)
             .map(|pair| (pair[1] - pair[0]).to_f64().expect("ticks") / 60.0)
             .collect();
+        if self.exit == self.end {
+            seconds[n - 1] += HELD;
+        }
         let more = |a: usize, b: usize| {
             let back = again[b].partition_point(|&(left, _)| left <= a);
             comes[b] + back.checked_sub(1).map_or(0.0, |k| again[b][k].1)
@@ -1024,6 +1029,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_that_grows_a_little_just_before_the_end_gets_a_new_drawing() {
+        let tiles = [
+            resize(0, 0, Vec2::new(2.0, 0.5)),
+            resize(END - 240, END - 180, Vec2::new(2.0, 0.6)),
+        ];
+        let (_, stats, _) = plan_on(&tiles, &FILES, &burst(0), None, u128::MAX);
+        assert_eq!(stats.drawings, 2);
+    }
+
+    #[test]
     fn a_long_tile_change_takes_little_time_to_plan() {
         let tiles = [
             resize(0, 0, Vec2::new(2.0, 0.5)),
@@ -1038,7 +1053,8 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(crate::tile_planner::property_config(24))]
         /// Files shrink on the way into a new shape, but leaving at any other time would
-        /// not save them as much as one tick at a factor e larger.
+        /// not save them as much as two ticks at a factor e larger: a move of over 256
+        /// ticks is timed on every second one.
         #[test]
         fn a_move_into_a_new_shape_leaves_when_it_loses_the_least_size(
             parents in proptest::collection::vec(0_usize..8, 1..12),
@@ -1084,7 +1100,7 @@ mod tests {
             // From landing as the tile starts to change to leaving once it has.
             for depart in 3_000 - (end - start)..=3_000 + lasts {
                 let other = lost(depart.checked_signed_diff(start).unwrap());
-                proptest::prop_assert!(own <= other + 1.0, "{own}, {other} at {depart}");
+                proptest::prop_assert!(own <= other + 2.0, "{own}, {other} at {depart}");
             }
         }
     }
