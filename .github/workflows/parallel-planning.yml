@@ -11,10 +11,10 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  build:
-    name: Build both planners
+  count:
+    name: Count the changes per tick
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -24,94 +24,8 @@ jobs:
         run: bash .bench/setup.sh
       - name: Build
         run: |
-          mkdir "$RUNNER_TEMP/program"
-          git apply --unidiff-zero .bench/probe.patch
+          git apply --unidiff-zero .bench/count.patch
           cargo build --locked --profile fast
-          cp target/fast/codestrand "$RUNNER_TEMP/program/codestrand-base"
-          git apply --unidiff-zero -R .bench/probe.patch
-          git apply --unidiff-zero .bench/head.patch
-          cargo build --locked --profile fast
-          cp target/fast/codestrand "$RUNNER_TEMP/program/codestrand-head"
-          tar -czf "$RUNNER_TEMP/program.tar.gz" -C "$RUNNER_TEMP/program" .
-      - name: Upload the programs
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: program
-          path: ${{ runner.temp }}/program.tar.gz
-
-  arrange:
-    name: Arrange ${{ matrix.name }}
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: unlimited, hard set
-            capture: toga,colosseum,ouroboros,voc,rubicon-objc,cricket,batavia
-            variants: base,2,4
-            limit: 600
-          - name: unlimited, group 1
-            capture: rest-0
-            variants: base,2,4
-            limit: 600
-          - name: unlimited, group 2
-            capture: rest-1
-            variants: base,2,4
-            limit: 600
-          - name: unlimited, group 3
-            capture: rest-2
-            variants: base,2,4
-            limit: 600
-          - name: unlimited, group 4
-            capture: rest-3
-            variants: base,2,4
-            limit: 600
-          - name: unlimited, group 5
-            capture: rest-4
-            variants: base,2,4
-            limit: 600
-          - name: unlimited, group 6
-            capture: rest-5
-            variants: base,2,4
-            limit: 600
-          - name: all, upwards
-            capture: all
-            variants: base,2
-            limit: 5
-          - name: all, downwards
-            capture: all
-            variants: 2,base
-            limit: 5
-          - name: all, unchanged
-            capture: all
-            variants: base,base
-            limit: 5
-    env:
-      CAPTURE: ${{ matrix.capture }}
-      VARIANTS: ${{ matrix.variants }}
-      LIMIT: ${{ matrix.limit }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Prepare the runner
-        run: bash .bench/setup.sh
-      - name: Download the programs
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: program
-          path: ${{ runner.temp }}
-      - name: Arrange
-        run: |
-          tar -xzf "$RUNNER_TEMP/program.tar.gz" -C "$RUNNER_TEMP"
-          python3 -u .bench/measure.py "$CAPTURE" "$VARIANTS" "$RUNNER_TEMP" \
-            --max-planning-time "$LIMIT"
-      - name: Upload the logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: logs-${{ strategy.job-index }}
-          path: ${{ runner.temp }}/logs
+          cp target/fast/codestrand "$RUNNER_TEMP/codestrand-count"
+      - name: Count
+        run: python3 -u .bench/count.py all "$RUNNER_TEMP"
