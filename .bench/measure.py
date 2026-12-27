@@ -1,7 +1,8 @@
 """Arranges one capture with several builds in turn.
 
-`measure.py CAPTURE VARIANTS WORK [ARGS...]`: CAPTURE is `all`, or labels joined by
-commas. A variant is `base`, or how many repositories the changed build plans at once.
+`measure.py CAPTURE VARIANTS WORK [ARGS...]`: CAPTURE is `all`, labels joined by
+commas, or `rest-0` to `rest-5` for a sixth of those not in HARD. A variant is `base`,
+or how many repositories the changed build plans at once.
 """
 
 import os
@@ -12,6 +13,7 @@ import time
 from pathlib import Path
 
 LIMIT_SECONDS = 1_500
+HARD = "toga colosseum ouroboros voc rubicon-objc cricket batavia".split()
 
 
 def fetch(name: str, sha: str, path: Path) -> None:
@@ -28,7 +30,9 @@ def fetch(name: str, sha: str, path: Path) -> None:
 def capture(names: str, work: Path) -> tuple[Path, list[str]]:
     listed = Path(__file__).with_name("beeware.txt").read_text(encoding="utf-8")
     rows = [line.split() for line in listed.splitlines()]
-    if names != "all":
+    if names.startswith("rest-"):
+        rows = [row for row in rows if row[0] not in HARD][int(names[5:]) :: 6]
+    elif names != "all":
         rows = [row for row in rows if row[0] in names.split(",")]
     text = []
     for name, sha, state in rows:
