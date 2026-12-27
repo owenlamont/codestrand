@@ -342,13 +342,14 @@ impl Packing {
     ) -> anyhow::Result<Self> {
         let Inputs {
             labels,
-            rows: regions,
+            rows: mut regions,
             mut items,
         } = inputs;
-        let Some(first) = regions.first().filter(|r| !r.is_empty()) else {
+        let Some(width) = regions.first().map(Vec::len).filter(|&width| width > 0)
+        else {
             return Ok(Self::default());
         };
-        let archives: Vec<_> = (0..first.len())
+        let archives: Vec<_> = (0..width)
             .map(|id| exits.get(id).copied().flatten())
             .collect();
         if archives
@@ -358,10 +359,10 @@ impl Packing {
         {
             items.push(items.last().expect("nonempty inputs").clone());
         }
-        let births: Vec<_> = (0..first.len())
+        let births: Vec<_> = (0..width)
             .map(|i| regions.iter().position(|r| r[i].live).unwrap_or(usize::MAX))
             .collect();
-        let mut order: Vec<_> = (0..first.len()).collect();
+        let mut order: Vec<_> = (0..width).collect();
         order.sort_by_key(|&i| (births[i], i));
         let span = usize::try_from(BIRTH_TICKS).expect("bounded birth");
         let windows: Vec<_> = births
@@ -397,9 +398,12 @@ impl Packing {
             cost.expanded,
             cost.limit_hits
         );
-        items.truncate(regions.len());
+        // The last row stays while tiles land after history ends.
+        let rows = program.source_end + 1;
+        regions.resize(rows, regions[regions.len() - 1].clone());
+        items.resize(rows, items[items.len() - 1].clone());
         let samples = samples(items, &windows, &births, order[0], &exits);
-        let rotated = vec![false; first.len()];
+        let rotated = vec![false; width];
         let mut packing = Self {
             gutter_scale,
             growth,

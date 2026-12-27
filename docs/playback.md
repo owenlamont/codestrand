@@ -333,6 +333,8 @@ tile appears by resizing. Rays land before swaps, transfers, inserts and archive
 When the target changes, moves already under
 way finish and unstarted moves are replaced. By default, a new order stays in place
 for at least three seconds after the tiles settle. History continues during the hold.
+Playback runs on for at least three seconds after the last tile lands, so its files can
+fill it.
 
 Each repository keeps file identity and one uniform scale. Its orientation stays
 fixed, with a possible quarter-turn chosen for its history. Zoom anticipates tree
