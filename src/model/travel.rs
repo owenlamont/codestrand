@@ -334,7 +334,6 @@ impl Route {
 #[derive(Clone, Debug)]
 struct GutterWalk {
     rect: Rect,
-    leave_seat: Option<(Vec2, f32)>,
     enter_seat: Option<(Vec2, f32)>,
 }
 
@@ -359,9 +358,8 @@ impl DockWalk {
         let target = *points.last()?;
         let follows_gutter = !gutter.is_empty()
             && points.iter().all(|&point| on_network(point, &[gutter]));
-        let leaves_seat = source.distance(from) > 0.001;
         let enters_seat = target.distance(seat) > 0.001;
-        if leaves_seat {
+        if source.distance(from) > 0.001 {
             points.insert(0, from);
         }
         if enters_seat {
@@ -373,7 +371,6 @@ impl DockWalk {
         }
         let gutter = follows_gutter.then(|| GutterWalk {
             rect: gutter,
-            leave_seat: leaves_seat.then(|| (source, route.legs[0].duration)),
             enter_seat: enters_seat.then(|| (target, route.legs.last().unwrap().start)),
         });
         Some(Self {
@@ -400,13 +397,11 @@ impl DockWalk {
             let fraction = (position - walk.rect.min) / walk.rect.size();
             now.min + fraction * now.size()
         };
-        let connector = walk
-            .leave_seat
-            .filter(|&(_, end)| elapsed < end)
-            .or_else(|| walk.enter_seat.filter(|&(_, start)| elapsed >= start));
+        // A seat keeps its distance from its dock; everything else keeps its spot.
+        let entered = walk.enter_seat.filter(|&(_, start)| elapsed >= start);
         Some(
-            connector
-                .map_or_else(|| carry(point), |(dock, _)| point + (carry(dock) - dock)),
+            entered
+                .map_or_else(|| carry(point), |(dock, _)| point + carry(dock) - dock),
         )
     }
 
@@ -2249,6 +2244,20 @@ mod tests {
             captured.pose(0, route.departure).unwrap().point
         );
         assert!(captured.poses[0].len() < captured.radii.len() / 2);
+    }
+
+    #[test]
+    fn a_walk_from_one_edge_ignores_how_far_the_seat_it_left_has_moved() {
+        let gutter = Rect::new(0.0, 0.0, 400.0, 400.0);
+        let left = Vec2::new(100.0, 400.0);
+        let from = Vec2::new(100.0, 0.0);
+        let to = Vec2::new(300.0, 400.0);
+        let cells = [gutter];
+        let walk =
+            DockWalk::new(0, [from, left], [to, to], &cells, gutter, 60.0).unwrap();
+        let shrunk = Rect::new(0.0, 0.0, 400.0, 200.0);
+        let now = walk.sample(1, Some(shrunk)).unwrap();
+        assert!(now.distance(from) <= 1.0, "{now}");
     }
 
     #[test]
