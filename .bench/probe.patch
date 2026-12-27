@@ -1,0 +1,52 @@
+diff --git a/src/layout/packing/refit/schedule.rs b/src/layout/packing/refit/schedule.rs
+index b8013d4..9256bf2 100644
+--- a/src/layout/packing/refit/schedule.rs
++++ b/src/layout/packing/refit/schedule.rs
+@@ -146,0 +147 @@ fn solve(
++        let mut probe = crate::probe::start();
+@@ -166,0 +168 @@ fn solve(
++        probe.lap(&format!("repo={repo} drawings={} timed={} slowest={:.2} scratch_mb={} legs_mb={}", own.drawings, own.timed, own.slowest.as_secs_f32(), scratch >> 20, Leg::total(&rows[repo]) >> 20));
+@@ -259,0 +262,12 @@ impl Packing {
++        for (repo, legs) in rows.iter().enumerate() {
++            struct Sink(std::hash::DefaultHasher);
++            impl std::fmt::Write for Sink {
++                fn write_str(&mut self, s: &str) -> std::fmt::Result {
++                    std::hash::Hasher::write(&mut self.0, s.as_bytes());
++                    Ok(())
++                }
++            }
++            let mut sink = Sink(std::hash::DefaultHasher::new());
++            std::fmt::Write::write_fmt(&mut sink, format_args!("{legs:?}")).unwrap();
++            eprintln!("DIGEST {repo} {:016x}", std::hash::Hasher::finish(&sink.0));
++        }
+diff --git a/src/main.rs b/src/main.rs
+index f2e08a9..b3d6e9f 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -31,0 +32 @@ mod model;
++mod probe;
+diff --git a/src/model.rs b/src/model.rs
+index a9acae4..95b773d 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -1565,0 +1566 @@ impl Simulation {
++        let mut probe = crate::probe::start();
+@@ -1583,0 +1585 @@ impl Simulation {
++        probe.lap(&format!("stage=replay ticks={ticks}"));
+@@ -1585,0 +1588 @@ impl Simulation {
++        probe.lap("stage=tiles");
+@@ -1595,0 +1599 @@ impl Simulation {
++        probe.lap(&format!("stage=second_replay moved={moved}"));
+@@ -1614,0 +1619 @@ impl Simulation {
++        probe.lap("stage=arrange");
+diff --git a/src/probe.rs b/src/probe.rs
+new file mode 100644
+index 0000000..c8ffff7
+--- /dev/null
++++ b/src/probe.rs
+@@ -0,0 +1,5 @@
++use std::time::Instant;
++pub(crate) struct Probe(Instant,u64);
++fn cpu()->u64{let pid=sysinfo::get_current_pid().unwrap();let mut s=sysinfo::System::new().unwrap();s.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]),false);s.process(pid).unwrap().accumulated_cpu_time()}
++pub(crate) fn start()->Probe{Probe(Instant::now(),cpu())}
++impl Probe{pub(crate) fn lap(&mut self,label:&str){let c=cpu();let w=self.0.elapsed().as_secs_f64();eprintln!("PROBE {label} wall={w:.3} cpu={:.3}",(c-self.1) as f64/1e3);*self=start();}}
