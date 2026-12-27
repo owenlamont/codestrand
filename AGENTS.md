@@ -189,10 +189,13 @@ can use that hold when they only resize tiles. A discretionary move that touches
 departing tile must land by the start of its fade. Other tiles can move during the fade.
 At maximum lag, existing tiles can also start a cast during an in-place resize.
 With no pause budget, a discretionary reorder may start at once or during service
-to unaffected repositories only when it delays no commit. A budget of at least
-one tick disables the comparison with the lifecycle-only schedule and bounds only
-the pause per overdue move. At finite lag, check the hold and any resize it
-postpones before admitting the move.
+to unaffected repositories only when it delays no commit. When a commit would start
+later than in the lifecycle-only schedule, retry with moves held for 600 then 1,200
+ticks before it. If neither helps, the sorted order itself causes the wait, such as a
+busy tile beside an archive: keep the order, accept the wait and log it. Plan around
+at most 16 late commits. A budget of at least one tick disables the comparison with the
+lifecycle-only schedule and bounds only the pause per overdue move. At finite lag, check
+the hold and any resize it postpones before admitting the move.
 
 Discretionary moves include swaps across a shared column seam even when the tiles
 are not consecutive along the snake. Compare moves and whole routes by target rank,
