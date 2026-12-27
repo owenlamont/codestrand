@@ -1251,6 +1251,8 @@ each change to a repository’s directory layout. One allowance covers a change�
 layout and the move to it. The default is 5 seconds. The accepted range is
 0.01 through 86,400, both endpoints inclusive. Choosing a target and finding a legal
 layout can take longer. Codestrand uses remaining time to improve the result.
+Repositories with quick changes share the machine. A layout change that hits the limit
+while sharing is planned again alone, with a new allowance.
 When the limit binds, the result can vary between machines.
 
 Directory layouts also share a fixed amount of work, about a tenth of the playback’s
