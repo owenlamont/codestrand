@@ -102,11 +102,8 @@ impl Options {
 }
 
 fn command(path: &Path) -> Command {
-    #[cfg_attr(
-        not(windows),
-        expect(unused_mut, reason = "only Windows sets creation flags")
-    )]
     let mut command = Command::new(path);
+    command.env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -390,6 +387,15 @@ fn read_tail(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_encoder_does_not_inherit_the_github_token() {
+        let command = command(Path::new("ffmpeg"));
+        let removed: Vec<_> = command.get_envs().collect();
+        for name in ["GH_TOKEN", "GITHUB_TOKEN"] {
+            assert!(removed.contains(&(name.as_ref(), None)), "{name}");
+        }
+    }
 
     #[test]
     fn discovery_precedence_and_encoding_arguments() {

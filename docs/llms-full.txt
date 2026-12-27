@@ -531,8 +531,7 @@ shown through the end of that day, inclusive: `ended = "2026-05-01"` includes al
 1 May UTC and begins ending at 00:00 UTC on 2 May. A commit after the ending in
 imported history order is an error, even when a rebased commit has an older author
 date. The error names the first offending commit and a valid ending date.
-Neither field fetches platform metadata. Without either field the repository remains
-visible.
+Without either field, or a date from GitHub, the repository remains visible.
 An ending before the selected playback interval is already complete when playback starts.
 
 The ending tile greys and fades in place, both from the start, over 2.5 playback
@@ -541,6 +540,27 @@ The glass and title fade too, so the background shows through the tile's rectang
 during the fade and until the gap has closed.
 Nothing moves until the fade completes. Neighbours then close the gap at the tile edge
 speed, so closing takes longer across a larger tile. Text fades in place.
+
+### Archive dates from GitHub
+
+`--fetch github` asks GitHub whether each repository with a github.com remote is
+archived (`origin` preferred). An archived repository then ends as if its archive day
+were `ended`: shown through that UTC day, inclusive. The file still decides:
+
+| File entry | With `--fetch github` |
+| --- | --- |
+| `ended = "YYYY-MM-DD"` | Ends on that date; GitHub is not asked |
+| `archived = false` | Never ends; GitHub is not asked |
+| `archived = true` | Ends on GitHub's date, else after the last commit |
+| Neither | Ends on GitHub's date if archived, else stays visible |
+
+GitHub gives the date only to requests with a `GH_TOKEN` or `GITHUB_TOKEN`. Without a
+token, an archived repository ends after its last commit. So does one with a commit after
+its archive day, which is reported on stderr. A repository GitHub cannot answer for
+keeps what its file says. The line starting `archives:` counts them as `unresolved`.
+
+Answers are cached for seven days, and later runs without `--fetch` reuse them at any
+age. `--no-cache` ignores them. See [what is sent](https://codestrand.pages.dev/security/#requests-to-github).
 
 ## Contributor and file lifecycles
 
@@ -1040,7 +1060,7 @@ Repeated PNG exports produce byte-identical frames and `frames.csv` manifests on
 same machine, graphics driver and build, with the same graphics backend, repository
 history, options and portrait assets. Overlapping solid shapes of different colours
 keep a stable draw order.
-Use cached or local portraits offline: leave `--fetch-avatars` off and keep the avatar
+Use cached or local portraits offline: leave `--fetch github` off and keep the avatar
 cache unchanged between exports. Live fetching can change portraits with network
 availability, deadlines and cache expiry. Fetch portraits before making repeatable captures.
 
@@ -1343,7 +1363,7 @@ Remote overrides require an HTTPS URL without credentials.
 
 Coding agents sign commits with fixed emails that GitHub links to their own accounts.
 Codestrand does not build these in, so map the ones you use; a `github` login gives the
-agent its portrait under `--fetch-avatars`. Agents that commit as a GitHub noreply
+agent its portrait under `--fetch github`. Agents that commit as a GitHub noreply
 address, such as Copilot, Jules and Devin, need no entry.
 
 | Agent | Email | `github` | Source |
@@ -1406,13 +1426,14 @@ Name placement uses the default fitted view, including when preview is orbited o
 Playback time drives crowd scaling and placement, so export speed does not change them.
 
 Preview and export stay offline by default: local overrides and cached portraits are
-used, with the coloured sphere as the fallback. Add `--fetch-avatars` to either command
-to opt in to requests to GitHub before playback starts. Export never fetches during
-frame capture.
+used, with the coloured sphere as the fallback. Add `--fetch github` to either command
+to opt in to requests to GitHub before playback starts. The option also looks up when
+[archived repositories](https://codestrand.pages.dev/playback/#archive-dates-from-github) ended. Export never
+fetches during frame capture.
 
 ```sh
-codestrand preview --repository /path/to/repo --fetch-avatars
-codestrand export frames --repository /path/to/repo --fetch-avatars
+codestrand preview --repository /path/to/repo --fetch github
+codestrand export frames --repository /path/to/repo --fetch github
 ```
 
 Resolution stops at the first usable portrait, in the following order:
@@ -1431,7 +1452,7 @@ Codestrand finds the GitHub account behind a commit email, without a contributor
 - A GitHub noreply address, `<id>+<login>@users.noreply.github.com` or
   `<login>@users.noreply.github.com`, names its account. No request is needed, so this
   works offline.
-- With `--fetch-avatars`, when a remote points to github.com (`origin` preferred),
+- With `--fetch github`, when a remote points to github.com (`origin` preferred),
   GitHub's commit API names the author account of one commit by that email. Busiest
   emails go first, and each email is looked up at most once per run. An email seen only
   as a co-author is not looked up, since a commit names only its author's account.
@@ -1444,20 +1465,22 @@ file lists always keeps its entry. A commit email can claim any noreply address,
 forged one merges with that account, just as GitHub attributes it.
 
 `GH_TOKEN` or `GITHUB_TOKEN`, when present, authenticates only GitHub API requests.
-Public repositories work without a token; private repositories need a token with
-repository access. Unauthenticated, GitHub allows about 60 API requests an hour, so a
-history with many authors needs a token, or several runs, to find every account; the
-summary line reports `unresolved_emails`. Rate limits and network failures leave
-playback available. HTTPS uses Rustls with ring and the operating system trust store on
-Linux, macOS and Windows.
+Public repositories work without a token; private repositories need a token with read
+access to them. Use a [read-only, short-lived token](https://codestrand.pages.dev/security/#requests-to-github).
+Unauthenticated, GitHub allows about 60 API requests an hour, so a history with many
+authors needs a token, or several runs, to find every account; the summary line reports
+`unresolved_emails`. Archive lookups go first and share that allowance. Rate limits and
+network failures leave playback available. HTTPS uses Rustls with ring and the operating
+system trust store on Linux, macOS and Windows.
 
 ## Privacy and network settings
 
 Codestrand never sends a commit email, an email hash or an author name. GitHub is the
-only service it contacts on its own, and only with `--fetch-avatars`:
+only service it contacts on its own, and only with `--fetch github`:
 
 - No flag: no requests; local overrides and cache only.
-- GitHub API: receives the repository owner and name and a commit SHA.
+- GitHub API: receives the repository owner and name, and a commit SHA for account
+  lookups.
 - GitHub image hosts: receive a login or numeric account ID in the image URL.
 - Remote `avatar`: the override host receives the configured URL, including path and
   query, which can carry whatever its author put in it.
@@ -1473,13 +1496,13 @@ directory. An account found for an email is reused for every repository; an emai
 no account is rechecked for a different remote, and a commit GitHub does not have, such
 as an unpushed one, is rechecked next run. Images are keyed by URL. Earlier
 releases used `avatars-v2`, which Codestrand leaves on disk but no longer reads; after
-upgrading, run once with `--fetch-avatars` to get portraits back.
+upgrading, run once with `--fetch github` to get portraits back.
 Portraits are resized to 128-pixel PNG files beside small JSON account records.
 Fetching covers only contributors in the selected playback window, with a 30-second
-total network budget; account lookups stop with 15 seconds left so portraits still
-load. Entries refresh after seven days when fetching is enabled;
+total network budget. Archive lookups stop with 20 seconds left and account lookups with
+15, so portraits still load. Entries refresh after seven days when fetching is enabled;
 offline playback can reuse expired images. Failed refreshes retain cached images.
-`--no-cache` disables avatar cache reads and writes too; local overrides still work.
+`--no-cache` disables these reads and writes too; local overrides still work.
 Delete the directory to clear saved avatars. Circular portraits retain the contributor
 colour as a ring; contributors without images keep the coloured sphere.
 
@@ -1493,19 +1516,35 @@ Source: https://codestrand.pages.dev/security/
 # Privacy and local processing
 
 Codestrand makes no application network requests by default. Git import, planning
-and rendering run locally; repositories are not uploaded. Avatar fetching is opt-in.
+and rendering run locally; repositories are not uploaded. Fetching is opt-in.
 
-## Avatar requests
+## Requests to GitHub
 
-`--fetch-avatars` enables HTTPS requests for selected contributors. Depending on the
-available portrait and account information, requests can disclose:
+`--fetch github` enables HTTPS requests for selected contributors and for the archive
+date of each repository. Requests can disclose:
 
+- The owner and name of each repository with a github.com remote to `api.github.com`, to
+  find whether and when it was archived. Repositories whose file entry sets `ended` or
+  `archived = false` are not looked up this way.
 - A GitHub repository's owner and name and a commit hash to `api.github.com`, to find
-  the matching account. API authentication uses `GH_TOKEN`, or `GITHUB_TOKEN` when
-  `GH_TOKEN` is unset or not valid Unicode. An empty `GH_TOKEN` disables authentication
-  without falling back to `GITHUB_TOKEN`; empty tokens are ignored. GitHub avatar
-  servers receive the account name or numeric ID.
+  the matching account. GitHub avatar servers receive the account name or numeric ID.
 - A configured remote avatar URL to its HTTPS server, and any redirect destination.
+
+API authentication uses `GH_TOKEN`, or `GITHUB_TOKEN` when `GH_TOKEN` is unset or not
+valid Unicode. An empty `GH_TOKEN` disables authentication without falling back to
+`GITHUB_TOKEN`; a token that is empty, or that an HTTP header cannot hold, is ignored.
+The token goes only to `api.github.com`, and a redirect drops it. Codestrand never writes
+the token to its cache, messages or logs, at any `RUST_LOG` level.
+
+Use a [fine-grained personal access token][token] that can only read:
+
+- Set a short **Expiration**.
+- For public repositories, grant no private repositories and no permissions. Every
+  fine-grained token can already read all public repositories.
+- For private repositories, choose **Only select repositories** under **Repository
+  access**, pick the ones you play, and grant read-only **Contents** and **Metadata**.
+
+[token]: https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token
 
 No email address, email hash or author name is sent, and GitHub is the only service
 contacted unless a configured avatar URL names another.
@@ -1524,21 +1563,22 @@ information their author put in them.
   socket connection outside an allow-list.
 
 The trace covers Linux and the code paths that export exercises. Preview, video
-encoding, avatar fetching, macOS and Windows are not traced.
+encoding, fetching, macOS and Windows are not traced.
 
 ## Local files and processes
 
 The history cache contains commit IDs and dates, contributor names and email
 addresses, file paths, change counts and sampled source lines in plain text.
-Portrait images and account lookup results are cached locally too. These files are
+Portrait images, account lookups and archive dates are cached locally too. These files are
 not encrypted by Codestrand. `--no-cache` disables reading and writing its caches.
 
 The cache is under `codestrand` in the operating system's user cache directory:
 `%LOCALAPPDATA%` on Windows, `~/Library/Caches` on macOS, and `$XDG_CACHE_HOME` or
 `~/.cache` on Linux. History snapshots use per-repository subdirectories;
-portrait data uses `avatars-v3`.
+portrait data uses `avatars-v3` and archive dates use `archives-v1`.
 
 Video export starts FFmpeg and sends it rendered frames through standard input.
+FFmpeg does not receive `GH_TOKEN` or `GITHUB_TOKEN`.
 Codestrand's production import and renderer do not launch Git, repository hooks,
 external diff drivers or other subprocesses.
 
@@ -1550,7 +1590,7 @@ memory. The available-memory snapshot excludes swap and container or job-specifi
 
 This describes Codestrand's own behavior. It cannot promise what a user-selected
 encoder executable does, or keep an operating system from accessing a network-mounted
-repository, cache, avatar file or output path. HTTPS avatar requests use environment
+repository, cache, avatar file or output path. HTTPS requests use environment
 proxy settings and the system certificate verifier. Operating-system services and other
 software are outside this guarantee.
 
@@ -1610,10 +1650,17 @@ An explicitly selected `--contributors` file must exist. Unknown TOML keys,
 malformed TOML and duplicate emails are errors. A missing default file is allowed.
 See the [configuration example](https://codestrand.pages.dev/contributors/).
 
-Portraits stay offline unless `--fetch-avatars` is supplied. Network errors and
+Portraits stay offline unless `--fetch github` is supplied. Network errors and
 rate limits leave coloured spheres or previously cached images available.
 `--no-cache` disables portrait reuse as well as history caching. Private GitHub
 repositories need an API token with access.
+
+## An archived repository stays or ends on the wrong day
+
+Run with `--fetch github` and a `GH_TOKEN` or `GITHUB_TOKEN`: without a token GitHub
+gives no archive date, so the repository ends after its last commit. Set `ended` in the
+[repositories file](https://codestrand.pages.dev/playback/#multiple-repositories) to choose the last visible UTC day
+yourself, inclusive, or `archived = false` to keep the repository visible.
 
 ## Report a problem
 
@@ -1657,7 +1704,8 @@ A line in a repository's `AGENTS.md` or `CLAUDE.md` points agents at the tool:
 
 > Visualise this repository's history with `codestrand preview --repository .`, or
 > export it with `codestrand export <new directory> --repository .`. Do not pass
-> `--fetch-avatars` without asking: it sends contributor lookups to GitHub.
+> `--fetch github` without asking: it sends contributor and archive lookups to
+> GitHub.
 
 ## Feeding the docs to an LLM
 

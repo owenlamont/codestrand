@@ -255,8 +255,7 @@ shown through the end of that day, inclusive: `ended = "2026-05-01"` includes al
 1 May UTC and begins ending at 00:00 UTC on 2 May. A commit after the ending in
 imported history order is an error, even when a rebased commit has an older author
 date. The error names the first offending commit and a valid ending date.
-Neither field fetches platform metadata. Without either field the repository remains
-visible.
+Without either field, or a date from GitHub, the repository remains visible.
 An ending before the selected playback interval is already complete when playback starts.
 
 The ending tile greys and fades in place, both from the start, over 2.5 playback
@@ -265,6 +264,27 @@ The glass and title fade too, so the background shows through the tile's rectang
 during the fade and until the gap has closed.
 Nothing moves until the fade completes. Neighbours then close the gap at the tile edge
 speed, so closing takes longer across a larger tile. Text fades in place.
+
+### Archive dates from GitHub
+
+`--fetch github` asks GitHub whether each repository with a github.com remote is
+archived (`origin` preferred). An archived repository then ends as if its archive day
+were `ended`: shown through that UTC day, inclusive. The file still decides:
+
+| File entry | With `--fetch github` |
+| --- | --- |
+| `ended = "YYYY-MM-DD"` | Ends on that date; GitHub is not asked |
+| `archived = false` | Never ends; GitHub is not asked |
+| `archived = true` | Ends on GitHub's date, else after the last commit |
+| Neither | Ends on GitHub's date if archived, else stays visible |
+
+GitHub gives the date only to requests with a `GH_TOKEN` or `GITHUB_TOKEN`. Without a
+token, an archived repository ends after its last commit. So does one with a commit after
+its archive day, which is reported on stderr. A repository GitHub cannot answer for
+keeps what its file says. The line starting `archives:` counts them as `unresolved`.
+
+Answers are cached for seven days, and later runs without `--fetch` reuse them at any
+age. `--no-cache` ignores them. See [what is sent](security.md#requests-to-github).
 
 ## Contributor and file lifecycles
 

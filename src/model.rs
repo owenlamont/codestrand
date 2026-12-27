@@ -192,7 +192,7 @@ pub(super) struct Unread {
 }
 
 impl Unread {
-    fn after(&self, repository: usize) -> usize {
+    pub(super) fn after(&self, repository: usize) -> usize {
         self.after.get(repository).copied().unwrap_or(0)
     }
 
@@ -980,22 +980,13 @@ impl Simulation {
         repositories: &[String],
     ) -> anyhow::Result<()> {
         let mut latest = i64::MIN;
-        let mut required = vec![i64::MIN; repositories.len()];
-        let mut first = None;
-        for (index, event) in events.iter().enumerate() {
+        let first = events.iter().enumerate().find_map(|(index, event)| {
             latest = latest.max(event.seconds);
-            required[event.repository] = latest;
-            if let Some(ending) = options
-                .repository_ends
-                .get(event.repository)
-                .copied()
-                .flatten()
-                .filter(|&ending| latest >= ending)
-            {
-                first.get_or_insert((index, event, ending));
-            }
-        }
+            let ending = (*options.repository_ends.get(event.repository)?)?;
+            (latest >= ending).then_some((index, event, ending))
+        });
         if let Some((index, event, ending)) = first {
+            let required = crate::repositories::last_dates(events, repositories.len());
             anyhow::bail!(
                 "repository '{}' has ended = '{}' UTC (inclusive), but commit {} at imported position {} falls after that ending in history order; set ended to '{}' or later, inclusive, or remove ended",
                 crate::terminal_escape(&repositories[event.repository]),
