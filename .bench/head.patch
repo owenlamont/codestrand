@@ -1,0 +1,297 @@
+diff --git a/src/layout/packing/refit/schedule.rs b/src/layout/packing/refit/schedule.rs
+index b8013d4..358a30a 100644
+--- a/src/layout/packing/refit/schedule.rs
++++ b/src/layout/packing/refit/schedule.rs
+@@ -13 +13,10 @@ use crate::{
+-use std::{ops::Range, sync::Arc, time::Duration};
++use std::{
++    cell::Cell,
++    cmp::Reverse,
++    ops::Range,
++    sync::{
++        Arc, Mutex, PoisonError,
++        atomic::{AtomicUsize, Ordering},
++    },
++    time::Duration,
++};
+@@ -135 +144,66 @@ struct Job<'a> {
+-/// Each repository's legs. Every plan uses all cores, so they run in turn.
++impl Job<'_> {
++    /// The repository's legs within `memory` bytes. `done` counts ticks planned over all
++    /// jobs.
++    fn run(
++        &self,
++        memory: u128,
++        done: &AtomicUsize,
++        report: impl Fn(usize),
++    ) -> Result<(Vec<Leg>, Stats), Error> {
++        let scratch = self.planner.scratch();
++        let planner = Planner {
++            bytes: memory.checked_sub(scratch).ok_or(Error::WorkingMemory {
++                needed: scratch,
++                limit: memory,
++            })?,
++            ..self.planner
++        };
++        let mut stats = Stats::default();
++        let counted = Cell::new(0);
++        let count = |ticks| {
++            counted.set(counted.get() + ticks);
++            report(done.fetch_add(ticks, Ordering::Relaxed) + ticks);
++        };
++        let legs = planner.plan(&mut stats, count);
++        if legs.is_ok() {
++            done.fetch_add(planner.exit - counted.get(), Ordering::Relaxed);
++        } else {
++            done.fetch_sub(counted.get(), Ordering::Relaxed);
++        }
++        Ok((legs?, stats))
++    }
++}
++
++/// The jobs that wait for a thread, and the memory left to share among `idle` threads.
++struct Queue<'a, 'j> {
++    waiting: std::vec::IntoIter<&'j Job<'a>>,
++    free: u128,
++    idle: u128,
++}
++
++impl<'a, 'j> Queue<'a, 'j> {
++    /// The next job, and the memory it may take until `finish`.
++    fn start(&mut self) -> Option<(&'j Job<'a>, u128)> {
++        let job = self.waiting.next()?;
++        let memory = self.free / self.idle;
++        self.free -= memory;
++        self.idle -= 1;
++        Some((job, memory))
++    }
++
++    fn finish(&mut self, memory: u128, kept: u128) {
++        self.free += memory - kept;
++        self.idle += 1;
++    }
++}
++
++/// How many repositories to plan at once: the search of one keeps about four threads
++/// busy, and sharing those would slow its changes towards their time limit.
++fn together() -> usize {
++    if let Ok(forced) = std::env::var("BENCH_TOGETHER") {
++        return forced.parse().unwrap();
++    }
++    (rayon::current_num_threads() / 4).max(1)
++}
++
++/// Each repository's legs, planned `together` at once.
+@@ -139,0 +214 @@ fn solve(
++    together: usize,
+@@ -143 +218 @@ fn solve(
+-    let mut stats = Stats::default();
++    let mut stats = vec![Stats::default(); width];
+@@ -145,9 +220,27 @@ fn solve(
+-    let done = std::cell::Cell::new(0);
+-    for &Job { repo, planner } in jobs {
+-        let scratch = planner.scratch();
+-        let planner = Planner {
+-            bytes: available.checked_sub(scratch).ok_or(Error::WorkingMemory {
+-                needed: scratch,
+-                limit: *available,
+-            })?,
+-            ..planner
++    let done = AtomicUsize::new(0);
++    let report = |done: usize| {
++        progress.report(Stage::DirectoryPacking, done as u64, total as u64);
++    };
++    let mut waiting: Vec<_> = jobs.iter().collect();
++    // The largest would otherwise run on alone at the end.
++    waiting.sort_by_key(|job| Reverse(job.planner.lives.len()));
++    // What does not fit in a share of the memory gets all that is left.
++    for together in [together, 1] {
++        let queue = Mutex::new(Queue {
++            waiting: std::mem::take(&mut waiting).into_iter(),
++            free: *available,
++            idle: together as u128,
++        });
++        let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
++        let work = || {
++            let mut planned = Vec::new();
++            loop {
++                let next = lock().start();
++                let Some((job, memory)) = next else {
++                    return planned;
++                };
++                let plan = job.run(memory, &done, report);
++                let kept = plan.as_ref().map_or(0, |(legs, _)| Leg::total(legs));
++                lock().finish(memory, kept);
++                planned.push((job, plan));
++            }
+@@ -155,6 +248,26 @@ fn solve(
+-        let before = done.get();
+-        let mut own = Stats::default();
+-        rows[repo] = planner.plan(&mut own, |ticks| {
+-            done.set(done.get() + ticks);
+-            progress.report(Stage::DirectoryPacking, done.get() as u64, total as u64);
+-        })?;
++        // Threads outside rayon's pool wait for their own work without taking on more, so
++        // no change is held up by another whole repository.
++        let planned: Vec<_> = std::thread::scope(|scope| {
++            let threads: Vec<_> = (0..together).map(|_| scope.spawn(work)).collect();
++            let join = |thread: std::thread::ScopedJoinHandle<'_, _>| {
++                thread
++                    .join()
++                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
++            };
++            threads.into_iter().flat_map(join).collect()
++        });
++        for (job, plan) in planned {
++            match plan {
++                Ok((legs, own)) => {
++                    *available -= Leg::total(&legs);
++                    rows[job.repo] = legs;
++                    stats[job.repo] = own;
++                }
++                Err(_) if together > 1 => waiting.push(job),
++                Err(error) => return Err(error),
++            }
++        }
++    }
++    let mut all = Stats::default();
++    for (repo, own) in stats.into_iter().enumerate() {
++        eprintln!("PROBE repo={repo} drawings={} timed={} slowest={:.2}", own.drawings, own.timed, own.slowest.as_secs_f32());
+@@ -167,3 +280 @@ fn solve(
+-        stats.include(own);
+-        done.set(before + planner.exit);
+-        *available -= Leg::total(&rows[repo]);
++        all.include(own);
+@@ -171 +282 @@ fn solve(
+-    eprintln!("directory epochs repositories={} {stats}", jobs.len());
++    eprintln!("directory epochs repositories={} {all}", jobs.len());
+@@ -259 +370,13 @@ impl Packing {
+-        let rows = solve(&jobs, width, &mut available, progress)?;
++        let rows = solve(&jobs, width, &mut available, together(), progress)?;
++        for (repo, legs) in rows.iter().enumerate() {
++            struct Sink(std::hash::DefaultHasher);
++            impl std::fmt::Write for Sink {
++                fn write_str(&mut self, s: &str) -> std::fmt::Result {
++                    std::hash::Hasher::write(&mut self.0, s.as_bytes());
++                    Ok(())
++                }
++            }
++            let mut sink = Sink(std::hash::DefaultHasher::new());
++            std::fmt::Write::write_fmt(&mut sink, format_args!("{legs:?}")).unwrap();
++            eprintln!("DIGEST {repo} {:016x}", std::hash::Hasher::finish(&sink.0));
++        }
+@@ -342,0 +466 @@ mod tests {
++    use super::super::history::Life;
+@@ -346,0 +471,81 @@ mod tests {
++    #[test]
++    fn repositories_planned_at_once_come_out_as_in_turn() {
++        const END: usize = 4_000;
++        let paths = ["a/1", "a/2", "b/1", "b/c/1"];
++        let layout = Layout::planned_paths(&paths, 0);
++        // A later repository has more of the tree arrive, so that they differ in size.
++        let lives: Vec<Vec<_>> = (0..6)
++            .map(|repo| {
++                let life = |dir, slot, from| Life {
++                    dir,
++                    slot,
++                    from,
++                    until: END,
++                };
++                let dirs = (0..layout.dirs.len()).map(|dir| life(dir, None, 0));
++                let files = (1..layout.dirs.len()).flat_map(|dir| {
++                    let late = move |k| if k == 0 { 0 } else { 1_000 + 100 * repo };
++                    (0..2 + repo).map(move |k| life(dir, Some(k), late(k)))
++                });
++                dirs.chain(files).collect()
++            })
++            .collect();
++        let tiles = [Resize {
++            start: 0,
++            tick: 0,
++            tile: Tile {
++                low: Vec2::ZERO,
++                high: Vec2::new(2.0, 1.0),
++            },
++        }];
++        let field = Field::new(&[(&tiles, END)], END);
++        let geometry = crate::theme::Theme::neon().geometry();
++        let jobs: Vec<_> = lives
++            .iter()
++            .enumerate()
++            .map(|(repo, lives)| Job {
++                repo,
++                planner: Planner {
++                    layout: &layout,
++                    lives,
++                    tiles: &tiles,
++                    field: &field,
++                    target: Target::new(
++                        tiles[0].tile,
++                        false,
++                        geometry,
++                        geometry.file_max.y,
++                    ),
++                    end: END,
++                    exit: END,
++                    limit: None,
++                    search: Search::default(),
++                    bytes: 0,
++                },
++            })
++            .collect();
++        let planned = |together, mut memory: u128| {
++            let all = memory;
++            let quiet = Progress::default();
++            let rows = solve(&jobs, jobs.len(), &mut memory, together, &quiet)?;
++            let kept: u128 = rows.iter().map(|legs| Leg::total(legs)).sum();
++            assert_eq!(all - memory, kept);
++            Ok::<_, Error>(format!("{rows:?}"))
++        };
++        let in_turn = planned(1, 1 << 40).unwrap();
++        assert!(in_turn.contains("flights: Some"), "nothing moves");
++        let scratch = jobs.iter().map(|job| job.planner.scratch()).max().unwrap();
++        // The second leaves no room to share.
++        for memory in [1 << 40, scratch + (1 << 20)] {
++            for together in [2, 4] {
++                let rows = planned(together, memory).unwrap();
++                assert!(
++                    rows == in_turn,
++                    "{together} at once in {memory} bytes differ"
++                );
++            }
++        }
++        let refused = planned(4, scratch - 1);
++        assert!(matches!(refused, Err(Error::WorkingMemory { .. })));
++    }
++
+diff --git a/src/main.rs b/src/main.rs
+index f2e08a9..b3d6e9f 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -31,0 +32 @@ mod model;
++mod probe;
+diff --git a/src/model.rs b/src/model.rs
+index a9acae4..95b773d 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -1565,0 +1566 @@ impl Simulation {
++        let mut probe = crate::probe::start();
+@@ -1583,0 +1585 @@ impl Simulation {
++        probe.lap(&format!("stage=replay ticks={ticks}"));
+@@ -1585,0 +1588 @@ impl Simulation {
++        probe.lap("stage=tiles");
+@@ -1595,0 +1599 @@ impl Simulation {
++        probe.lap(&format!("stage=second_replay moved={moved}"));
+@@ -1614,0 +1619 @@ impl Simulation {
++        probe.lap("stage=arrange");
+diff --git a/src/probe.rs b/src/probe.rs
+new file mode 100644
+index 0000000..c8ffff7
+--- /dev/null
++++ b/src/probe.rs
+@@ -0,0 +1,5 @@
++use std::time::Instant;
++pub(crate) struct Probe(Instant,u64);
++fn cpu()->u64{let pid=sysinfo::get_current_pid().unwrap();let mut s=sysinfo::System::new().unwrap();s.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]),false);s.process(pid).unwrap().accumulated_cpu_time()}
++pub(crate) fn start()->Probe{Probe(Instant::now(),cpu())}
++impl Probe{pub(crate) fn lap(&mut self,label:&str){let c=cpu();let w=self.0.elapsed().as_secs_f64();eprintln!("PROBE {label} wall={w:.3} cpu={:.3}",(c-self.1) as f64/1e3);*self=start();}}

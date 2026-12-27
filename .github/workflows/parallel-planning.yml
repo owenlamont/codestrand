@@ -11,10 +11,30 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  build:
-    name: Build the measured planner
+  test:
+    name: Test the change
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare the runner
+        run: bash .bench/setup.sh
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960  # v2.90.13
+        with:
+          tool: cargo-nextest
+      - name: Test
+        run: |
+          git apply --unidiff-zero .bench/solve.patch
+          cargo nextest run --locked --bin codestrand refit
+
+  build:
+    name: Build both planners
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -24,10 +44,16 @@ jobs:
         run: bash .bench/setup.sh
       - name: Build
         run: |
+          mkdir "$RUNNER_TEMP/program"
           git apply --unidiff-zero .bench/probe.patch
           cargo build --locked --profile fast
-          tar -czf "$RUNNER_TEMP/program.tar.gz" -C target/fast codestrand
-      - name: Upload the program
+          cp target/fast/codestrand "$RUNNER_TEMP/program/codestrand-base"
+          git apply --unidiff-zero -R .bench/probe.patch
+          git apply --unidiff-zero .bench/head.patch
+          cargo build --locked --profile fast
+          cp target/fast/codestrand "$RUNNER_TEMP/program/codestrand-head"
+          tar -czf "$RUNNER_TEMP/program.tar.gz" -C "$RUNNER_TEMP/program" .
+      - name: Upload the programs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: program
@@ -37,17 +63,32 @@ jobs:
     name: Arrange ${{ matrix.name }}
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: all, capture: all }
-          - name: eleven
+          - name: limited, upwards
+            capture: toga,colosseum,ouroboros,voc,rubicon-objc,cricket,batavia
+            variants: base,1,2,4
+            limit: 5
+          - name: limited, downwards
+            capture: toga,colosseum,ouroboros,voc,rubicon-objc,cricket,batavia
+            variants: 4,2,1,base
+            limit: 5
+          - name: unlimited, larger
+            capture: briefcase,voc,batavia,rubicon-objc,cricket,yorkshire4,mobile-forge
+            variants: base,1,2,4
+            limit: 600
+          - name: unlimited, smaller
             capture: >-
-              toga,briefcase,voc,rubicon-objc,batavia,beeware-tutorial,beeware,travertino,toga-chart,gbulb,beeware-docs-tools
+              beeware,beeware-tutorial,beeware.github.io,toga-chart,travertino,gbulb,podium,galley,rubicon-java,website,beeware-docs-tools,briefcase-template
+            variants: base,1,2,4
+            limit: 600
     env:
       CAPTURE: ${{ matrix.capture }}
+      VARIANTS: ${{ matrix.variants }}
+      LIMIT: ${{ matrix.limit }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -55,7 +96,7 @@ jobs:
           persist-credentials: false
       - name: Prepare the runner
         run: bash .bench/setup.sh
-      - name: Download the program
+      - name: Download the programs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: program
@@ -63,11 +104,11 @@ jobs:
       - name: Arrange
         run: |
           tar -xzf "$RUNNER_TEMP/program.tar.gz" -C "$RUNNER_TEMP"
-          python3 -u .bench/measure.py "$CAPTURE" "$RUNNER_TEMP/codestrand" \
-            "$RUNNER_TEMP" 3300
-      - name: Upload the log
+          python3 -u .bench/measure.py "$CAPTURE" "$VARIANTS" "$RUNNER_TEMP" \
+            --max-planning-time "$LIMIT"
+      - name: Upload the logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: log-${{ matrix.name }}
-          path: ${{ runner.temp }}/measure.err
+          name: logs-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/logs
