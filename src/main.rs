@@ -258,7 +258,7 @@ struct Source {
     /// Contributor TOML file; defaults to the Codestrand user configuration directory.
     #[arg(long)]
     contributors: Option<PathBuf>,
-    /// Services to fetch from before playback; github supplies contributor avatars and repository archive dates.
+    /// Services to fetch from before playback; github supplies contributor avatars and which repositories are archived.
     #[arg(long, value_enum, value_delimiter = ',', value_name = "SERVICE")]
     fetch: Vec<FetchService>,
     /// Begin at the first commit on or after this UTC date, inclusive, from the tree before it.
@@ -600,7 +600,7 @@ impl Source {
             range.clone(),
         );
         let (repository_ends, repository_archived) =
-            archives::endings(&repositories, &archives, &events, &unread)?;
+            archives::endings(&repositories, &archives)?;
         let names: Vec<_> = repositories
             .iter()
             .map(repositories::Repository::name)
