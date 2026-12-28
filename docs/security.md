@@ -5,11 +5,11 @@ and rendering run locally; repositories are not uploaded. Fetching is opt-in.
 
 ## Requests to GitHub
 
-`--fetch github` enables HTTPS requests for selected contributors and for the archive
-date of each repository. Requests can disclose:
+`--fetch github` enables HTTPS requests for selected contributors and for whether
+each repository is archived. Requests can disclose:
 
 - The owner and name of each repository with a github.com remote to `api.github.com`, to
-  find whether and when it was archived. Repositories whose file entry sets `ended` or
+  find whether it is archived. Repositories whose file entry sets `ended` or
   `archived = false` are not looked up this way.
 - A GitHub repository's owner and name and a commit hash to `api.github.com`, to find
   the matching account. GitHub avatar servers receive the account name or numeric ID.
@@ -52,15 +52,15 @@ encoding, fetching, macOS and Windows are not traced.
 
 ## Local files and processes
 
-The history cache contains commit IDs and dates, contributor names and email
-addresses, file paths, change counts and sampled source lines in plain text.
-Portrait images, account lookups and archive dates are cached locally too. These files are
-not encrypted by Codestrand. `--no-cache` disables reading and writing its caches.
+The history cache contains commit IDs and dates, contributor names and email addresses,
+file paths, change counts and sampled source lines in plain text. Portrait images,
+account lookups and archive states are cached locally too. These files are not encrypted
+by Codestrand. `--no-cache` disables reading and writing its caches.
 
 The cache is under `codestrand` in the operating system's user cache directory:
 `%LOCALAPPDATA%` on Windows, `~/Library/Caches` on macOS, and `$XDG_CACHE_HOME` or
 `~/.cache` on Linux. History snapshots use per-repository subdirectories;
-portrait data uses `avatars-v3` and archive dates use `archives-v1`.
+portrait data uses `avatars-v3` and archive states use `archives-v1`.
 
 Video export starts FFmpeg and sends it rendered frames through standard input.
 FFmpeg does not receive `GH_TOKEN` or `GITHUB_TOKEN`.
