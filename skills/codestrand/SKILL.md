@@ -33,8 +33,8 @@ lists crates.io and release ZIPs too.
 
 Nothing, by default: import, planning and rendering run locally and nothing is
 uploaded. `--fetch github` is the only option that makes network requests, to find
-contributor portraits, the GitHub accounts behind commit emails and when repositories
-were archived. It can send:
+contributor portraits, the GitHub accounts behind commit emails and which
+repositories are archived. It can send:
 
 - each repository's GitHub owner and name, and commit hashes, to `api.github.com`,
   authenticated with `GH_TOKEN` or `GITHUB_TOKEN` when set;
@@ -45,10 +45,10 @@ It never sends an email address, email hash or author name.
 
 Codestrand adds no source paths, contents or diffs to these requests; a configured URL
 carries whatever its author put in it. Do not add `--fetch github` unless the user asked
-for portraits or archive dates; for a private or work repository, ask first. The history
-cache in the user cache directory holds author names, emails, paths and sampled source
-lines in plain text; `--no-cache` skips reading and writing it. Video export starts the
-local FFmpeg executable.
+for portraits or archived repositories; for a private or work repository, ask first. The
+history cache in the user cache directory holds author names, emails, paths and sampled
+source lines in plain text; `--no-cache` skips reading and writing it. Video export
+starts the local FFmpeg executable.
 
 ## Inspect
 
@@ -126,8 +126,8 @@ path = "../second"
 archived = true # ends after its last commit
 ```
 
-With `--fetch github`, an archived repository ends on the UTC day GitHub archived it,
-inclusive; `ended = "YYYY-MM-DD"` or `archived = false` in the file overrides that.
+With `--fetch github`, a repository archived on GitHub also ends after its last commit;
+`ended = "YYYY-MM-DD"` or `archived = false` in the file overrides that.
 
 ```sh
 codestrand preview --repositories-file repositories.toml

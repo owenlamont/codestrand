@@ -128,8 +128,8 @@ Playback time drives crowd scaling and placement, so export speed does not chang
 
 Preview and export stay offline by default: local overrides and cached portraits are
 used, with the coloured sphere as the fallback. Add `--fetch github` to either command
-to opt in to requests to GitHub before playback starts. The option also looks up when
-[archived repositories](playback.md#archive-dates-from-github) ended. Export never
+to opt in to requests to GitHub before playback starts. The option also checks which
+[repositories are archived](playback.md#archived-repositories-on-github). Export never
 fetches during frame capture.
 
 ```sh
