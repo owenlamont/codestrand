@@ -145,10 +145,8 @@ impl Branches<'_> {
         }
         let tree = Topology::new(self.children);
         // What is found as the time runs out is worth a check that takes a little longer.
-        let checked = self
-            .deadline
-            .zip(self.limit)
-            .map(|(end, limit)| end + limit);
+        let checked =
+            |end: Option<Instant>| end.zip(self.limit).map(|(end, more)| end + more);
         let certified = |found: &Arrangement, deadline| {
             let sites: Vec<_> = found.points.iter().map(|p| p.as_dvec2()).collect();
             tree.certified(&sites, deadline)
@@ -167,7 +165,8 @@ impl Branches<'_> {
                     && !matches!(start, Start::Rows)
                     && !expired(self.deadline);
                 let found = found.unwrap_or_default().into_iter();
-                let found = found.filter(|found| certified(found, checked));
+                let found =
+                    found.filter(|found| certified(found, checked(self.deadline)));
                 (finished, found.collect::<Vec<_>>())
             });
             let batch: Vec<_> = batch.collect();
@@ -186,18 +185,18 @@ impl Branches<'_> {
         }
         if !finished && self.affordable() {
             let late = Branches {
-                deadline: None,
+                deadline: self.limit.map(|limit| Instant::now() + limit),
                 ..*self
             };
             let found = late.started(&tree, Start::Root, held, &best, 0);
-            let found = found.expect("a start without a deadline").into_iter();
-            best.extend(found.filter(|found| certified(found, late.deadline)));
+            let found = found.unwrap_or_default().into_iter();
+            best.extend(found.filter(|found| certified(found, checked(late.deadline))));
             sorted(&mut best);
         }
         best
     }
 
-    /// Whether a start should take no longer than the limit on a machine that is free.
+    /// Whether one more start is likely to finish within the limit.
     fn affordable(&self) -> bool {
         self.limit.is_some_and(|limit| {
             let files = self.counts.iter().sum();
@@ -782,7 +781,7 @@ mod tests {
         const MANY: usize = 10_000;
         let shapes: [(Vec<usize>, usize); 7] = [
             (Vec::new(), 100_000),
-            (vec![0], 50_000),
+            (vec![0], 500_000),
             ((0..MANY).collect(), 1),
             (vec![0; MANY], 1),
             ((0..MANY).map(|i| i / 100).collect(), 3),
