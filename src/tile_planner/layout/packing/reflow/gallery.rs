@@ -371,9 +371,7 @@ fn goal_scenarios() -> Vec<Scenario> {
 }
 
 fn admission_scenarios() -> Vec<Scenario> {
-    use Transition::{
-        CrossColumnInsert, ParallelSwaps, ShareResize, Transfer, WithinColumnSwap,
-    };
+    use Transition::{CrossColumnInsert, ParallelSwaps, Transfer, WithinColumnSwap};
     let busy = |first: &[f32], counts: &[f32], last_commit: usize| {
         let mut rows = vec![counts.to_vec(); HOLD_TICKS];
         rows[0] = first.to_vec();
@@ -404,11 +402,12 @@ fn admission_scenarios() -> Vec<Scenario> {
         ),
         busy(&[30.0, 6.0, 5.0], &[10.0, 12.0, 11.0], 291)
             .named(
-                "wide-right-fixed-when-quiet",
-                "Wide right column fixed when quiet",
-                "B and C grow until their column is wider than A's, but the fix moves A, which \
-                 is receiving commits; it starts the tick A's last rays land.",
-                &[CrossColumnInsert, ShareResize, Transfer],
+                "wide-right-fixed-around-a-busy-tile",
+                "Wide right column fixed around a busy tile",
+                "B and C grow until their column is wider than A's. B joins A's column at once, \
+                 since A only resizes and keeps receiving commits; A crosses the seam the \
+                 tick its last rays land.",
+                &[CrossColumnInsert, Transfer],
             ),
     ]
 }

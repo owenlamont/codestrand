@@ -12,6 +12,9 @@ mod endpoint;
 #[path = "reflow/events.rs"]
 mod events;
 #[cfg(test)]
+#[path = "reflow/fair_shares.rs"]
+mod fair_shares;
+#[cfg(test)]
 #[path = "reflow/gallery.rs"]
 mod gallery;
 #[path = "reflow/geometry.rs"]

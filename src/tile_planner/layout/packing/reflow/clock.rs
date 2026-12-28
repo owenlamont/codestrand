@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::{Event, Sequence};
+use super::{CastPolicy, Event, Sequence};
 use crate::tile_planner::{Pacing, Service, Services, Timeline};
 
 pub(super) struct Clock<'a> {
@@ -103,12 +103,8 @@ impl<'a> Clock<'a> {
 
     /// Start a move behind an unrelated cast. Staying within a single repository
     /// visit avoids a gap while the contributor departs for a different tile.
-    pub fn service_window(
-        &self,
-        earliest: usize,
-        sequence: &Sequence,
-        latest: usize,
-    ) -> Option<usize> {
+    pub fn service_window(&self, event: &Event, latest: usize) -> Option<usize> {
+        let earliest = event.start;
         let pending = &self.services[self.cursor.saturating_sub(1)..];
         let end = pending.partition_point(|service| service.tick <= latest);
         let pending = &pending[..end];
@@ -121,11 +117,11 @@ impl<'a> Clock<'a> {
             .peekable();
         let mut touched = pending
             .iter()
-            .filter(|service| sequence.touches(service.repository))
+            .filter(|service| event.reserves(service.repository))
             .peekable();
         let mut clear_at = earliest;
         while let Some(visit) = visits.next() {
-            if sequence.touches(visit[0].repository) {
+            if event.reserves(visit[0].repository) {
                 continue;
             }
             let limit = visits
@@ -137,7 +133,7 @@ impl<'a> Clock<'a> {
                 // The presentation clock includes travel before this commit when
                 // mapping the tick immediately after service to the displayed move.
                 let start = cast.tick + self.padding + 1;
-                let end = start + sequence.ticks;
+                let end = start + event.sequence.ticks;
                 if end > limit {
                     break;
                 }
@@ -283,7 +279,7 @@ impl<'a> Clock<'a> {
         &self,
         sequence: &Sequence,
         earliest: usize,
-        archive_in_place: bool,
+        casts: CastPolicy,
     ) -> usize {
         if sequence.resizes_in_place() {
             return earliest;
@@ -297,7 +293,8 @@ impl<'a> Clock<'a> {
                     .iter()
                     .enumerate()
                     .filter_map(move |(local, &id)| {
-                        (!archive_in_place || sequence.touches_closure(motion, local))
+                        casts
+                            .reserves(sequence, motion, local)
                             .then_some(self.landings[id])
                     })
             })

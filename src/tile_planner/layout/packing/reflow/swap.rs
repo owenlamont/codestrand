@@ -113,7 +113,6 @@ enum Lone {
 }
 
 impl Lone {
-    #[cfg(test)]
     fn guest(&self) -> usize {
         match self {
             Self::Transfer(lone) => lone.guest,
@@ -230,7 +229,6 @@ struct Retarget {
 }
 
 impl Swap {
-    #[cfg(test)]
     pub(super) fn relocates(&self, id: usize) -> bool {
         self.pairs().any(|pair| pair.contains(&id))
             || self.lone.as_ref().is_some_and(|lone| lone.guest() == id)
