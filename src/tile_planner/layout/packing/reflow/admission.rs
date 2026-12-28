@@ -30,7 +30,6 @@ pub(super) struct Attempt<'a, 'services> {
 #[cfg(test)]
 thread_local! {
     pub(super) static LIFECYCLE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static EXTRA_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Plans on this thread with births, archives and share changes only, never a
@@ -58,9 +57,6 @@ struct Opportunity {
     step: Option<Event>,
     retry: usize,
 }
-
-// Bound the work spent looking for an immediate move once a safe retry exists.
-const EXTRA_MOVE_ATTEMPTS: usize = 12;
 
 pub(super) struct Debt {
     pub forecast: super::overdue::Forecast,
@@ -226,13 +222,14 @@ impl Attempt<'_, '_> {
         reorders: bool,
     ) -> Event {
         let lag = self.space.motion.max_reorder_lag;
-        let resize = sequence.resizes_in_place();
         let casts = if lag != u32::MAX {
             CastPolicy::Reserve
-        } else if resize {
-            CastPolicy::ResizeInPlace
         } else if sequence.closes_in_place() {
             CastPolicy::ArchiveInPlace
+        } else if sequence.before.same_membership(&sequence.after)
+            || sequence.resizes_in_place()
+        {
+            CastPolicy::InPlace
         } else {
             CastPolicy::Reserve
         };
@@ -246,8 +243,7 @@ impl Attempt<'_, '_> {
         let start = after_archive_fade(
             &sequence,
             self.events,
-            self.clock
-                .drain(&sequence, earliest, casts == CastPolicy::ArchiveInPlace),
+            self.clock.drain(&sequence, earliest, casts),
         );
         let mut event = Event::scheduled(
             self.ready,
@@ -478,36 +474,38 @@ impl Attempt<'_, '_> {
         let mut ranks = CountRanks::new(&present, counts);
         let before = ranks.distances(&present);
         let order = Target::new(self.target);
-        let tie_break = |slots: &Slots| {
-            let (outside, within, snake) = order.disorder(slots);
-            if unlimited {
-                (outside, snake, within)
+        // Tiles head for their goal columns first, the largest leading: a big tile can't
+        // reach its share of the field while its column is too deep.
+        let disorder = |slots: &Slots, distances| {
+            let (_, within, snake) = order.disorder(slots);
+            let ties = if unlimited {
+                (snake, within)
             } else {
-                (outside, within, snake)
-            }
+                (within, snake)
+            };
+            (order.column_distances(slots), distances, ties)
         };
-        let disorder = tie_break(&present);
+        let now = disorder(&present, before.clone());
         let mut candidates = Vec::new();
         let mut flat = Vec::new();
         for action in present.discretionary_actions(&goal, self.current) {
             let undo = present.apply_mut(action, &mut flat);
             let distances = ranks.distances(&present);
             if distances <= before {
-                let score = tie_break(&present);
-                if distances < before || score < disorder {
-                    candidates.push((distances, score, Some(action)));
+                let score = disorder(&present, distances);
+                if score < now {
+                    candidates.push((score, Some(action)));
                 }
             }
             present.apply_mut(undo, &mut flat);
         }
         // A width-constrained endpoint can still miss a count rank.
         if route.is_some() && target <= before {
-            candidates.push((target, (0, 0, 0), None));
+            candidates.push(((Vec::new(), target, (0, 0)), None));
         }
         candidates.sort_unstable();
         let mut deferred = None;
-        let mut extra = 0;
-        'candidates: for (_, _, action) in candidates {
+        'candidates: for (_, action) in candidates {
             let Some(action) = action else {
                 let choice = route.take().expect("ranked route was admitted");
                 if !unlimited || choice.step.is_some() {
@@ -516,18 +514,6 @@ impl Attempt<'_, '_> {
                 deferred.get_or_insert(choice);
                 continue;
             };
-            if deferred.is_some() {
-                if extra == EXTRA_MOVE_ATTEMPTS {
-                    eprintln!(
-                        "tile pacing event={} decision=retry-independent-move limit=extra-moves attempts={extra}",
-                        self.ready
-                    );
-                    break;
-                }
-                extra += 1;
-                #[cfg(test)]
-                EXTRA_PROBES.set(EXTRA_PROBES.get() + 1);
-            }
             for shares in [Some(counts), None] {
                 if budget
                     .deadline
@@ -678,9 +664,7 @@ impl Attempt<'_, '_> {
         let delays = |event: &Event| self.clock.cost(event).0 > 0;
         let limit = latest + (self.arrived - self.ready);
         if !can_pause && (delays(&event) || event.motion_end() > limit) {
-            let start =
-                self.clock
-                    .service_window(event.start, &event.sequence, latest)?;
+            let start = self.clock.service_window(&event, latest)?;
             event.end += start - event.start;
             event.start = start;
             if delays(&event) {
@@ -909,8 +893,7 @@ impl Decision {
 mod tests {
     use super::super::endpoint;
     use super::{
-        Attempt, Budget, Clock, Debt, Decision, EXTRA_PROBES, Layout, Opportunity,
-        Space,
+        Attempt, Budget, Clock, Debt, Decision, Layout, Opportunity, Slots, Space,
     };
     use crate::tile_planner::{Service, Services, Timeline};
 
@@ -976,26 +959,37 @@ mod tests {
         )
     }
 
+    fn columns(layout: &Layout) -> Vec<Vec<usize>> {
+        Slots::from_layout(layout).0
+    }
+
     #[test]
-    fn six_busy_tiles_bound_the_search_after_a_safe_retry_to_twelve_probes() {
+    fn two_idle_tiles_swap_columns_while_six_busy_ones_resize() {
         let opening = [30.0, 29.0, 28.0, 27.0, 26.0, 25.0, 24.0, 23.0];
         let mut next = opening;
         next.reverse();
-        EXTRA_PROBES.set(0);
         let choice = during_casts(opening, next, &[0, 1, 2, 5, 6, 7], 1000).unwrap();
-        assert_eq!(EXTRA_PROBES.get(), 12);
-        assert!(choice.step.is_none());
-        assert_eq!(choice.retry, 108);
+        let event = choice.step.unwrap();
+        assert_eq!(event.start, 20);
+        assert_eq!(columns(&event.sequence.after), [[0, 1, 2, 4], [3, 5, 6, 7]]);
     }
 
     const TWO_PAIRS: [f32; 4] = [13.0, 12.0, 11.0, 10.0];
     const SHIFT_RIGHT: [f32; 4] = [20.0, 1.0, 8.0, 2.0];
 
     #[test]
-    fn second_place_can_improve_while_first_place_is_busy() {
-        let choice = during_casts(TWO_PAIRS, SHIFT_RIGHT, &[0], 100).unwrap();
-        let after = choice.step.unwrap().sequence.after;
-        assert_eq!(after.order().collect::<Vec<_>>(), [0, 2, 1, 3]);
+    fn a_tile_leaves_a_crowded_column_past_a_busy_neighbour() {
+        let grown_below = [13.0, 10.0, 11.0, 12.0];
+        for (next, busy) in [
+            (SHIFT_RIGHT, 0),
+            (grown_below, 0),
+            ([20.0, 8.0, 1.0, 2.0], 3),
+        ] {
+            let choice = during_casts(TWO_PAIRS, next, &[busy], 100).unwrap();
+            let event = choice.step.unwrap();
+            assert_eq!(event.start, 20);
+            assert_eq!(columns(&event.sequence.after), [vec![0], vec![1, 2, 3]]);
+        }
     }
 
     /// Resizing with the swap needs the busy first tile, but the swap alone does not.
@@ -1012,28 +1006,11 @@ mod tests {
     }
 
     #[test]
-    fn a_lower_pair_cannot_displace_a_correct_higher_rank() {
-        let next = [20.0, 8.0, 1.0, 2.0];
-        assert!(during_casts(TWO_PAIRS, next, &[3], 100).is_none());
-    }
-
-    #[test]
-    fn an_immediate_rank_gain_beats_a_later_column_correction() {
+    fn a_longer_window_lands_the_tile_in_its_final_row() {
         let choice = during_casts(TWO_PAIRS, SHIFT_RIGHT, &[0], 1000).unwrap();
         let event = choice.step.unwrap();
         assert_eq!(event.start, 20);
-        assert_eq!(
-            event.sequence.after.order().collect::<Vec<_>>(),
-            [0, 2, 1, 3]
-        );
-    }
-
-    #[test]
-    fn the_highest_misplaced_rank_beats_correcting_a_lower_pair() {
-        let next = [13.0, 10.0, 11.0, 12.0];
-        let choice = during_casts(TWO_PAIRS, next, &[0], 100).unwrap();
-        let after = choice.step.unwrap().sequence.after;
-        assert_eq!(after.order().collect::<Vec<_>>(), [0, 1, 3, 2]);
+        assert_eq!(columns(&event.sequence.after), [vec![0], vec![2, 3, 1]]);
     }
 
     #[test]

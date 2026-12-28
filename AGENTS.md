@@ -168,43 +168,46 @@ stay hard. No tile appears before its displayed birth begins.
 
 Tiles change place only by swap, transfer or insert; births, archives and share changes
 resize them. Every swap lands both tiles directly in their final cells. A share change
-that follows a swap, slide or insert rides along with it: the moving tiles land in
-their resized cells while the other tiles resize alongside. Two tiles sharing a column
-seam swap as a liquid: each head shrinks only to pass, crosses into its own lane and
-grows into the other cell, never shrinking once grown.
-When the shared edge is shorter than both heads plus gutters, the rows align first.
-Crossed rows at one seam swap together. A transfer slides its tile whole across the
-seam; the neighbour behind fills in and the next column's end tile gives way. A column
-opens or closes by pivoting its end tile. Each move kind has one fixed duration,
-divided by `--tile-motion-speed`; at default, in ticks: resize 16, birth or archive
-closure 20, transfer 48, swap or pivot 60, insert 72, liquid swap 80. Phases split
-it by travel. History advances during motion. The first
+that follows a swap, slide or insert rides along with it: the moving tiles land in their
+resized cells while the other tiles resize alongside. Two tiles sharing a column seam
+swap as a liquid: each head shrinks only to pass, crosses into its own lane and grows
+into the other cell, never shrinking once grown. When the shared edge is shorter than
+both heads plus gutters, the rows align first. Crossed rows at one seam swap together. A
+transfer slides its tile whole across the seam; the neighbour behind fills in and the
+next column's end tile gives way. A column opens or closes by pivoting its end tile.
+Each move kind has one fixed duration, divided by `--tile-motion-speed`; at default, in
+ticks: resize 16, birth or archive closure 20, transfer 48, swap or pivot 60, insert 72,
+liquid swap 80. Phases split it by travel. History advances during motion. The first
 commit needing a moving tile waits for it. Rays can land while a tile resizes in place
-or another tile is born by resizing. Rays land before a swap, transfer or insert. At
-lower lag settings affected rays also land before an archive fades. At maximum lag, an
-archive reserves its swept area and adjacent tiles while distant survivors can serve
-commits. A settled order holds for at least `--min-tile-order-hold` seconds (default 3,
-0 disables the hold). With positive lag, births, archive closures and share changes
-can use that hold when they only resize tiles. A discretionary move that touches a
-departing tile must land by the start of its fade. Other tiles can move during the fade.
-At maximum lag, existing tiles can also start a cast during an in-place resize.
-With no pause budget, a discretionary reorder may start at once or during service
-to unaffected repositories only when it delays no commit. When a commit would start
-later than in the lifecycle-only schedule, retry with moves held for 600 then 1,200
-ticks before it. If neither helps, the sorted order itself causes the wait, such as a
-busy tile beside an archive: keep the order, accept the wait and log it. Plan around
-at most 16 late commits. A budget of at least one tick disables the comparison with the
-lifecycle-only schedule and bounds only the pause per overdue move. At finite lag, check
-the hold and any resize it postpones before admitting the move.
+or another tile is born by resizing. Rays land on a tile before it changes place. At
+maximum lag, tiles that only resize around a swap, transfer or insert keep taking rays,
+so a busy tile never holds up its neighbours. At lower lag settings every affected ray
+lands first, before an archive fades too. At maximum lag, an archive reserves its swept
+area and adjacent tiles while distant survivors can serve commits. A settled order holds
+for at least `--min-tile-order-hold` seconds (default 3, 0 disables the hold). With
+positive lag, births, archive closures and share changes can use that hold when they
+only resize tiles. A discretionary move that touches a departing tile must land by the
+start of its fade. Other tiles can move during the fade. At maximum lag, existing tiles
+can also start a cast during an in-place resize. With no pause budget, a discretionary
+reorder may start at once or during service to unaffected repositories only when it
+delays no commit. When a commit would start later than in the lifecycle-only schedule,
+retry with moves held for 600 then 1,200 ticks before it. If neither helps, the sorted
+order itself causes the wait, such as a busy tile beside an archive: keep the order,
+accept the wait and log it. Plan around at most 16 late commits. A budget of at least
+one tick disables the comparison with the lifecycle-only schedule and bounds only the
+pause per overdue move. At finite lag, check the hold and any resize it postpones before
+admitting the move.
 
-Discretionary moves include swaps across a shared column seam even when the tiles
-are not consecutive along the snake. Compare moves and whole routes by target rank,
-largest count first. At the first difference prefer the shorter distance to the
-range of ranks tied on count. Protect higher ranks already in place. A gain can
-push lower ranks out of their target columns. Break ties by column and inversion
-counts, then action order. At maximum lag try immediate gains before a later retry.
-When column widths prevent exact count order, keep the whole route as a fallback
-if no better move or retry fits.
+Discretionary moves include swaps across a shared column seam even when the tiles are
+not consecutive along the snake. The target is the best layout for the current counts.
+Compare moves by how many columns each tile is from its target column, largest tile
+first, so a tile that has outgrown its column gets room. Then compare moves and whole
+routes by target rank, largest count first. At the first difference prefer the shorter
+distance to the range of ranks tied on count. Protect higher ranks already in place. A
+gain can push lower ranks out of their target columns. Break ties by inversion counts,
+then action order. At maximum lag try immediate gains before a later retry. When column
+widths prevent exact count order, keep the whole route as a fallback if no better move
+or retry fits.
 
 During motion, content and title stay in a head that keeps the minimum side; tails are
 plain tile background.

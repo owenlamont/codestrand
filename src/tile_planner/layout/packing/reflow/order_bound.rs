@@ -64,6 +64,18 @@ impl Target {
         self.ranks.get(id).copied().flatten()
     }
 
+    /// How many columns each surviving tile is from its goal, in goal order, so the
+    /// largest comes first.
+    pub(super) fn column_distances(&self, slots: &Slots) -> Vec<usize> {
+        let mut distances = vec![0; self.count];
+        for (column, members) in slots.0.iter().enumerate() {
+            for (rank, goal) in members.iter().filter_map(|&id| self.position(id)) {
+                distances[rank] = column.abs_diff(goal);
+            }
+        }
+        distances
+    }
+
     /// Among surviving tiles, count wrong columns, reversed pairs sharing a column
     /// in both layouts and all reversed pairs along the snake.
     pub(super) fn disorder(&self, slots: &Slots) -> (usize, usize, usize) {
