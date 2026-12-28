@@ -8,7 +8,8 @@ All notable changes to Codestrand are documented here, following
 ### Added
 
 - Tiles can reorder by size as repositories grow, by swapping, moving between columns
-  or inserting into a new place. Commits that don't need a moving tile keep playing.
+  or inserting into a new place. Commits that don't need a moving tile can keep
+  playing.
   By default a tile can wait indefinitely for a move that delays no commit.
   `--max-reorder-lag`, `--min-tile-order-hold`, `--overdue-tile-commits`,
   `--min-stable-rank-commits`, `--max-overdue-tile-pause` and `--tile-motion-speed`
