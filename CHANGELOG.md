@@ -3,7 +3,7 @@
 All notable changes to Codestrand are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## v0.4.0 - 2026-12-27
+## v0.4.0 - 2026-12-28
 
 ### Added
 
