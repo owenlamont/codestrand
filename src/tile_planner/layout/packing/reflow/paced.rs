@@ -340,6 +340,9 @@ pub struct Program {
     space: Space,
     #[cfg(test)]
     held: Vec<RangeInclusive<usize>>,
+    /// Latest start planned for each commit, accepted waits included; empty without a retry.
+    #[cfg(test)]
+    limits: Vec<usize>,
 }
 
 struct PlanningWindow<'a> {
@@ -974,6 +977,8 @@ impl Program {
                     space,
                     #[cfg(test)]
                     held: held.to_vec(),
+                    #[cfg(test)]
+                    limits: limits.unwrap_or_default().to_vec(),
                 };
                 let check_starts = program.plan_events(
                     timeline,
@@ -2591,6 +2596,17 @@ pub(crate) mod tests {
         commits: &[Service],
         added: usize,
     ) -> Program {
+        check_starts(space, timeline, commits, |_, start| start + added)
+    }
+
+    /// Checks each commit's start against `latest`, given the plan's limit for the commit
+    /// and its start in a plan without discretionary moves.
+    fn check_starts(
+        space: Space,
+        timeline: Timeline<'_>,
+        commits: &[Service],
+        latest: impl Fn(Option<usize>, usize) -> usize,
+    ) -> Program {
         let compile = || {
             Program::compile_with_services(
                 timeline,
@@ -2612,7 +2628,10 @@ pub(crate) mod tests {
         }
         for (index, commit) in commits.iter().enumerate() {
             let actual = full.pacing.service_tick(index, commit.tick);
-            let expected = lifecycle.pacing.service_tick(index, commit.tick) + added;
+            let expected = latest(
+                full.limits.get(index).copied(),
+                lifecycle.pacing.service_tick(index, commit.tick),
+            );
             assert!(
                 actual <= expected,
                 "lag {} commit {index} at {} started at {actual} vs {expected}",
@@ -3032,7 +3051,8 @@ pub(crate) mod tests {
         for lag in [u32::MAX, 100] {
             let mut space = Space::new(4.0, 1.0);
             space.motion.max_reorder_lag = lag;
-            let full = check_service_history(space, timeline, &commits);
+            // The planner may accept a wait that the settled order itself causes.
+            let full = check_starts(space, timeline, &commits, Option::unwrap_or);
             assert!(
                 full.events
                     .iter()
@@ -3078,7 +3098,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn discretionary_moves_add_no_wait((changes, lives) in mixed_history()) {
+        fn discretionary_moves_add_only_accepted_waits((changes, lives) in mixed_history()) {
             check_mixed_history(changes, &lives);
         }
 

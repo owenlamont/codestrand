@@ -1006,6 +1006,12 @@ mod tests {
     }
 
     #[test]
+    fn a_small_tile_cannot_push_the_largest_down_the_ranks() {
+        let next = [8.0, 20.0, 2.0, 1.0];
+        assert!(during_casts(TWO_PAIRS, next, &[1], 100).is_none());
+    }
+
+    #[test]
     fn a_longer_window_lands_the_tile_in_its_final_row() {
         let choice = during_casts(TWO_PAIRS, SHIFT_RIGHT, &[0], 1000).unwrap();
         let event = choice.step.unwrap();
