@@ -353,7 +353,6 @@ fn audit_visible(
 }
 
 impl Sequence {
-    #[cfg(test)]
     pub(super) fn preserves_slot(&self, id: usize) -> bool {
         self.motions.iter().all(|scheduled| {
             let Ok(local) = scheduled.members.binary_search(&id) else {

@@ -603,7 +603,8 @@ Columns and aspect limits also affect each tile's area.
 History advances while tiles move. The first commit needing a moving tile's final
 position or size waits for it to settle; later commits remain in order. Outstanding
 rays can keep landing while their repository resizes in place, including when a new
-tile appears by resizing. Rays land before swaps, transfers, inserts and archive fades.
+tile appears by resizing. Rays land before a tile changes place or a neighbour's
+archive fade begins.
 When the target changes, moves already under
 way finish and unstarted moves are replaced. By default, a new order stays in place
 for at least three seconds after the tiles settle. History continues during the hold.
@@ -676,18 +677,19 @@ An unmarked tile may still have to wait. The planner checks whether a proposed
 move would delay a future commit, and that depends on the move.
 
 `--max-reorder-lag` sets how many displayed commits a tile can wait to reach its place
-(0 through 4294967295 inclusive). The default, 4294967295, never forces a reorder.
-Set it to 0 for eager reordering. With positive lag, a local reorder can
-fit in a gap between commits or during a run of commits to an unaffected repository.
-If a reorder would delay a commit, tiles can keep their order while their areas follow
-the tile weights. A commit beside a closing tile can still wait for that closure. At a
-finite deadline, a reorder reserves the tiles it moves. Rays already in flight to those
-tiles land first. Commits to other tiles can continue in order until a commit needs a
-moving tile. That commit waits for the move to finish. The deadline is best effort when
-the planner cannot find a ranked route within its limit. At maximum lag, existing tiles
-can serve commits while they resize in place. Once an archive starts fading, its closure
-keeps its place in the schedule. Distant tiles can serve commits during that closure. A
-new tile can join near its expected rank without changing the order of existing tiles.
+(0 through 4294967295 inclusive). The default, 4294967295, never forces a reorder. Set
+it to 0 for eager reordering. With positive lag, a local reorder can fit in a gap
+between commits or during a run of commits to an unaffected repository. If a reorder
+would delay a commit, tiles can keep their order while their areas follow the tile
+weights. A commit beside a closing tile can still wait for that closure. At a finite
+deadline, a reorder reserves the tiles it moves. Rays already in flight to those tiles
+land first. Commits to other tiles can continue in order until a commit needs a moving
+tile. That commit waits for the move to finish. The deadline is best effort when the
+planner cannot find a ranked route within its limit. At maximum lag, existing tiles can
+serve commits while they resize in place, even as their neighbours change places. Once
+an archive starts fading, its closure keeps its place in the schedule. Distant tiles can
+serve commits during that closure. A new tile can join near its expected rank without
+changing the order of existing tiles.
 
 `--min-tile-order-hold` sets the minimum time between one order settling and the
 next reorder starting (0 through 86400 seconds inclusive, default 3). Codestrand
