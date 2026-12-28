@@ -7,16 +7,17 @@ All notable changes to Codestrand are documented here, following
 
 ### Added
 
-- Tiles stay sorted by size as repositories grow, by swapping, moving between columns
-  or inserting into a new place. Commits keep playing while they move.
+- Tiles can reorder by size as repositories grow, by swapping, moving between columns
+  or inserting into a new place. Commits that don't need a moving tile keep playing.
+  By default a tile can wait indefinitely for a move that delays no commit.
   `--max-reorder-lag`, `--min-tile-order-hold`, `--overdue-tile-commits`,
   `--min-stable-rank-commits`, `--max-overdue-tile-pause` and `--tile-motion-speed`
   set the pace.
   ([PR #254](https://github.com/owenlamont/codestrand/pull/254)),
   ([PR #266](https://github.com/owenlamont/codestrand/pull/266)),
   ([PR #290](https://github.com/owenlamont/codestrand/pull/290))
-- `--max-planning-time` limits the planning time for each layout change, and
-  `--max-memory` limits the planner's memory.
+- `--max-planning-time` sets a planning budget for each layout change, though finding a
+  legal layout can take longer. `--max-memory` limits the planner's memory.
   ([PR #254](https://github.com/owenlamont/codestrand/pull/254))
 - `--tile-labels counts` shows each tile's file and directory count and its rank.
   ([PR #290](https://github.com/owenlamont/codestrand/pull/290))
@@ -27,7 +28,8 @@ All notable changes to Codestrand are documented here, following
 
 ### Changed
 
-- **Breaking:** `--fetch github` replaces `--fetch-avatars`.
+- **Breaking:** `--fetch github` replaces `--fetch-avatars`. In config files, replace
+  `fetch-avatars = true` with `fetch = "github"` and remove `fetch-avatars = false`.
   ([PR #306](https://github.com/owenlamont/codestrand/pull/306))
 - One planner now draws every directory tree. Files stay closest to their own directory
   and use one square icon size per tile, and trees glide to a new layout when that makes
