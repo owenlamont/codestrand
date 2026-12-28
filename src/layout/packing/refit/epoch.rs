@@ -545,6 +545,7 @@ impl Planner<'_> {
             counts: &scene.counts,
             aspect: scene.aspect(),
             deadline: left.map(|left| now + left.mul_f32(DRAWING)),
+            limit: self.limit,
             search: self.search.shared(
                 self.field.attention(self.tiles, epoch.start..epoch.stop),
                 scene.counts.len(),
@@ -1004,6 +1005,29 @@ mod tests {
         assert!(stats.timed > 0);
         assert_eq!(stats.plain, [0, 700]);
         assert!(0.0 < hurried && hurried < free, "{hurried} against {free}");
+    }
+
+    #[test]
+    fn a_change_whose_time_other_work_took_still_gets_a_drawing() {
+        let tiles = [resize(0, 0, Vec2::new(2.0, 1.0))];
+        let geometry = crate::theme::Theme::neon().geometry();
+        let limit = Duration::from_secs(1);
+        let planner = Planner {
+            layout: &Layout::planned_paths(&FILES, 0),
+            lives: &burst(0),
+            tiles: &tiles,
+            field: &Field::new(&[(&tiles, END)], END),
+            target: Target::new(tiles[0].tile, false, geometry, geometry.file_max.y),
+            end: END,
+            exit: END,
+            limit: Some(limit),
+            search: Search::default(),
+            bytes: u128::MAX,
+            others: None,
+        };
+        let change = planner.change(None, &[0, END], limit);
+        assert!(change.timed);
+        assert!(!change.journey.past[0].plain);
     }
 
     #[test]
