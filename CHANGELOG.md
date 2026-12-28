@@ -20,10 +20,10 @@ All notable changes to Codestrand are documented here, following
   ([PR #254](https://github.com/owenlamont/codestrand/pull/254))
 - `--tile-labels counts` shows each tile's file and directory count and its rank.
   ([PR #290](https://github.com/owenlamont/codestrand/pull/290))
-- `--fetch github` ends each repository archived on GitHub on its archive date (UTC,
-  inclusive) when `GH_TOKEN` or `GITHUB_TOKEN` is set, or after its last commit without
-  one. `ended` or `archived = false` in the repositories file overrides it.
-  ([PR #306](https://github.com/owenlamont/codestrand/pull/306))
+- `--fetch github` checks which repositories are archived on GitHub, and each one fades
+  away after its last commit. `ended` or `archived = false` in the repositories file
+  overrides it. ([PR #306](https://github.com/owenlamont/codestrand/pull/306)),
+  ([PR #308](https://github.com/owenlamont/codestrand/pull/308))
 
 ### Changed
 
@@ -65,6 +65,9 @@ All notable changes to Codestrand are documented here, following
 
 ### Fixed
 
+- A large repository gets its share of the field sooner in a crowded collection. Moves
+  put the largest tiles in the right columns first, and a busy tile no longer holds up
+  the tiles around it. ([PR #309](https://github.com/owenlamont/codestrand/pull/309))
 - A contributor shared between repositories stays in place until all of its files and
   directories have arrived. ([PR #294](https://github.com/owenlamont/codestrand/pull/294))
 - Playback runs on until files fill the last tiles, instead of ending with them small in
