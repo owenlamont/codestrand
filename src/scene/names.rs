@@ -277,7 +277,7 @@ impl Names {
                 (
                     Target::File(id),
                     dir.repository,
-                    point + Vec3::new(-0.2, 0.0, 0.45) * dir.scale * grown,
+                    point + Vec3::new(-0.2, 0.0, 0.45) * dir.drawn_scale() * grown,
                     opacity,
                 ),
                 view.footprint([bounds]),
@@ -293,7 +293,7 @@ impl Names {
             let (_, opacity, rise) = simulation.repository_effect(dir.repository);
             let opacity = opacity * presence[index];
             let center = super::ground(dir.position) + Vec3::Y * (rise - 0.05);
-            let half = theme.directory_label_box * dir.scale * 0.5;
+            let half = theme.directory_label_box * dir.drawn_scale() * 0.5;
             if opacity <= 0.001 || broad.rejects(center, half.length()) {
                 continue;
             }

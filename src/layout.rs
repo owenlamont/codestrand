@@ -385,17 +385,22 @@ impl Dir {
         }
     }
 
+    /// The size its node and files are drawn at, in its tile and its tree's drawing.
+    pub(super) fn drawn_scale(&self) -> f32 {
+        self.scale * self.file_scale
+    }
+
     fn glyph_scale(&self) -> f32 {
-        self.scale * self.file_scale * GLYPH_SCALE
+        self.drawn_scale() * GLYPH_SCALE
     }
 
     /// The widest its edge may be drawn to stay clear of files that stand still.
     pub(super) fn edge_room(&self) -> f32 {
-        2.0 * planner::EDGE_MARGIN * self.scale * self.file_scale
+        2.0 * planner::EDGE_MARGIN * self.drawn_scale()
     }
 
     pub(super) fn radius(&self) -> f32 {
-        NODE_RADIUS * self.scale * self.file_scale
+        NODE_RADIUS * self.drawn_scale()
     }
 
     pub(super) fn name(&self) -> &str {
