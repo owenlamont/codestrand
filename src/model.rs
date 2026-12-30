@@ -2803,10 +2803,9 @@ impl Simulation {
             .pulses
             .iter()
             .flat_map(|pulse| {
-                pulse
-                    .targets
-                    .iter()
-                    .map(|&(target, ..)| (target, pulse.commit))
+                let files = pulse.touched.iter().map(|&id| Target::File(id));
+                let aimed = pulse.targets.iter().map(|&(target, ..)| target);
+                files.chain(aimed).map(|target| (target, pulse.commit))
             })
             .collect()
     }
@@ -6978,6 +6977,23 @@ mod tests {
                 .iter()
                 .any(|label| label.text.ends_with("fixtures/"))
         );
+    }
+
+    #[test]
+    fn every_file_in_a_crowded_commit_counts_as_changing() {
+        let mut sim = simulation();
+        let crowded = sim.schedule.starts[7] + 0.5;
+        sim.advance_to(frame_at(crowded.lossy_secs_f32()), 30);
+        let pulse = sim
+            .state
+            .pulses
+            .iter()
+            .find(|pulse| pulse.aggregated)
+            .unwrap();
+        let changing = sim.changing();
+        for &id in &pulse.touched {
+            assert!(changing[&Target::File(id)] >= pulse.commit);
+        }
     }
 
     fn paths_simulation(paths: &[String]) -> Simulation {
