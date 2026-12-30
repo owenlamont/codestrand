@@ -295,7 +295,6 @@ impl Simulation {
             finals,
             departures,
             repository_ends,
-            caption_plan,
             packing,
             envelopes,
             pulse_until,
@@ -312,7 +311,7 @@ impl Simulation {
             theme,
             travel,
         ) = retained_fields!(self, Simulation {
-            file_ids, first_arrivals, finals, departures, repository_ends, caption_plan,
+            file_ids, first_arrivals, finals, departures, repository_ends,
             packing, envelopes, pulse_until, envelope_sampled, walk_in, prelude_override,
             envelope_preludes, shown_targets, schedule, clock, births,
             initial, state, theme, travel;
@@ -353,7 +352,6 @@ impl Simulation {
             + buffer_bytes::<u16>(finals.capacity())
             + buffer_bytes::<Time>(departures.capacity())
             + buffer_bytes::<Time>(repository_ends.capacity())
-            + buffer_bytes::<super::caption::Transition>(caption_plan.capacity())
             + packing.replay_bytes()
             + buffer_bytes::<super::slots::Envelope>(envelopes.capacity())
             + buffer_bytes::<Time>(pulse_until.capacity())

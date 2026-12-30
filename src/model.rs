@@ -867,7 +867,6 @@ pub(super) struct Simulation {
     repository_ends: Vec<Time>,
     repository_exits: Arc<[Option<RepositoryExit>]>,
     pub caption_style: caption::Style,
-    caption_plan: Vec<caption::Transition>,
     packing: crate::layout::packing::Packing,
     envelopes: Vec<slots::Envelope>,
     /// Per commit, when playback with moving avatars last shows its pulse, so the
@@ -1167,11 +1166,6 @@ impl Simulation {
             simulation.travel.require_birth_routes(options.bot_travel)?;
         }
         simulation.cover_playback_pulses(slots::PULSE_COVER_ROUNDS)?;
-        {
-            let _phase = trace.phase(Phase::Caption);
-            simulation.caption_plan =
-                caption::plan(&simulation.schedule, &simulation.events);
-        }
         options.progress.pass(1);
         simulation.progress = Progress::default();
         simulation.report_global(pass, global_started.elapsed());
@@ -1392,7 +1386,6 @@ impl Simulation {
             repository_ends,
             repository_exits,
             caption_style: caption::Style::default(),
-            caption_plan: Vec::new(),
             packing: crate::layout::packing::Packing::default(),
             envelopes: Vec::new(),
             pulse_until: Vec::new(),
