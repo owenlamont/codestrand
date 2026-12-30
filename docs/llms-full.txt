@@ -633,9 +633,10 @@ they take the same share of the frame at every resolution. They have no backgrou
 
 A file or directory name that would cover another name is hidden. Files changing now
 claim space first, then names already on screen, then directories, then the files with
-the most heat. A changed file keeps its name for 2 playback seconds after its commit
-unless another name needs the space. A crowded-out name returns after 2 seconds of clear
-space. Contributor names always show, so they can still overlap each other.
+the most heat. A changed file's name holds its place for 2 playback seconds after the
+change, unless motion pushes it into another name. A crowded-out name returns after
+2 seconds of clear space, or sooner if its file changes. Contributor names always show,
+so they can still overlap each other.
 
 Names longer than 40 characters for titles, or 32 for files, directories and
 contributors, show their start and end around an ellipsis, in labels and the caption;

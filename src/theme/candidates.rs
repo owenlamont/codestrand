@@ -186,10 +186,17 @@ fn apply_palette(
     t.heading = color(ink);
     t.label_emphasis = color(ink);
     t.label_landmark = color(ink);
-    t.label_shadow.color = color(ground).with_alpha(0.8);
-    if t.name == ThemeName::Atlas || t.name == ThemeName::RetroDesktop {
-        t.label_shadow.color = Color::NONE;
-    }
+    let (shadow, alpha, offset) = match t.name {
+        ThemeName::Blueprint => (0x0004_142b, 1.0, 2.5),
+        ThemeName::Forge => (0x0000_0000, 1.0, 2.5),
+        ThemeName::RetroDesktop => (0x00ff_ffff, 0.6, 1.5),
+        ThemeName::Atlas => (0x00ff_fdf4, 1.0, 1.5),
+        _ => (ground, 0.8, 1.5),
+    };
+    t.label_shadow = TextShadow {
+        offset: Vec2::splat(offset),
+        color: color(shadow).with_alpha(alpha),
+    };
     t.descending = solid(fragment);
     t.rising = solid(fragment);
     for (i, (avatar, glass)) in t.avatars.iter_mut().zip(&mut t.glass).enumerate() {

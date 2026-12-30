@@ -2445,12 +2445,12 @@ fn grow_labels(world: &mut World, needed: usize, theme: &Theme, camera: Entity) 
     }
 }
 
-/// Playback seconds a crowded-out name waits for lasting room, and a changed file keeps
-/// its name.
+/// Playback seconds a crowded-out name waits for lasting room, and a changed file's name
+/// holds its place.
 const NAME_WAIT: f32 = 2.0;
 
-/// Contributor names always show. Files changing now claim space first, then names
-/// already shown keep theirs, then directories, then the files with the most heat.
+/// Contributor names always show. Files that changed within [`NAME_WAIT`] claim space
+/// first, then names already shown, then directories, then the files with most heat.
 fn place_labels(
     mut wanted: Vec<(model::Label, Vec2, f32)>,
     places: &mut names::Places,
@@ -2466,11 +2466,17 @@ fn place_labels(
                 0.001
             }
     });
+    for times in [&mut places.crowded, &mut places.changed] {
+        times.retain(|_, &mut at| now.since(at).lossy_secs_f32() < NAME_WAIT);
+    }
     wanted.sort_by(|(a, ..), (b, ..)| {
         let claim = |label: &model::Label| {
             (
                 label.target.is_some(),
-                label.changed_by.is_none(),
+                label.changed_by.is_none()
+                    && label
+                        .target
+                        .is_none_or(|target| !places.changed.contains_key(&target)),
                 label
                     .target
                     .is_none_or(|target| !places.shown.contains(&target)),
@@ -2482,9 +2488,6 @@ fn place_labels(
             .cmp(&claim(b))
             .then_with(|| b.priority.total_cmp(&a.priority))
     });
-    for times in [&mut places.crowded, &mut places.changed] {
-        times.retain(|_, &mut at| now.since(at).lossy_secs_f32() < NAME_WAIT);
-    }
     let mut taken: Vec<Rect> = Vec::new();
     let mut named = BTreeSet::new();
     let mut chosen = Vec::new();
@@ -5362,6 +5365,26 @@ mod tests {
             let wanted = wanted.into_iter().cloned().collect();
             let chosen = place(wanted, &mut places, seconds);
             assert_eq!(placed_text(&chosen), expected, "at {seconds} s");
+        }
+    }
+
+    #[test]
+    fn a_changed_files_name_holds_its_place_against_newer_changes_for_two_seconds() {
+        let point = Vec2::splat(100.0);
+        let old = projected_label("old", model::LabelKind::Activity, point, 1.0);
+        let mut changed = old.clone();
+        changed.0.changed_by = Some(1);
+        let mut newer =
+            projected_label("newer", model::LabelKind::Activity, point, 1.0);
+        newer.0.changed_by = Some(2);
+        let mut places = names::Places::default();
+        for (seconds, wanted, expected) in [
+            (0.0, vec![changed], "old"),
+            (1.0, vec![newer.clone(), old.clone()], "old"),
+            (2.0, vec![newer, old], "newer"),
+        ] {
+            let chosen = place(wanted, &mut places, seconds);
+            assert_eq!(placed_text(&chosen), [expected], "at {seconds} s");
         }
     }
 
