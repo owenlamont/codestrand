@@ -2450,7 +2450,8 @@ fn grow_labels(world: &mut World, needed: usize, theme: &Theme, camera: Entity) 
 const NAME_WAIT: f32 = 2.0;
 
 /// Contributor names always show. Files that changed within [`NAME_WAIT`] claim space
-/// first, then names already shown, then directories, then the files with most heat.
+/// first, then names already shown, then the newest change, then directories, then the
+/// files with most heat.
 fn place_labels(
     mut wanted: Vec<(model::Label, Vec2, f32)>,
     places: &mut names::Places,
@@ -5432,6 +5433,19 @@ mod tests {
         for (small, large) in shares[0].iter().zip(&shares[1]) {
             assert!((small / large - 1.0).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn the_newest_change_claims_space_first() {
+        let point = Vec2::splat(100.0);
+        let [older, newer] = [("older", 1), ("newer", 2)].map(|(text, commit)| {
+            let mut name =
+                projected_label(text, model::LabelKind::Activity, point, 1.0);
+            name.0.changed_by = Some(commit);
+            name
+        });
+        let chosen = place(vec![older, newer], &mut names::Places::default(), 0.0);
+        assert_eq!(placed_text(&chosen), ["newer"]);
     }
 
     #[test]
