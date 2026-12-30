@@ -431,24 +431,24 @@ fn spread_births(
     columns
 }
 
-/// When equal counts span columns, also try the lightest one with a spare row.
+/// When equal counts span columns, also try the shallowest one, then the lightest.
 fn tied_births(
     mut columns: Vec<Vec<usize>>,
     arriving: &[usize],
     rank: &[f32],
-    limit: usize,
     weights: &[f64],
 ) -> Option<Vec<Vec<usize>>> {
     for &id in arriving {
         let members = columns
             .iter_mut()
             .filter(|members| {
-                members.len() < limit
-                    && members
-                        .iter()
-                        .any(|&k| rank[k].total_cmp(&rank[id]).is_eq())
+                members
+                    .iter()
+                    .any(|&k| rank[k].total_cmp(&rank[id]).is_eq())
             })
-            .min_by_key(|members| column_weight(members, weights).to_bits())?;
+            .min_by_key(|members| {
+                (members.len(), column_weight(members, weights).to_bits())
+            })?;
         insert_by_rank(members, id, rank);
     }
     Some(columns)
@@ -463,13 +463,7 @@ fn birth_columns(
 ) -> Vec<Slots> {
     let ranked = forecast_births(present.to_vec(), arriving, rank);
     let spread = spread_births(present.to_vec(), arriving, rank, goal, weights);
-    let tied = tied_births(
-        present.to_vec(),
-        arriving,
-        rank,
-        goal.column_depth(),
-        weights,
-    );
+    let tied = tied_births(present.to_vec(), arriving, rank, weights);
     let mut tail = present.to_vec();
     let last = tail.last_mut().expect("occupied field");
     for &id in arriving {
@@ -508,13 +502,25 @@ fn rank_births(
             error.to_bits(),
         )
     };
-    let goal = Slots::from_layout(goal);
-    // A birth opens a column early only when that reaches the goal.
+    let opens = |layout: &Layout| opens_column(survivors, layout);
+    let last_width = |layout: &Layout| {
+        let last = layout.order().last().and_then(|id| layout.tiles[id]);
+        last.map_or(0.0, |tile| tile.pixels().x)
+    };
+    let fits = |layout: &Layout| {
+        opens_column(survivors, goal) && last_width(layout) <= last_width(goal) + 1.0
+    };
     direct.sort_by_cached_key(|layout| {
-        let early =
-            opens_column(survivors, layout) && Slots::from_layout(layout) != goal;
-        (early, priority(layout))
+        (opens(layout) && !fits(layout), priority(layout))
     });
+    let join = direct.iter().find(|&layout| !opens(layout));
+    if join.is_some_and(|join| join.column_depth() > survivors.column_depth())
+        && let Some(at) = direct
+            .iter()
+            .position(|layout| opens(layout) && fits(layout))
+    {
+        direct[..=at].rotate_right(1);
+    }
     cuts.sort_by_cached_key(priority);
 }
 
@@ -872,9 +878,9 @@ mod tests {
     }
 
     #[test]
-    fn a_birth_joins_the_last_column_rather_than_open_one_alone() {
+    fn a_share_miss_does_not_stack_three_of_four_tiles_in_one_column() {
         let held = first_birth_layout([4.0, 3.0, 2.0, 1.0]);
-        assert_eq!(Slots::from_layout(&held).0, [vec![0], vec![1, 2, 3]]);
+        assert_eq!(held.column_depth(), 2);
         assert_eq!(endpoint::width_inversions(&held), 0);
     }
 
