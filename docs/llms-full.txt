@@ -312,13 +312,10 @@ The caption's percentage follows history time, excluding extra walking waits, so
 holds while contributors finish a walk.
 
 Repository captions also name the applying commit's repository, including single-tile
-playback. The default
-`--caption-style bar` tints the entire caption bar, matching the repository tile hue
-and cross-fading for 0.3 playback
-seconds, with at least 0.8 seconds between transitions (at least 0.5 seconds steady).
-Rapid changes coalesce to the
-latest repository when the hold expires; the caption text always updates immediately.
-Both treatments use white text on opaque dark tints with at least 5.52:1 contrast.
+playback. The default `--caption-style bar` tints the entire caption bar with that
+repository's tile colour. The colour and the text change together, as each commit
+applies. When several commits have rays in flight, both describe the latest one.
+Both treatments use white text on opaque dark tints with at least 4.5:1 contrast.
 `--caption-style chip` colours only the repository name's background instead.
 
 Caption columns have fixed widths for the entire playback, including the lead-in.
