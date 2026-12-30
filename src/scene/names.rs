@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bevy::prelude::*;
 
@@ -14,7 +14,18 @@ pub(super) struct Names {
     samples: usize,
     seconds: Option<crate::model::Time>,
     pub targets: BTreeSet<Target>,
+    pub places: Places,
     pub labels: Vec<Label>,
+}
+
+/// What the last frame showed, so names stay put instead of blinking.
+#[derive(Default)]
+pub(super) struct Places {
+    pub shown: BTreeSet<Target>,
+    /// When each hidden name last had no room.
+    pub crowded: BTreeMap<Target, crate::model::Time>,
+    /// When each shown name's target was last changing.
+    pub changed: BTreeMap<Target, crate::model::Time>,
 }
 
 #[derive(PartialEq)]
@@ -250,11 +261,13 @@ impl Names {
             .is_none_or(|previous| simulation.seconds() < previous)
         {
             self.targets.clear();
+            self.places = Places::default();
         }
         self.seconds = Some(simulation.seconds());
         self.labels.clear();
         let mut selected = BTreeSet::new();
         let layout = simulation.layout();
+        let changing = simulation.changing();
         let theme = simulation.theme();
         let broad = BroadPhase::new(view);
         let glyph = theme.glyph_transform();
@@ -274,6 +287,8 @@ impl Names {
                 glyph.rotation * Vec3::Y * half.y,
             );
             self.include(
+                &changing,
+                file.heat,
                 (
                     Target::File(id),
                     dir.repository,
@@ -299,6 +314,8 @@ impl Names {
             }
             let bounds = cuboid_faces(center, half);
             self.include(
+                &changing,
+                0.0,
                 (
                     Target::Dir(index),
                     dir.repository,
@@ -315,6 +332,8 @@ impl Names {
 
     fn include(
         &mut self,
+        changing: &HashMap<Target, usize>,
+        heat: f32,
         entry: (Target, usize, Vec3, f32),
         pixels: f32,
         selected: &mut BTreeSet<Target>,
@@ -330,12 +349,14 @@ impl Names {
             selected.insert(target);
             self.labels.push(Label {
                 repository: Some(repository),
+                target: Some(target),
+                changed_by: changing.get(&target).copied(),
                 position,
                 text: text(),
                 kind: LabelKind::Detail,
                 scale: 0.7,
                 opacity,
-                priority: 0.0,
+                priority: heat,
             });
         }
     }
@@ -522,6 +543,8 @@ mod tests {
             let mut selected = BTreeSet::new();
             names.labels.clear();
             names.include(
+                &HashMap::new(),
+                0.0,
                 (Target::File(1), 0, anchor, 1.0),
                 pixels,
                 &mut selected,

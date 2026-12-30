@@ -351,8 +351,16 @@ The visible letters are centered on the tile surface underneath files and direct
 The title stays aligned with the tile when you tilt or move the camera. Zooming in can
 reveal titles whose letters are too small on screen in the overview. Titles use bundled
 IBM Plex Mono and replace unsupported characters with a question mark.
-Contributor names use a 12-pixel screen font. Directory and touched-file labels use a
-10-pixel screen font and can end in an ellipsis when space runs out.
+Contributor names are 10 pixels high at 720p; file and directory names are 8 pixels and
+can end in an ellipsis when space runs out. All names grow with the frame height, so
+they take the same share of the frame at every resolution. They have no background.
+
+A file or directory name that would cover another name is hidden. Files changing now
+claim space first, then names already on screen, then directories, then the files with
+the most heat. A changed file keeps its name for 2 playback seconds after its commit
+unless another name needs the space. A crowded-out name returns after 2 seconds of clear
+space. Contributor names always show, so they can still overlap each other.
+
 Names longer than 40 characters for titles, or 32 for files, directories and
 contributors, show their start and end around an ellipsis, in labels and the caption;
 logs and errors keep the full name.
@@ -477,7 +485,8 @@ the name moves. Brief overlap is preferable to fast or oscillating text.
 Close zoom keeps inactive file and directory names visible. Names appear when the
 smaller dimension of the object's projected footprint reaches 48 logical pixels and
 remain until the footprint drops below 40 pixels. These names bypass the activity and
-landmark limits. Names use fixed world anchors and upright text; long names can overlap.
+landmark limits, but still hide rather than cover another name. Names use fixed world
+anchors and upright text.
 The same rules apply to preview and export, using each mode's camera.
 
 Contributors first appear in a gutter slot above their repository, aligned with the
@@ -488,7 +497,7 @@ Placement checks the touched files throughout service, including
 additions and deletions, for an open half-plane and beams crossing another repository
 or its label.
 Other edges provide fallback docks. Avatars spread along edges. Names try nearby clear
-lanes at a fixed 12-pixel font size before truncating. Names remain visible with their
+lanes at a fixed font size before truncating. Names remain visible with their
 avatars. Portrait size accounts for perspective.
 
 Avatar travel follows gutter centrelines and the outer margin. Parking slots

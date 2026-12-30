@@ -299,7 +299,7 @@ impl Default for Options {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Target {
     File(u64),
     Dir(usize),
@@ -779,7 +779,6 @@ impl Fragment {
     }
 }
 
-/// Placement priority, highest first, when labels would overlap on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum LabelKind {
     Avatar,
@@ -791,8 +790,8 @@ pub(super) enum LabelKind {
 impl LabelKind {
     pub(super) const fn font_scale(self) -> f32 {
         match self {
-            Self::Avatar => 12.0 / 14.0,
-            Self::Detail | Self::Landmark | Self::Activity => 10.0 / 14.0,
+            Self::Avatar => 10.0 / 14.0,
+            Self::Detail | Self::Landmark | Self::Activity => 8.0 / 14.0,
         }
     }
 }
@@ -801,6 +800,10 @@ impl LabelKind {
 #[cfg_attr(test, derive(Debug))]
 pub(super) struct Label {
     pub repository: Option<usize>,
+    /// The file or directory named, or `None` for a contributor.
+    pub target: Option<Target>,
+    /// The newest commit still showing its change to the target.
+    pub changed_by: Option<usize>,
     pub position: Vec3,
     pub text: String,
     pub kind: LabelKind,
@@ -2774,7 +2777,7 @@ impl Simulation {
     }
 
     pub(super) fn labels(&self) -> Vec<Label> {
-        self.labels_with_names(&std::collections::BTreeSet::new())
+        self.labels_with_names(&std::collections::BTreeSet::new(), std::iter::empty())
     }
 
     /// Elides a detail label to its tile's overview width at the reference resolution.
@@ -2794,10 +2797,25 @@ impl Simulation {
         (names::elide(&text, fits), scale)
     }
 
+    /// The newest commit still showing its change to each target.
+    pub(super) fn changing(&self) -> HashMap<Target, usize> {
+        self.state
+            .pulses
+            .iter()
+            .flat_map(|pulse| {
+                pulse
+                    .targets
+                    .iter()
+                    .map(|&(target, ..)| (target, pulse.commit))
+            })
+            .collect()
+    }
+
     pub(super) fn labels_with_names(
         &self,
 
         permanent: &std::collections::BTreeSet<Target>,
+        lingering: impl Iterator<Item = Target>,
     ) -> Vec<Label> {
         let layout = &self.state.layout;
         let mut subtree = vec![0_usize; layout.dir_count()];
@@ -2849,6 +2867,8 @@ impl Simulation {
                 let (text, scale) = self.tile_label(index, format!("{}/", dir.name()));
                 Label {
                     repository: Some(dir.repository),
+                    target: Some(Target::Dir(index)),
+                    changed_by: None,
                     position: ground(centroids[index] / count(subtree[index].max(1))),
                     text,
                     kind: LabelKind::Landmark,
@@ -2858,24 +2878,34 @@ impl Simulation {
                 }
             })
             .collect();
-        for pulse in &self.state.pulses {
-            if pulse.targets.len() > 8 && !pulse.aggregated {
+        let changing = self
+            .state
+            .pulses
+            .iter()
+            .filter(|pulse| pulse.targets.len() <= 8 || pulse.aggregated)
+            .flat_map(|pulse| {
+                let commit = Some(pulse.commit);
+                pulse
+                    .targets
+                    .iter()
+                    .map(move |&(target, ..)| (target, commit))
+            });
+        for (target, changed_by) in
+            changing.chain(lingering.map(|target| (target, None)))
+        {
+            if permanent.contains(&target) {
                 continue;
             }
-            for &(target, ..) in &pulse.targets {
-                if permanent.contains(&target) {
-                    continue;
-                }
-                let shown = match target {
-                    Target::Dir(index) => presence[index],
-                    Target::File(_) => 1.0,
-                };
-                let label = self.activity_label(target).filter(|_| shown > 0.0);
-                labels.extend(label.map(|label| Label {
-                    opacity: label.opacity * shown,
-                    ..label
-                }));
-            }
+            let shown = match target {
+                Target::Dir(index) => presence[index],
+                Target::File(_) => 1.0,
+            };
+            let label = self.activity_label(target).filter(|_| shown > 0.0);
+            labels.extend(label.map(|label| Label {
+                changed_by,
+                opacity: label.opacity * shown,
+                ..label
+            }));
         }
         for avatar in &self.state.avatars {
             if avatar.presence > 0.0 {
@@ -2905,6 +2935,8 @@ impl Simulation {
         let position = self.surface_target(target)?;
         Some(Label {
             repository: Some(dir.repository),
+            target: Some(target),
+            changed_by: None,
             position: position + Vec3::new(-0.2, 0.0, 0.45) * dir.drawn_scale(),
             text,
             kind: LabelKind::Activity,
