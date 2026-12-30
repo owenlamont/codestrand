@@ -2912,7 +2912,7 @@ impl Simulation {
         let position = self.surface_target(target)?;
         Some(Label {
             repository: Some(dir.repository),
-            position: position + Vec3::new(-0.2, 0.0, 0.45) * dir.scale,
+            position: position + Vec3::new(-0.2, 0.0, 0.45) * dir.drawn_scale(),
             text,
             kind: LabelKind::Activity,
             scale,

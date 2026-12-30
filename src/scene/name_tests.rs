@@ -723,14 +723,15 @@ proptest::proptest! {
     }
 }
 
-/// One large directory whose tree is redrawn smaller as 26 more join it.
+/// One large directory whose tree is redrawn smaller as 26 more join it, then changes.
 fn growing_tree() -> Simulation {
     use crate::timeline::{Event, FileChange, Kind};
-    let commit = |day: i64, directories: std::ops::Range<usize>| {
+    let commit = |day: i64, directories: std::ops::Range<usize>, kind: Kind| {
         let files = directories.flat_map(|directory| {
+            let kind = kind.clone();
             (0..4).map(move |file| FileChange {
                 path: format!("dir{directory}/{directory}-{file}.rs"),
-                kind: Kind::Added,
+                kind: kind.clone(),
                 insertions: 1,
                 removals: 0,
                 samples: Vec::new(),
@@ -739,7 +740,12 @@ fn growing_tree() -> Simulation {
         Event::at(day * 86_400, files.collect())
     };
     Simulation::new(
-        vec![commit(0, 0..1), commit(1, 1..3), commit(2, 3..27)],
+        vec![
+            commit(0, 0..1, Kind::Added),
+            commit(1, 1..3, Kind::Added),
+            commit(2, 3..27, Kind::Added),
+            commit(3, 0..1, Kind::Modified),
+        ],
         &model::Options {
             seconds_per_day: 6.0,
             max_idle_seconds: 6.0,
@@ -811,4 +817,28 @@ fn close_file_names_sit_just_below_their_icons_after_a_redraw() {
         let icon = file.draw_scale(sim.layout());
         assert!(offset.z > 0.0 && offset.length() < 0.5 * icon);
     }
+}
+
+#[test]
+fn changed_file_names_sit_just_below_their_icons_after_a_redraw() {
+    let mut sim = growing_tree();
+    let mut checked = 0;
+    for frame in 0..=model::frames_for(sim.duration(), 60).unwrap() {
+        sim.advance_to(frame, 60);
+        if sim.commit() < 4 {
+            continue;
+        }
+        for label in sim.labels() {
+            let mut files = sim.layout().files();
+            let Some((id, file)) = files.find(|(_, file)| file.name() == label.text)
+            else {
+                continue;
+            };
+            let offset = label.position - sim.file_effect(id, file).0;
+            let icon = file.draw_scale(sim.layout());
+            assert!(offset.z > 0.0 && offset.length() < 0.5 * icon);
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no changed file was named");
 }
