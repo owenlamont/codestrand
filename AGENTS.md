@@ -200,14 +200,14 @@ admitting the move.
 
 Discretionary moves include swaps across a shared column seam even when the tiles are
 not consecutive along the snake. The target is the best layout for the current counts.
-Compare moves by how many columns each tile is from its target column, largest tile
-first, so a tile that has outgrown its column gets room. Then compare moves and whole
-routes by target rank, largest count first. At the first difference prefer the shorter
-distance to the range of ranks tied on count. Protect higher ranks already in place. A
-gain can push lower ranks out of their target columns. Break ties by inversion counts,
-then action order. At maximum lag try immediate gains before a later retry. When column
-widths prevent exact count order, keep the whole route as a fallback if no better move
-or retry fits.
+Compare moves and routes tile by tile, largest first: columns from the target column,
+then distance to the range of ranks tied on count. A gain can push lower ranks away.
+Break ties by inversion counts, then action order. A lesser move and its hold must end
+before a better one that has to wait can start. No move may open a column with a worse
+share miss. If widths prevent exact order, keep the route as a fallback. A birth
+joins a column, the shallowest of those tied on count. It opens one only if joining
+would deepen the deepest, the target has more columns and the new one is no wider than
+the target's last.
 
 During motion, content and title stay in a head that keeps the minimum side; tails are
 plain tile background.
