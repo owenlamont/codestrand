@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 
-use super::{Simulation, frames_for, schedule::Schedule};
+use super::Simulation;
 use crate::timeline::Event;
 
 #[derive(
@@ -118,78 +118,11 @@ impl Columns {
     }
 }
 
-const HOLD: u64 = 48;
-const FADE: u64 = 18;
-
-#[derive(Clone, Debug)]
-pub(super) struct Transition {
-    tick: u64,
-    from: usize,
-    to: usize,
-}
-
-#[cfg(test)]
-pub(super) fn frozen(changes: &[Transition], tick: u64) -> String {
-    format!(
-        "{:?}",
-        changes
-            .iter()
-            .take_while(|change| change.tick <= tick)
-            .collect::<Vec<_>>()
-    )
-}
-
-pub(super) fn plan(schedule: &Schedule, events: &[Event]) -> Vec<Transition> {
-    let mut changes: Vec<Transition> = Vec::new();
-    extend(schedule, events, 0, &mut changes);
-    changes
-}
-
-pub(super) fn extend(
-    schedule: &Schedule,
-    events: &[Event],
-    begin: u64,
-    changes: &mut Vec<Transition>,
-) {
-    changes.retain(|t| t.tick < begin);
-    for tick in begin
-        ..=u64::from(
-            frames_for(schedule.duration(), 60).expect("bounded caption timeline"),
-        )
-    {
-        let Some(event) = schedule
-            .applied(tick)
-            .checked_sub(1)
-            .and_then(|i| events.get(i))
-        else {
-            continue;
-        };
-        let Some(last) = changes.last() else {
-            changes.push(Transition {
-                tick,
-                from: event.repository,
-                to: event.repository,
-            });
-            continue;
-        };
-        if event.repository != last.to && tick - last.tick >= HOLD {
-            changes.push(Transition {
-                tick,
-                from: last.to,
-                to: event.repository,
-            });
-        }
-    }
-}
-
-pub(crate) fn background(colour: Color) -> LinearRgba {
-    let c = colour.to_linear();
-    LinearRgba::new(
-        c.red.clamp(0.0, 1.0) * 0.14,
-        c.green.clamp(0.0, 1.0) * 0.14,
-        c.blue.clamp(0.0, 1.0) * 0.14,
-        1.0,
-    )
+/// A tile's tint as strong as its floor shows it, dimmed where white text needs that.
+fn background(tint: Color) -> LinearRgba {
+    let tint = tint.to_linear();
+    let strength = tint.alpha.max(0.14).min(0.18 / tint.luminance());
+    (tint * strength).with_alpha(1.0)
 }
 
 impl Simulation {
@@ -238,69 +171,19 @@ impl Simulation {
             .map(|r| (event.repository, r.label.as_str()))
     }
 
+    /// The colour of the tile whose commit the caption describes.
     pub(crate) fn caption_background(&self) -> Color {
-        let colour = |index: usize| {
-            background(self.theme.glass[index % self.theme.glass.len()].base_color)
-        };
-        let Some((repository, _)) = self.caption_repository() else {
-            return Color::BLACK;
-        };
-        if self.caption_style == Style::Chip {
-            return colour(repository).into();
-        }
-        let index = self
-            .caption_plan
-            .partition_point(|t| t.tick <= self.state.tick);
-        let Some(change) = index.checked_sub(1).and_then(|i| self.caption_plan.get(i))
-        else {
-            return Color::BLACK;
-        };
-        let alpha = (super::ticks_duration(self.state.tick - change.tick)
-            / super::ticks_duration(FADE))
-        .min(1.0);
-        colour(change.from).mix(&colour(change.to), alpha).into()
+        self.caption_repository()
+            .map_or(Color::BLACK, |(repository, _)| {
+                background(self.theme.repository_tint(repository)).into()
+            })
     }
-}
-
-pub(super) fn discard_before(changes: &mut Vec<Transition>, tick: u64) {
-    let count = changes
-        .partition_point(|change| change.tick <= tick)
-        .saturating_sub(1);
-    changes.drain(..count);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn window_extension_preserves_a_caption_fade() {
-        let mut sim = Simulation::two_synthetic_repositories();
-        let cut = sim
-            .caption_plan
-            .iter()
-            .find(|t| t.from != t.to)
-            .unwrap()
-            .tick
-            + 6;
-        sim.advance_to(u32::try_from(cut).unwrap(), 60);
-        let saved = sim.state.clone();
-        let before = sim.caption_background();
-        let expected: Vec<_> = (cut + 1..=cut + 12)
-            .map(|tick| {
-                sim.advance_to(u32::try_from(tick).unwrap(), 60);
-                sim.caption_background()
-            })
-            .collect();
-        extend(&sim.schedule, &sim.events, cut + 1, &mut sim.caption_plan);
-        sim.state = saved;
-        assert_eq!(sim.caption_background(), before);
-        for (tick, expected) in (cut + 1..=cut + 12).zip(expected) {
-            sim.advance_to(u32::try_from(tick).unwrap(), 60);
-            assert_eq!(sim.caption_background(), expected);
-        }
-        sim.assert_stitched_travel_rules();
-    }
+    use crate::model::frames_for;
 
     #[test]
     fn wordmark_strip_has_the_same_clearance_as_the_caption() {
@@ -315,7 +198,6 @@ mod tests {
     fn local_caption_audit() {
         let (mut sim, _) = super::super::nitpicks::local_simulation();
         let columns = Columns::new(&sim);
-        sim.caption_style = Style::Bar;
         let mut commits = Vec::new();
         let mut previous = 0;
         for frame in 0..=frames_for(sim.duration(), 60).unwrap() {
@@ -332,12 +214,7 @@ mod tests {
                 previous = sim.commit();
             }
         }
-        let transitions: Vec<_> = sim
-            .caption_plan
-            .iter()
-            .map(|t| serde_json::json!({"frame":t.tick,"from":t.from,"to":t.to}))
-            .collect();
-        let result = serde_json::json!({"commits":commits,"transitions":transitions,"column_characters":columns.widths,"layout":columns.layout()});
+        let result = serde_json::json!({"commits":commits,"column_characters":columns.widths,"layout":columns.layout()});
         std::fs::write(
             std::env::var("CODESTRAND_CAPTION_AUDIT").unwrap(),
             serde_json::to_vec_pretty(&result).unwrap(),
@@ -346,51 +223,31 @@ mod tests {
     }
 
     #[test]
-    fn repository_name_tracks_the_applied_commit_and_colour_seeks_exactly() {
+    fn caption_and_colour_follow_each_commit_and_seek_exactly() {
         let mut sim = Simulation::two_synthetic_repositories();
-        sim.caption_style = Style::Bar;
-        sim.advance_to(90, 30);
-        let caption = sim.caption();
-        let colour = sim.caption_background();
-        let event = &sim.events[sim.schedule.applied(sim.state.tick) - 1];
-        assert!(caption.contains(&format!(
-            "   |   {}   |   ",
-            sim.layout().repositories[event.repository].label
-        )));
-        sim.advance_to(240, 30);
-        sim.advance_to(180, 60);
-        assert_eq!(sim.caption(), caption);
-        assert_eq!(sim.caption_background(), colour);
-        let changes: Vec<_> = sim
-            .caption_plan
-            .iter()
-            .skip(1)
-            .map(|t| (t.tick, t.from, t.to))
-            .collect();
-        for (tick, from, to) in changes {
-            for step in [0_u16, 9, 18] {
-                sim.advance_to(u32::try_from(tick + u64::from(step)).unwrap(), 60);
-                let expected = background(
-                    sim.theme.glass[from % sim.theme.glass.len()].base_color,
-                )
-                .mix(
-                    &background(sim.theme.glass[to % sim.theme.glass.len()].base_color),
-                    f32::from(step) / 18.0,
-                );
-                assert_eq!(sim.caption_background(), Color::LinearRgba(expected));
-            }
-            sim.caption_style = Style::Chip;
-            sim.advance_to(u32::try_from(tick + 9).unwrap(), 60);
-            let (current, _) = sim.caption_repository().unwrap();
-            assert!(current == from || current == to);
+        let frames = 0..=frames_for(sim.duration(), 60).unwrap();
+        let mut shown = Vec::new();
+        for frame in frames.clone() {
+            sim.advance_to(frame, 60);
+            let applied = sim.schedule.applied(sim.state.tick).checked_sub(1);
+            let Some(event) = applied.map(|index| &sim.events[index]) else {
+                assert_eq!(sim.caption_background(), Color::BLACK);
+                shown.push((sim.caption(), sim.caption_background()));
+                continue;
+            };
+            let label = &sim.layout().repositories[event.repository].label;
+            assert!(sim.caption().contains(&format!("   |   {label}   |   ")));
             assert_eq!(
                 sim.caption_background(),
-                Color::LinearRgba(background(
-                    sim.theme.glass[current % sim.theme.glass.len()].base_color
-                )),
-                "a chip shows one repository colour while a bar is mid-blend"
+                background(sim.theme.repository_tint(event.repository)).into(),
+                "frame {frame}"
             );
-            sim.caption_style = Style::Bar;
+            shown.push((sim.caption(), sim.caption_background()));
+        }
+        for frame in frames.rev().step_by(97) {
+            sim.advance_to(frame, 60);
+            let expected = &shown[usize::try_from(frame).unwrap()];
+            assert_eq!(&(sim.caption(), sim.caption_background()), expected);
         }
     }
 
@@ -417,41 +274,12 @@ mod tests {
     }
 
     #[test]
-    fn alternating_commits_hold_colour_and_replay_at_explicit_ticks() {
-        let events: Vec<_> = (0..100)
-            .map(|i| {
-                let mut e = crate::timeline::synthetic().remove(0);
-                e.seconds = i;
-                e.repository = usize::try_from(i % 2).unwrap();
-                e
-            })
-            .collect();
-        let schedule = Schedule::new(&events, 0.5, 0.05);
-        let changes = plan(&schedule, &events);
-        assert!(changes.len() > 2);
-        assert!(
-            changes
-                .windows(2)
-                .all(|pair| pair[1].tick - pair[0].tick >= HOLD)
-        );
-        assert!(changes.iter().all(|t| t.from < 2 && t.to < 2));
-    }
-
-    #[test]
-    fn white_text_exceeds_four_point_five_contrast_for_every_palette_and_blend() {
+    fn white_text_exceeds_four_point_five_contrast_for_every_tile_tint() {
         for name in crate::theme::ThemeName::ALL {
             let theme = name.build();
-            for (a, b) in theme
-                .glass
-                .iter()
-                .flat_map(|a| theme.glass.iter().map(move |b| (a, b)))
-            {
-                for step in 0..=18_u16 {
-                    let c = background(a.base_color)
-                        .mix(&background(b.base_color), f32::from(step) / 18.0);
-                    let luminance = 0.2126 * c.red + 0.7152 * c.green + 0.0722 * c.blue;
-                    assert!(1.05 / (luminance + 0.05) >= 4.5);
-                }
+            for index in 0..88 {
+                let shade = background(theme.repository_tint(index));
+                assert!(1.05 / (shade.luminance() + 0.05) >= 4.5);
             }
         }
     }

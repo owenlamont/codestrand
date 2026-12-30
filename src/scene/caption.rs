@@ -133,8 +133,7 @@ pub(super) fn update(world: &mut World) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn separator_positions_stay_fixed_across_every_caption_in_realistic_history() {
+    fn five_repository_world() -> World {
         let histories = (0..5)
             .map(|i| {
                 let mut events = crate::timeline::synthetic();
@@ -170,11 +169,53 @@ mod tests {
                 "five".into(),
             ],
         );
-        let frames = crate::model::frames_for(simulation.duration(), 60).unwrap();
         let mut world = World::new();
         world.insert_resource(Playback(simulation));
         let camera = world.spawn_empty().id();
         setup(&mut world, camera);
+        world
+    }
+
+    fn last_frame(world: &World) -> u32 {
+        let duration = world.resource::<Playback>().0.duration();
+        crate::model::frames_for(duration, 60).unwrap()
+    }
+
+    /// The hue and saturation of an opaque colour, whatever its brightness.
+    fn hue(colour: Color) -> Vec3 {
+        colour.to_linear().to_vec3().normalize()
+    }
+
+    #[test]
+    fn bar_takes_the_colour_of_the_tile_whose_commit_it_describes() {
+        let mut world = five_repository_world();
+        let mut described = std::collections::BTreeSet::new();
+        for frame in 0..=last_frame(&world) {
+            world.resource_mut::<Playback>().0.advance_to(frame, 60);
+            update(&mut world);
+            let simulation = &world.resource::<Playback>().0;
+            let Some((repository, _)) = simulation.caption_repository() else {
+                continue;
+            };
+            let glass =
+                super::super::repository_glass_material(simulation.theme(), repository);
+            let bar = world
+                .query_filtered::<&BackgroundColor, With<Bar>>()
+                .single(&world)
+                .unwrap()
+                .0;
+            assert!(
+                hue(bar).abs_diff_eq(hue(glass.base_color), 1e-4),
+                "bar {bar:?} left tile {repository} at frame {frame}"
+            );
+            described.insert(repository);
+        }
+        assert_eq!(described.len(), 5);
+    }
+
+    #[test]
+    fn separator_positions_stay_fixed_across_every_caption_in_realistic_history() {
+        let mut world = five_repository_world();
         let separators = |world: &mut World| {
             world
                 .query::<(&Part, &Node)>()
@@ -194,7 +235,7 @@ mod tests {
         let expected = separators(&mut world);
         assert_eq!(expected.len(), 5);
         assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));
-        for frame in 0..=frames {
+        for frame in 0..=last_frame(&world) {
             world.resource_mut::<Playback>().0.advance_to(frame, 60);
             update(&mut world);
             assert_eq!(
