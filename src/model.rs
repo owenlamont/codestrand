@@ -2877,21 +2877,14 @@ impl Simulation {
                 }
             })
             .collect();
-        let changing = self
+        let named = self
             .state
             .pulses
             .iter()
             .filter(|pulse| pulse.targets.len() <= 8 || pulse.aggregated)
-            .flat_map(|pulse| {
-                let commit = Some(pulse.commit);
-                pulse
-                    .targets
-                    .iter()
-                    .map(move |&(target, ..)| (target, commit))
-            });
-        for (target, changed_by) in
-            changing.chain(lingering.map(|target| (target, None)))
-        {
+            .flat_map(|pulse| pulse.targets.iter().map(|&(target, ..)| target));
+        let changing = self.changing();
+        for target in named.chain(lingering) {
             if permanent.contains(&target) {
                 continue;
             }
@@ -2901,7 +2894,7 @@ impl Simulation {
             };
             let label = self.activity_label(target).filter(|_| shown > 0.0);
             labels.extend(label.map(|label| Label {
-                changed_by,
+                changed_by: changing.get(&target).copied(),
                 opacity: label.opacity * shown,
                 ..label
             }));
@@ -6994,6 +6987,23 @@ mod tests {
         for &id in &pulse.touched {
             assert!(changing[&Target::File(id)] >= pulse.commit);
         }
+    }
+
+    #[test]
+    fn a_lingering_name_follows_a_later_change_too_big_to_name() {
+        let paths: Vec<_> = (0..12).map(|index| format!("f{index}.rs")).collect();
+        let mut sim = paths_simulation(&paths);
+        sim.advance_to(frame_at(sim.schedule.starts[0].lossy_secs_f32() + 0.5), 30);
+        let (id, _) = sim.layout().files().next().unwrap();
+        let lingering = [Target::File(id)].into_iter();
+        let labels =
+            sim.labels_with_names(&std::collections::BTreeSet::new(), lingering);
+        let changes: Vec<_> = labels
+            .iter()
+            .filter(|label| matches!(label.target, Some(Target::File(_))))
+            .map(|label| label.changed_by)
+            .collect();
+        assert_eq!(changes, [Some(0)]);
     }
 
     fn paths_simulation(paths: &[String]) -> Simulation {
