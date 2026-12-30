@@ -771,11 +771,11 @@ mod tests {
     }
 
     #[test]
-    fn splitting_two_births_does_not_exempt_an_overfull_column() {
+    fn the_larger_of_two_births_joins_a_column_and_the_smaller_opens_one() {
         let counts = [2.0, 3.0, 5.0, 1.0];
         let choices = birth_layouts(counts, Some(&counts), &[2, 3]);
-        let depths = choices.iter().map(Layout::column_depth);
-        assert!(depths.is_sorted());
+        let first = Slots::from_layout(&choices[0]);
+        assert_eq!(first.0, [vec![2, 1, 0], vec![3]]);
     }
 
     #[test]

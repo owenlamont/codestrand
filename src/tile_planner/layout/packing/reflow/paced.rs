@@ -2220,7 +2220,9 @@ pub(crate) mod tests {
         assert_eq!(spreads.len(), TILES - 1);
         spreads.sort_unstable_by(f32::total_cmp);
         let median = spreads[spreads.len() / 2];
-        assert!(median <= 1.2 / 0.8, "median area per item spread {median}");
+        // Births join a column rather than open one for a single small tile, so near-equal
+        // tiles spread to about 2, beyond the 1.5 that shares within 20% would give.
+        assert!(median <= 2.05, "median area per item spread {median}");
     }
 
     #[test]
