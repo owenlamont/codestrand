@@ -49,7 +49,7 @@ Source: https://codestrand.pages.dev/getting-started/installation/
 # Installation
 
 Codestrand ships as a native binary. Choose a channel matching your tools.
-The guides describe 0.4.0. Check `codestrand --version` and the command's `--help`
+The guides describe 0.4.1. Check `codestrand --version` and the command's `--help`
 after installing. To try the latest changes from source:
 
 ```sh
@@ -645,8 +645,7 @@ logs and errors keep the full name.
 
 The opening shows every repository still active from before the selected range.
 Columns aim to descend in width from the left, and tiles in size within each column.
-A new tile usually joins an existing column. A new column can open when the layout has
-room for one, and is preferred when joining would crowd the deepest column.
+A new tile usually joins a column rather than opening one.
 If none are active, the first repository has a lead-in tile.
 New tiles use a nominal 1.5 seconds of lead-in and settle before their first commit.
 Growth can overlap for nearby arrivals. Commits retain their order.
@@ -1616,7 +1615,7 @@ Source: https://codestrand.pages.dev/troubleshooting/
 
 Open a new terminal after installing and confirm the installation directory is on
 `PATH`. Use `codestrand --version` and `codestrand --help` to check which binary
-runs. The guides describe 0.4.0. Upgrade an older release if an option is
+runs. The guides describe 0.4.1. Upgrade an older release if an option is
 missing. See [installation](https://codestrand.pages.dev/getting-started/installation/) for supported targets.
 
 ## Repository or revision cannot be read

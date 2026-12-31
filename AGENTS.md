@@ -198,22 +198,19 @@ one tick disables the comparison with the lifecycle-only schedule and bounds onl
 pause per overdue move. At finite lag, check the hold and any resize it postpones before
 admitting the move.
 
-Discretionary moves include swaps across a shared column seam even when the tiles are
-not consecutive along the snake. The target is the best layout for the current counts.
-Compare moves and routes place by place, largest first: how many columns the tile
-bound for that place is from its target column, then how far the tile filling it is from
-its range of ranks tied on count. A gain can push lower ranks away. Break ties by
-inversion counts, then action order. If widths prevent exact order, keep the route as a
-fallback.
+Discretionary moves include swaps of any tiles sharing a column seam. The target is the
+best layout for the current counts. Compare moves and routes place by place, largest
+first: how many columns the tile bound for that place is from its target, then how far
+the tile filling it is from its count's ranks. Break ties by inversion counts, then
+action order. At maximum lag:
 
-At maximum lag, opening or folding the last column in one event goes first if it can
-start now. Otherwise a lesser move and its hold must end before a better one that has to
-wait can start, and no move or route ends with a new column and a worse share miss,
-except after the last commit. Width order, then shares, choose a birth's place from the
-columns that suit its count, trying the shallowest one tied on count. A new column fits
-if the target has more columns and it is at most 1 px wider than the target's last. One
-that fits goes first if joining would deepen the deepest, and otherwise competes with
-those places; one that does not fit is a fallback.
+- Opening or folding the last column in one event goes first if it can start now and
+  improves width order or, at equal order, the share miss.
+- Other moves and routes can't end with a new column and a worse share miss, except
+  after the last commit. A lesser one and its hold end before a better one can start.
+- Births pick a column by width order, then shares. If the target has more columns, a
+  new one at most 1 px wider than its last competes, and wins if joining deepens the
+  deepest. Any other is a fallback.
 
 During motion, content and title stay in a head that keeps the minimum side; tails are
 plain tile background.
