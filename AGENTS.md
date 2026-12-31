@@ -207,10 +207,12 @@ inversion counts, then action order. If widths prevent exact order, keep the rou
 fallback.
 
 At maximum lag, a lesser move and its hold must end before a better one that has to wait
-can start, and no move opens a column with a worse share miss. A birth joins a column:
-width order, then shares, choose between the places by count, which try the shallowest
-column tied on count. It opens a column only if joining would deepen the deepest, the
-target has more columns and the new one is no wider than the target's last.
+can start, and no move opens a column with a worse share miss. Opening or folding the
+last column in one event goes first whenever it can start now. Width order, then shares,
+choose a birth's place from the columns that suit its count, trying the shallowest one
+tied on count. It may open a column only if the target has more columns and the new one
+is no wider than the target's last. That column goes first if joining would deepen the
+deepest; otherwise it competes with the places in existing columns.
 
 During motion, content and title stay in a head that keeps the minimum side; tails are
 plain tile background.

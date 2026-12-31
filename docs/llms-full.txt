@@ -635,8 +635,8 @@ logs and errors keep the full name.
 
 The opening shows every repository still active from before the selected range.
 Columns aim to descend in width from the left, and tiles in size within each column.
-A new tile joins an existing column unless that would crowd the deepest column and
-the layout has room for another.
+A new tile usually joins an existing column. A new column can open when the layout has
+room for one, and is preferred when joining would crowd the deepest column.
 If none are active, the first repository has a lead-in tile.
 New tiles use a nominal 1.5 seconds of lead-in and settle before their first commit.
 Growth can overlap for nearby arrivals. Commits retain their order.

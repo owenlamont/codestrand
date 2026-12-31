@@ -579,7 +579,7 @@ pub(in super::super) fn layouts(
     let births = !arriving.is_empty() && space.motion.max_reorder_lag == u32::MAX;
     let fit = |columns: Vec<Vec<usize>>| {
         let options = arrangements(&builder, &columns, &weights);
-        if !births {
+        if !births || options.len() < 2 {
             return options;
         }
         // A tiny tile's share error can hide how much of the field a large one takes.
