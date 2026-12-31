@@ -1969,14 +1969,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unlimited_lag_fixes_the_column_cut_before_first_place() {
+    fn the_largest_tile_takes_first_place_before_the_column_cut_is_fixed() {
         let counts = [[4.0, 3.0, 2.0, 1.0], [12.0, 13.0, 11.0, 10.0]];
         let commits = [Service {
             tick: 71,
             repository: 3,
         }];
         let held = independent_layout_during_casts(counts, 12, &commits);
-        assert_eq!(held.columns[0].members().collect::<Vec<_>>(), [0, 1]);
+        let columns = held.columns.iter().map(|column| column.members().collect());
+        assert_eq!(
+            columns.collect::<Vec<Vec<_>>>(),
+            [vec![1], vec![0], vec![2, 3]]
+        );
     }
 
     /// The pair away from the served tile sorts while its rays land, whether the casts
@@ -2100,17 +2104,17 @@ pub(crate) mod tests {
         assert_eq!(start, 500);
     }
 
-    /// At tick 61 the first pair must wait for a ray until tick 63, but the
-    /// second pair can swap before its next commit at tick 131.
+    /// At tick 61 the first pair must wait for a ray until tick 63. The second pair could
+    /// swap at once, but its hold would delay the larger tiles.
     #[test]
-    fn an_immediate_swap_beats_a_later_slot_for_the_whole_route() {
+    fn a_lesser_swap_waits_for_the_largest_tiles() {
         let commits =
             [(51, 0), (131, 2)].map(|(tick, repository)| Service { tick, repository });
         assert_eq!(
             independent_layout_during_casts(TWO_INVERSIONS, 12, &commits)
                 .order()
                 .collect::<Vec<_>>(),
-            [0, 1, 3, 2]
+            [1, 0, 2, 3]
         );
     }
 
@@ -2216,7 +2220,9 @@ pub(crate) mod tests {
         assert_eq!(spreads.len(), TILES - 1);
         spreads.sort_unstable_by(f32::total_cmp);
         let median = spreads[spreads.len() / 2];
-        assert!(median <= 1.2 / 0.8, "median area per item spread {median}");
+        // Births join a column rather than open one for a single small tile, so near-equal
+        // tiles spread to about 2, beyond the 1.5 that shares within 20% would give.
+        assert!(median <= 2.05, "median area per item spread {median}");
     }
 
     #[test]
@@ -2843,8 +2849,8 @@ pub(crate) mod tests {
                 (320, [2.0, 3.0, 1.0, 2.0, 0.0]),
                 (1000, [2.0, 3.0, 0.0, 2.0, 0.0]),
                 (2060, [4.0, 3.0, 0.0, 2.0, 0.0]),
-                (2300, [4.0, 5.0, 0.0, 2.0, 0.0]),
-                (2700, [4.0, 5.0, 0.0, 2.0, 1.0]),
+                (2300, [4.0, 9.0, 0.0, 2.0, 0.0]),
+                (2700, [4.0, 9.0, 0.0, 2.0, 1.0]),
             ],
             &[2300, 2320, 2340],
         );

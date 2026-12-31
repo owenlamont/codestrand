@@ -212,7 +212,8 @@ fn place(
     layout.settled_geometry_fits().then_some(layout)
 }
 
-fn share_error(layout: &Layout, weights: &[f64]) -> f64 {
+/// Every tile's area in `layout` with its fair area at `weights`.
+fn fair_areas(layout: &Layout, weights: &[f64]) -> Option<Vec<(f64, f64)>> {
     let members: Vec<_> = layout.order().collect();
     let areas: Vec<_> = members
         .iter()
@@ -221,13 +222,113 @@ fn share_error(layout: &Layout, weights: &[f64]) -> f64 {
     let floor = f64::from(MIN_TILE_SIDE_PX).powi(2);
     let floors = vec![(floor, f64::INFINITY); members.len()];
     let weights: Vec<_> = members.iter().map(|&id| weights[id]).collect();
-    fill(areas.iter().sum(), &weights, &floors).map_or(f64::INFINITY, |ideal| {
+    let ideal = fill(areas.iter().sum(), &weights, &floors)?;
+    Some(areas.into_iter().zip(ideal).collect())
+}
+
+/// The worst tile's area error as a fraction of its fair area.
+fn share_error(layout: &Layout, weights: &[f64]) -> f64 {
+    fair_areas(layout, weights).map_or(f64::INFINITY, |areas| {
         areas
             .iter()
-            .zip(ideal)
             .map(|(actual, ideal)| (actual / ideal - 1.0).abs())
             .fold(0.0, f64::max)
     })
+}
+
+/// The worst tile's area error as a fraction of all tile area.
+fn area_miss(layout: &Layout, weights: &[f64]) -> f64 {
+    fair_areas(layout, weights).map_or(f64::INFINITY, |areas| {
+        let total: f64 = areas.iter().map(|(actual, _)| actual).sum();
+        areas
+            .iter()
+            .map(|(actual, ideal)| (actual - ideal).abs() / total)
+            .fold(0.0, f64::max)
+    })
+}
+
+/// `error` as a sort key that ranks every error within the tolerance alike.
+fn miss(error: f64) -> u64 {
+    if error > SHARE_TOLERANCE {
+        error.to_bits()
+    } else {
+        0
+    }
+}
+
+fn opens_column(before: &Layout, after: &Layout) -> bool {
+    after.occupied_columns() > before.occupied_columns()
+}
+
+/// Whether `after` opens a column and leaves a worse share miss than `before`.
+pub(in super::super) fn oversizes(
+    before: &Layout,
+    after: &Layout,
+    counts: &[f32],
+) -> bool {
+    opens_column(before, after) && {
+        let weights = live_weights(counts);
+        share_error(after, &weights)
+            > SHARE_TOLERANCE.max(share_error(before, &weights) + 1e-9)
+    }
+}
+
+/// `order` cut into columns as deep as `goal`'s.
+fn cut_like(goal: &Layout, order: impl IntoIterator<Item = usize>) -> Vec<Vec<usize>> {
+    let mut rest = order.into_iter();
+    goal.columns
+        .iter()
+        .map(|column| rest.by_ref().take(column.members().count()).collect())
+        .collect()
+}
+
+/// Layouts that open or fold `held`'s last column to approach `goal`'s column count,
+/// best first. Each beats `held` on width order, then on its worst share miss.
+pub(in super::super) fn recuts(
+    held: &Layout,
+    goal: &Layout,
+    space: Space,
+    counts: &[f32],
+) -> Vec<Layout> {
+    let change = goal.occupied_columns().cmp(&held.occupied_columns());
+    if change.is_eq() {
+        return Vec::new();
+    }
+    let mut options = vec![cut_like(goal, held.order())];
+    let mut columns = Slots::from_layout(held).0;
+    while columns.pop_if(|column| column.is_empty()).is_some() {}
+    let last = columns.pop().expect("occupied field");
+    if change.is_gt() {
+        options.extend((1..last.len()).map(|row| {
+            let (kept, moved) = last.split_at(row);
+            let mut columns = columns.clone();
+            columns.extend([kept.to_vec(), moved.to_vec()]);
+            columns
+        }));
+    } else if let Some(before) = columns.last_mut().filter(|before| !before.is_empty())
+    {
+        before.extend(last);
+        options.push(columns);
+    }
+    let weights = live_weights(counts);
+    let cost = |layout: &Layout| {
+        (
+            endpoint::width_inversions(layout),
+            miss(share_error(layout, &weights)),
+        )
+    };
+    let builder = Builder::new(held.clone(), space);
+    let now = cost(held);
+    let mut better: Vec<_> = options
+        .iter()
+        .flat_map(|columns| arrangements(&builder, columns, &weights))
+        .filter(|layout| cost(layout) < now)
+        .collect();
+    better.sort_by_cached_key(|layout| {
+        let error = share_error(layout, &weights);
+        (cost(layout), area_inversions(layout), error.to_bits())
+    });
+    better
 }
 
 fn area_inversions(layout: &Layout) -> usize {
@@ -331,24 +432,24 @@ fn spread_births(
     columns
 }
 
-/// When equal counts span columns, also try the lightest one with a spare row.
+/// When equal counts span columns, also try the shallowest one, then the lightest.
 fn tied_births(
     mut columns: Vec<Vec<usize>>,
     arriving: &[usize],
     rank: &[f32],
-    limit: usize,
     weights: &[f64],
 ) -> Option<Vec<Vec<usize>>> {
     for &id in arriving {
         let members = columns
             .iter_mut()
             .filter(|members| {
-                members.len() < limit
-                    && members
-                        .iter()
-                        .any(|&k| rank[k].total_cmp(&rank[id]).is_eq())
+                members
+                    .iter()
+                    .any(|&k| rank[k].total_cmp(&rank[id]).is_eq())
             })
-            .min_by_key(|members| column_weight(members, weights).to_bits())?;
+            .min_by_key(|members| {
+                (members.len(), column_weight(members, weights).to_bits())
+            })?;
         insert_by_rank(members, id, rank);
     }
     Some(columns)
@@ -363,13 +464,7 @@ fn birth_columns(
 ) -> Vec<Slots> {
     let ranked = forecast_births(present.to_vec(), arriving, rank);
     let spread = spread_births(present.to_vec(), arriving, rank, goal, weights);
-    let tied = tied_births(
-        present.to_vec(),
-        arriving,
-        rank,
-        goal.column_depth(),
-        weights,
-    );
+    let tied = tied_births(present.to_vec(), arriving, rank, weights);
     let mut tail = present.to_vec();
     let last = tail.last_mut().expect("occupied field");
     for &id in arriving {
@@ -389,58 +484,44 @@ fn birth_columns(
     choices
 }
 
-/// Reserve an opening when the columns are full or one would hold a majority.
-/// An ordered fit always competes. If opening would invert widths, allow one
-/// extra row beyond the goal depth even on a share miss.
-fn keeps_room(
-    survivors: &Layout,
-    goal: &Layout,
-    layout: &Layout,
-    weights: &[f64],
-    ordered_opening: bool,
-) -> bool {
-    let rows = layout.column_depth();
-    let limit = goal.column_depth();
-    if survivors.columns.len() >= goal.columns.len()
-        || rows <= limit.max(survivors.column_depth())
-    {
-        return true;
-    }
-    if rows * 2 <= layout.order().count()
-        && survivors
-            .columns
-            .iter()
-            .any(|column| column.members().count() < limit)
-    {
-        return true;
-    }
-    endpoint::width_inversions(layout) == 0
-        && (share_error(layout, weights) <= SHARE_TOLERANCE
-            || (!ordered_opening && rows == limit + 1))
-}
-
 fn rank_births(
     direct: &mut [Layout],
-    fallback: &mut [Layout],
     cuts: &mut [Layout],
+    survivors: &Layout,
     goal: &Layout,
     weights: &[f64],
 ) {
     let wanted = Target::new(goal);
     let priority = |layout: &Layout| {
         let error = share_error(layout, weights);
-        let misses = error > SHARE_TOLERANCE;
         // On a miss, minimise the worst share error before counting area inversions.
         (
             endpoint::width_inversions(layout),
-            if misses { error.to_bits() } else { 0 },
+            miss(error),
             area_inversions(layout),
             wanted.disorder(&Slots::from_layout(layout)),
             error.to_bits(),
         )
     };
-    direct.sort_by_cached_key(priority);
-    fallback.sort_by_cached_key(priority);
+    let opens = |layout: &Layout| opens_column(survivors, layout);
+    let last_width = |layout: &Layout| {
+        let last = layout.order().last().and_then(|id| layout.tiles[id]);
+        last.map_or(0.0, |tile| tile.pixels().x)
+    };
+    let fits = |layout: &Layout| {
+        opens_column(survivors, goal) && last_width(layout) <= last_width(goal) + 1.0
+    };
+    direct.sort_by_cached_key(|layout| {
+        (opens(layout) && !fits(layout), priority(layout))
+    });
+    let join = direct.iter().find(|&layout| !opens(layout));
+    if join.is_some_and(|join| join.column_depth() > survivors.column_depth())
+        && let Some(at) = direct
+            .iter()
+            .position(|layout| opens(layout) && fits(layout))
+    {
+        direct[..=at].rotate_right(1);
+    }
     cuts.sort_by_cached_key(priority);
 }
 
@@ -478,17 +559,7 @@ pub(in super::super) fn layouts(
     }
     let mut opened = present;
     opened.push(arriving.to_vec());
-    let order: Vec<_> = joined.iter().flatten().copied().collect();
-    let mut rest = order.as_slice();
-    let cut: Vec<Vec<usize>> = goal
-        .columns
-        .iter()
-        .map(|column| {
-            let (members, later) = rest.split_at(column.members().count());
-            rest = later;
-            members.to_vec()
-        })
-        .collect();
+    let cut = cut_like(goal, joined.iter().flatten().copied());
     let tail_cut = joined.last().zip(cut.last()).and_then(|(tail, last)| {
         let rows = last.len().max(2);
         if arriving.is_empty() || rows >= tail.len() {
@@ -506,35 +577,45 @@ pub(in super::super) fn layouts(
     if counts.is_none() && arriving.is_empty() && survivors.settled_geometry_fits() {
         layouts.push(survivors.clone());
     }
-    let fit = |columns: Vec<Vec<usize>>| arrangements(&builder, &columns, &weights);
-    // A plain append can strand a growing tile behind the whole snake.
-    let mut fallback = fit(joined);
+    let births = !arriving.is_empty() && space.motion.max_reorder_lag == u32::MAX;
+    let mut tried = Vec::new();
+    let mut fit = |columns: Vec<Vec<usize>>| {
+        if tried.contains(&columns) {
+            return Vec::new();
+        }
+        let options = arrangements(&builder, &columns, &weights);
+        tried.push(columns);
+        if !births || options.len() < 2 {
+            return options;
+        }
+        // A tiny tile's share error can hide how much of the field a large one takes.
+        let best = options.into_iter().min_by_key(|layout| {
+            let within = share_error(layout, &weights) <= SHARE_TOLERANCE;
+            let area = if within {
+                0.0
+            } else {
+                area_miss(layout, &weights)
+            };
+            (endpoint::width_inversions(layout), area.to_bits())
+        });
+        best.into_iter().collect()
+    };
+    let mut opened = Some(opened);
     let mut direct = Vec::new();
-    let mut opened = fit(opened);
+    if let Some(placements) = placements {
+        let columns = placements.into_iter().map(|slots| slots.0);
+        direct.extend(columns.chain(opened.take()).flat_map(&mut fit));
+    }
+    // A plain append can strand a growing tile behind the whole snake.
+    direct.extend(fit(joined));
     let mut cuts: Vec<_> = [tail_cut, Some(cut)]
         .into_iter()
         .flatten()
-        .flat_map(fit)
+        .flat_map(&mut fit)
         .collect();
-    if let Some(placements) = placements {
-        let ordered_opening = opened
-            .iter()
-            .any(|layout| endpoint::width_inversions(layout) == 0);
-        // A recut can delay a commit, so try opening a column by resizing first.
-        for layout in placements
-            .into_iter()
-            .flat_map(|slots| fit(slots.0))
-            .chain(opened.drain(..))
-        {
-            if keeps_room(survivors, goal, &layout, &weights, ordered_opening) {
-                direct.push(layout);
-            } else {
-                fallback.push(layout);
-            }
-        }
-    }
-    if !arriving.is_empty() && space.motion.max_reorder_lag == u32::MAX {
-        rank_births(&mut direct, &mut fallback, &mut cuts, goal, &weights);
+    let opened: Vec<_> = opened.into_iter().flat_map(fit).collect();
+    if births {
+        rank_births(&mut direct, &mut cuts, survivors, goal, &weights);
     } else if !arriving.is_empty() {
         cuts.sort_by_cached_key(|layout| {
             (
@@ -543,7 +624,7 @@ pub(in super::super) fn layouts(
             )
         });
     }
-    for layout in direct.into_iter().chain(fallback).chain(cuts).chain(opened) {
+    for layout in direct.into_iter().chain(cuts).chain(opened) {
         if !layouts.contains(&layout) {
             layouts.push(layout);
         }
@@ -697,11 +778,11 @@ mod tests {
     }
 
     #[test]
-    fn splitting_two_births_does_not_exempt_an_overfull_column() {
+    fn the_larger_of_two_births_joins_a_column_and_the_smaller_opens_one() {
         let counts = [2.0, 3.0, 5.0, 1.0];
         let choices = birth_layouts(counts, Some(&counts), &[2, 3]);
-        let depths = choices.iter().map(Layout::column_depth);
-        assert!(depths.is_sorted());
+        let first = Slots::from_layout(&choices[0]);
+        assert_eq!(first.0, [vec![2, 1, 0], vec![3]]);
     }
 
     #[test]
@@ -717,13 +798,15 @@ mod tests {
     }
 
     #[test]
-    fn a_share_miss_keeps_both_orders_when_opening_would_invert_widths() {
+    fn a_birth_sizes_columns_for_large_tiles_when_a_tiny_one_misses_its_share() {
         let counts = [20.0, 8.0, 1.0, 1.0, 1.0];
         let held = first_birth_layout(counts);
         assert_eq!(endpoint::width_inversions(&held), 0);
         assert_eq!(area_inversions(&held), 0);
-        let error = share_error(&held, &counts.map(f64::from));
-        assert!((error - 0.284_952).abs() < 0.001, "share error {error}");
+        let weights = counts.map(f64::from);
+        assert!(share_error(&held, &weights) > SHARE_TOLERANCE);
+        let miss = area_miss(&held, &weights);
+        assert!((miss - 0.057).abs() < 0.001, "area miss {miss}");
         assert!(shortfall(&held, Some(&counts)).is_some());
     }
 
@@ -761,7 +844,7 @@ mod tests {
     }
 
     #[test]
-    fn a_twentyfold_birth_prioritises_share_error_over_area_inversions_on_a_miss() {
+    fn a_twentyfold_birth_prioritises_large_areas_over_area_inversions_on_a_miss() {
         let builder = two_pairs(1.0);
         let counts = [1.0, 1.0, 20.0, 20.0];
         let weights = counts.map(f64::from);
@@ -778,12 +861,13 @@ mod tests {
             Some(&counts),
         )
         .unwrap();
-        // Equal columns minimise the width of the small rows on the left.
-        let best =
+        // Equal columns minimise the share error of the small rows on the left.
+        let equal =
             place(&builder, &[vec![3, 0, 1], vec![2]], &weights, &widths).unwrap();
         assert!(held.settled_geometry_fits());
         assert_eq!(endpoint::width_inversions(&held), 0);
-        assert_eq!(held, best);
+        assert_eq!(Slots::from_layout(&held), Slots::from_layout(&equal));
+        assert!(area_miss(&held, &weights) < area_miss(&equal, &weights));
         let pairs =
             place(&builder, &[vec![0, 1], vec![2, 3]], &weights, &widths).unwrap();
         let error = share_error(&held, &weights);
@@ -833,10 +917,9 @@ mod tests {
     }
 
     #[test]
-    fn a_birth_within_tolerance_prefers_ordered_widths_to_matching_goal_columns() {
-        let counts = [5.0, 3.0, 4.0];
-        let held = first_birth_layout(counts);
-        assert!(share_error(&held, &counts.map(f64::from)) <= SHARE_TOLERANCE);
+    fn a_birth_joins_its_goal_column_rather_than_open_one_within_tolerance() {
+        let held = first_birth_layout([5.0, 3.0, 4.0]);
+        assert_eq!(Slots::from_layout(&held).0, [vec![0], vec![2, 1]]);
         assert_eq!(endpoint::width_inversions(&held), 0);
     }
 
@@ -873,5 +956,76 @@ mod tests {
         assert_eq!(arrangements(&builder, &[vec![0, 1, 2]], &weights), []);
         let layouts = layouts(&survivors, &goal, &[2], space, Some(&counts), None);
         assert_eq!(Slots::from_layout(&layouts[0]), Slots::from_layout(&goal));
+    }
+
+    /// The `BeeWare` film once gave its five-item repository a fifth column, a quarter of
+    /// the field.
+    #[test]
+    fn a_five_item_repository_may_not_take_a_column_alone() {
+        let columns: [&[f32]; 5] = [
+            &[5715.0, 390.0],
+            &[793.0, 2064.0, 383.0],
+            &[
+                226.0, 144.0, 120.0, 70.0, 61.0, 52.0, 37.0, 49.0, 33.0, 30.0, 31.0,
+            ],
+            &[
+                30.0, 29.0, 29.0, 28.0, 19.0, 19.0, 16.0, 16.0, 13.0, 13.0, 10.0, 10.0,
+                10.0, 8.0, 8.0, 4.0, 7.0, 4.0,
+            ],
+            &[5.0],
+        ];
+        let counts = columns.concat();
+        let sizes = columns.map(<[f32]>::len);
+        let mut ids = 0..counts.len();
+        let mut opened = sizes.map(|size| ids.by_ref().take(size).collect()).to_vec();
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let empty = Layout {
+            tiles: vec![None; counts.len()],
+            gutters: vec![None; counts.len()],
+            ..Layout::default()
+        };
+        let builder = Builder::new(empty, space);
+        let fit = |columns: &[Vec<usize>]| {
+            arrangements(&builder, columns, &live_weights(&counts)).remove(0)
+        };
+        let after = fit(&opened);
+        let alone = opened.pop().unwrap();
+        opened[3].extend(alone);
+        let before = fit(&opened);
+        assert!(oversizes(&before, &after, &counts));
+        assert!(!oversizes(&after, &before, &counts));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(crate::tile_planner::property_config(64))]
+
+        /// Opening or folding the last column keeps every tile in snake order, fits the
+        /// field and never costs width order.
+        #[test]
+        fn recuts_keep_the_order_and_never_worsen_the_widths(
+            counts in proptest::collection::vec(1_u16..500, 3..12),
+            split in 1_usize..11,
+        ) {
+            let counts: Vec<_> = counts.into_iter().map(f32::from).collect();
+            let present = vec![true; counts.len()];
+            let mut space = Space::new(4.0, 1.0);
+            space.motion.max_reorder_lag = u32::MAX;
+            let goal = endpoint::select(space, &counts, &present, &Layout::default());
+            let order: Vec<_> = goal.order().collect();
+            let (left, right) = order.split_at(split.min(order.len() - 1));
+            let builder = Builder::new(goal.clone(), space);
+            let columns = [left.to_vec(), right.to_vec()];
+            for held in arrangements(&builder, &columns, &live_weights(&counts)) {
+                for recut in recuts(&held, &goal, space, &counts) {
+                    proptest::prop_assert!(recut.order().eq(held.order()));
+                    proptest::prop_assert!(recut.settled_geometry_fits());
+                    proptest::prop_assert!(
+                        endpoint::width_inversions(&recut)
+                            <= endpoint::width_inversions(&held)
+                    );
+                }
+            }
+        }
     }
 }

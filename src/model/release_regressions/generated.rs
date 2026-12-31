@@ -2111,7 +2111,7 @@ fn a_file_deleted_mid_arrival_fades_before_its_directory_retires() {
             4, 8,
         ],
     };
-    let variation = Variation {
+    let mut variation = Variation {
         tree: TreeShape {
             branches: 7,
             max_depth: 11,
@@ -2138,7 +2138,11 @@ fn a_file_deleted_mid_arrival_fades_before_its_directory_retires() {
         window_seconds: Some(3.5),
         max_reorder_lag: u32::MAX,
     };
-    let (events, labels, options) = history.scenario(Some(&variation));
-    let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
-    replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
+    // The second width sends a co-author back to a casting circle they had left.
+    for gutter in [0.0, 9e-5] {
+        variation.playback.gutter = gutter;
+        let (events, labels, options) = history.scenario(Some(&variation));
+        let limit = (TickLimit::WithoutCommit(12_000), Fault::None);
+        replay_checked(events, &labels, &options, limit, |_| Ok(())).unwrap();
+    }
 }

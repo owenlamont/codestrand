@@ -77,6 +77,13 @@ impl Layout {
             .unwrap_or(0)
     }
 
+    fn occupied_columns(&self) -> usize {
+        self.columns
+            .iter()
+            .filter(|column| column.members().next().is_some())
+            .count()
+    }
+
     fn same_membership(&self, other: &Self) -> bool {
         self.tiles
             .iter()

@@ -3025,6 +3025,20 @@ impl State {
         }
     }
 
+    /// A member who leaves a casting ring gives up its seat, so it casts from wherever it
+    /// lands rather than jumping back.
+    fn release_departed_seats(&mut self) {
+        for lead in 0..self.avatars.len() {
+            let Some(mut ring) = self.avatars[lead].casting_ring else {
+                continue;
+            };
+            for seat in &mut ring.seats {
+                *seat = seat.filter(|&(member, _)| !self.avatars[member].travelling);
+            }
+            self.avatars[lead].casting_ring = Some(ring);
+        }
+    }
+
     fn hold_transmitters(&mut self, now: Time, travel: &travel::Plan) {
         for avatar in &mut self.avatars {
             avatar.transmitting = now <= avatar.arrivals_land;
@@ -3189,6 +3203,7 @@ impl State {
         }
         self.update_rings(dt);
         if visuals {
+            self.release_departed_seats();
             self.hold_transmitters(now, plan);
             self.update_ray_sources(now);
         }
@@ -4638,6 +4653,46 @@ mod tests {
             }
         }
         panic!("the pair never formed a casting circle");
+    }
+
+    #[test]
+    fn a_member_who_leaves_a_casting_circle_never_jumps_back_to_its_seat() {
+        let mut event = crate::timeline::synthetic().remove(0);
+        event.co_authors.push(crate::timeline::Identity {
+            name: b"Pair".to_vec(),
+            email: b"pair@example.invalid".to_vec(),
+        });
+        let mut sim = Simulation::new(
+            vec![event],
+            &Options::default(),
+            &Theme::neon(),
+            &Mappings::default(),
+        );
+        let casting = (0..sim.frames(60).unwrap()).any(|frame| {
+            sim.advance_to(frame, 60);
+            let lead = sim.avatars().first();
+            lead.is_some_and(|author| author.casting_ring.is_some())
+        });
+        assert!(casting, "the pair never formed a casting circle");
+        let now = sim.seconds();
+        let state = &mut *sim.state;
+        let dt = tick_seconds();
+        let limit = state.avatar_max_speed
+            * super::framing::WORLD_UNITS_PER_REFERENCE_PIXEL
+            * dt;
+        let away = Vec3::X * 2.0 * state.settle_reach();
+        let member = &mut state.avatars[1];
+        member.position += away;
+        member.transmitting = false;
+        member.travelling = true;
+        for _ in 0..60 {
+            let before = state.avatars[1].position;
+            state.advance_avatars(now, dt, &travel::Plan::default(), true);
+            let step = state.avatars[1].position.distance(before);
+            assert!(step <= limit + 1e-3, "stepped {step}, limit {limit}");
+        }
+        assert!(state.casting_ring_seat(0).is_some());
+        assert!(state.casting_ring_seat(1).is_none());
     }
 
     #[test]

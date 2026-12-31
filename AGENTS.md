@@ -200,14 +200,20 @@ admitting the move.
 
 Discretionary moves include swaps across a shared column seam even when the tiles are
 not consecutive along the snake. The target is the best layout for the current counts.
-Compare moves by how many columns each tile is from its target column, largest tile
-first, so a tile that has outgrown its column gets room. Then compare moves and whole
-routes by target rank, largest count first. At the first difference prefer the shorter
-distance to the range of ranks tied on count. Protect higher ranks already in place. A
-gain can push lower ranks out of their target columns. Break ties by inversion counts,
-then action order. At maximum lag try immediate gains before a later retry. When column
-widths prevent exact count order, keep the whole route as a fallback if no better move
-or retry fits.
+Compare moves and routes place by place, largest first: how many columns the tile
+bound for that place is from its target column, then how far the tile filling it is from
+its range of ranks tied on count. A gain can push lower ranks away. Break ties by
+inversion counts, then action order. If widths prevent exact order, keep the route as a
+fallback.
+
+At maximum lag, opening or folding the last column in one event goes first if it can
+start now. Otherwise a lesser move and its hold must end before a better one that has to
+wait can start, and no move or route ends with a new column and a worse share miss,
+except after the last commit. Width order, then shares, choose a birth's place from the
+columns that suit its count, trying the shallowest one tied on count. A new column fits
+if the target has more columns and it is at most 1 px wider than the target's last. One
+that fits goes first if joining would deepen the deepest, and otherwise competes with
+those places; one that does not fit is a fallback.
 
 During motion, content and title stay in a head that keeps the minimum side; tails are
 plain tile background.
