@@ -452,7 +452,7 @@ impl Attempt<'_, '_> {
         )
     }
 
-    /// Opens or folds the last column in one move that can start now.
+    /// Opens or folds the last column in one event that can start now.
     fn recut(
         &self,
         held: &Layout,
@@ -463,6 +463,7 @@ impl Attempt<'_, '_> {
     ) -> Option<Opportunity> {
         hold::recuts(held, self.target, self.space, counts)
             .iter()
+            .filter(|goal| !hold::oversizes(self.current, goal, counts))
             .find_map(|goal| {
                 self.route_to(goal, latest, remaining, debt)
                     .filter(|choice| choice.step.is_some())
@@ -1043,6 +1044,26 @@ mod tests {
             assert_eq!(event.start, 20);
             assert_eq!(columns(&event.sequence.after), [vec![0], vec![1, 2, 3]]);
         }
+    }
+
+    #[test]
+    fn a_recut_opens_no_column_with_a_worse_share_miss() {
+        let mut next = [78.0, 36.0, 90.0, 82.0, 19.0, 57.0];
+        let opening = next;
+        next[5] = 197.0;
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        attempt(space, opening, next, &[], |attempt| {
+            let (current, target) = (attempt.current, attempt.target);
+            let shares = Some(&next[..]);
+            let held =
+                &super::hold::layouts(current, target, &[], space, shares, None)[0];
+            assert_eq!(columns(held), [vec![2, 3, 0], vec![5, 1, 4]]);
+            let wider = super::hold::recuts(held, target, space, &next);
+            assert_eq!(columns(&wider[0]), [vec![2, 3, 0], vec![5], vec![1, 4]]);
+            let (memory, debt) = (attempt.remaining, Debt::new(6));
+            assert!(attempt.recut(held, &next, 1000, memory, &debt).is_none());
+        });
     }
 
     /// The ends of every single move from `attempt`, with and without new shares.
