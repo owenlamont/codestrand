@@ -390,14 +390,7 @@ impl Attempt<'_, '_> {
                 budget,
                 debt,
             ) {
-                // A return swap after the hold can make a resize during the hold needless.
-                let event = event.filter(|step| {
-                    lag != u32::MAX
-                        || self.layout <= self.arrived
-                        || step.holds_order
-                        || !step.sequence.before.same_membership(&step.sequence.after)
-                        || !step.sequence.only_resizes()
-                });
+                let event = event.filter(|step| !self.resizes_in_hold(step));
                 if deadline.is_some()
                     && let Some(step) = &event
                     && step.sequence.after.order().eq(self.target.order())
@@ -418,6 +411,10 @@ impl Attempt<'_, '_> {
             }
         }
         debt.check_starts |= !forced && self.clock.next_service(self.arrived).is_some();
+        if let Some(held) = self.kept_columns(&current_counts) {
+            let changed = held.sequence.before != held.sequence.after;
+            return Ok((changed.then_some(held), None));
+        }
         let mut ranked = self.ranked(debt, birth, memory, budget)?;
         let retry = self.choose(
             &mut ranked,
@@ -733,6 +730,26 @@ impl Attempt<'_, '_> {
             retry: event.end,
             step: Some(event),
         })
+    }
+
+    /// Whether `step` only resizes tiles during a hold at maximum lag, which a return
+    /// swap after the hold can make needless.
+    fn resizes_in_hold(&self, step: &Event) -> bool {
+        self.space.motion.max_reorder_lag == u32::MAX
+            && self.layout > self.arrived
+            && !step.holds_order
+            && step.sequence.before.same_membership(&step.sequence.after)
+            && step.sequence.only_resizes()
+    }
+
+    /// At maximum lag, the held layout if the target opens a column with a worse share
+    /// miss.
+    fn kept_columns(&self, counts: &[f32]) -> Option<Event> {
+        (self.space.motion.max_reorder_lag == u32::MAX
+            && self.current.same_membership(self.target)
+            && hold::oversizes(self.current, self.target, counts))
+        .then(|| self.mandatory(counts, 0, None))
+        .flatten()
     }
 
     fn blocks_resize(&self, event: &Event, limit: usize) -> bool {

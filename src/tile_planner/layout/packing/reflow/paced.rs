@@ -1931,6 +1931,36 @@ pub(crate) mod tests {
         assert_eq!(plan.pacing().service_tick(7, 8), 8);
     }
 
+    #[test]
+    fn no_column_with_a_worse_share_miss_opens_after_the_last_commit() {
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let mut counts = [133.0, 17.0, 159.0, 187.0, 163.0, 94.0];
+        let mut rows = vec![counts.to_vec(); 300];
+        counts[5] = 166.0;
+        rows.push(counts.to_vec());
+        let timeline = Timeline {
+            live_items: &rows,
+            births: &[(0, 0); 6],
+            archives: &[None; 6],
+        };
+        let services = Services {
+            commits: &[Service {
+                tick: 300,
+                repository: 5,
+            }],
+            lifetime: 158,
+            flight: 55,
+        };
+        let plan =
+            Program::compile_with_services(timeline, space, 128 << 20, None, services)
+                .unwrap();
+        assert!(!plan.events.is_empty());
+        for event in &plan.events {
+            assert_eq!(event.sequence.after.occupied_columns(), 2);
+        }
+    }
+
     const TWO_INVERSIONS: [[f32; 4]; 2] =
         [[13.0, 12.0, 11.0, 10.0], [12.0, 13.0, 10.0, 11.0]];
 

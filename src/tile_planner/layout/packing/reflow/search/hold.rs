@@ -266,10 +266,11 @@ pub(in super::super) fn oversizes(
     after: &Layout,
     counts: &[f32],
 ) -> bool {
-    let weights = live_weights(counts);
-    opens_column(before, after)
-        && share_error(after, &weights)
+    opens_column(before, after) && {
+        let weights = live_weights(counts);
+        share_error(after, &weights)
             > SHARE_TOLERANCE.max(share_error(before, &weights) + 1e-9)
+    }
 }
 
 /// `order` cut into columns as deep as `goal`'s.
@@ -577,8 +578,13 @@ pub(in super::super) fn layouts(
         layouts.push(survivors.clone());
     }
     let births = !arriving.is_empty() && space.motion.max_reorder_lag == u32::MAX;
-    let fit = |columns: Vec<Vec<usize>>| {
+    let mut tried = Vec::new();
+    let mut fit = |columns: Vec<Vec<usize>>| {
+        if tried.contains(&columns) {
+            return Vec::new();
+        }
         let options = arrangements(&builder, &columns, &weights);
+        tried.push(columns);
         if !births || options.len() < 2 {
             return options;
         }
@@ -594,19 +600,20 @@ pub(in super::super) fn layouts(
         });
         best.into_iter().collect()
     };
-    let mut opened = fit(opened);
+    let mut opened = Some(opened);
     let mut direct = Vec::new();
     if let Some(placements) = placements {
-        direct.extend(placements.into_iter().flat_map(|slots| fit(slots.0)));
-        direct.append(&mut opened);
+        let columns = placements.into_iter().map(|slots| slots.0);
+        direct.extend(columns.chain(opened.take()).flat_map(&mut fit));
     }
     // A plain append can strand a growing tile behind the whole snake.
     direct.extend(fit(joined));
     let mut cuts: Vec<_> = [tail_cut, Some(cut)]
         .into_iter()
         .flatten()
-        .flat_map(fit)
+        .flat_map(&mut fit)
         .collect();
+    let opened: Vec<_> = opened.into_iter().flat_map(fit).collect();
     if births {
         rank_births(&mut direct, &mut cuts, survivors, goal, &weights);
     } else if !arriving.is_empty() {
