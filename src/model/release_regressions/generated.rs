@@ -1606,47 +1606,38 @@ fn walk_in_history() -> (Vec<Event>, Vec<String>, Options) {
     history.scenario(Some(&variation))
 }
 
-/// Commit 13's author casts from the bottom-left corner, 43 units from its dock on the
-/// left tile's right edge; when that edge moves 0.78 left at 24.37 s, the author keeps
-/// its own spot rather than following the dock 2 px out of view.
+/// Eight authors commit in turn to one small tile. A walk that parked avatars held
+/// back used to cut across the tile to catch up.
 #[test]
-fn a_caster_away_from_its_dock_keeps_its_own_spot_on_the_tile() {
-    let history = History {
-        repositories: 2,
-        files_per_repo: 3,
-        skew: Skew::ChangingRank,
-        archive: 0,
-        shared_contributor: false,
-        writes: vec![0, 0, 0, 0, 0, 5, 0, 0, 2, 0, 0, 4],
+fn a_walk_past_parked_avatars_stays_out_of_its_tile() {
+    let paths = |files: u16| {
+        (0..files)
+            .map(|file| change(&format!("{}/{file}.rs", file % 9), Kind::Added))
+            .collect()
     };
-    let variation = Variation {
-        tree: TreeShape {
-            branches: 7,
-            max_depth: 4,
-            suffix_offset: 9,
-        },
-        playback: PlaybackVariation {
-            contributors_per_repo: 6,
-            seconds_per_day: 0.35,
-            max_idle_seconds: 0.25,
-            avatar_max_speed: 480.0,
-            avatar_size: 2.0,
-            gutter: 4.0,
-            fragment_speed: 0.75,
-            bot_travel: BotTravel::Fade,
-            uncapped_walk: true,
-            shared_bot: true,
-        },
-        names: Names {
-            labels: vec!["Repository".into()],
-            segments: (0..16).map(|i| format!("s{i}")).collect(),
-            authors: (0..12).map(|i| format!("Author {i}")).collect(),
-        },
-        simultaneous_births: false,
-        window_seconds: Some(3.5),
-        max_reorder_lag: 0,
+    let mut events = Vec::new();
+    for repo in 0..10 {
+        append(
+            &mut events,
+            repo,
+            false,
+            paths(if repo < 3 { 300 } else { 1 }),
+        );
+    }
+    for turn in 0..22 {
+        let file = change(&format!("new/{turn}.rs"), Kind::Added);
+        append(&mut events, 9, false, vec![file]);
+        events.last_mut().unwrap().author = contributor(turn % 8);
+    }
+    let labels: Vec<_> = (0..10).map(|repo| format!("Repo {repo}")).collect();
+    let options = Options {
+        seconds_per_day: 1.0,
+        max_idle_seconds: 0.25,
+        avatar_size: 1.0,
+        repository_ends: vec![None; 10],
+        repository_archived: vec![false; 10],
+        ..Options::default()
     };
-    let (events, labels, options) = history.scenario(Some(&variation));
     replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
 }
 
