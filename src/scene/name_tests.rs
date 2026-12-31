@@ -204,6 +204,8 @@ fn close_names_cannot_cover_the_caption_or_heading() {
             vec![(
                 model::Label {
                     repository: None,
+                    target: Some(model::Target::File(0)),
+                    changed_by: None,
                     position: Vec3::ZERO,
                     text: "file-ignores.md".into(),
                     kind: model::LabelKind::Detail,
@@ -214,6 +216,8 @@ fn close_names_cannot_cover_the_caption_or_heading() {
                 Vec2::new(200.0, y),
                 1.0,
             )],
+            &mut names::Places::default(),
+            model::Time::ZERO,
             20.0,
             viewport,
         );
@@ -259,7 +263,7 @@ fn view(rotation: Quat) -> names::View {
 fn collect(sim: &Simulation, view: &names::View) -> Vec<(model::Label, Vec2, f32)> {
     let mut names = names::Names::default();
     names.sample(sim, view);
-    sim.labels_with_names(&names.targets)
+    sim.labels_with_names(&names.targets, std::iter::empty())
         .into_iter()
         .chain(names.labels)
         .map(|label| {
@@ -294,11 +298,27 @@ fn close_names_survive_expired_activity_and_camera_rotation() {
 }
 
 #[test]
+fn a_changed_file_can_keep_its_name_after_its_commit() {
+    let sim = fixture();
+    let (id, file) = sim.layout().files().next().unwrap();
+    let names = |lingering: Option<model::Target>| {
+        sim.labels_with_names(&BTreeSet::new(), lingering.into_iter())
+            .iter()
+            .filter(|label| label.text == file.name())
+            .count()
+    };
+    assert_eq!(names(None), 0);
+    assert_eq!(names(Some(model::Target::File(id))), 1);
+}
+
+#[test]
 fn close_names_bypass_both_landmark_and_renderer_caps() {
     let sim = fixture();
     let view = view(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2));
     let labels = place_labels(
         collect(&sim, &view),
+        &mut names::Places::default(),
+        model::Time::ZERO,
         sim.theme().label_height,
         view.viewport,
     );
@@ -655,6 +675,8 @@ fn shaped_contributor_label_wider_than_its_estimate_fits_the_planned_box() {
     grow_labels(world, 1, &theme, camera);
     let chosen = model::Label {
         repository: None,
+        target: None,
+        changed_by: None,
         position: Vec3::ZERO,
         text: text.to_owned(),
         kind: model::LabelKind::Avatar,

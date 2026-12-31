@@ -119,9 +119,9 @@ range `0.5`–`2`, inclusive. The default doubles portraits in both single- and
 multi-repository playback; single-repository pixels therefore change too. Use
 `--avatar-scale 1` for the original small-group disc diameter. When tiles shrink
 to fit the fixed field, avatar discs and co-author circles shrink with them.
-Names keep a 12-pixel font on screen and stay visible with their avatars, including
-during travel and idle fade-out. They prefer clear lanes away from repository content
-and labels. An ellipsis shortens names that cannot fit in the available space.
+Names keep one size on screen, 10 pixels at 720p, and stay visible with their avatars,
+including during travel and idle fade-out. They prefer clear lanes away from repository
+content and labels. An ellipsis shortens names that cannot fit in the available space.
 Crowd scaling adjusts avatar size as more contributors become active.
 Name placement uses the default fitted view, including when preview is orbited or zoomed.
 Playback time drives crowd scaling and placement, so export speed does not change them.

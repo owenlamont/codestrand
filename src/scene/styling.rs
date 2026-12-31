@@ -13,7 +13,7 @@ use bevy::{
 use swash::FontRef;
 
 use super::{
-    Label, Palette, SceneCamera, grow, hide_rest, place_beam, set_material, set_visible,
+    Palette, SceneCamera, grow, hide_rest, place_beam, set_material, set_visible,
 };
 use crate::theme::{AvatarStyle, BeamStyle, FontStyle};
 
@@ -486,10 +486,20 @@ pub(super) fn apply(world: &mut World, theme: &Theme) {
             .iter()
             .find(|(kind, _)| *kind == code_style)
             .map_or_default(|(_, handle)| handle.clone());
-        let fallback = styles.fonts.iter().find(|(kind, _)| *kind == FontStyle::Plex)
-            .expect("embedded Plex fallback").1.clone();
+        let fallback = styles
+            .fonts
+            .iter()
+            .find(|(kind, _)| *kind == FontStyle::Plex)
+            .expect("embedded Plex fallback")
+            .1
+            .clone();
         for (mut text, snippet, overlay) in world
-            .query::<(&mut TextFont, Option<&super::DiffSample>, Option<&super::OverlayText>)>().iter_mut(world)
+            .query::<(
+                &mut TextFont,
+                Option<&super::DiffSample>,
+                Option<&super::OverlayText>,
+            )>()
+            .iter_mut(world)
         {
             let primary = if overlay.is_some() {
                 Handle::default()
@@ -499,11 +509,6 @@ pub(super) fn apply(world: &mut World, theme: &Theme) {
                 font.clone()
             };
             text.font = label_font(primary, fallback.clone());
-        }
-        for (mut node, mut background, mut border) in world.query_filtered::<(&mut Node, &mut BackgroundColor, &mut BorderColor), With<Label>>().iter_mut(world) {
-            node.border = UiRect::all(px(if theme.label_style == crate::theme::LabelStyle::Bevelled { 2.0 } else { 0.0 }));
-            background.0 = theme.label_background();
-            *border = theme.label_border();
         }
         let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
         for (index, handle) in styles.beams.iter().enumerate() {
@@ -656,7 +661,7 @@ pub(super) fn leaders(
         {
             let mut node = world.get_mut::<Node>(entity).expect("leader node");
             node.left = px(point.x - 18.0);
-            node.top = px(point.y + 10.0);
+            node.top = px(point.y);
             world
                 .get_mut::<BackgroundColor>(entity)
                 .expect("leader colour")
