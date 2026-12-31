@@ -293,7 +293,9 @@ fn seat_order(
         .iter()
         .enumerate()
         .filter(|&(index, avatar)| {
-            avatar.presence > 0.001 && !plan.walking(index, state.tick)
+            avatar.presence > 0.001
+                && avatar.dock_walk.is_none()
+                && !plan.walking(index, state.tick)
         })
         .map(|(index, avatar)| (index, parked(avatar)))
         .collect();

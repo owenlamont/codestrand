@@ -1527,7 +1527,7 @@ fn nearest_gutter_edge(from: Vec2, rect: Rect) -> Vec2 {
     .expect("four gutter edges")
 }
 
-fn gutter_entrance(from: Vec2, home: Rect, cells: &[Rect]) -> Vec2 {
+pub(super) fn gutter_entrance(from: Vec2, home: Rect, cells: &[Rect]) -> Vec2 {
     if on_network(from, cells) {
         return from;
     }
