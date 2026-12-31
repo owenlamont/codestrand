@@ -526,8 +526,15 @@ impl Attempt<'_, '_> {
             present.apply_mut(undo, &mut flat);
         }
         candidates.sort_unstable();
+        let first_end = self.first_end(&present);
         'candidates: for (_, action) in candidates {
             for resized in [true, false] {
+                if deferred
+                    .as_ref()
+                    .is_some_and(|better| better.retry < first_end)
+                {
+                    break 'candidates;
+                }
                 if budget
                     .deadline
                     .is_some_and(|limit| std::time::Instant::now() >= limit)
@@ -561,6 +568,16 @@ impl Attempt<'_, '_> {
         }
         // Only fall back to a worse count rank when no better move or retry fits.
         deferred.or(route)
+    }
+
+    /// A tick that no [`Self::single_move`] from `present` can end before. A tile
+    /// renamed into an empty column only resizes, so it can start in the current hold.
+    fn first_end(&self, present: &Slots) -> usize {
+        if present.0.iter().any(Vec::is_empty) {
+            self.layout
+        } else {
+            self.layout + self.space.motion.order_hold_ticks
+        }
     }
 
     /// `action` as one admitted event, resized to the shares of `counts` if `resized`.
@@ -920,7 +937,7 @@ mod tests {
     use super::{
         Attempt, Budget, Clock, Debt, Decision, Layout, Opportunity, Slots, Space,
     };
-    use crate::tile_planner::{Service, Services, Timeline};
+    use crate::tile_planner::{MotionSpeed, Service, Services, Timeline};
 
     fn during_casts<const N: usize>(
         opening: [f32; N],
@@ -940,6 +957,24 @@ mod tests {
     ) -> Option<Opportunity> {
         let mut space = Space::new(4.0, 1.0);
         space.motion.max_reorder_lag = lag;
+        attempt(space, opening, next, busy, |attempt| {
+            attempt.independent_move(
+                &next,
+                latest,
+                Budget::default(),
+                attempt.remaining,
+                &Debt::new(N),
+            )
+        })
+    }
+
+    fn attempt<const N: usize, T>(
+        space: Space,
+        opening: [f32; N],
+        next: [f32; N],
+        busy: &[usize],
+        run: impl FnOnce(&Attempt) -> T,
+    ) -> T {
         let current = endpoint::select(space, &opening, &[true; N], &Layout::default());
         let target = endpoint::select(space, &next, &[true; N], &current);
         let commits: Vec<_> = busy
@@ -962,7 +997,7 @@ mod tests {
             },
         );
         let arrived = clock.advance(20, &[]);
-        let attempt = Attempt {
+        run(&Attempt {
             current: &current,
             target: &target,
             space,
@@ -974,14 +1009,7 @@ mod tests {
             arrived,
             layout: 20,
             remaining: 128 << 20,
-        };
-        attempt.independent_move(
-            &next,
-            latest,
-            Budget::default(),
-            attempt.remaining,
-            &Debt::new(N),
-        )
+        })
     }
 
     fn columns(layout: &Layout) -> Vec<Vec<usize>> {
@@ -1015,6 +1043,63 @@ mod tests {
             assert_eq!(event.start, 20);
             assert_eq!(columns(&event.sequence.after), [vec![0], vec![1, 2, 3]]);
         }
+    }
+
+    /// The ends of every single move from `attempt`, with and without new shares.
+    fn single_move_ends(attempt: &Attempt, counts: &[f32]) -> Vec<usize> {
+        let present = Slots::from_layout(attempt.current);
+        let goal = Slots::from_layout(attempt.target);
+        let (memory, debt) = (attempt.remaining, Debt::new(counts.len()));
+        present
+            .discretionary_actions(&goal, attempt.current)
+            .into_iter()
+            .flat_map(|action| [(action, true), (action, false)])
+            .filter_map(|(action, resized)| {
+                attempt.single_move(action, counts, resized, 2000, memory, &debt)
+            })
+            .filter_map(|choice| Some(choice.step?.end))
+            .collect()
+    }
+
+    #[test]
+    fn no_move_ends_before_its_bound_at_any_speed_or_hold() {
+        let next = [2.0, 4.0, 3.0, 5.0];
+        for (speed, hold) in [(1.0, 180), (4.0, 180), (0.25, 45), (4.0, 600), (4.0, 0)]
+        {
+            let mut space = Space::new(4.0, 1.0);
+            space.motion.max_reorder_lag = u32::MAX;
+            space.motion.speed = MotionSpeed(speed);
+            space.motion.order_hold_ticks = hold;
+            attempt(space, TWO_PAIRS, next, &[0], |attempt| {
+                let bound = attempt.first_end(&Slots::from_layout(attempt.current));
+                assert_eq!(bound, attempt.layout + hold);
+                let first = single_move_ends(attempt, &next).into_iter().min();
+                assert!(first.unwrap() >= bound);
+            });
+        }
+    }
+
+    #[test]
+    fn renaming_an_empty_column_can_end_before_a_full_hold() {
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let hold = space.motion.order_hold_ticks;
+        attempt(space, [2.0, 1.0], [1.0, 2.0], &[], |attempt| {
+            let mut current = attempt.current.clone();
+            super::Builder::columns(&mut current, &[vec![0], vec![], vec![1]]);
+            let still =
+                super::Sequence::new(current.clone(), current.clone(), Vec::new());
+            let previous = [super::Event::scheduled(0, 0, 0, still, None, hold)];
+            let attempt = Attempt {
+                current: &current,
+                events: &previous,
+                layout: hold,
+                ..*attempt
+            };
+            let bound = attempt.first_end(&Slots::from_layout(&current));
+            let first = single_move_ends(&attempt, &[1.0, 2.0]).into_iter().min();
+            assert!((bound..hold + hold).contains(&first.unwrap()));
+        });
     }
 
     #[test]
