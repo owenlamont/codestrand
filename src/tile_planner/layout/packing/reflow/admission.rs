@@ -390,7 +390,14 @@ impl Attempt<'_, '_> {
                 budget,
                 debt,
             ) {
-                let event = event.filter(|step| !self.resizes_in_hold(step));
+                // A return swap after the hold can make a resize during the hold needless.
+                let event = event.filter(|step| {
+                    lag != u32::MAX
+                        || self.layout <= self.arrived
+                        || step.holds_order
+                        || !step.sequence.before.same_membership(&step.sequence.after)
+                        || !step.sequence.only_resizes()
+                });
                 if deadline.is_some()
                     && let Some(step) = &event
                     && step.sequence.after.order().eq(self.target.order())
@@ -411,10 +418,6 @@ impl Attempt<'_, '_> {
             }
         }
         debt.check_starts |= !forced && self.clock.next_service(self.arrived).is_some();
-        if let Some(held) = self.kept_columns(&current_counts) {
-            let changed = held.sequence.before != held.sequence.after;
-            return Ok((changed.then_some(held), None));
-        }
         let mut ranked = self.ranked(debt, birth, memory, budget)?;
         let retry = self.choose(
             &mut ranked,
@@ -460,7 +463,6 @@ impl Attempt<'_, '_> {
     ) -> Option<Opportunity> {
         hold::recuts(held, self.target, self.space, counts)
             .iter()
-            .filter(|goal| !hold::oversizes(self.current, goal, counts))
             .find_map(|goal| {
                 self.route_to(goal, latest, remaining, debt)
                     .filter(|choice| choice.step.is_some())
@@ -730,26 +732,6 @@ impl Attempt<'_, '_> {
             retry: event.end,
             step: Some(event),
         })
-    }
-
-    /// Whether `step` only resizes tiles during a hold at maximum lag, which a return
-    /// swap after the hold can make needless.
-    fn resizes_in_hold(&self, step: &Event) -> bool {
-        self.space.motion.max_reorder_lag == u32::MAX
-            && self.layout > self.arrived
-            && !step.holds_order
-            && step.sequence.before.same_membership(&step.sequence.after)
-            && step.sequence.only_resizes()
-    }
-
-    /// At maximum lag, the held layout if the target opens a column with a worse share
-    /// miss.
-    fn kept_columns(&self, counts: &[f32]) -> Option<Event> {
-        (self.space.motion.max_reorder_lag == u32::MAX
-            && self.current.same_membership(self.target)
-            && hold::oversizes(self.current, self.target, counts))
-        .then(|| self.mandatory(counts, 0, None))
-        .flatten()
     }
 
     fn blocks_resize(&self, event: &Event, limit: usize) -> bool {
@@ -1061,26 +1043,6 @@ mod tests {
             assert_eq!(event.start, 20);
             assert_eq!(columns(&event.sequence.after), [vec![0], vec![1, 2, 3]]);
         }
-    }
-
-    #[test]
-    fn a_recut_opens_no_column_with_a_worse_share_miss() {
-        let mut next = [78.0, 36.0, 90.0, 82.0, 19.0, 57.0];
-        let opening = next;
-        next[5] = 197.0;
-        let mut space = Space::new(4.0, 1.0);
-        space.motion.max_reorder_lag = u32::MAX;
-        attempt(space, opening, next, &[], |attempt| {
-            let (current, target) = (attempt.current, attempt.target);
-            let shares = Some(&next[..]);
-            let held =
-                &super::hold::layouts(current, target, &[], space, shares, None)[0];
-            assert_eq!(columns(held), [vec![2, 3, 0], vec![5, 1, 4]]);
-            let wider = super::hold::recuts(held, target, space, &next);
-            assert_eq!(columns(&wider[0]), [vec![2, 3, 0], vec![5], vec![1, 4]]);
-            let (memory, debt) = (attempt.remaining, Debt::new(6));
-            assert!(attempt.recut(held, &next, 1000, memory, &debt).is_none());
-        });
     }
 
     /// The ends of every single move from `attempt`, with and without new shares.
