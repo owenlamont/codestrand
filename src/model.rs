@@ -299,7 +299,7 @@ impl Default for Options {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Target {
     File(u64),
     Dir(usize),
@@ -779,7 +779,6 @@ impl Fragment {
     }
 }
 
-/// Placement priority, highest first, when labels would overlap on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum LabelKind {
     Avatar,
@@ -791,8 +790,8 @@ pub(super) enum LabelKind {
 impl LabelKind {
     pub(super) const fn font_scale(self) -> f32 {
         match self {
-            Self::Avatar => 12.0 / 14.0,
-            Self::Detail | Self::Landmark | Self::Activity => 10.0 / 14.0,
+            Self::Avatar => 10.0 / 14.0,
+            Self::Detail | Self::Landmark | Self::Activity => 8.0 / 14.0,
         }
     }
 }
@@ -801,6 +800,10 @@ impl LabelKind {
 #[cfg_attr(test, derive(Debug))]
 pub(super) struct Label {
     pub repository: Option<usize>,
+    /// The file or directory named, or `None` for a contributor.
+    pub target: Option<Target>,
+    /// The newest commit still showing its change to the target.
+    pub changed_by: Option<usize>,
     pub position: Vec3,
     pub text: String,
     pub kind: LabelKind,
@@ -2774,7 +2777,7 @@ impl Simulation {
     }
 
     pub(super) fn labels(&self) -> Vec<Label> {
-        self.labels_with_names(&std::collections::BTreeSet::new())
+        self.labels_with_names(&std::collections::BTreeSet::new(), std::iter::empty())
     }
 
     /// Elides a detail label to its tile's overview width at the reference resolution.
@@ -2794,10 +2797,24 @@ impl Simulation {
         (names::elide(&text, fits), scale)
     }
 
+    /// The newest commit still showing its change to each target.
+    pub(super) fn changing(&self) -> HashMap<Target, usize> {
+        self.state
+            .pulses
+            .iter()
+            .flat_map(|pulse| {
+                let files = pulse.touched.iter().map(|&id| Target::File(id));
+                let aimed = pulse.targets.iter().map(|&(target, ..)| target);
+                files.chain(aimed).map(|target| (target, pulse.commit))
+            })
+            .collect()
+    }
+
     pub(super) fn labels_with_names(
         &self,
 
         permanent: &std::collections::BTreeSet<Target>,
+        lingering: impl Iterator<Item = Target>,
     ) -> Vec<Label> {
         let layout = &self.state.layout;
         let mut subtree = vec![0_usize; layout.dir_count()];
@@ -2849,6 +2866,8 @@ impl Simulation {
                 let (text, scale) = self.tile_label(index, format!("{}/", dir.name()));
                 Label {
                     repository: Some(dir.repository),
+                    target: Some(Target::Dir(index)),
+                    changed_by: None,
                     position: ground(centroids[index] / count(subtree[index].max(1))),
                     text,
                     kind: LabelKind::Landmark,
@@ -2858,24 +2877,27 @@ impl Simulation {
                 }
             })
             .collect();
-        for pulse in &self.state.pulses {
-            if pulse.targets.len() > 8 && !pulse.aggregated {
+        let named = self
+            .state
+            .pulses
+            .iter()
+            .filter(|pulse| pulse.targets.len() <= 8 || pulse.aggregated)
+            .flat_map(|pulse| pulse.targets.iter().map(|&(target, ..)| target));
+        let changing = self.changing();
+        for target in named.chain(lingering) {
+            if permanent.contains(&target) {
                 continue;
             }
-            for &(target, ..) in &pulse.targets {
-                if permanent.contains(&target) {
-                    continue;
-                }
-                let shown = match target {
-                    Target::Dir(index) => presence[index],
-                    Target::File(_) => 1.0,
-                };
-                let label = self.activity_label(target).filter(|_| shown > 0.0);
-                labels.extend(label.map(|label| Label {
-                    opacity: label.opacity * shown,
-                    ..label
-                }));
-            }
+            let shown = match target {
+                Target::Dir(index) => presence[index],
+                Target::File(_) => 1.0,
+            };
+            let label = self.activity_label(target).filter(|_| shown > 0.0);
+            labels.extend(label.map(|label| Label {
+                changed_by: changing.get(&target).copied(),
+                opacity: label.opacity * shown,
+                ..label
+            }));
         }
         for avatar in &self.state.avatars {
             if avatar.presence > 0.0 {
@@ -2905,6 +2927,8 @@ impl Simulation {
         let position = self.surface_target(target)?;
         Some(Label {
             repository: Some(dir.repository),
+            target: Some(target),
+            changed_by: None,
             position: position + Vec3::new(-0.2, 0.0, 0.45) * dir.drawn_scale(),
             text,
             kind: LabelKind::Activity,
@@ -6946,6 +6970,40 @@ mod tests {
                 .iter()
                 .any(|label| label.text.ends_with("fixtures/"))
         );
+    }
+
+    #[test]
+    fn every_file_in_a_crowded_commit_counts_as_changing() {
+        let mut sim = simulation();
+        let crowded = sim.schedule.starts[7] + 0.5;
+        sim.advance_to(frame_at(crowded.lossy_secs_f32()), 30);
+        let pulse = sim
+            .state
+            .pulses
+            .iter()
+            .find(|pulse| pulse.aggregated)
+            .unwrap();
+        let changing = sim.changing();
+        for &id in &pulse.touched {
+            assert!(changing[&Target::File(id)] >= pulse.commit);
+        }
+    }
+
+    #[test]
+    fn a_lingering_name_follows_a_later_change_too_big_to_name() {
+        let paths: Vec<_> = (0..12).map(|index| format!("f{index}.rs")).collect();
+        let mut sim = paths_simulation(&paths);
+        sim.advance_to(frame_at(sim.schedule.starts[0].lossy_secs_f32() + 0.5), 30);
+        let (id, _) = sim.layout().files().next().unwrap();
+        let lingering = [Target::File(id)].into_iter();
+        let labels =
+            sim.labels_with_names(&std::collections::BTreeSet::new(), lingering);
+        let changes: Vec<_> = labels
+            .iter()
+            .filter(|label| matches!(label.target, Some(Target::File(_))))
+            .map(|label| label.changed_by)
+            .collect();
+        assert_eq!(changes, [Some(0)]);
     }
 
     fn paths_simulation(paths: &[String]) -> Simulation {

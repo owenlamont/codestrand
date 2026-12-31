@@ -2437,6 +2437,8 @@ impl State {
                 / (framing::DISTANCE - MIN_AVATAR_HEIGHT);
             return super::Label {
                 repository: None,
+                target: None,
+                changed_by: None,
                 position: world(leaving.unwrap_or(name).point * reference) + focus,
                 text: leaving.unwrap_or(name).text.clone(),
                 kind: super::LabelKind::Avatar,
@@ -2447,6 +2449,8 @@ impl State {
         }
         super::Label {
             repository: None,
+            target: None,
+            changed_by: None,
             position: avatar.position,
             text: avatar
                 .slot

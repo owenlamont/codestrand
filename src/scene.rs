@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -2431,18 +2431,9 @@ fn grow_labels(world: &mut World, needed: usize, theme: &Theme, camera: Entity) 
             Text::new(""),
             font.clone(),
             TextColor(theme.label),
-            BackgroundColor(theme.label_background()),
-            theme.label_border(),
             Node {
                 position_type: PositionType::Absolute,
                 padding: UiRect::axes(px(3.0), px(1.0)),
-                border: UiRect::all(px(
-                    if theme.label_style == crate::theme::LabelStyle::Bevelled {
-                        2.0
-                    } else {
-                        0.0
-                    },
-                )),
                 ..default()
             },
             theme.label_shadow,
@@ -2454,8 +2445,17 @@ fn grow_labels(world: &mut World, needed: usize, theme: &Theme, camera: Entity) 
     }
 }
 
+/// Playback seconds a crowded-out name waits for lasting room, and a changed file's name
+/// holds its place.
+const NAME_WAIT: f32 = 2.0;
+
+/// Contributor names always show. Files that changed within [`NAME_WAIT`] claim space
+/// first, then names already shown, then the newest change, then directories, then the
+/// files with most heat.
 fn place_labels(
     mut wanted: Vec<(model::Label, Vec2, f32)>,
+    places: &mut names::Places,
+    now: model::Time,
     height: f32,
     viewport: Vec2,
 ) -> Vec<(model::Label, Vec2, f32)> {
@@ -2467,15 +2467,36 @@ fn place_labels(
                 0.001
             }
     });
+    for times in [&mut places.crowded, &mut places.changed] {
+        times.retain(|_, &mut at| now.since(at).lossy_secs_f32() < NAME_WAIT);
+    }
     wanted.sort_by(|(a, ..), (b, ..)| {
-        a.kind
-            .cmp(&b.kind)
+        let claim = |label: &model::Label| {
+            (
+                label.target.is_some(),
+                label.changed_by.is_none()
+                    && label
+                        .target
+                        .is_none_or(|target| !places.changed.contains_key(&target)),
+                label
+                    .target
+                    .is_none_or(|target| !places.shown.contains(&target)),
+                std::cmp::Reverse(label.changed_by),
+                matches!(label.target, Some(model::Target::File(_))),
+            )
+        };
+        claim(a)
+            .cmp(&claim(b))
             .then_with(|| b.priority.total_cmp(&a.priority))
     });
-    let mut placed: Vec<Rect> = Vec::new();
+    let mut taken: Vec<Rect> = Vec::new();
+    let mut named = BTreeSet::new();
     let mut chosen = Vec::new();
     let mut optional = 0;
     for (label, point, distance) in wanted {
+        if label.target.is_some_and(|target| !named.insert(target)) {
+            continue;
+        }
         let limited = matches!(
             label.kind,
             model::LabelKind::Landmark | model::LabelKind::Activity
@@ -2495,27 +2516,44 @@ fn place_labels(
                     || rect.min.y < 0.0
                     || rect.max.x > viewport.x
                     || rect.max.y > viewport.y))
-            || (!matches!(
-                label.kind,
-                model::LabelKind::Avatar | model::LabelKind::Detail
-            ) && placed.iter().any(|other| !other.intersect(rect).is_empty()))
+            || label.target.is_some_and(|target| {
+                if taken.iter().any(|other| !other.intersect(rect).is_empty()) {
+                    places.crowded.insert(target, now);
+                    return true;
+                }
+                label.changed_by.is_none()
+                    && !places.shown.contains(&target)
+                    && places.crowded.contains_key(&target)
+            })
         {
             continue;
         }
-        placed.push(rect);
+        taken.push(rect);
         optional += usize::from(limited);
         chosen.push((label, point, distance));
     }
+    places.changed.extend(
+        chosen
+            .iter()
+            .filter(|(label, ..)| label.changed_by.is_some())
+            .filter_map(|(label, ..)| Some((label.target?, now))),
+    );
+    places.shown = chosen
+        .iter()
+        .filter_map(|(label, ..)| label.target)
+        .collect();
     chosen.sort_by(|(a, _, a_distance), (b, _, b_distance)| {
-        let a_avatar = a.kind == model::LabelKind::Avatar;
-        let b_avatar = b.kind == model::LabelKind::Avatar;
-        a_avatar
-            .cmp(&b_avatar)
+        // Contributor names draw last, over the others.
+        a.target
+            .is_none()
+            .cmp(&b.target.is_none())
+            .then_with(|| a.target.cmp(&b.target))
             .then_with(|| a.priority.total_cmp(&b.priority))
             .then_with(|| b_distance.total_cmp(a_distance))
     });
     chosen
 }
+
 fn sync_labels(
     world: &mut World,
     chosen: Vec<(model::Label, Vec2, f32)>,
@@ -2536,8 +2574,6 @@ fn sync_labels(
         &mut TextColor,
         &mut ZIndex,
         &mut UiTransform,
-        &mut BackgroundColor,
-        &mut BorderColor,
         &mut TextShadow,
         &mut Label,
         Option<&mut UiTargetCamera>,
@@ -2553,8 +2589,6 @@ fn sync_labels(
             mut color,
             mut z_index,
             mut transform,
-            mut background,
-            mut border,
             mut shadow,
             mut fit,
             target,
@@ -2581,15 +2615,6 @@ fn sync_labels(
                 translation: Val2::all(percent(50.0 * (label.scale - 1.0))),
                 ..default()
             });
-            let backing = if label.kind == model::LabelKind::Detail {
-                theme.detail_label_background()
-            } else {
-                theme.label_background()
-            };
-            background.set_if_neq(BackgroundColor(
-                backing.with_alpha(backing.alpha() * opacity),
-            ));
-            border.set_if_neq(faded_label_border(theme, opacity));
             let wanted_shadow = theme
                 .label_shadow
                 .color
@@ -2689,19 +2714,6 @@ fn fit_contributor_labels(
     }
 }
 
-fn faded_label_border(theme: &Theme, opacity: f32) -> BorderColor {
-    let mut border = theme.label_border();
-    for color in [
-        &mut border.top,
-        &mut border.right,
-        &mut border.bottom,
-        &mut border.left,
-    ] {
-        color.set_alpha(color.alpha() * opacity);
-    }
-    border
-}
-
 fn label_fits_pane(rect: Rect, pane: &names::ProjectedQuad) -> bool {
     let pane = pane.points();
     let edges = || {
@@ -2774,7 +2786,7 @@ fn label_candidates(world: &World) -> impl Iterator<Item = model::Label> {
     let simulation = &world.resource::<Playback>().0;
     let names = &world.resource::<Pools>().names;
     simulation
-        .labels_with_names(&names.targets)
+        .labels_with_names(&names.targets, names.places.changed.keys().copied())
         .into_iter()
         .chain(names.labels.iter().cloned())
 }
@@ -2803,11 +2815,7 @@ fn labels(world: &mut World) {
         .enumerate()
         .filter(|(_, avatar)| avatar.presence > 0.0);
     let wanted = label_candidates(world).filter_map(|mut label| {
-        let physical_height = camera
-            .physical_viewport_size()
-            .map_or(720.0, |size| model::count_u32(size.y));
-        let pixels_per_ui_unit = physical_height / reference_viewport(&camera).y;
-        label.scale = label.kind.font_scale() / pixels_per_ui_unit;
+        label.scale = label.kind.font_scale();
         let (point, anchor) = if label.kind == model::LabelKind::Avatar {
             let (index, avatar) = avatars.next()?;
             if avatar.display_presence() <= 0.0 {
@@ -2851,15 +2859,21 @@ fn labels(world: &mut World) {
         let distance = transform.translation().distance_squared(anchor);
         Some((label, point, distance))
     });
+    let wanted = wanted.collect();
+    let theme = geometry.clone();
+    let now = world.resource::<Playback>().0.seconds();
     let chosen = place_labels(
-        wanted.collect(),
-        geometry.label_height,
+        wanted,
+        &mut world.resource_mut::<Pools>().names.places,
+        now,
+        theme.label_height,
         reference_viewport(&camera),
     );
-    let theme = geometry.clone();
     let points: Vec<_> = chosen
         .iter()
-        .map(|(label, point, _)| (*point, label.opacity))
+        .map(|(label, point, _)| {
+            (point.with_y(point.y + 14.0 * label.scale), label.opacity)
+        })
         .collect();
     let camera_entity = world
         .query_filtered::<Entity, With<SceneCamera>>()
@@ -3311,8 +3325,6 @@ mod tests {
                 Node::default(),
                 TextColor::default(),
                 ZIndex::default(),
-                BackgroundColor::default(),
-                BorderColor::default(),
                 TextShadow::default(),
                 Label::default(),
             ))
@@ -3326,6 +3338,8 @@ mod tests {
                 vec![(
                     model::Label {
                         repository: None,
+                        target: None,
+                        changed_by: None,
                         position: Vec3::ZERO,
                         text: "Contributor".to_owned(),
                         kind: model::LabelKind::Avatar,
@@ -5219,9 +5233,21 @@ mod tests {
         point: Vec2,
         distance: f32,
     ) -> (model::Label, Vec2, f32) {
+        let id = text.bytes().fold(0, |id: u16, byte| {
+            id.wrapping_mul(31).wrapping_add(u16::from(byte))
+        });
+        let target = match kind {
+            model::LabelKind::Avatar => None,
+            model::LabelKind::Landmark => Some(model::Target::Dir(id.into())),
+            model::LabelKind::Detail | model::LabelKind::Activity => {
+                Some(model::Target::File(id.into()))
+            }
+        };
         (
             model::Label {
                 repository: None,
+                target,
+                changed_by: None,
                 text: text.to_owned(),
                 kind,
                 position: Vec3::ZERO,
@@ -5281,60 +5307,171 @@ mod tests {
         }
     }
 
+    fn place(
+        wanted: Vec<(model::Label, Vec2, f32)>,
+        places: &mut names::Places,
+        seconds: f32,
+    ) -> Vec<(model::Label, Vec2, f32)> {
+        place_labels(
+            wanted,
+            places,
+            model::Time::seconds(seconds),
+            20.0,
+            Vec2::new(1280.0, 720.0),
+        )
+    }
+
+    fn placed_text(chosen: &[(model::Label, Vec2, f32)]) -> Vec<&str> {
+        chosen
+            .iter()
+            .map(|(label, ..)| label.text.as_str())
+            .collect()
+    }
+
     #[test]
-    fn detail_backings_follow_the_theme_and_fade() {
-        for name in [
-            crate::theme::ThemeName::RetroDesktop,
-            crate::theme::ThemeName::Atlas,
-        ] {
+    fn names_have_no_backing_or_border() {
+        for name in crate::theme::ThemeName::ALL {
             let theme = name.build();
             let mut world = World::new();
             let camera = world.spawn_empty().id();
             grow_labels(&mut world, 1, &theme, camera);
-            let mut label = projected_label(
-                "detail",
-                model::LabelKind::Detail,
-                Vec2::splat(100.0),
-                1.0,
-            );
-            label.0.opacity = 0.5;
-            sync_labels(&mut world, vec![label], &theme);
-            let backing = world
-                .query_filtered::<&BackgroundColor, With<Label>>()
+            let detail =
+                projected_label("detail", model::LabelKind::Detail, Vec2::ZERO, 1.0);
+            sync_labels(&mut world, vec![detail], &theme);
+            let (background, node) = world
+                .query_filtered::<(&BackgroundColor, &Node), With<Label>>()
                 .single(&world)
                 .unwrap();
-            let expected = theme.label_background();
-            assert_eq!(backing.0, expected.with_alpha(expected.alpha() * 0.5));
+            assert_eq!(background.0, Color::NONE);
+            assert_eq!(node.border, UiRect::ZERO);
         }
     }
 
     #[test]
-    fn optional_names_yield_even_when_detail_is_supplied_last() {
-        for optional in [model::LabelKind::Landmark, model::LabelKind::Activity] {
-            let point = Vec2::splat(100.0);
-            let chosen = place_labels(
-                vec![
-                    projected_label("optional", optional, point, 1.0),
-                    projected_label("detail", model::LabelKind::Detail, point, 1.0),
-                ],
-                20.0,
-                Vec2::new(1280.0, 720.0),
-            );
-            assert_eq!(chosen.len(), 1);
-            assert_eq!(chosen[0].0.text, "detail");
+    fn a_changed_file_displaces_a_shown_name_which_waits_for_lasting_room() {
+        let point = Vec2::splat(100.0);
+        let shown = projected_label("shown", model::LabelKind::Detail, point, 1.0);
+        let mut other = projected_label("other", model::LabelKind::Detail, point, 1.0);
+        other.0.priority = 1.0;
+        let mut changed = other.clone();
+        changed.0.changed_by = Some(7);
+        let mut places = names::Places::default();
+        for (seconds, wanted, expected) in [
+            (0.0, vec![&shown], vec!["shown"]),
+            (1.0, vec![&other, &shown], vec!["shown"]),
+            (2.0, vec![&changed, &shown], vec!["other"]),
+            (3.0, vec![&shown], vec![]),
+            (4.0, vec![&shown], vec!["shown"]),
+        ] {
+            let wanted = wanted.into_iter().cloned().collect();
+            let chosen = place(wanted, &mut places, seconds);
+            assert_eq!(placed_text(&chosen), expected, "at {seconds} s");
         }
+    }
+
+    #[test]
+    fn a_changed_files_name_holds_its_place_against_newer_changes_for_two_seconds() {
+        let point = Vec2::splat(100.0);
+        let old = projected_label("old", model::LabelKind::Activity, point, 1.0);
+        let mut changed = old.clone();
+        changed.0.changed_by = Some(1);
+        let mut newer =
+            projected_label("newer", model::LabelKind::Activity, point, 1.0);
+        newer.0.changed_by = Some(2);
+        let mut places = names::Places::default();
+        for (seconds, wanted, expected) in [
+            (0.0, vec![changed], "old"),
+            (1.0, vec![newer.clone(), old.clone()], "old"),
+            (2.0, vec![newer, old], "newer"),
+        ] {
+            let chosen = place(wanted, &mut places, seconds);
+            assert_eq!(placed_text(&chosen), [expected], "at {seconds} s");
+        }
+    }
+
+    #[test]
+    fn labels_take_the_same_share_of_the_frame_at_720p_and_4k() {
+        let mut world = rewind_preview_world(Simulation::two_synthetic_repositories());
+        let entity = world
+            .query_filtered::<Entity, With<SceneCamera>>()
+            .single(&world)
+            .unwrap();
+        world.resource_mut::<Frame>().index = 240;
+        let mut shares = [720, 2160].map(|height| {
+            let clip_from_view = world
+                .get::<Projection>(entity)
+                .unwrap()
+                .get_clip_from_view();
+            let mut camera = world.get_mut::<Camera>(entity).unwrap();
+            camera.computed = bevy::camera::ComputedCameraValues {
+                clip_from_view,
+                target_info: Some(bevy::camera::RenderTargetInfo {
+                    physical_size: UVec2::new(height * 16 / 9, height),
+                    scale_factor: 1.0,
+                }),
+                ..default()
+            };
+            let ui_scale = camera_ui_scale(&camera);
+            animate(&mut world);
+            *world.get_mut::<GlobalTransform>(entity).unwrap() =
+                GlobalTransform::from(*world.get::<Transform>(entity).unwrap());
+            labels(&mut world);
+            world
+                .query_filtered::<(&UiTransform, &Visibility), With<Label>>()
+                .iter(&world)
+                .filter(|(_, visibility)| **visibility != Visibility::Hidden)
+                .map(|(transform, _)| {
+                    transform.scale.y * ui_scale / model::count_u32(height)
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_ne!(shares[0].len(), 0);
+        for share in &mut shares {
+            share.sort_by(f32::total_cmp);
+        }
+        assert_eq!(shares[0].len(), shares[1].len());
+        for (small, large) in shares[0].iter().zip(&shares[1]) {
+            assert!((small / large - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn the_newest_change_claims_space_first() {
+        let point = Vec2::splat(100.0);
+        let [older, newer] = [("older", 1), ("newer", 2)].map(|(text, commit)| {
+            let mut name =
+                projected_label(text, model::LabelKind::Activity, point, 1.0);
+            name.0.changed_by = Some(commit);
+            name
+        });
+        let chosen = place(vec![older, newer], &mut names::Places::default(), 0.0);
+        assert_eq!(placed_text(&chosen), ["newer"]);
+    }
+
+    #[test]
+    fn directories_claim_space_before_unchanged_files() {
+        let point = Vec2::splat(100.0);
+        let chosen = place(
+            vec![
+                projected_label("file", model::LabelKind::Detail, point, 1.0),
+                projected_label("directory", model::LabelKind::Landmark, point, 1.0),
+            ],
+            &mut names::Places::default(),
+            0.0,
+        );
+        assert_eq!(placed_text(&chosen), ["directory"]);
     }
 
     #[test]
     fn overlapping_avatar_names_survive_in_far_to_near_order() {
         let point = Vec2::splat(100.0);
-        let chosen = place_labels(
+        let chosen = place(
             vec![
                 projected_label("near", model::LabelKind::Avatar, point, 4.0),
                 projected_label("far", model::LabelKind::Avatar, point, 25.0),
             ],
-            20.0,
-            Vec2::new(1280.0, 720.0),
+            &mut names::Places::default(),
+            0.0,
         );
         assert_eq!(
             chosen
@@ -5350,7 +5487,7 @@ mod tests {
     fn directory_and_activity_labels_still_declutter_around_names() {
         let point = Vec2::splat(100.0);
         let separate = Vec2::splat(300.0);
-        let chosen = place_labels(
+        let chosen = place(
             vec![
                 projected_label(
                     "blocked directory",
@@ -5374,15 +5511,15 @@ mod tests {
                     1.0,
                 ),
             ],
-            20.0,
-            Vec2::new(1280.0, 720.0),
+            &mut names::Places::default(),
+            0.0,
         );
         assert_eq!(
             chosen
                 .iter()
                 .map(|(label, ..)| label.text.as_str())
                 .collect::<Vec<_>>(),
-            ["directory", "visible activity", "name"]
+            ["visible activity", "directory", "name"]
         );
     }
 
@@ -5405,7 +5542,7 @@ mod tests {
                 1.0,
             )
         }));
-        let chosen = place_labels(wanted, 20.0, Vec2::new(1280.0, 720.0));
+        let chosen = place(wanted, &mut names::Places::default(), 0.0);
         assert_eq!(chosen.len(), LABELS + 1);
         assert_eq!(chosen[0].0.text, "0");
         assert_eq!(chosen[LABELS].0.text, LABELS.to_string());
@@ -5430,7 +5567,7 @@ mod tests {
         let wanted = (0..100_u16)
             .map(|i| {
                 projected_label(
-                    "x",
+                    &i.to_string(),
                     model::LabelKind::Activity,
                     Vec2::new(
                         10.0 + f32::from(i % 20) * 60.0,
@@ -5441,7 +5578,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            place_labels(wanted, 20.0, Vec2::new(1280.0, 720.0)).len(),
+            place(wanted, &mut names::Places::default(), 0.0).len(),
             LABELS
         );
     }
