@@ -211,9 +211,9 @@ start now. Otherwise a lesser move and its hold must end before a better one tha
 wait can start, and no move or route ends with a new column and a worse share miss,
 except after the last commit. Width order, then shares, choose a birth's place from the
 columns that suit its count, trying the shallowest one tied on count. A new column fits
-if the target has more columns and it is no wider than the target's last. One that fits
-goes first if joining would deepen the deepest, and otherwise competes with those
-places; one that does not fit is a fallback.
+if the target has more columns and it is at most 1 px wider than the target's last. One
+that fits goes first if joining would deepen the deepest, and otherwise competes with
+those places; one that does not fit is a fallback.
 
 During motion, content and title stay in a head that keeps the minimum side; tails are
 plain tile background.
