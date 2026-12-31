@@ -1641,6 +1641,31 @@ fn a_walk_past_parked_avatars_stays_out_of_its_tile() {
     replay(events, &labels, &options, CI_TICK_LIMIT, Fault::None).unwrap();
 }
 
+#[test]
+fn full_co_author_circles_pass_the_interior_audit() {
+    let mut events = Vec::new();
+    for turn in 0..3 {
+        let file = change(&format!("{turn}.rs"), Kind::Added);
+        append(&mut events, 0, false, vec![file]);
+        let event = events.last_mut().unwrap();
+        event.author = contributor(9 * turn);
+        event.co_authors = (1..9).map(|n| contributor(9 * turn + n)).collect();
+    }
+    let options = Options {
+        repository_ends: vec![None],
+        repository_archived: vec![false],
+        ..Options::default()
+    };
+    replay(
+        events,
+        &["Repo".into()],
+        &options,
+        CI_TICK_LIMIT,
+        Fault::None,
+    )
+    .unwrap();
+}
+
 /// At 32.58 s a contributor takes a new seat; its old name fades at its old place with
 /// the old text and scale, not the new placement's wider ones, which ran 31 px off the
 /// right edge of the view.

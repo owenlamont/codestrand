@@ -397,8 +397,8 @@ impl MovingBeams {
         self.observe_interiors(simulation, &planner, radius, units_per_pixel);
     }
 
-    /// Counts avatars centred inside a tile, drawn or not: any tile on a trip, their
-    /// own otherwise.
+    /// Counts avatars centred inside a tile, drawn or not: any tile on a trip, otherwise
+    /// deeper into their own than a seat reaches.
     fn observe_interiors(
         &mut self,
         simulation: &Simulation,
@@ -417,6 +417,13 @@ impl MovingBeams {
                 continue;
             };
             let travelling = simulation.travel.travelling(author, state.tick);
+            // A circle's rim starts one radius outside its dock, and a held circle keeps
+            // the size it had before the avatars shrank.
+            let reach = avatar.group.map_or(0.0, |group| {
+                let full = (radius - 1.0) / state.avatar_scale + 1.0;
+                let seats = state.avatars[group.lead].ring_capacity;
+                2.0 * super::group_radius(seats, full) - full
+            });
             for (index, tile) in state
                 .layout
                 .repositories
@@ -425,9 +432,8 @@ impl MovingBeams {
                 .filter_map(|(i, r)| r.tile.map(|t| (i, t)))
             {
                 let own = index == avatar.repository;
-                // A ring reaches two radii in, so only a deeper tile has an interior.
-                let deep =
-                    crate::model::travel::field_rect(tile).inflate(-2.0 * radius - 0.2);
+                let deep = crate::model::travel::field_rect(tile)
+                    .inflate(-reach.max(2.0 * radius) - 0.2);
                 let inside = if travelling {
                     crate::model::travel::in_guard(tile, radius + 0.05, point)
                 } else {
