@@ -13,14 +13,14 @@ All notable changes to Codestrand are documented here, following
 
 ### Fixed
 
-- File and directory names no longer cover other names. Files changing now claim space
-  first. ([PR #316](https://github.com/owenlamont/codestrand/pull/316))
+- File and directory names no longer cover other names. Recently changed files get
+  priority. ([PR #316](https://github.com/owenlamont/codestrand/pull/316))
 - File names sit below their own icons, and close-up directory names no longer stay in
   the overview when a tree is redrawn smaller.
   ([PR #315](https://github.com/owenlamont/codestrand/pull/315))
 - The caption bar takes the colour of the repository tile its text describes, and both
   change together. ([PR #314](https://github.com/owenlamont/codestrand/pull/314))
-- A repository with few files no longer takes a whole column of the field.
+- A repository with few files usually joins a column instead of taking a whole one.
   ([PR #317](https://github.com/owenlamont/codestrand/pull/317))
 - A co-author leaving a circle no longer jumps back.
   ([PR #317](https://github.com/owenlamont/codestrand/pull/317))

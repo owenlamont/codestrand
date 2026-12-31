@@ -204,7 +204,8 @@ first: how many columns the tile bound for that place is from its target, then h
 the tile filling it is from its count's ranks. Break ties by inversion counts, then
 action order. At maximum lag:
 
-- The last column can open or fold in one event, first and with no share-miss check.
+- Opening or folding the last column in one event goes first if it can start now and
+  improves width order or, at equal order, the share miss.
 - Other moves and routes can't end with a new column and a worse share miss, except
   after the last commit. A lesser one and its hold end before a better one can start.
 - Births pick a column by width order, then shares. If the target has more columns, a
