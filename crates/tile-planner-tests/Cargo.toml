@@ -25,7 +25,7 @@ opt-level = 0
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # CI installs gungraun-runner at the same version, which the benchmark requires.
-gungraun = "=0.20.1"
+gungraun = "=0.20.2"
 
 [[bench]]
 name = "planning"
