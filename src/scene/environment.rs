@@ -108,7 +108,7 @@ impl Textures {
 }
 
 fn raster_svg(svg: &str, size: u32) -> Vec<u8> {
-    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default())
+    let tree = resvg::usvg::Tree::from_str(svg, &default(), &default())
         .expect("environment SVG is valid");
     let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)
         .expect("environment texture fits memory");

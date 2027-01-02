@@ -5,7 +5,6 @@
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tomllib
@@ -15,6 +14,7 @@ from typing import Final
 
 import pytest
 import yaml
+from workflow_shell import workflow_bash
 
 _ROOT: Final = Path(__file__).resolve().parents[1]
 _JOBS: Final = yaml.safe_load((_ROOT / ".github/workflows/release.yml").read_text())[
@@ -34,8 +34,7 @@ _JOBS: Final = yaml.safe_load((_ROOT / ".github/workflows/release.yml").read_tex
 def test_preflight_release_guard(
     tmp_path: Path, response: str, status: int, *, success: bool
 ) -> None:
-    bash = shutil.which("bash")
-    assert bash is not None
+    bash = workflow_bash()
     step = _JOBS["preflight-release-guard"]["steps"][0]
     stub = 'gh() { printf "%s\\n" "$RESPONSE" >&2; return "$STATUS"; }\n'
     if status == 0:
@@ -117,8 +116,7 @@ def test_binary_zip_contains_cargo_executable_with_executable_mode(
 
 
 def test_checksums_cover_every_asset_with_bare_filenames(tmp_path: Path) -> None:
-    bash = shutil.which("bash")
-    assert bash is not None
+    bash = workflow_bash()
     names = [
         "THIRDPARTY.txt",
         "codestrand-0.1.1.tar.gz",
@@ -174,8 +172,7 @@ def test_smoke_matrix_covers_all_wheels_natively() -> None:
 def test_wheel_render_requires_both_frames(
     tmp_path: Path, second_frame: str, *, success: bool
 ) -> None:
-    bash = shutil.which("bash")
-    assert bash is not None
+    bash = workflow_bash()
     (step,) = (
         step
         for step in _JOBS["smoke-wheels"]["steps"]

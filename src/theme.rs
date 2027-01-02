@@ -539,8 +539,7 @@ mod tests {
             let theme = name.build();
             let glyph = theme.glyph_svg(theme.glyphs[0].svg);
             assert!(
-                resvg::usvg::Tree::from_str(&glyph, &resvg::usvg::Options::default())
-                    .is_ok()
+                resvg::usvg::Tree::from_str(&glyph, &default(), &default()).is_ok()
             );
             assert!(glyphs.insert(glyph));
         }

@@ -23,7 +23,7 @@ jobs:
       - name: Update Rust dependencies
         run: cargo update
 
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           run-install: false
 
@@ -34,7 +34,7 @@ jobs:
         run: uv tool install prek==0.5.7
 
       - name: Run prek autoupdate
-        run: prek autoupdate --cooldown-days 7
+        run: prek autoupdate --freeze --cooldown-days 7
 
       - name: Check for changes
         id: check_diff
@@ -47,7 +47,7 @@ jobs:
 
       - name: Generate token
         if: steps.check_diff.outputs.changed == 'true'
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e  # v3.5.0
         id: generate-token
         with:
           client-id: ${{ secrets.AUTH_APP_CLIENT_ID }}
@@ -57,7 +57,7 @@ jobs:
 
       - name: Create PR with updated deps and linters
         if: steps.check_diff.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77  # v8.1.5
         with:
           token: ${{ steps.generate-token.outputs.token }}
           commit-message: 'chore: refresh dependencies and linters'
@@ -66,7 +66,7 @@ jobs:
             Automated dependency and linter refresh:
             - Ran `cargo update`
             - Regenerated `THIRDPARTY.txt`
-            - Ran `prek autoupdate --cooldown-days 7`
+            - Ran `prek autoupdate --freeze --cooldown-days 7`
           branch: bot/update-deps-and-linters
           author: GitHub Actions <actions@github.com>
           delete-branch: true

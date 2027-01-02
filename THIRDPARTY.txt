@@ -4809,6 +4809,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
+  fearless_simd 1.4.0
+  Source: https://crates.io/api/v1/crates/fearless_simd/1.4.0/download
   kurbo 0.13.2
   Source: https://crates.io/api/v1/crates/kurbo/0.13.2/download
   polycool 0.4.0
@@ -5543,8 +5545,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Used by:
-  swash 0.2.10
-  Source: https://crates.io/api/v1/crates/swash/0.2.10/download
+  swash 0.2.11
+  Source: https://crates.io/api/v1/crates/swash/0.2.11/download
 
 Copyright (c) 2020 Chad Brokaw
 
@@ -6395,10 +6397,10 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ================================================================================
 MIT License (MIT)
 Used by:
-  resvg 0.50.0
-  Source: https://crates.io/api/v1/crates/resvg/0.50.0/download
-  usvg 0.50.0
-  Source: https://crates.io/api/v1/crates/usvg/0.50.0/download
+  resvg 0.51.0
+  Source: https://crates.io/api/v1/crates/resvg/0.51.0/download
+  usvg 0.51.0
+  Source: https://crates.io/api/v1/crates/usvg/0.51.0/download
 
 Copyright 2017 the Resvg Authors
 
@@ -6692,6 +6694,45 @@ Used by:
   Source: https://crates.io/api/v1/crates/fontique/0.11.1/download
 
 Copyright 2024 the Parley Authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+Used by:
+  filtra 0.1.1
+  Source: https://crates.io/api/v1/crates/filtra/0.1.1/download
+  filtra_core 0.1.1
+  Source: https://crates.io/api/v1/crates/filtra_core/0.1.1/download
+  filtra_kernels 0.1.1
+  Source: https://crates.io/api/v1/crates/filtra_kernels/0.1.1/download
+  filtra_types 0.1.1
+  Source: https://crates.io/api/v1/crates/filtra_types/0.1.1/download
+
+Copyright 2026 the filtra Authors
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

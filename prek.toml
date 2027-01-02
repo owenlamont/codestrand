@@ -33,7 +33,7 @@ hooks = [
     name = "Release workflow tests",
     entry = "uv run --script tests/test_release_workflow.py",
     language = "system",
-    files = '^(tests/test_release_workflow\.py|\.github/workflows/release\.yml|about\.hbs|Cargo\.lock)$',
+    files = '^(tests/(test_release_workflow|workflow_shell)\.py|\.github/workflows/release\.yml|about\.hbs|Cargo\.lock)$',
     pass_filenames = false,
   },
   {
@@ -57,7 +57,7 @@ hooks = [
     name = "CI Rust input policy",
     entry = "uv run --script tests/test_ci_rust.py",
     language = "system",
-    files = '(^scripts/ci_rust\.sh$|^tests/test_ci_rust\.py$|^\.github/workflows/ci\.yml$)',
+    files = '^(scripts/ci_rust\.sh|tests/(test_ci_rust|workflow_shell)\.py|\.github/workflows/ci\.yml)$',
     pass_filenames = false,
   },
   {
