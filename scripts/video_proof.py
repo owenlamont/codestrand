@@ -23,12 +23,18 @@ _HEADER: Final = [
     "files",
     "avatars",
     "beams",
+    "glyphs",
+    "missing_glyphs",
 ]
 
 
 class _Stream(TypedDict):
     codec_name: str
     pix_fmt: str
+    color_range: str
+    color_space: str
+    color_transfer: str
+    color_primaries: str
     width: int
     height: int
     avg_frame_rate: str
@@ -86,6 +92,13 @@ def _verify_probe(path: Path) -> None:
     if len(probe["streams"]) != 1:
         raise typer.BadParameter("Expected exactly one video stream")
     stream = probe["streams"][0]
+    if (
+        stream.get("color_range") != "tv"
+        or stream.get("color_space") != "bt709"
+        or stream.get("color_transfer") != "bt709"
+        or stream.get("color_primaries") != "bt709"
+    ):
+        raise typer.BadParameter("Expected limited-range BT.709 colour tags")
     if (
         stream["codec_name"] != "h264"
         or stream["pix_fmt"] != "yuv420p"
@@ -146,6 +159,8 @@ def main(
             str(_FRAME_COUNT),
             "--fps",
             str(_FPS),
+            "--resolution",
+            "1280x720",
         ],
         log=output / "export.log",
         timeout_seconds=1800,
@@ -178,8 +193,9 @@ def main(
             "medium",
             "-crf",
             "18",
-            "-pix_fmt",
-            "yuv420p",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+            "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv",
             "-fps_mode",
             "passthrough",
             "-movflags",
