@@ -1276,8 +1276,7 @@ mod tests {
     fn a_transfer_frees_space_before_a_large_tile_climbs() {
         let mut space = Space::new(4.0, 1.0);
         space.motion.max_reorder_lag = u32::MAX;
-        // Tile 3 can climb after its cast, but waiting for it keeps column two crowded.
-        // A cast on tile 7 blocks the transfer itself.
+        // A cast on tile 3 blocks the climb, while a cast on tile 7 blocks the transfer.
         for (busy, latest) in [(0, 100), (3, 200), (7, 100)] {
             attempt(space, [10.; 10], CROWDED, &[busy], |attempt| {
                 let held = super::hold::layouts(
