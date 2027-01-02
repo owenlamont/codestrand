@@ -1685,7 +1685,7 @@ fn glyph_image(svg: &str, settings: crate::theme::GlyphTexture) -> Image {
         (0.0..0.5).contains(&settings.padding),
         "glyph padding leaves space for artwork"
     );
-    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default())
+    let tree = resvg::usvg::Tree::from_str(svg, &default(), &default())
         .expect("vendored SVG glyphs are valid");
     let probe_size = settings.size.max(32);
     let probe_scale =

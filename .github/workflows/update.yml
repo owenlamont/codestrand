@@ -34,7 +34,7 @@ jobs:
         run: uv tool install prek==0.5.7
 
       - name: Run prek autoupdate
-        run: prek autoupdate --cooldown-days 7
+        run: prek autoupdate --freeze --cooldown-days 7
 
       - name: Check for changes
         id: check_diff
@@ -57,7 +57,7 @@ jobs:
 
       - name: Create PR with updated deps and linters
         if: steps.check_diff.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77  # v8.1.5
         with:
           token: ${{ steps.generate-token.outputs.token }}
           commit-message: 'chore: refresh dependencies and linters'
@@ -66,7 +66,7 @@ jobs:
             Automated dependency and linter refresh:
             - Ran `cargo update`
             - Regenerated `THIRDPARTY.txt`
-            - Ran `prek autoupdate --cooldown-days 7`
+            - Ran `prek autoupdate --freeze --cooldown-days 7`
           branch: bot/update-deps-and-linters
           author: GitHub Actions <actions@github.com>
           delete-branch: true

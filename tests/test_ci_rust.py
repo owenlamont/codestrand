@@ -4,7 +4,6 @@
 # ///
 
 import os
-import shutil
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,6 +11,7 @@ from types import MappingProxyType
 from typing import Final
 
 import pytest
+from workflow_shell import workflow_bash
 
 _SCRIPT: Final = Path(__file__).resolve().parents[1] / "scripts/ci_rust.sh"
 _ENVIRONMENT: Final = MappingProxyType(
@@ -53,8 +53,7 @@ def _merge(repository: Path) -> None:
 
 
 def _classify(*, repository: Path, event: str) -> subprocess.CompletedProcess[str]:
-    bash = shutil.which("bash")
-    assert bash is not None
+    bash = workflow_bash()
     return subprocess.run(
         [bash, str(_SCRIPT)],
         cwd=repository,
