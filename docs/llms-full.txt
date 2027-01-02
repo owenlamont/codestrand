@@ -1091,12 +1091,14 @@ when quoted. Install FFmpeg with `winget install Gyan.FFmpeg` on Windows,
 `brew install ffmpeg` on macOS, or your distribution's `ffmpeg` package on Linux.
 PNG export works without FFmpeg.
 
-The default encode uses `-c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart`
-for an H.264 MP4 suitable for GitHub, X, Bluesky and QuickTime. Before planning,
-Codestrand runs FFmpeg and encodes one blank frame at the chosen resolution with the
-default options; custom options are not tried until the export. Install a
-libx264-enabled build if the default encoder is unavailable, or replace the encoding
-options:
+By default, FFmpeg converts the RGB frames to limited-range BT.709 (`yuv420p`)
+and tags the video with the same colour settings. Codestrand uses H.264
+(`libx264`, CRF 18) and `+faststart` for MP4 playback.
+
+Before planning, Codestrand encodes one blank frame at the chosen resolution
+with the default encoder and colour settings. Custom options run only during
+export. If your FFmpeg build lacks libx264, install a build with libx264 or
+select another encoder.
 
 ```sh
 codestrand export lossless-state --video history.mkv --frames 60 \
@@ -1122,7 +1124,9 @@ With external
 sequence:
 
 ```sh
-ffmpeg -framerate 30 -i frames/frame-%05d.png -c:v libx264 -pix_fmt yuv420p history.mp4
+ffmpeg -framerate 30 -i frames/frame-%05d.png -c:v libx264 \
+  -vf 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv' \
+  -crf 18 -movflags +faststart history.mp4
 ```
 
 Match `-framerate` to the `--fps` used for export. Choose a new output filename;
