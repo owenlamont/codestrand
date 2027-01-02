@@ -228,12 +228,34 @@ fn fair_areas(layout: &Layout, weights: &[f64]) -> Option<Vec<(f64, f64)>> {
 
 /// The worst tile's area error as a fraction of its fair area.
 fn share_error(layout: &Layout, weights: &[f64]) -> f64 {
-    fair_areas(layout, weights).map_or(f64::INFINITY, |areas| {
-        areas
-            .iter()
-            .map(|(actual, ideal)| (actual / ideal - 1.0).abs())
-            .fold(0.0, f64::max)
+    fair_areas(layout, weights).map_or(f64::INFINITY, |areas| worst_error(&areas))
+}
+
+fn worst_error(areas: &[(f64, f64)]) -> f64 {
+    areas
+        .iter()
+        .map(|(actual, ideal)| (actual / ideal - 1.0).abs())
+        .fold(0.0, f64::max)
+}
+
+/// The fraction of visible tile area that would need to change hands for fair
+/// shares. Count each transfer of area once, including losses in the old column.
+pub(in super::super) fn area_error(
+    layout: &Layout,
+    counts: &[f32],
+) -> Option<AreaError> {
+    let areas = fair_areas(layout, &live_weights(counts))?;
+    let total: f64 = areas.iter().map(|(area, _)| area).sum();
+    let miss: f64 = areas.iter().map(|(area, ideal)| (area - ideal).abs()).sum();
+    Some(AreaError {
+        crowded: worst_error(&areas) > SHARE_TOLERANCE,
+        fraction: miss / (2.0 * total),
     })
+}
+
+pub(in super::super) struct AreaError {
+    pub crowded: bool,
+    pub fraction: f64,
 }
 
 /// The worst tile's area error as a fraction of all tile area.

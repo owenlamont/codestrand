@@ -124,10 +124,7 @@ fn reserve_transfer_width(
     Some(())
 }
 
-/// Opens `guest`'s column into the empty column `destination`, or closes the singleton
-/// column `source` into `destination`, as half a within-column swap.
-/// Opens `guest`'s column into the empty column `destination`, or closes the singleton
-/// column `source` into `destination`, as half a within-column swap. A singleton moving
+/// Opens an empty column or closes a singleton with half a swap. Moving a singleton
 /// into an adjacent empty column only renames its column.
 fn pivot(builder: &mut Builder, source: usize, destination: usize) -> Option<()> {
     let slots = Slots::from_layout(&builder.current);

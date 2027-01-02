@@ -2840,6 +2840,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn successive_transfers_share_space_across_two_seams_while_commits_run() {
+        let counts = [16., 13., 13., 2., 13., 8., 3., 2., 2., 2.];
+        let mut rows = vec![counts.to_vec(); 641];
+        rows[0] = vec![10.; 10];
+        let timeline = Timeline {
+            live_items: &rows,
+            births: &[(0, 0); 10],
+            archives: &[None; 10],
+        };
+        let commits: Vec<_> = (1..rows.len())
+            .step_by(40)
+            .map(|tick| Service {
+                tick,
+                repository: 5,
+            })
+            .collect();
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let plan = check_service_history(space, timeline, &commits);
+        let first = &plan.events[0];
+        let second = &plan.events[1];
+        assert_eq!(
+            first.end,
+            first.motion_end() + space.motion.order_hold_ticks
+        );
+        assert!(second.start >= first.end);
+        assert!(second.motion_end() < commits.last().unwrap().tick);
+        for (event, depths) in [(first, [4, 3, 3]), (second, [3, 4, 3])] {
+            let landed = &event.sequence.after;
+            let columns: Vec<_> =
+                landed.columns.iter().map(|c| c.members().count()).collect();
+            assert_eq!(columns, depths);
+            assert!(landed.order().eq(0..10));
+        }
+        super::super::motion_checks::width_then_area_order(
+            &plan.sample(plan.last_tick()),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn a_reorder_between_two_distant_conflicts_survives() {
         let plan = check_birth_beside_an_archive(
             [0, 0, 0, 300, 2300],

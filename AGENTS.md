@@ -198,19 +198,20 @@ one tick disables the comparison with the lifecycle-only schedule and bounds onl
 pause per overdue move. At finite lag, check the hold and any resize it postpones before
 admitting the move.
 
-Discretionary moves include swaps of any tiles sharing a column seam. The target is the
-best layout for the current counts. Compare moves and routes place by place, largest
-first: how many columns the tile bound for that place is from its target, then how far
-the tile filling it is from its count's ranks. Break ties by inversion counts, then
-action order. At maximum lag:
+Tiles across a seam may swap. Target the best layout for current counts. Compare moves
+and routes place by place, largest first, by the target tile's column distance then
+the occupant's distance from its count ranks. Break ties by inversions, then action.
+Maximum lag adds three rules.
 
-- Opening or folding the last column in one event goes first if it can start now and
-  improves width order or, at equal order, the share miss.
-- Other moves and routes can't end with a new column and a worse share miss, except
-  after the last commit. A lesser one and its hold end before a better one can start.
-- Births pick a column by width order, then shares. If the target has more columns, a
-  new one at most 1 px wider than its last competes, and wins if joining deepens the
-  deepest. Any other is a fallback.
+- Opening or folding the last column now in one event goes first if it improves
+  width order or breaks a tie on shares. Until commits end, other moves cannot
+  add a column and worsen share miss.
+- If resizing misses ±20%, a transfer can beat a local move or earn an earlier
+  retry by moving more area towards fair shares. Rank breaks ties within a full-height
+  1 px strip. A lesser move and its hold end before a better one can start.
+- Births compare width order, then shares. If the target adds columns, a new column
+  up to 1 px wider than its last competes and wins if joining deepens the deepest.
+  Other new columns are fallbacks.
 
 During motion, content and title stay in a head that keeps the minimum side; tails are
 plain tile background.

@@ -56,6 +56,117 @@ struct Opportunity {
     /// A move to schedule now, or just a retry tick if only a later slot fits.
     step: Option<Event>,
     retry: usize,
+    /// A transfer can pass a pending retry only if it relieves more crowding.
+    retry_error: f64,
+}
+
+/// Rank breaks ties within the area of a strip one reference pixel wide.
+fn more_relief(before: f64, after: f64, space: Space) -> bool {
+    let width = space.field(super::super::super::GUTTER_MARGIN).pixels().x;
+    (before - after) * f64::from(width) > 1.0
+}
+
+fn transfer(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Transfer { .. } | Action::AlignedTransfer { .. }
+    )
+}
+
+struct MoveChoices {
+    ready: Option<Opportunity>,
+    deferred: Option<Opportunity>,
+    /// A transfer must improve on both the ordinary resize and any ready winner.
+    error: Option<f64>,
+}
+
+impl MoveChoices {
+    fn new(
+        held: &Layout,
+        counts: &[f32],
+        deferred: Option<Opportunity>,
+        compare_area: bool,
+    ) -> Self {
+        // Compare against the ordinary resize so no move earns credit for it.
+        let error = if compare_area {
+            hold::area_error(held, counts)
+                .filter(|error| error.crowded)
+                .map(|error| error.fraction)
+        } else {
+            None
+        };
+        Self {
+            ready: None,
+            deferred,
+            error,
+        }
+    }
+
+    fn reserved(&self, first_end: usize) -> bool {
+        self.ready.is_some()
+            || self
+                .deferred
+                .as_ref()
+                .is_some_and(|pending| pending.retry < first_end)
+    }
+
+    fn retained_bytes(&self) -> u128 {
+        self.ready
+            .as_ref()
+            .and_then(|choice| choice.step.as_ref())
+            .map_or(0, Event::cache_bytes)
+    }
+
+    /// Tries an admitted move in rank order. A ready winner needs no second
+    /// attempt without its resize.
+    fn consider(
+        &mut self,
+        choice: Opportunity,
+        transfer: bool,
+        counts: &[f32],
+        space: Space,
+    ) -> bool {
+        let Some(step) = &choice.step else {
+            // Don't sleep past a transfer that clears sooner and frees more.
+            if self.ready.is_none()
+                && self.deferred.as_ref().is_none_or(|pending| {
+                    transfer
+                        && choice.retry < pending.retry
+                        && self.error.is_some_and(|now| {
+                            more_relief(
+                                now.min(pending.retry_error),
+                                choice.retry_error,
+                                space,
+                            )
+                        })
+                })
+            {
+                self.deferred = Some(choice);
+            }
+            return false;
+        };
+        let pending = self
+            .deferred
+            .as_ref()
+            .filter(|later| step.end > later.retry);
+        let ranked = self.ready.is_none() && pending.is_none();
+        if let Some(before) = self.error {
+            let after = hold::area_error(&step.sequence.after, counts)
+                .map_or(f64::INFINITY, |e| e.fraction);
+            let relief = transfer
+                && more_relief(before, after, space)
+                && pending
+                    .is_none_or(|later| more_relief(later.retry_error, after, space));
+            if !ranked && !relief {
+                return false;
+            }
+            self.error = Some(before.min(after));
+        } else if !ranked {
+            return false;
+        }
+        self.ready = Some(choice);
+        true
+    }
 }
 
 pub(super) struct Debt {
@@ -433,6 +544,7 @@ impl Attempt<'_, '_> {
     fn route_to(
         &self,
         goal: &Layout,
+        counts: &[f32],
         latest: usize,
         remaining: u128,
         debt: &Debt,
@@ -446,6 +558,7 @@ impl Attempt<'_, '_> {
         )?;
         self.admit(
             self.schedule(plan, goal.clone(), None),
+            counts,
             latest,
             remaining,
             debt,
@@ -464,13 +577,14 @@ impl Attempt<'_, '_> {
         hold::recuts(held, self.target, self.space, counts)
             .iter()
             .find_map(|goal| {
-                self.route_to(goal, latest, remaining, debt)
+                self.route_to(goal, counts, latest, remaining, debt)
                     .filter(|choice| choice.step.is_some())
             })
     }
 
     fn independent_move(
         &self,
+        held: &Layout,
         counts: &[f32],
         latest: usize,
         budget: Budget,
@@ -483,7 +597,7 @@ impl Attempt<'_, '_> {
         let mut route = if hold::oversizes(self.current, self.target, counts) {
             None
         } else {
-            self.route_to(self.target, latest, remaining, debt)
+            self.route_to(self.target, counts, latest, remaining, debt)
         };
         let mut ranks = CountRanks::new(&present, counts);
         let before = ranks.distances(&present);
@@ -526,14 +640,19 @@ impl Attempt<'_, '_> {
             present.apply_mut(undo, &mut flat);
         }
         candidates.sort_unstable();
+        let compare_area = unlimited && candidates.iter().any(|&(_, a)| transfer(a));
+        let mut choices = MoveChoices::new(held, counts, deferred, compare_area);
         let first_end = self.first_end(&present);
         'candidates: for (_, action) in candidates {
             for resized in [true, false] {
-                if deferred
-                    .as_ref()
-                    .is_some_and(|better| better.retry < first_end)
-                {
+                // Once a rank winner or an imminent retry rules out lesser moves,
+                // only a transfer that frees more space can still win.
+                let reserved = choices.reserved(first_end);
+                if reserved && choices.error.is_none() {
                     break 'candidates;
+                }
+                if reserved && !transfer(action) {
+                    break;
                 }
                 if budget
                     .deadline
@@ -545,29 +664,26 @@ impl Attempt<'_, '_> {
                     );
                     break 'candidates;
                 }
-                let Some(choice) =
-                    self.single_move(action, counts, resized, latest, remaining, debt)
-                else {
+                let Some(choice) = self.single_move(
+                    action,
+                    counts,
+                    resized,
+                    latest,
+                    remaining.saturating_sub(choices.retained_bytes()),
+                    debt,
+                ) else {
                     continue;
                 };
-                let Some(step) = &choice.step else {
-                    deferred.get_or_insert(choice);
-                    continue;
-                };
-                // A lesser move may not run into the start of a better one.
-                if deferred
-                    .as_ref()
-                    .is_none_or(|better| step.end <= better.retry)
-                {
-                    return Some(choice);
+                if choices.consider(choice, transfer(action), counts, self.space) {
+                    break;
                 }
             }
-            if !unlimited && deferred.is_some() {
-                return deferred;
+            if !unlimited && choices.deferred.is_some() {
+                break;
             }
         }
         // Only fall back to a worse count rank when no better move or retry fits.
-        deferred.or(route)
+        choices.ready.or(choices.deferred).or(route)
     }
 
     /// A tick that no [`Self::single_move`] from `present` can end before. A tile
@@ -602,6 +718,7 @@ impl Attempt<'_, '_> {
         let sequence = Sequence::new(self.current.clone(), step.current, step.moves);
         self.admit(
             self.schedule_sequence(sequence, None, true),
+            counts,
             latest,
             remaining,
             debt,
@@ -695,6 +812,7 @@ impl Attempt<'_, '_> {
     fn admit(
         &self,
         mut event: Event,
+        counts: &[f32],
         latest: usize,
         remaining: u128,
         debt: &Debt,
@@ -722,6 +840,8 @@ impl Attempt<'_, '_> {
             return Some(Opportunity {
                 step: None,
                 retry: event.start,
+                retry_error: hold::area_error(&event.sequence.after, counts)
+                    .map_or(0.0, |error| error.fraction),
             });
         }
         #[cfg(test)]
@@ -731,6 +851,7 @@ impl Attempt<'_, '_> {
         Some(Opportunity {
             retry: event.end,
             step: Some(event),
+            retry_error: 0.0,
         })
     }
 
@@ -785,7 +906,14 @@ impl Attempt<'_, '_> {
             let choice = self
                 .recut(&held.sequence.after, counts, latest, remaining, debt)
                 .or_else(|| {
-                    self.independent_move(counts, latest, budget, remaining, debt)
+                    self.independent_move(
+                        &held.sequence.after,
+                        counts,
+                        latest,
+                        budget,
+                        remaining,
+                        debt,
+                    )
                 });
             if let Some(choice) = choice {
                 debt.check_starts |= choice.step.is_some();
@@ -958,7 +1086,16 @@ mod tests {
         let mut space = Space::new(4.0, 1.0);
         space.motion.max_reorder_lag = lag;
         attempt(space, opening, next, busy, |attempt| {
+            let held = super::hold::layouts(
+                attempt.current,
+                attempt.target,
+                &[],
+                space,
+                Some(&next),
+                None,
+            );
             attempt.independent_move(
+                &held[0],
                 &next,
                 latest,
                 Budget::default(),
@@ -975,8 +1112,6 @@ mod tests {
         busy: &[usize],
         run: impl FnOnce(&Attempt) -> T,
     ) -> T {
-        let current = endpoint::select(space, &opening, &[true; N], &Layout::default());
-        let target = endpoint::select(space, &next, &[true; N], &current);
         let commits: Vec<_> = busy
             .iter()
             .map(|&repository| Service {
@@ -984,6 +1119,18 @@ mod tests {
                 repository,
             })
             .collect();
+        during_services(space, opening, next, &commits, run)
+    }
+
+    fn during_services<const N: usize, T>(
+        space: Space,
+        opening: [f32; N],
+        next: [f32; N],
+        commits: &[Service],
+        run: impl FnOnce(&Attempt) -> T,
+    ) -> T {
+        let current = endpoint::select(space, &opening, &[true; N], &Layout::default());
+        let target = endpoint::select(space, &next, &[true; N], &current);
         let mut clock = Clock::new(
             Timeline {
                 live_items: &[],
@@ -991,7 +1138,7 @@ mod tests {
                 archives: &[None; N],
             },
             Services {
-                commits: &commits,
+                commits,
                 lifetime: 100,
                 flight: 100,
             },
@@ -1100,6 +1247,76 @@ mod tests {
             let first = single_move_ends(&attempt, &[1.0, 2.0]).into_iter().min();
             assert!((bound..hold + hold).contains(&first.unwrap()));
         });
+    }
+
+    const CROWDED: [f32; 10] = [16., 2., 3., 13., 8., 13., 13., 3., 2., 2.];
+
+    #[test]
+    fn a_transfer_retries_when_its_cast_lands_before_the_rank_move() {
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        let commits =
+            [(4, 7), (18, 3)].map(|(tick, repository)| Service { tick, repository });
+        during_services(space, [10.; 10], CROWDED, &commits, |attempt| {
+            let (_, retry) = attempt
+                .opportunity(&CROWDED, None, 200, Budget::default(), &mut Debt::new(10))
+                .unwrap();
+            assert_eq!(retry, 104);
+        });
+    }
+
+    #[test]
+    fn a_tiny_area_gain_leaves_the_rank_move_first() {
+        let space = Space::new(4.0, 1.0);
+        assert!(!super::more_relief(0.196, 0.1959, space));
+        assert!(super::more_relief(0.196, 0.1053, space));
+    }
+
+    #[test]
+    fn a_transfer_frees_space_before_a_large_tile_climbs() {
+        let mut space = Space::new(4.0, 1.0);
+        space.motion.max_reorder_lag = u32::MAX;
+        // Tile 3 can climb after its cast, but waiting for it keeps column two crowded.
+        // A cast on tile 7 blocks the transfer itself.
+        for (busy, latest) in [(0, 100), (3, 200), (7, 100)] {
+            attempt(space, [10.; 10], CROWDED, &[busy], |attempt| {
+                let held = super::hold::layouts(
+                    attempt.current,
+                    attempt.target,
+                    &[],
+                    space,
+                    Some(&CROWDED),
+                    None,
+                );
+                let attempt = Attempt {
+                    current: &held[0],
+                    ..*attempt
+                };
+                let (choice, _) = attempt
+                    .opportunity(
+                        &CROWDED,
+                        None,
+                        latest,
+                        Budget::default(),
+                        &mut Debt::new(10),
+                    )
+                    .unwrap();
+                let step = choice.unwrap();
+                step.sequence.audit(space);
+                assert_eq!(attempt.clock.cost(&step).0, 0);
+                assert_eq!(step.start, attempt.arrived);
+                let after = &step.sequence.after;
+                if busy == 7 {
+                    assert_eq!(columns(after)[1], [4, 5, 6, 7]);
+                } else {
+                    assert_eq!(
+                        columns(after),
+                        [vec![0, 1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]]
+                    );
+                    assert_eq!(step.sequence.ticks, 48);
+                }
+            });
+        }
     }
 
     #[test]

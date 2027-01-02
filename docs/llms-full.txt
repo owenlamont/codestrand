@@ -732,6 +732,11 @@ an archive starts fading, its closure keeps its place in the schedule. Distant t
 serve commits during that closure. A new tile can join near its expected rank without
 changing the order of existing tiles.
 
+At maximum lag, a tile can move to the next column to make room for its neighbours.
+If resizing alone leaves a tile more than 20% above or below its fair area, this move
+can take priority over moving a larger tile up a row. Codestrand counts the area gains
+and losses across all tiles. Size order still decides close calls.
+
 `--min-tile-order-hold` sets the minimum time between one order settling and the
 next reorder starting (0 through 86400 seconds inclusive, default 3). Codestrand
 rounds up to whole ticks of 1/60 second. Set the hold to 0 to allow the next reorder
