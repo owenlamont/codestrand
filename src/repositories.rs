@@ -35,6 +35,8 @@ pub(super) struct Repository {
     /// `false` also stops GitHub's archive state from ending the repository.
     pub archived: Option<bool>,
     pub ended: Option<String>,
+    #[serde(default, rename = "playback-dates")]
+    pub(super) playback_dates: crate::playback_dates::Overrides,
 }
 
 impl Repository {
@@ -102,6 +104,7 @@ pub(super) fn inputs_with(
                     label: None,
                     archived: None,
                     ended: None,
+                    playback_dates: crate::playback_dates::Overrides::default(),
                 },
             )
         })
@@ -335,6 +338,28 @@ mod tests {
 
     fn manifest_error(document: &str) -> String {
         format!("{:#}", manifest(document).unwrap_err())
+    }
+
+    #[test]
+    fn playback_dates_require_lowercase_full_ids_and_valid_days() {
+        let document = |id: &str, day: &str| {
+            format!(
+                "[[repositories]]\npath='repo'\n[repositories.playback-dates]\n{id}='{day}'\n"
+            )
+        };
+        for id in ["0123", &"A".repeat(40), &"g".repeat(40)] {
+            let message = manifest_error(&document(id, "2026-01-01"));
+            assert!(
+                message.contains(id) && message.contains("full lowercase commit ID"),
+                "{message}"
+            );
+        }
+        let key = "a".repeat(40);
+        let message = manifest_error(&document(&key, "2026-02-29"));
+        assert!(
+            message.contains(&key) && message.contains("YYYY-MM-DD"),
+            "{message}"
+        );
     }
 
     #[test]

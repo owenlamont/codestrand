@@ -219,7 +219,7 @@ codestrand export frames --heat-half-life 3 --frames 90 --fps 30
 
 ## Multiple repositories
 
-Repeat `--repository` to play local repositories on one author-time timeline:
+Repeat `--repository` to play local repositories on a shared timeline:
 
 ```sh
 codestrand preview --repository /path/to/first --repository /path/to/second
@@ -262,6 +262,38 @@ during the fade and until the gap has closed.
 Nothing moves until the fade completes. Neighbours then close the gap at the tile edge
 speed, so closing takes longer across a larger tile. Text fades in place.
 
+### Correct playback dates
+
+Preview and export use each commit's author timestamp by default. If a caption
+would step back to an earlier UTC day, Codestrand warns before playback starts.
+Standard error lists the repository, both commit IDs and both dates for the first
+five steps in the selected history, then counts any others. Times going backwards
+within a day leave the caption date unchanged and produce no warning.
+
+To correct a date, even for the first commit, add a `playback-dates` table under
+the repository in `--repositories-file` or [`--config`](configuration.md).
+For example, an import can give two old snapshots the day the project arrived:
+
+```toml
+[[repositories]]
+path = "demo"
+
+[repositories.playback-dates]
+649b17290d8190b36c30d9ca9e1bde9e9424e42a = "2012-04-12"
+4dc21f8af27ddc882695a01ce7baf00f8f2bd48b = "2012-04-12"
+```
+
+Use full lowercase IDs from [`codestrand inspect`](history.md#inspect-a-repository).
+Each ID must change the tree on the selected revision's first-parent chain, even
+when a date filter leaves the commit outside playback. Passing `--repository` or
+`--repositories-file` on the command line replaces the repository list in
+`--config`, including the list's date corrections.
+
+Each quoted `YYYY-MM-DD` replaces the UTC day and keeps the UTC time of day.
+The corrected timestamp controls date selection, cross-repository order, pacing,
+captions and lifecycle dates. First-parent order, attribution and Git history stay
+unchanged.
+
 ### Archived repositories on GitHub
 
 `--fetch github` asks GitHub whether each repository with a github.com remote is
@@ -293,7 +325,7 @@ default of 60 days without a commit across the combined history, Codestrand assu
 the contributor has left and releases their berth. An avatar still visible greys
 and fades over 1.2 playback seconds. Another commit revives the same contributor.
 Departure is an assumption, not platform knowledge. Deadlines follow the compressed,
-padded timeline, using the latest author date reached so reversed dates cannot trigger
+padded timeline, using the latest playback date reached so reversed dates cannot trigger
 an immediate departure. Playback does not extrapolate contributor departures beyond
 the final history date.
 
@@ -305,7 +337,7 @@ codestrand preview --repositories-file repositories.toml \
 Repository manifests must be regular files no larger than 1 MiB.
 Repository paths are limited to 4,096 bytes before filesystem resolution.
 
-Events merge by comparing the next commit from each repository by author timestamp,
+Events merge by comparing the next commit from each repository by playback timestamp,
 breaking ties by repository input order. Each repository retains its first-parent
 order, including children authored before their parents. One `--revision` applies
 to every repository; `--start-date` and `--end-date`
@@ -603,7 +635,7 @@ Repository titles remain on the ground in either mode.
 ## Range and pacing
 
 Import refuses a history over budget before planning or rendering. The error names
-the exhausted budget, the commit and its UTC author date, and a later `--start-date`
+the exhausted budget, the commit and its UTC playback date, and a later `--start-date`
 whose range fits, or says that none does.
 
 Import budgets are 1,000,000 commits, 2,000,000 changed entries, 20,000,000 diff input
@@ -622,11 +654,13 @@ codestrand preview --repository /path/to/repository --start-date 2026-05-01 --en
   --seconds-per-day 2 --max-idle-seconds 1
 ```
 
-- `--start-date YYYY-MM-DD`: first commit in merged order authored on or after
-  00:00 UTC that day, inclusive; playback opens on the tree of the commit before it.
-- `--end-date YYYY-MM-DD`: last commit in merged order authored on or before that
-  UTC day, inclusive of the whole day. Omitted bounds use the beginning or end of
-  history. A reversed range or one containing no commits reports both bounds.
+- `--start-date YYYY-MM-DD` selects the first commit in merged order with a playback
+  date on or after the given UTC day, inclusive. Playback opens on the tree of the
+  preceding commit.
+- `--end-date YYYY-MM-DD` selects the last commit in merged order with a playback
+  date on or before the given UTC day, inclusive of the whole day. Omitted bounds
+  use the beginning or end of history. A reversed range or one containing no commits
+  reports both bounds.
 
 Selection is a contiguous span of merged history. Rebased commits with older author
 dates remain in that span; date bounds do not reorder or remove interior commits.
@@ -638,10 +672,11 @@ dates remain in that span; date bounds do not reorder or remove interior commits
 codestrand preview --repository /path/to/repository --start-date 2026-05-01 --end-date 2026-05-31
 ```
 
-Pacing preserves within-day timestamp spacing. Coincident, reversed or very close
-timestamps get a 0.05-second minimum gap, limited by the idle cap, preserving commit
-order. Seconds per day accepts `0.01` through `86400`, inclusive. The idle cap
-accepts one simulation tick (1/60 second) through `86400` seconds, inclusive.
+Pacing treats gaps shorter than a tenth of a day, including reversed timestamps,
+as one tenth of a day. At the default speed the gap takes 0.05 seconds. The idle
+cap can shorten the gap to one simulation tick (1/60 second). Motion can add waits.
+Seconds per day accepts `0.01` through `86400`, inclusive. The idle cap accepts one
+simulation tick through `86400` seconds, inclusive.
 
 Live speed keys move through the canonical timeline faster or slower without
 changing commit times, layout, pulses, beams, avatar motion, settling or fades in

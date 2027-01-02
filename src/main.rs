@@ -31,6 +31,7 @@ mod github;
 mod history;
 mod layout;
 mod model;
+mod playback_dates;
 mod progress;
 mod repositories;
 mod resolution;
@@ -233,7 +234,8 @@ struct Source {
     /// Local repository to play; repeat for a shared timeline; default discovers the current repository.
     #[arg(long)]
     repository: Vec<PathBuf>,
-    /// TOML repository list; relative paths resolve beside the TOML file.
+    /// TOML repository list with optional playback date corrections.
+    /// Relative paths resolve beside the TOML file.
     #[arg(long)]
     repositories_file: Option<PathBuf>,
     /// TOML options keyed by flag name and an optional [[repositories]] list; paths resolve beside it; flags override it.
@@ -362,6 +364,32 @@ impl Source {
         })
     }
 
+    /// Date selection needs corrected headers and a pinned tip for each import.
+    fn scan_chains(
+        &self,
+        repositories: &[repositories::Repository],
+    ) -> anyhow::Result<(Vec<String>, Vec<Vec<history::Link>>)> {
+        let mut tips = Vec::new();
+        let mut chains = Vec::new();
+        if self.start_date.is_some() || self.end_date.is_some() {
+            let started = std::time::Instant::now();
+            for repository in repositories {
+                let (repo, tip) = history::resolve(&repository.path, &self.revision)?;
+                let mut links = history::links(&repo, tip)?;
+                repository
+                    .playback_dates
+                    .apply_links(&mut links)
+                    .require_all(repository)?;
+                chains.push(links);
+                tips.push(tip.to_string());
+            }
+            if self.trace.on() {
+                eprintln!("scan_seconds={:.6}", started.elapsed().as_secs_f64());
+            }
+        }
+        Ok((tips, chains))
+    }
+
     /// Imports the selected range of every repository, led by the boundary events that
     /// settle the state before it, and returns where the selection lies and what the
     /// import left unread.
@@ -377,19 +405,7 @@ impl Source {
             let range = self.resolve_range(&seconds(&events))?;
             return Ok((events, range, model::Unread::default()));
         }
-        let mut tips = Vec::new();
-        let mut chains = Vec::new();
-        if self.start_date.is_some() || self.end_date.is_some() {
-            let started = std::time::Instant::now();
-            for repository in repositories {
-                let (repo, tip) = history::resolve(&repository.path, &self.revision)?;
-                chains.push(history::links(&repo, tip)?);
-                tips.push(tip.to_string());
-            }
-            if self.trace.on() {
-                eprintln!("scan_seconds={:.6}", started.elapsed().as_secs_f64());
-            }
-        }
+        let (tips, chains) = self.scan_chains(repositories)?;
         let (ranges, selected) = if chains.is_empty() {
             (Vec::new(), None)
         } else {
@@ -412,6 +428,7 @@ impl Source {
                 self.end_date,
                 cache_root.filter(|_| !self.no_cache),
                 |links| {
+                    repository.playback_dates.apply_links(links);
                     if let [repository] = repositories
                         && self.preview_selection.is_some()
                     {
@@ -425,6 +442,10 @@ impl Source {
                     progress.report_part(Stage::History, 1, index, count, done, total);
                 },
             )?;
+            let unmatched = repository.playback_dates.apply_events(&mut events);
+            if range.is_none() {
+                unmatched.require_all(repository)?;
+            }
             if self.trace.on() {
                 eprintln!(
                     "repository={} import_seconds={:.6} events={}",
@@ -592,6 +613,9 @@ impl Source {
         };
         let mut mappings = contributors::load(self.contributors.as_deref())?;
         let (mut events, range, unread) = self.load_events(&repositories, progress)?;
+        for warning in playback_dates::warnings(&events[range.clone()], &repositories) {
+            eprintln!("warning: {warning}");
+        }
         mappings.apply(&mut events);
         let archives = self.resolve_github(
             &mut events,
