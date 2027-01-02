@@ -201,6 +201,7 @@ mod tests {
             label: None,
             archived,
             ended: ended.map(str::to_owned),
+            playback_dates: crate::playback_dates::Overrides::default(),
         }
     }
 
