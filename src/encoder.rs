@@ -11,6 +11,17 @@ use std::{
 use anyhow::{Context, bail};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_ENCODING: [&str; 6] = [
+    "-c:v",
+    "libx264",
+    "-vf",
+    concat!(
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,",
+        "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+    ),
+    "-crf",
+    "18",
+];
 /// Frames handed to the stdin writer and not yet acknowledged, so encoding overlaps
 /// rendering without letting memory grow when `FFmpeg` falls behind.
 const MAX_QUEUED_FRAMES: usize = 4;
@@ -74,7 +85,7 @@ impl Options {
         }
         let mut probe = command(&path);
         probe.args(input_args(fps, &resolution.to_string()));
-        probe.args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "null", "-"]);
+        probe.args(DEFAULT_ENCODING).args(["-f", "null", "-"]);
         let mut encoder = Encoder::spawn(&mut probe)?;
         let frame = usize::from(resolution.width) * usize::from(resolution.height) * 4;
         encoder
@@ -137,19 +148,11 @@ fn input_args(fps: u16, size: &str) -> Vec<OsString> {
 
 fn output_args(custom: &[OsString]) -> Vec<OsString> {
     if custom.is_empty() {
-        [
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            "18",
-            "-movflags",
-            "+faststart",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .collect()
+        DEFAULT_ENCODING
+            .into_iter()
+            .chain(["-movflags", "+faststart"])
+            .map(OsString::from)
+            .collect()
     } else {
         custom.to_vec()
     }
@@ -418,10 +421,16 @@ mod tests {
         assert_eq!(input.last().unwrap(), "pipe:0");
         let defaults = output_args(&[]);
         assert!(defaults.windows(2).any(|pair| pair == ["-c:v", "libx264"]));
-        assert!(
-            defaults
-                .windows(2)
-                .any(|pair| pair == ["-pix_fmt", "yuv420p"])
+        let filter = defaults.windows(2).find(|pair| pair[0] == "-vf").unwrap()[1]
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            filter.split(',').collect::<Vec<_>>(),
+            [
+                "scale=out_color_matrix=bt709:out_range=tv",
+                "format=yuv420p",
+                "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+            ]
         );
         let custom = vec!["-c:v".into(), "ffv1".into()];
         assert_eq!(output_args(&custom), custom);

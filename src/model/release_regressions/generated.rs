@@ -689,7 +689,7 @@ fn histories(
         )
 }
 
-fn property_config(default_cases: u32) -> Config {
+pub(super) fn property_config(default_cases: u32) -> Config {
     let config = crate::tile_planner::property_config(default_cases);
     let seed = match config.rng_seed {
         RngSeed::Random => RngSeed::Fixed(234),
