@@ -32,7 +32,7 @@ fn stages() -> impl Strategy<Value = Vec<Stage>> {
     prop::collection::vec(stage, 6..18)
 }
 
-/// The files there after each day: a day has three stages, and the first files stay.
+/// The files after each day of three stages, always including `seed`.
 fn days(stages: &[Stage]) -> Vec<Files> {
     let mut dirs = vec![String::new()];
     let mut files = Files::from(["seed".to_owned()]);
@@ -65,8 +65,7 @@ fn change(path: &str, kind: Kind) -> FileChange {
     }
 }
 
-/// Plays `days`, each followed by quiet in which only the first file changes, and which
-/// lasts longest after the last.
+/// Plays each day followed by edits to `seed`, with the longest run after the last day.
 fn play(days: &[Files]) -> Simulation {
     const QUIET: i64 = 16;
     let empty = Files::new();
@@ -188,36 +187,48 @@ fn fresh(files: &Files) -> f32 {
     squares(&sim, false)[0].2
 }
 
-/// Bounds taken from 400 histories, whose worst were 0.8 of the size and 0.08 of the time.
+fn check_drawing(days: &[Files]) -> Result<(), TestCaseError> {
+    let mut sim = play(days);
+    let (mut settled, mut covering, mut size) = (0, 0, 0.0);
+    let ticks = sim.end_tick();
+    for _ in 0..ticks {
+        sim.tick_layout();
+        let squares = squares(&sim, false);
+        size = squares.first().map_or(0.0, |square| square.2);
+        if sim.flies(0) {
+            covering += u64::from(covered(&squares) > 0);
+        } else {
+            settled += 1;
+            judge(&sim)?;
+        }
+    }
+    prop_assert!(settled > 0);
+    let best = fresh(&days[days.len() - 1]);
+    prop_assert!(size > 0.7 * best, "files of {size} that could be {best}");
+    prop_assert!(
+        8 * covering < ticks,
+        "files cover each other for {covering} ticks"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_changing_repository_comes_back_to_nearly_its_best_drawing() {
-    let mut runner = TestRunner::new(crate::tile_planner::property_config(12));
-    let played = runner.run(&stages(), |stages| {
-        let days = days(&stages);
-        let mut sim = play(&days);
-        let (mut settled, mut covering, mut size) = (0, 0, 0.0);
-        let ticks = sim.end_tick();
-        for _ in 0..ticks {
-            sim.tick_layout();
-            let squares = squares(&sim, false);
-            size = squares.first().map_or(0.0, |square| square.2);
-            if sim.flies(0) {
-                covering += u64::from(covered(&squares) > 0);
-            } else {
-                settled += 1;
-                judge(&sim)?;
-            }
-        }
-        prop_assert!(settled > 0);
-        let best = fresh(&days[days.len() - 1]);
-        prop_assert!(size > 0.7 * best, "files of {size} that could be {best}");
-        prop_assert!(
-            8 * covering < ticks,
-            "files cover each other for {covering} ticks"
-        );
-        Ok(())
-    });
-    played.unwrap();
+    let mut runner = TestRunner::new(generated::property_config(12));
+    runner
+        .run(&stages(), |history| check_drawing(&days(&history)))
+        .unwrap();
+}
+
+#[test]
+fn files_at_the_root_regain_their_size_after_the_last_child_goes() {
+    let mut root = Files::from(["seed".to_owned()]);
+    root.extend((0..30).map(|i| format!("f{i}")));
+    for files in 1..=2 {
+        let mut both = root.clone();
+        both.extend((0..files).map(|i| format!("a/f{i}")));
+        check_drawing(&[both, root.clone()]).unwrap();
+    }
 }
 
 #[test]
