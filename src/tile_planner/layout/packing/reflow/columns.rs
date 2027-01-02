@@ -2,19 +2,35 @@ use super::{Tile, swap::Rect};
 use glam::DVec2;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-
 pub(crate) struct Column {
     pub rows: Vec<Vec<usize>>,
     pub upward: bool,
     pub reversed: Vec<bool>,
 }
 
+pub(super) fn from_slots(slots: &[Vec<usize>]) -> Vec<Column> {
+    slots
+        .iter()
+        .enumerate()
+        .map(|(index, members)| Column::from_members(index, members))
+        .collect()
+}
+
 impl Column {
+    pub(super) fn from_members(index: usize, members: &[usize]) -> Self {
+        Self {
+            rows: members.iter().map(|&id| vec![id]).collect(),
+            upward: index % 2 == 1,
+            reversed: vec![false; members.len()],
+        }
+    }
+
     pub(super) fn heap_bytes(&self) -> u128 {
         super::buffer_bytes(&self.rows)
             + super::buffer_bytes(&self.reversed)
             + self.rows.iter().map(super::buffer_bytes).sum::<u128>()
     }
+
     pub fn members(&self) -> impl Iterator<Item = usize> + '_ {
         self.rows.iter().flatten().copied()
     }

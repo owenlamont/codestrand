@@ -1,4 +1,4 @@
-use super::{Layout, columns::Column};
+use super::{Layout, columns};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Slots(pub Vec<Vec<usize>>);
@@ -173,16 +173,8 @@ impl Slots {
         )
     }
 
-    pub fn columns(&self) -> Vec<Column> {
-        self.0
-            .iter()
-            .enumerate()
-            .map(|(index, members)| Column {
-                rows: members.iter().map(|&id| vec![id]).collect(),
-                upward: index % 2 == 1,
-                reversed: vec![false; members.len()],
-            })
-            .collect()
+    pub fn columns(&self) -> Vec<columns::Column> {
+        columns::from_slots(&self.0)
     }
 
     pub fn heap_bytes(&self) -> u128 {

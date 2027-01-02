@@ -3,6 +3,27 @@
 All notable changes to Codestrand are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## v0.4.2 - 2027-01-02
+
+### Added
+
+- Codestrand warns when a repository's playback date goes backwards. Use
+  `[repositories.playback-dates]` to correct the UTC day of a commit, including the
+  first one. The time of day and Git history stay the same.
+  ([PR #325](https://github.com/owenlamont/codestrand/pull/325))
+
+### Fixed
+
+- Default video exports now convert colours to limited-range BT.709 and tag the
+  video accordingly. Custom `--ffmpeg-arg` options still replace the defaults.
+  ([PR #326](https://github.com/owenlamont/codestrand/pull/326))
+- Files left at the repository root can grow to fill the tile after the last
+  subdirectory disappears.
+  ([PR #327](https://github.com/owenlamont/codestrand/pull/327))
+- At maximum reorder lag, a tile can move into a neighbouring column to make room
+  for crowded tiles sooner. Codestrand weighs the area gained and lost across all
+  tiles. ([PR #328](https://github.com/owenlamont/codestrand/pull/328))
+
 ## v0.4.1 - 2027-01-01
 
 ### Changed

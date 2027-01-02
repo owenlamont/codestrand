@@ -50,13 +50,17 @@ repository that change Rust inputs; no coverage threshold gates a merge.
 The multilingual export regression also needs Devanagari and CJK fonts. On Ubuntu,
 install `fonts-noto-core` and `fonts-noto-cjk`; the CI jobs install both packages.
 
-Before tagging, update `CHANGELOG.md` and regenerate third-party notices after
-dependency changes. The release workflow checks notice freshness and extracts the
-matching changelog section:
+Before tagging, set the same version in `Cargo.toml`, `pyproject.toml` and
+`package.json`. Add the release to `CHANGELOG.md` and update the version in the
+installation and troubleshooting guides. Refresh both lockfiles and regenerate
+the notices even if no dependency changed. They include Codestrand's own version.
 
 ```sh
+cargo update --workspace
+uv lock
 uv run --script scripts/licenses.py
-uv run --script scripts/changelog.py extract v0.3.0
+uv run --script scripts/gen_llms_txt.py
+uv run --script scripts/changelog.py extract "v$(uv version --short)"
 ```
 
 Dependabot groups Cargo requirement and GitHub Actions updates into one weekly PR.

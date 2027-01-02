@@ -8,7 +8,8 @@ codestrand preview
 
 Run the command inside a Git working tree or one of its subdirectories. Codestrand
 searches upward for the repository. Outside a repository, pass `--repository PATH`.
-Escape closes the window.
+Escape releases the mouse if captured. Press Escape with the mouse free to close
+the window.
 
 ## Play a local repository
 

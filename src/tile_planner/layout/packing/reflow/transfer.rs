@@ -830,23 +830,18 @@ mod tests {
             high: field.high - DVec2::splat(2.0),
         }
         .tile();
-        let column = |members: Vec<usize>, upward| Column {
-            reversed: vec![false; members.len()],
-            rows: members.into_iter().map(|id| vec![id]).collect(),
-            upward,
-        };
         let width = 1067.0;
         let from = layout(
             field,
             glass,
-            vec![column(vec![1], false), column(vec![0, 2], true)],
+            columns::from_slots(&[vec![1], vec![0, 2]]),
             &[width * 80.0, width * 1088.0, width * 1008.0],
             4.0,
         );
         let target = layout(
             field,
             glass,
-            vec![column(vec![1, 0], false), column(vec![2], true)],
+            columns::from_slots(&[vec![1, 0], vec![2]]),
             &[width * 80.0, width * 1008.0, width * 1088.0],
             4.0,
         );

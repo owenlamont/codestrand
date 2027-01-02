@@ -7,7 +7,7 @@ during replanning pauses. Export renders the same launch timeline at explicit fr
 times at 1x speed.
 Export uses a static overview that fits the scene by default. Use `--camera-path`
 for a scripted camera.
-New tiles grow before their first commit, over a nominal 1.5 seconds.
+New tiles grow into place before their first commit.
 
 Preview renders at the window's physical resolution, including on HiDPI displays.
 Resizing or maximising keeps a 720-logical-pixel-high UI: text scales with height,
@@ -259,8 +259,9 @@ The ending tile greys and fades in place, both from the start, over 2.5 playback
 seconds. Files and directories grey, rise and fade over the same interval.
 The glass and title fade too, so the background shows through the tile's rectangle
 during the fade and until the gap has closed.
-Nothing moves until the fade completes. Neighbours then close the gap at the tile edge
-speed, so closing takes longer across a larger tile. Text fades in place.
+Other tiles can move during the fade. Neighbours start closing the gap when the
+fade finishes. At the default tile speed, closure takes a third of a second
+regardless of tile size. Text fades in place.
 
 ### Correct playback dates
 
@@ -400,7 +401,8 @@ contributors, show their start and end around an ellipsis, in labels and the cap
 logs and errors keep the full name.
 
 The opening shows every repository still active from before the selected range.
-Columns aim to descend in width from the left, and tiles in size within each column.
+Columns tend to get narrower from left to right. Tile sizes follow the same route
+as the ranks, down the first column, up the second and so on.
 A new tile usually joins a column rather than opening one.
 If none are active, the first repository has a lead-in tile.
 New tiles use a nominal 1.5 seconds of lead-in and settle before their first commit.
@@ -473,8 +475,9 @@ codestrand export frames --repositories-file repositories.toml \
 With positive lag, a repository can appear or close during the hold if the tiles
 only need to resize. Tile shares can change too. A departing tile stays still for
 its 2.5-second fade. The hold can overlap the fade, and other tiles can still move.
-With a zero pause budget, a discretionary reorder never makes a commit
-wait. It can run during an uninterrupted sequence of casts at another repository.
+With a zero pause budget, Codestrand tries to fit reorders between commits or
+while another repository receives commits. If holding moves back still leaves a
+commit waiting, for example beside an archive, Codestrand logs the wait.
 At finite lag the planner checks whether the hold would push a resize past the
 next commit.
 
@@ -555,7 +558,7 @@ nearest the target on screen, subject to the checks for crossing other tiles.
 
 A contributor can depart once its previous commit's last fragment has arrived and the
 moving gutter route can meet the speed limit. Travel overlaps other contributors'
-animations; commits remain strictly chronological. Routes stop at corners and accelerate
+animations. Commits keep their merged history order. Routes stop at corners and accelerate
 toward `--avatar-max-speed` world units per second (default `31.4`, range `0.1` through
 `86400`, inclusive).
 Moving junctions follow the gutter network, with every canonical sample checked against
@@ -734,7 +737,7 @@ Visible text stays between 14 and 20 logical pixels high, inclusive, making clos
 oblique shots readable while the overview keeps plain fragments.
 Text holds full contrast through the first three quarters of the fragment's alpha
 fade, then fades out with the backing.
-Overlapping snippets may overlap freely without collision or viewport-edge hiding.
+Snippets can overlap each other or extend past the edge of the view.
 
 Samples come from actual changed lines: up to three per file and twelve per commit,
 preferring lines of 16–60 bytes, inclusive. Lines over 72 bytes before trimming,

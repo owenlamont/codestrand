@@ -13,6 +13,7 @@ from typing import Annotated, Final
 
 import tomli_w
 import typer
+from render_log import run_logged
 
 _CAMERAS: Final = Path(__file__).parent / "readme_montage"
 _FADE_SECONDS: Final = 0.3
@@ -150,19 +151,6 @@ app = typer.Typer(
 )
 
 
-def _run(*, command: Sequence[str | Path], log: Path, timeout_seconds: int) -> None:
-    typer.echo(f"Running {log.stem}; output: {log}")
-    with log.open("wb") as stream:
-        subprocess.run(
-            command,
-            check=True,
-            timeout=timeout_seconds,
-            stdin=subprocess.DEVNULL,
-            stdout=stream,
-            stderr=subprocess.STDOUT,
-        )
-
-
 def _verify_pins(*, git: str, repositories: Path) -> None:
     for name, pin in _PINS.items():
         head = subprocess.run(
@@ -266,7 +254,7 @@ def main(
     inputs: list[str | Path] = []
     for shot in _SHOTS:
         frames = output / shot.name
-        _run(
+        run_logged(
             command=[
                 binary,
                 "export",
@@ -289,7 +277,7 @@ def main(
             "-i",
             frames / "frame-%05d.png",
         ]
-    _run(
+    run_logged(
         command=[
             ffmpeg,
             "-hide_banner",

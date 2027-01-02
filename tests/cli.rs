@@ -254,8 +254,14 @@ fn playback_help_describes_calendar_controls_and_rejects_old_flag() {
 fn playback_docs_describe_overview_framing_and_the_fixed_world_field() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let playback = std::fs::read_to_string(root.join("docs/playback.md")).unwrap();
+    let home = std::fs::read_to_string(root.join("docs/index.md")).unwrap();
+    let skill =
+        std::fs::read_to_string(root.join("skills/codestrand/SKILL.md")).unwrap();
     let index = std::fs::read_to_string(root.join("docs/llms.txt")).unwrap();
     let full = std::fs::read_to_string(root.join("docs/llms-full.txt")).unwrap();
+    for guide in [&home, &skill, &full] {
+        assert!(guide.contains("fixed field"));
+    }
     for guide in [&playback, &index, &full] {
         assert!(guide.contains("static overview"));
         assert!(!guide.contains("detail scale"));
@@ -272,6 +278,16 @@ fn playback_docs_describe_overview_framing_and_the_fixed_world_field() {
                 "If none are active, the first repository has a lead-in tile"
             )
         );
+    }
+}
+
+#[test]
+fn guides_describe_the_packaged_version() {
+    let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    for page in ["getting-started/installation.md", "troubleshooting.md"] {
+        let guide = std::fs::read_to_string(docs.join(page)).unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(guide.contains(version), "{page} should describe {version}");
     }
 }
 

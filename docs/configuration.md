@@ -35,8 +35,9 @@ codestrand export frames --config codestrand.toml --start-date 2025-06-01
   cannot be turned off from the command line.
 - Repeatable flags take a list, such as `repository = ["../first", "../second"]`.
 - The `[[repositories]]` tables use the
-  [repositories file](playback.md#multiple-repositories) format. A file holding them
-  cannot also set `repositories-file`.
+  [repositories file](playback.md#multiple-repositories) format, including
+  [playback date corrections](playback.md#correct-playback-dates).
+  A file holding them cannot also set `repositories-file`.
 - Unknown keys and invalid values are errors that name the key.
 - The export directory is a positional argument and stays on the command line.
 
@@ -56,8 +57,9 @@ wait.
 `min-tile-order-hold = 0` to allow another reorder as soon as the last one finishes.
 
 For example, `overdue-tile-commits = 25`, `min-stable-rank-commits = 100` and
-`max-overdue-tile-pause = 0.5` allow a half-second pause to correct a tile after
-26 consecutive misplaced commits if its rank will hold for at least 100 more.
+`max-overdue-tile-pause = 0.5` give each overdue move half a second after 26
+consecutive misplaced commits if the new rank will hold for at least 100 more.
+At a budget of 1/60 second or more, a commit can wait longer than the budget.
 
 `tile-motion-speed` multiplies the speed of tile moves. It accepts 0.25 through 2,
 inclusive, and defaults to 1. Doubling it halves every tile move's duration while

@@ -11,10 +11,10 @@ license: MIT OR Apache-2.0
 
 # Codestrand
 
-Codestrand plays the committed history of local Git repositories as an animated scene:
-files keep fixed positions, contributors fly above them, and each commit sends beams to
-the files it changed. `preview` opens a window; `export` writes PNG frames or a video
-at explicit frame times, so output does not depend on rendering speed.
+Codestrand animates the committed history of local Git repositories. Contributors
+send beams to the files they change. The directory tree rearranges to keep files
+visible. `preview` opens a window and `export` writes PNG frames or video at explicit
+frame times, so output does not depend on rendering speed.
 
 Install with `uv tool install codestrand` or `npm install -g @owenlamont/codestrand`;
 the [installation guide](https://codestrand.pages.dev/getting-started/installation/)
@@ -66,12 +66,14 @@ codestrand preview --repository /path/to/repository --start-date 2026-05-01 --en
 codestrand preview --repository /path/to/first --repository /path/to/second --theme outrun
 ```
 
-Preview loops until the window closes (Escape) and reuses planned windows on loops or
-rewinds while they fit in memory. F12 toggles the frame-rate counter. Both date bounds
-are UTC and inclusive:
-`--end-date` includes the whole named day. A start date opens on the tree of the commit
-before it; neither bound reads diffs outside the range. `--seconds-per-day` and `--max-idle-seconds`
-set pacing. `codestrand preview --help` lists the themes and every default.
+Preview loops until the window closes and reuses planned windows on loops or rewinds
+while they fit in memory. Escape releases the mouse if captured. Press Escape with the
+mouse free to close the window. F12 toggles the frame-rate counter.
+
+Both date bounds are UTC and inclusive. `--end-date` includes the whole named day.
+A start date opens on the tree of the preceding commit. Codestrand skips diffs
+outside the range. `--seconds-per-day` and `--max-idle-seconds` set pacing.
+`codestrand preview --help` lists the themes and defaults.
 
 ## Export
 
@@ -86,9 +88,10 @@ codestrand export clip --repository /path/to/repository --video history.mp4 --fr
   exported.
 - `--video PATH` streams to an installed FFmpeg instead of writing PNGs. The video path
   is relative to the current directory and must not exist. FFmpeg comes from `PATH`,
-  `CODESTRAND_FFMPEG` or `--ffmpeg`; the default encoder is libx264, so an odd
-  `--resolution` needs PNGs or `--ffmpeg-arg` options. Codestrand never downloads an
-  encoder.
+  `CODESTRAND_FFMPEG` or `--ffmpeg`. The default is libx264 with limited-range
+  BT.709 colour. Odd dimensions need PNGs or a suitable custom encoder.
+  `--ffmpeg-arg` replaces all default encoding options, including the colour settings.
+  Codestrand never downloads an encoder.
 - Export defaults to a fixed overhead view sized for the whole field.
 - `--camera-path camera.toml` scripts the export camera; see
   [export](https://codestrand.pages.dev/export/#scripted-camera).
@@ -110,8 +113,9 @@ Repository titles fill their tiles with padding around the visible letters when 
 room. Titles use bundled IBM Plex Mono and replace unsupported characters with `?`.
 They lie underneath files and directories and stay on the tile when the camera tilts.
 `--repository-boundary none` hides the glass without hiding the title.
-The field grows with content. New tiles can grow together just before their first
-commits, and neighbouring tiles reclaim the space when a repository ends.
+Repositories share a fixed field. Tiles resize as files and directories change.
+New tiles can grow together just before their first commits, and neighbouring
+tiles reclaim the space when a repository ends.
 
 Repeat `--repository`, or list repositories in a TOML file:
 
@@ -133,9 +137,10 @@ With `--fetch github`, a repository archived on GitHub also ends after its last 
 codestrand preview --repositories-file repositories.toml
 ```
 
-`--config codestrand.toml` reads any preview or export option, keyed by flag name
-without dashes, plus a `[[repositories]]` list. Flags on the command line override
-the file. Passing `--repository` or `--repositories-file` replaces its repository list.
+`--config codestrand.toml` reads preview or export options, keyed by flag name
+without the leading dashes, plus a `[[repositories]]` list. Flags on the command line
+override the file. Passing `--repository` or `--repositories-file` replaces its
+repository list, including any playback date corrections.
 
 ```toml
 # codestrand.toml; relative paths resolve beside this file
@@ -166,9 +171,15 @@ bots; see [contributors](https://codestrand.pages.dev/contributors/).
 - **Revision or repository unreadable**: check the path is a local, complete clone and
   the revision exists locally; `codestrand inspect` reproduces it without a GPU.
 - **Stale or damaged cache**: retry with `--no-cache`.
+- **Caption date goes backwards**. Check the warning against `codestrand inspect`.
+  To correct a day for playback, map the full lowercase commit ID to a quoted
+  `YYYY-MM-DD` in [`repositories.playback-dates`][dates]. The UTC time of day and
+  Git history stay unchanged.
 - **Date range has no commits**: the error names the range and the history's last
   commit date; pick dates inside the history.
 - **Option missing from `--help`**: the installed release is older; upgrade it.
+
+[dates]: https://codestrand.pages.dev/playback/#correct-playback-dates
 
 ## Full documentation
 

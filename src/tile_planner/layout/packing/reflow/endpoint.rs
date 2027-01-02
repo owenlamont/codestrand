@@ -609,8 +609,9 @@ fn place(
     let mut left = origin.x;
     let columns = bands.len();
     for (index, band) in bands.into_iter().enumerate() {
-        let upward = index % 2 == 1;
         let members = &order[band.start..band.stop];
+        let column = Column::from_members(index, members);
+        let upward = column.upward;
         let mut cursor = 0.0;
         for (row, (&id, row_height)) in members.iter().zip(band.heights).enumerate() {
             let (low, high) = if upward {
@@ -648,11 +649,7 @@ fn place(
             });
             cursor += row_height;
         }
-        result.columns.push(Column {
-            rows: members.iter().map(|&id| vec![id]).collect(),
-            upward,
-            reversed: vec![false; members.len()],
-        });
+        result.columns.push(column);
         left += band.width;
     }
     result
