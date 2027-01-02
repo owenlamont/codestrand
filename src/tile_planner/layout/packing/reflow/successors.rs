@@ -165,7 +165,7 @@ fn pivot(builder: &mut Builder, source: usize, destination: usize) -> Option<()>
 
 fn transfer(builder: &mut Builder, source: usize, destination: usize) -> Option<()> {
     let slots = Slots::from_layout(&builder.current);
-    if slots.0[destination].is_empty() || slots.0[source].len() == 1 {
+    if slots.needs_pivot(source, destination) {
         return pivot(builder, source, destination);
     }
     if builder.slide_member(source, destination).is_some() {

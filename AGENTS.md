@@ -206,9 +206,9 @@ Maximum lag adds three rules.
 - Opening or folding the last column now in one event goes first if it improves
   width order or breaks a tie on shares. Until commits end, other moves cannot
   add a column and worsen share miss.
-- If resizing misses ±20%, a transfer can beat a local move or earn an earlier
-  retry by moving more area towards fair shares. Rank breaks ties within a full-height
-  1 px strip. A lesser move and its hold end before a better one can start.
+- If resizing misses ±20%, a transfer between columns that stay open can beat a
+  local move or retry sooner by reducing total area error. Rank breaks ties within a
+  full-height 1 px strip. A lesser move and its hold end before a better one starts.
 - Births compare width order, then shares. If the target adds columns, a new column
   up to 1 px wider than its last competes and wins if joining deepens the deepest.
   Other new columns are fallbacks.

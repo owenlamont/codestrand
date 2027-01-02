@@ -66,10 +66,12 @@ fn more_relief(before: f64, after: f64, space: Space) -> bool {
     (before - after) * f64::from(width) > 1.0
 }
 
-fn transfer(action: Action) -> bool {
+fn transfer(slots: &Slots, action: Action) -> bool {
     matches!(
         action,
-        Action::Transfer { .. } | Action::AlignedTransfer { .. }
+        Action::Transfer { source, destination }
+            | Action::AlignedTransfer { source, destination }
+            if !slots.needs_pivot(source, destination)
     )
 }
 
@@ -640,10 +642,12 @@ impl Attempt<'_, '_> {
             present.apply_mut(undo, &mut flat);
         }
         candidates.sort_unstable();
-        let compare_area = unlimited && candidates.iter().any(|&(_, a)| transfer(a));
+        let compare_area =
+            unlimited && candidates.iter().any(|&(_, a)| transfer(&present, a));
         let mut choices = MoveChoices::new(held, counts, deferred, compare_area);
         let first_end = self.first_end(&present);
         'candidates: for (_, action) in candidates {
+            let relief = transfer(&present, action);
             for resized in [true, false] {
                 // Once a rank winner or an imminent retry rules out lesser moves,
                 // only a transfer that frees more space can still win.
@@ -651,7 +655,7 @@ impl Attempt<'_, '_> {
                 if reserved && choices.error.is_none() {
                     break 'candidates;
                 }
-                if reserved && !transfer(action) {
+                if reserved && !relief {
                     break;
                 }
                 if budget
@@ -674,7 +678,7 @@ impl Attempt<'_, '_> {
                 ) else {
                     continue;
                 };
-                if choices.consider(choice, transfer(action), counts, self.space) {
+                if choices.consider(choice, relief, counts, self.space) {
                     break;
                 }
             }

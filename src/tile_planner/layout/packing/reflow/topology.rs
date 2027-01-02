@@ -137,6 +137,10 @@ impl Slots {
         CountRanks::new(self, counts).distances(self)
     }
 
+    pub fn needs_pivot(&self, source: usize, destination: usize) -> bool {
+        self.0[destination].is_empty() || self.0[source].len() == 1
+    }
+
     pub fn discretionary_actions(&self, goal: &Self, current: &Layout) -> Vec<Action> {
         let mut actions = self.actions(goal);
         actions.retain(|action| action.is_discretionary());
