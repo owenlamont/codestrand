@@ -26,10 +26,10 @@ without ASCII case sensitivity. Unmapped files use the manifest's generic file i
 To change the subset, update the importer selection and embedded SVG registry in
 `src/theme/icons.rs` together.
 
-The executable embeds SVG sources and mapping JSON. The mapping is parsed once;
-`resvg` 0.49 rasterises each icon during scene startup, with optional features
-including text, system fonts and raster-image decoding disabled. No filesystem asset
-lookup, Node, Cairo or pre-generated raster files are needed.
+The executable embeds the SVG sources and mapping JSON. It parses the mapping once
+and uses `resvg` to rasterise each icon during scene startup. Text, system fonts and
+raster-image decoding are disabled. No filesystem asset lookup, Node, Cairo or
+pre-generated raster files are needed.
 
 `Theme::glyph_texture` controls resolution, padding and mipmaps. Neon renders at
 256 pixels with a 1/32 margin, fitting a raster probe's visible alpha bounds without
