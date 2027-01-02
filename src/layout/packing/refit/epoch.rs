@@ -28,6 +28,8 @@ const LEAD: usize = 240;
 const DRAWING: f32 = 0.7;
 /// What a move costs, in seconds of files shown at a factor e below their best.
 const PRICE: f64 = 2.0;
+/// The room a directory takes in a tree, in file slots.
+const SITE: f64 = 2.0;
 /// The seconds the last drawing counts for after playback, which stays on its last frame.
 const HELD: f64 = 10.0;
 
@@ -441,8 +443,6 @@ impl Planner<'_> {
         }
         let n = ticks.len();
         ticks.push(self.exit);
-        // Room taken: a disc for each directory's files and itself.
-        let room = |slot: Option<usize>| if slot.is_some() { 1.0 } else { 2.0_f64 };
         let mut lives: Vec<_> = self
             .lives
             .iter()
@@ -454,20 +454,28 @@ impl Planner<'_> {
             .collect();
         lives.sort_unstable();
         let (mut comes, mut change) = (vec![0.0; n], vec![0.0; n + 1]);
+        let mut last_child = 0;
         // What comes back takes no more room in a span that showed it before: by where it
         // last left, what came back by then.
         let mut again = vec![Vec::new(); n];
         let last = |until: usize| ticks.partition_point(|&tick| tick < until);
         for (i, &(dir, slot, from, until)) in lives.iter().enumerate() {
-            let first = ticks.partition_point(|&tick| tick <= from) - 1;
-            let room = room(slot);
-            change[first] += room;
-            change[last(until)] -= room;
+            let mut first = ticks.partition_point(|&tick| tick <= from) - 1;
+            let stop = last(until);
+            let room = if slot.is_some() { 1.0 } else { SITE };
             match i.checked_sub(1).map(|before| lives[before]) {
                 Some((d, s, _, end)) if (d, s) == (dir, slot) => {
-                    again[first].push((last(end), room));
+                    let left = last(end);
+                    again[first].push((left, room));
+                    // The previous stay can already cover the row of the return.
+                    first = first.max(left);
                 }
                 _ => comes[first] += room,
+            }
+            change[first] += room;
+            change[stop] -= room;
+            if slot.is_none() && self.layout.dir(dir).parent.is_some() {
+                last_child = last_child.max(stop);
             }
         }
         for back in &mut again {
@@ -497,14 +505,18 @@ impl Planner<'_> {
             .windows(2)
             .map(|pair| (pair[1] - pair[0]).to_f64().expect("ticks") / 60.0)
             .collect();
-        if self.exit == self.end {
+        let tail = if self.exit == self.end {
             seconds[n - 1] += HELD;
-        }
+            last_child
+        } else {
+            // An archive fades away instead of holding its last drawing on screen.
+            n
+        };
         let more = |a: usize, b: usize| {
             let back = again[b].partition_point(|&(left, _)| left <= a);
             comes[b] + back.checked_sub(1).map_or(0.0, |k| again[b][k].1)
         };
-        let starts = split(&seconds, &live, &aspect, more);
+        let starts = split(&seconds, &live, &aspect, tail, more);
         starts.into_iter().map(|k| ticks[k]).collect()
     }
 
@@ -741,22 +753,29 @@ impl Planner<'_> {
     }
 }
 
-/// Where to start a new drawing, among rows that last `seconds` and show `live` room on
-/// a tile whose shape is `aspect`: `more` gives the room by which row `b` adds to a
-/// drawing that starts at row `a`.
+/// Where to start a new drawing among rows that last `seconds` and show `live` room
+/// on a tile of shape `aspect`. A held ending with just the root starts at `tail`.
+/// `more` gives the room row `b` adds to a drawing that starts at row `a`.
 fn split(
     seconds: &[f64],
     live: &[f64],
     aspect: &[f64],
+    tail: usize,
     more: impl Fn(usize, usize) -> f64,
 ) -> Vec<usize> {
     let n = seconds.len();
     let logged: Vec<f64> = live.iter().map(|x| x.ln()).collect();
+    // After the last child leaves, a new drawing can use a grid with no separate site.
+    let mut tree = logged.clone();
+    for (row, log) in tree.iter_mut().enumerate().skip(tail) {
+        *log = (live[row] - SITE).max(1.0).ln();
+    }
     let mut best = vec![f64::INFINITY; n + 1];
     let mut from = vec![0; n + 1];
     best[0] = 0.0;
     for a in 0..n {
         let mut area = live[a];
+        let demand = if a < tail { &tree } else { &logged };
         let (mut time, mut ideal, mut skew, mut square) = (0.0, 0.0, 0.0, 0.0);
         for b in a..n {
             if b > a {
@@ -764,7 +783,7 @@ fn split(
             }
             let lasts = seconds[b];
             time += lasts;
-            ideal += lasts * logged[b];
+            ideal += lasts * demand[b];
             skew += lasts * (aspect[b] - aspect[a]);
             square += lasts * (aspect[b] - aspect[a]).powi(2);
             let spread = (square * time - skew * skew).max(0.0).sqrt();
@@ -915,16 +934,27 @@ mod tests {
         limit: Option<Duration>,
         bytes: u128,
     ) -> (Result<Vec<Leg>, Error>, Stats, Target) {
+        plan_until(tiles, files, lives, limit, bytes, END)
+    }
+
+    fn plan_until(
+        tiles: &[Resize],
+        files: &[&str],
+        lives: &[Life],
+        limit: Option<Duration>,
+        bytes: u128,
+        exit: usize,
+    ) -> (Result<Vec<Leg>, Error>, Stats, Target) {
         let geometry = crate::theme::Theme::neon().geometry();
         let target = Target::new(tiles[0].tile, false, geometry, geometry.file_max.y);
         let planner = Planner {
             layout: &Layout::planned_paths(files, 0),
             lives,
             tiles,
-            field: &Field::new(&[(tiles, END)], END),
+            field: &Field::new(&[(tiles, exit)], END),
             target,
             end: END,
-            exit: END,
+            exit,
             limit,
             search: Search::default(),
             bytes,
@@ -968,6 +998,59 @@ mod tests {
         assert_eq!(last.cells[0].slots, Slots::listed(&kept));
         let sizes = [&legs[0].from, last].map(|pose| target.glyph(pose));
         assert!(sizes[1] > 2.0 * sizes[0], "{sizes:?}");
+    }
+
+    #[test]
+    fn the_root_can_wait_for_a_child_without_moving() {
+        let lives = [
+            life(0, None, 0, END),
+            life(0, Some(0), 0, END),
+            life(1, None, 240, END),
+            life(1, Some(0), 240, END),
+        ];
+        let (_, stats, _) = plan(&["r", "a/f"], &lives, None, u128::MAX);
+        assert_eq!(stats.drawings, 1);
+    }
+
+    #[test]
+    fn a_child_that_returns_soon_keeps_its_place() {
+        let lives = [
+            life(0, None, 0, END),
+            life(0, Some(0), 0, END),
+            life(1, None, 0, 999),
+            life(1, Some(0), 0, 999),
+            life(1, None, 1_480, END),
+            life(1, Some(0), 1_480, END),
+        ];
+        let (_, stats, _) = plan(&["r", "a/f"], &lives, None, u128::MAX);
+        assert_eq!(stats.drawings, 1);
+    }
+
+    #[test]
+    fn a_root_about_to_be_archived_keeps_its_drawing() {
+        let tiles = [resize(0, 0, Vec2::new(2.0, 1.0))];
+        let lives = [
+            life(0, None, 0, END),
+            life(0, Some(0), 0, END),
+            life(1, None, 0, 999),
+            life(1, Some(0), 0, 999),
+        ];
+        let (_, stats, _) =
+            plan_until(&tiles, &["r", "a/f"], &lives, None, u128::MAX, 1_240);
+        assert_eq!(stats.drawings, 1);
+    }
+
+    #[test]
+    fn refilling_a_slot_does_not_hide_the_room_a_new_file_needs() {
+        let lives = [
+            life(0, None, 0, END),
+            life(0, Some(0), 0, END),
+            life(0, Some(1), 0, 1_502),
+            life(0, Some(1), 1_504, END),
+            life(0, Some(2), 1_500, END),
+        ];
+        let (_, stats, _) = plan(&["a", "b", "c"], &lives, None, u128::MAX);
+        assert_eq!(stats.drawings, 2);
     }
 
     const FILES: [&str; 8] = [
