@@ -76,8 +76,9 @@ line samples under the platform user cache directory, inside `codestrand/`.
 Linked worktrees share a cache
 namespace based on the canonical common Git directory. A different resolved tip,
 start commit or end commit replaces the saved timeline after a complete import.
-Changing pacing reuses the imported timeline. Contributor mapping edits take effect on
-cache hits.
+Changing pacing reuses the imported timeline. Contributor mapping edits and
+[playback date corrections](playback.md#correct-playback-dates) take effect on cache
+hits. Cached author timestamps and `inspect` output retain the original Git dates.
 
 Cache errors regenerate data without blocking playback. To bypass history and
 avatar cache reads and writes:

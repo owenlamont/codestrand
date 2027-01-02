@@ -243,7 +243,7 @@ pub(super) fn load_range(
     range: Option<(&[history::Link], &std::ops::Range<usize>)>,
     end_date: Option<i64>,
     cache_root: Option<&Path>,
-    scanned_links: impl FnOnce(&[history::Link]),
+    scanned_links: impl FnOnce(&mut [history::Link]),
     report: impl FnMut(usize, usize),
 ) -> Result<Vec<timeline::Event>, history::Error> {
     let skip = range.map_or(0, |(_, range)| range.start);
@@ -259,12 +259,12 @@ pub(super) fn load_range(
     {
         return Ok(events);
     }
-    let scanned;
+    let mut scanned;
     let links = if let Some((links, range)) = range {
         &links[..range.end]
     } else {
         scanned = history::links(repo, tip)?;
-        scanned_links(&scanned);
+        scanned_links(&mut scanned);
         &scanned
     };
     let history = history::import(repo, tip, links, skip, end_date, report)?;
@@ -725,8 +725,11 @@ mod tests {
     /// Imports `source`'s range twice, the second time from the cache, and compares
     /// commit numbers and repository endings with the whole history's.
     fn assert_numbered_as_whole(source: &crate::Source, whole: &[timeline::Event]) {
-        let repositories =
-            crate::repositories::inputs(&source.repository, None).unwrap();
+        let repositories = crate::repositories::inputs(
+            &source.repository,
+            source.repositories_file.as_deref(),
+        )
+        .unwrap();
         let selected = source.resolve_range(&crate::seconds(whole)).unwrap();
         let cache = crate::cache::test_directory().unwrap();
         for _ in 0..2 {
@@ -739,6 +742,16 @@ mod tests {
                 .unwrap();
             let after: usize = unread.after.iter().sum();
             assert_eq!(events[range.clone()], whole[selected.clone()]);
+            for boundary in &events[..range.start] {
+                let original = whole
+                    .iter()
+                    .find(|event| {
+                        event.repository == boundary.repository
+                            && event.commit == boundary.commit
+                    })
+                    .unwrap();
+                assert_eq!(boundary.seconds, original.seconds);
+            }
             assert_eq!(range.start + unread.before, selected.start);
             assert_eq!(events.len() + unread.before + after, whole.len());
             assert_eq!(
@@ -751,6 +764,100 @@ mod tests {
                     ends_before(whole, repository, selected.end),
                 );
             }
+        }
+    }
+
+    fn correct_dates(path: &Path, expected: &mut [timeline::Event]) -> PathBuf {
+        let manifest = path.join("playback.toml");
+        fs::write(
+            &manifest,
+            format!(
+                "[[repositories]]\npath='.'\n[repositories.playback-dates]\n\
+                 {}='2026-05-04'\n{}='2026-05-04'\n",
+                expected[0].commit, expected[2].commit,
+            ),
+        )
+        .unwrap();
+        expected[0].seconds = expected[1].seconds;
+        expected[2].seconds = expected[1].seconds;
+        manifest
+    }
+
+    #[test]
+    fn playback_dates_leave_cached_author_times_intact() {
+        let repo = dated_fixture("one");
+        let cache = test_directory().unwrap();
+        let original = load(repo.path(), "HEAD", None).unwrap();
+        let mut corrected = original.clone();
+        let manifest = correct_dates(repo.path(), &mut corrected);
+        let repositories = crate::repositories::inputs(&[], Some(&manifest)).unwrap();
+        let play = |bounds: &[&str]| {
+            preview(&[], bounds)
+                .events(
+                    Some(cache.path()),
+                    &repositories,
+                    &crate::progress::Progress::default(),
+                )
+                .unwrap()
+                .0
+        };
+        assert_eq!(play(&["--end-date", "2026-05-04"]), corrected[..3]);
+        let tip = git(repo.path(), &["rev-parse", "HEAD"]);
+        let raw = read(&entry(cache.path(), repo.path()), &tip, 0, Some(3)).unwrap();
+        assert_eq!(raw, original[..3]);
+
+        assert_eq!(play(&[]), corrected);
+        remove_object(repo.path(), "HEAD:moved/one.txt");
+        assert_eq!(play(&[]), corrected);
+        assert_eq!(
+            load(repo.path(), "HEAD", Some(cache.path())).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn playback_dates_select_and_merge_in_the_same_order() {
+        let a = dated_fixture("a");
+        let b = dated_fixture("b");
+        let mut first = load(a.path(), "HEAD", None).unwrap();
+        let mut second = load(b.path(), "HEAD", None).unwrap();
+        let manifest = correct_dates(b.path(), &mut second);
+        crate::repositories::namespace(&mut first, 0);
+        crate::repositories::namespace(&mut second, 1);
+        let whole = [&first[..3], &second[..3], &first[3..], &second[3..]].concat();
+        for bounds in [
+            &[][..],
+            &["--start-date", "2026-05-04", "--end-date", "2026-05-04"],
+            &["--start-date", "2026-05-06"],
+        ] {
+            let mut source = preview(&[&a], bounds);
+            source.repositories_file = Some(manifest.clone());
+            assert_numbered_as_whole(&source, &whole);
+        }
+    }
+
+    #[test]
+    fn playback_dates_reject_commits_that_do_not_change_the_tree() {
+        let repo = dated_fixture("one");
+        let empty = git(repo.path(), &["rev-parse", "HEAD~3"]);
+        let manifest = repo.path().join("playback.toml");
+        fs::write(
+            &manifest,
+            format!(
+                "[[repositories]]\npath='.'\nlabel='Demo'\n[repositories.playback-dates]\n\
+                 {empty}='2026-05-04'\n",
+            ),
+        )
+        .unwrap();
+        let repositories = crate::repositories::inputs(&[], Some(&manifest)).unwrap();
+        for bounds in [&[][..], &["--start-date", "2026-05-06"]] {
+            let message = preview(&[], bounds)
+                .events(None, &repositories, &crate::progress::Progress::default())
+                .expect_err("an empty commit has no playback date")
+                .to_string();
+            assert!(message.contains(&empty));
+            assert!(message.contains("Demo"));
+            assert!(message.contains("changes the tree"));
         }
     }
 
