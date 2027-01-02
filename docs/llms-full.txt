@@ -49,7 +49,7 @@ Source: https://codestrand.pages.dev/getting-started/installation/
 # Installation
 
 Codestrand ships as a native binary. Choose a channel matching your tools.
-The guides describe 0.3.1. Check `codestrand --version` and the command's `--help`
+The guides describe 0.4.1. Check `codestrand --version` and the command's `--help`
 after installing. To try the latest changes from source:
 
 ```sh
@@ -312,13 +312,10 @@ The caption's percentage follows history time, excluding extra walking waits, so
 holds while contributors finish a walk.
 
 Repository captions also name the applying commit's repository, including single-tile
-playback. The default
-`--caption-style bar` tints the entire caption bar, matching the repository tile hue
-and cross-fading for 0.3 playback
-seconds, with at least 0.8 seconds between transitions (at least 0.5 seconds steady).
-Rapid changes coalesce to the
-latest repository when the hold expires; the caption text always updates immediately.
-Both treatments use white text on opaque dark tints with at least 5.52:1 contrast.
+playback. The default `--caption-style bar` tints the entire caption bar with that
+repository's tile colour. The colour and the text change together, as each commit
+applies. When several commits have rays in flight, both describe the latest one.
+Both treatments use white text on opaque dark tints with at least 4.5:1 contrast.
 `--caption-style chip` colours only the repository name's background instead.
 
 Caption columns have fixed widths for the entire playback, including the lead-in.
@@ -531,7 +528,7 @@ shown through the end of that day, inclusive: `ended = "2026-05-01"` includes al
 1 May UTC and begins ending at 00:00 UTC on 2 May. A commit after the ending in
 imported history order is an error, even when a rebased commit has an older author
 date. The error names the first offending commit and a valid ending date.
-Without either field, or a date from GitHub, the repository remains visible.
+Without either field, the repository remains visible unless GitHub says it is archived.
 An ending before the selected playback interval is already complete when playback starts.
 
 The ending tile greys and fades in place, both from the start, over 2.5 playback
@@ -541,23 +538,21 @@ during the fade and until the gap has closed.
 Nothing moves until the fade completes. Neighbours then close the gap at the tile edge
 speed, so closing takes longer across a larger tile. Text fades in place.
 
-### Archive dates from GitHub
+### Archived repositories on GitHub
 
 `--fetch github` asks GitHub whether each repository with a github.com remote is
-archived (`origin` preferred). An archived repository then ends as if its archive day
-were `ended`: shown through that UTC day, inclusive. The file still decides:
+archived (`origin` preferred). An archived repository ends after its last commit, as if
+its file entry said `archived = true`. The file still decides:
 
 | File entry | With `--fetch github` |
 | --- | --- |
 | `ended = "YYYY-MM-DD"` | Ends on that date; GitHub is not asked |
 | `archived = false` | Never ends; GitHub is not asked |
-| `archived = true` | Ends on GitHub's date, else after the last commit |
-| Neither | Ends on GitHub's date if archived, else stays visible |
+| `archived = true` | Ends after the last commit |
+| Neither | Ends after the last commit if archived, else stays visible |
 
-GitHub gives the date only to requests with a `GH_TOKEN` or `GITHUB_TOKEN`. Without a
-token, an archived repository ends after its last commit. So does one with a commit after
-its archive day, which is reported on stderr. A repository GitHub cannot answer for
-keeps what its file says. The line starting `archives:` counts them as `unresolved`.
+A repository GitHub cannot answer for keeps what its file says. The line starting
+`archives:` counts them as `unresolved`.
 
 Answers are cached for seven days, and later runs without `--fetch` reuse them at any
 age. `--no-cache` ignores them. See [what is sent](https://codestrand.pages.dev/security/#requests-to-github).
@@ -605,7 +600,8 @@ Columns and aspect limits also affect each tile's area.
 History advances while tiles move. The first commit needing a moving tile's final
 position or size waits for it to settle; later commits remain in order. Outstanding
 rays can keep landing while their repository resizes in place, including when a new
-tile appears by resizing. Rays land before swaps, transfers, inserts and archive fades.
+tile appears by resizing. Rays land before a tile changes place or a neighbour's
+archive fade begins.
 When the target changes, moves already under
 way finish and unstarted moves are replaced. By default, a new order stays in place
 for at least three seconds after the tiles settle. History continues during the hold.
@@ -631,14 +627,25 @@ The visible letters are centered on the tile surface underneath files and direct
 The title stays aligned with the tile when you tilt or move the camera. Zooming in can
 reveal titles whose letters are too small on screen in the overview. Titles use bundled
 IBM Plex Mono and replace unsupported characters with a question mark.
-Contributor names use a 12-pixel screen font. Directory and touched-file labels use a
-10-pixel screen font and can end in an ellipsis when space runs out.
+Contributor names are 10 pixels high at 720p; file and directory names are 8 pixels and
+can end in an ellipsis when space runs out. All names grow with the frame height, so
+they take the same share of the frame at every resolution. They have no background.
+
+A file or directory name that would cover another name is hidden. Files changing now
+claim space first, then names already on screen, then directories, then the files with
+the most heat. A directory that stands in for the files of a large commit counts as a
+changing file. A changed file's name holds its place for 2 playback seconds after its
+change fades, unless motion pushes it into another name. A crowded-out name returns after
+2 seconds of clear space, or sooner if its file changes. Contributor names always show,
+so they can still overlap each other.
+
 Names longer than 40 characters for titles, or 32 for files, directories and
 contributors, show their start and end around an ellipsis, in labels and the caption;
 logs and errors keep the full name.
 
 The opening shows every repository still active from before the selected range.
 Columns aim to descend in width from the left, and tiles in size within each column.
+A new tile usually joins a column rather than opening one.
 If none are active, the first repository has a lead-in tile.
 New tiles use a nominal 1.5 seconds of lead-in and settle before their first commit.
 Growth can overlap for nearby arrivals. Commits retain their order.
@@ -678,18 +685,19 @@ An unmarked tile may still have to wait. The planner checks whether a proposed
 move would delay a future commit, and that depends on the move.
 
 `--max-reorder-lag` sets how many displayed commits a tile can wait to reach its place
-(0 through 4294967295 inclusive). The default, 4294967295, never forces a reorder.
-Set it to 0 for eager reordering. With positive lag, a local reorder can
-fit in a gap between commits or during a run of commits to an unaffected repository.
-If a reorder would delay a commit, tiles can keep their order while their areas follow
-the tile weights. A commit beside a closing tile can still wait for that closure. At a
-finite deadline, a reorder reserves the tiles it moves. Rays already in flight to those
-tiles land first. Commits to other tiles can continue in order until a commit needs a
-moving tile. That commit waits for the move to finish. The deadline is best effort when
-the planner cannot find a ranked route within its limit. At maximum lag, existing tiles
-can serve commits while they resize in place. Once an archive starts fading, its closure
-keeps its place in the schedule. Distant tiles can serve commits during that closure. A
-new tile can join near its expected rank without changing the order of existing tiles.
+(0 through 4294967295 inclusive). The default, 4294967295, never forces a reorder. Set
+it to 0 for eager reordering. With positive lag, a local reorder can fit in a gap
+between commits or during a run of commits to an unaffected repository. If a reorder
+would delay a commit, tiles can keep their order while their areas follow the tile
+weights. A commit beside a closing tile can still wait for that closure. At a finite
+deadline, a reorder reserves the tiles it moves. Rays already in flight to those tiles
+land first. Commits to other tiles can continue in order until a commit needs a moving
+tile. That commit waits for the move to finish. The deadline is best effort when the
+planner cannot find a ranked route within its limit. At maximum lag, existing tiles can
+serve commits while they resize in place, even as their neighbours change places. Once
+an archive starts fading, its closure keeps its place in the schedule. Distant tiles can
+serve commits during that closure. A new tile can join near its expected rank without
+changing the order of existing tiles.
 
 `--min-tile-order-hold` sets the minimum time between one order settling and the
 next reorder starting (0 through 86400 seconds inclusive, default 3). Codestrand
@@ -756,7 +764,8 @@ the name moves. Brief overlap is preferable to fast or oscillating text.
 Close zoom keeps inactive file and directory names visible. Names appear when the
 smaller dimension of the object's projected footprint reaches 48 logical pixels and
 remain until the footprint drops below 40 pixels. These names bypass the activity and
-landmark limits. Names use fixed world anchors and upright text; long names can overlap.
+landmark limits, but still hide rather than cover another name. Names use fixed world
+anchors and upright text.
 The same rules apply to preview and export, using each mode's camera.
 
 Contributors first appear in a gutter slot above their repository, aligned with the
@@ -767,7 +776,7 @@ Placement checks the touched files throughout service, including
 additions and deletions, for an open half-plane and beams crossing another repository
 or its label.
 Other edges provide fallback docks. Avatars spread along edges. Names try nearby clear
-lanes at a fixed 12-pixel font size before truncating. Names remain visible with their
+lanes at a fixed font size before truncating. Names remain visible with their
 avatars. Portrait size accounts for perspective.
 
 Avatar travel follows gutter centrelines and the outer margin. Parking slots
@@ -1420,17 +1429,17 @@ range `0.5`–`2`, inclusive. The default doubles portraits in both single- and
 multi-repository playback; single-repository pixels therefore change too. Use
 `--avatar-scale 1` for the original small-group disc diameter. When tiles shrink
 to fit the fixed field, avatar discs and co-author circles shrink with them.
-Names keep a 12-pixel font on screen and stay visible with their avatars, including
-during travel and idle fade-out. They prefer clear lanes away from repository content
-and labels. An ellipsis shortens names that cannot fit in the available space.
+Names keep one size on screen, 10 pixels at 720p, and stay visible with their avatars,
+including during travel and idle fade-out. They prefer clear lanes away from repository
+content and labels. An ellipsis shortens names that cannot fit in the available space.
 Crowd scaling adjusts avatar size as more contributors become active.
 Name placement uses the default fitted view, including when preview is orbited or zoomed.
 Playback time drives crowd scaling and placement, so export speed does not change them.
 
 Preview and export stay offline by default: local overrides and cached portraits are
 used, with the coloured sphere as the fallback. Add `--fetch github` to either command
-to opt in to requests to GitHub before playback starts. The option also looks up when
-[archived repositories](https://codestrand.pages.dev/playback/#archive-dates-from-github) ended. Export never
+to opt in to requests to GitHub before playback starts. The option also checks which
+[repositories are archived](https://codestrand.pages.dev/playback/#archived-repositories-on-github). Export never
 fetches during frame capture.
 
 ```sh
@@ -1522,11 +1531,11 @@ and rendering run locally; repositories are not uploaded. Fetching is opt-in.
 
 ## Requests to GitHub
 
-`--fetch github` enables HTTPS requests for selected contributors and for the archive
-date of each repository. Requests can disclose:
+`--fetch github` enables HTTPS requests for selected contributors and for whether
+each repository is archived. Requests can disclose:
 
 - The owner and name of each repository with a github.com remote to `api.github.com`, to
-  find whether and when it was archived. Repositories whose file entry sets `ended` or
+  find whether it is archived. Repositories whose file entry sets `ended` or
   `archived = false` are not looked up this way.
 - A GitHub repository's owner and name and a commit hash to `api.github.com`, to find
   the matching account. GitHub avatar servers receive the account name or numeric ID.
@@ -1569,15 +1578,15 @@ encoding, fetching, macOS and Windows are not traced.
 
 ## Local files and processes
 
-The history cache contains commit IDs and dates, contributor names and email
-addresses, file paths, change counts and sampled source lines in plain text.
-Portrait images, account lookups and archive dates are cached locally too. These files are
-not encrypted by Codestrand. `--no-cache` disables reading and writing its caches.
+The history cache contains commit IDs and dates, contributor names and email addresses,
+file paths, change counts and sampled source lines in plain text. Portrait images,
+account lookups and archive states are cached locally too. These files are not encrypted
+by Codestrand. `--no-cache` disables reading and writing its caches.
 
 The cache is under `codestrand` in the operating system's user cache directory:
 `%LOCALAPPDATA%` on Windows, `~/Library/Caches` on macOS, and `$XDG_CACHE_HOME` or
 `~/.cache` on Linux. History snapshots use per-repository subdirectories;
-portrait data uses `avatars-v3` and archive dates use `archives-v1`.
+portrait data uses `avatars-v3` and archive states use `archives-v1`.
 
 Video export starts FFmpeg and sends it rendered frames through standard input.
 FFmpeg does not receive `GH_TOKEN` or `GITHUB_TOKEN`.
@@ -1606,7 +1615,7 @@ Source: https://codestrand.pages.dev/troubleshooting/
 
 Open a new terminal after installing and confirm the installation directory is on
 `PATH`. Use `codestrand --version` and `codestrand --help` to check which binary
-runs. The guides describe 0.3.1. Upgrade an older release if an option is
+runs. The guides describe 0.4.1. Upgrade an older release if an option is
 missing. See [installation](https://codestrand.pages.dev/getting-started/installation/) for supported targets.
 
 ## Repository or revision cannot be read
@@ -1659,10 +1668,10 @@ repositories need an API token with access.
 
 ## An archived repository stays or ends on the wrong day
 
-Run with `--fetch github` and a `GH_TOKEN` or `GITHUB_TOKEN`: without a token GitHub
-gives no archive date, so the repository ends after its last commit. Set `ended` in the
-[repositories file](https://codestrand.pages.dev/playback/#multiple-repositories) to choose the last visible UTC day
-yourself, inclusive, or `archived = false` to keep the repository visible.
+Run with `--fetch github`: a repository archived on GitHub then ends after its last
+commit. Set `ended` in the [repositories file](https://codestrand.pages.dev/playback/#multiple-repositories) to
+choose the last visible UTC day yourself, inclusive, or `archived = false` to keep the
+repository visible.
 
 ## Report a problem
 

@@ -12,6 +12,9 @@ mod endpoint;
 #[path = "reflow/events.rs"]
 mod events;
 #[cfg(test)]
+#[path = "reflow/fair_shares.rs"]
+mod fair_shares;
+#[cfg(test)]
 #[path = "reflow/gallery.rs"]
 mod gallery;
 #[path = "reflow/geometry.rs"]
@@ -72,6 +75,13 @@ impl Layout {
             .map(|column| column.members().count())
             .max()
             .unwrap_or(0)
+    }
+
+    fn occupied_columns(&self) -> usize {
+        self.columns
+            .iter()
+            .filter(|column| column.members().next().is_some())
+            .count()
     }
 
     fn same_membership(&self, other: &Self) -> bool {

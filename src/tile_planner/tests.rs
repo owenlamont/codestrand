@@ -961,3 +961,138 @@ fn an_interrupted_reorder_settles_inside_the_aspect_caps() {
     )
     .unwrap();
 }
+
+/// Plans `start` and then each `(tick, repository, count)` commit under unlimited lag. A
+/// repository that starts empty is born at its first commit. Returns the largest share
+/// of the field `repository` holds at rest beyond its share of the items.
+fn peak_excess(
+    start: &[f32],
+    changes: &[(usize, usize, f32)],
+    repository: usize,
+) -> f32 {
+    let end = changes.last().unwrap().0 + 800;
+    let mut counts = vec![start.to_vec(); end];
+    let mut births = vec![(0, 0); start.len()];
+    let mut commits = Vec::new();
+    for &(tick, id, count) in changes {
+        if counts[tick - 1][id] < 1.0 {
+            births[id] = (tick - 91, tick - 1);
+        }
+        for row in &mut counts[tick..] {
+            row[id] = count;
+        }
+        commits.push(super::Service {
+            tick,
+            repository: id,
+        });
+    }
+    let timeline = Timeline {
+        live_items: &counts,
+        births: &births,
+        archives: &vec![None; start.len()],
+    };
+    let services = super::Services {
+        commits: &commits,
+        lifetime: 158,
+        flight: 55,
+    };
+    let motion = super::MotionOptions {
+        max_reorder_lag: u32::MAX,
+        ..Default::default()
+    };
+    let planned =
+        super::plan_with_options(timeline, 4.0, 2 << 30, None, services, motion)
+            .unwrap();
+    audit_case(&planned, timeline).unwrap();
+    let share = |values: Vec<f32>| values[repository] / values.iter().sum::<f32>();
+    let moving: Vec<_> = planned.plan.motion_intervals().collect();
+    (0..=planned.plan.last_tick())
+        .step_by(6)
+        .filter(|tick| {
+            !moving
+                .iter()
+                .any(|(start, end)| (start..end).contains(&tick))
+        })
+        .map(|tick| {
+            let tiles = planned.plan.sample(tick).tiles;
+            let row = &counts[planned.plan.source_tick(tick).min(end - 1)];
+            let area = |tile: &Option<super::Tile>| {
+                tile.map_or(0.0, |tile| tile.pixels().element_product())
+            };
+            let live = |(count, tile): (&f32, &Option<super::Tile>)| {
+                tile.map_or(0.0, |_| count.max(1.0))
+            };
+            share(tiles.iter().map(area).collect())
+                - share(row.iter().zip(&tiles).map(live).collect())
+        })
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn a_birth_beside_a_tiny_tile_joins_its_column() {
+    let peak = peak_excess(&[595.0, 547.0, 1.0, 0.0], &[(300, 3, 3.0)], 3);
+    assert!(peak < 0.1, "peak excess {peak}");
+}
+
+#[test]
+fn a_birth_joins_the_last_column_when_the_target_moves_a_large_tile_out_of_it() {
+    let start = [340.0, 270.0, 261.0, 63.0, 11.0, 1.0, 0.0];
+    let peak = peak_excess(&start, &[(300, 6, 1.0)], 6);
+    assert!(peak < 0.1, "peak excess {peak}");
+}
+
+/// The target gives the second-largest tile its own column. Reaching for it one move at
+/// a time used to leave the newborn alone in a column, twice.
+#[test]
+fn a_growing_large_tile_never_leaves_a_tiny_one_alone_in_a_column() {
+    let start = [320.0, 288.0, 12.0, 4.0, 2.0, 2.0, 0.0];
+    let changes = [
+        (300, 6, 2.0),
+        (430, 1, 323.0),
+        (456, 4, 2.0),
+        (612, 1, 402.0),
+        (794, 1, 448.0),
+    ];
+    let peak = peak_excess(&start, &changes, 6);
+    assert!(peak < 0.1, "peak excess {peak}");
+}
+
+/// The shrunken tile's own share error is large whatever the widths, and used to decide
+/// them.
+#[test]
+fn a_birth_keeps_the_largest_tile_near_its_share_when_another_has_shrunk() {
+    let start = [1086.0, 422.0, 366.0, 210.0, 60.0, 60.0, 40.0, 27.0, 0.0];
+    let peak = peak_excess(&start, &[(205, 3, 15.0), (300, 8, 2.0)], 0);
+    assert!(peak < 0.1, "peak excess {peak}");
+}
+
+/// Two small tiles share the last column when the target drops to two columns; moving
+/// them out one at a time used to leave the other alone.
+#[test]
+fn a_draining_column_never_holds_one_tiny_tile() {
+    let start = [212.0, 88.0, 82.0, 49.0, 6.0, 1.0, 0.0];
+    let changes = [
+        (300, 6, 1.0),
+        (392, 2, 79.0),
+        (484, 4, 6.0),
+        (576, 0, 170.0),
+        (668, 2, 94.0),
+        (760, 4, 8.0),
+        (852, 5, 1.0),
+        (944, 2, 93.0),
+        (1036, 1, 89.0),
+        (1128, 5, 1.0),
+        (1220, 3, 41.0),
+        (1312, 3, 48.0),
+        (1404, 1, 109.0),
+        (1496, 3, 60.0),
+        (1588, 4, 8.0),
+        (1680, 4, 8.0),
+        (1772, 3, 65.0),
+        (1864, 1, 114.0),
+        (1956, 4, 8.0),
+        (2048, 1, 127.0),
+    ];
+    let peak = peak_excess(&start, &changes, 6);
+    assert!(peak < 0.1, "peak excess {peak}");
+}

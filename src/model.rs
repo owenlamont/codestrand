@@ -299,7 +299,7 @@ impl Default for Options {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Target {
     File(u64),
     Dir(usize),
@@ -779,7 +779,6 @@ impl Fragment {
     }
 }
 
-/// Placement priority, highest first, when labels would overlap on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum LabelKind {
     Avatar,
@@ -791,8 +790,8 @@ pub(super) enum LabelKind {
 impl LabelKind {
     pub(super) const fn font_scale(self) -> f32 {
         match self {
-            Self::Avatar => 12.0 / 14.0,
-            Self::Detail | Self::Landmark | Self::Activity => 10.0 / 14.0,
+            Self::Avatar => 10.0 / 14.0,
+            Self::Detail | Self::Landmark | Self::Activity => 8.0 / 14.0,
         }
     }
 }
@@ -801,6 +800,10 @@ impl LabelKind {
 #[cfg_attr(test, derive(Debug))]
 pub(super) struct Label {
     pub repository: Option<usize>,
+    /// The file or directory named, or `None` for a contributor.
+    pub target: Option<Target>,
+    /// The newest commit still showing its change to the target.
+    pub changed_by: Option<usize>,
     pub position: Vec3,
     pub text: String,
     pub kind: LabelKind,
@@ -867,7 +870,6 @@ pub(super) struct Simulation {
     repository_ends: Vec<Time>,
     repository_exits: Arc<[Option<RepositoryExit>]>,
     pub caption_style: caption::Style,
-    caption_plan: Vec<caption::Transition>,
     packing: crate::layout::packing::Packing,
     envelopes: Vec<slots::Envelope>,
     /// Per commit, when playback with moving avatars last shows its pulse, so the
@@ -1167,11 +1169,6 @@ impl Simulation {
             simulation.travel.require_birth_routes(options.bot_travel)?;
         }
         simulation.cover_playback_pulses(slots::PULSE_COVER_ROUNDS)?;
-        {
-            let _phase = trace.phase(Phase::Caption);
-            simulation.caption_plan =
-                caption::plan(&simulation.schedule, &simulation.events);
-        }
         options.progress.pass(1);
         simulation.progress = Progress::default();
         simulation.report_global(pass, global_started.elapsed());
@@ -1392,7 +1389,6 @@ impl Simulation {
             repository_ends,
             repository_exits,
             caption_style: caption::Style::default(),
-            caption_plan: Vec::new(),
             packing: crate::layout::packing::Packing::default(),
             envelopes: Vec::new(),
             pulse_until: Vec::new(),
@@ -2781,7 +2777,7 @@ impl Simulation {
     }
 
     pub(super) fn labels(&self) -> Vec<Label> {
-        self.labels_with_names(&std::collections::BTreeSet::new())
+        self.labels_with_names(&std::collections::BTreeSet::new(), std::iter::empty())
     }
 
     /// Elides a detail label to its tile's overview width at the reference resolution.
@@ -2801,10 +2797,24 @@ impl Simulation {
         (names::elide(&text, fits), scale)
     }
 
+    /// The newest commit still showing its change to each target.
+    pub(super) fn changing(&self) -> HashMap<Target, usize> {
+        self.state
+            .pulses
+            .iter()
+            .flat_map(|pulse| {
+                let files = pulse.touched.iter().map(|&id| Target::File(id));
+                let aimed = pulse.targets.iter().map(|&(target, ..)| target);
+                files.chain(aimed).map(|target| (target, pulse.commit))
+            })
+            .collect()
+    }
+
     pub(super) fn labels_with_names(
         &self,
 
         permanent: &std::collections::BTreeSet<Target>,
+        lingering: impl Iterator<Item = Target>,
     ) -> Vec<Label> {
         let layout = &self.state.layout;
         let mut subtree = vec![0_usize; layout.dir_count()];
@@ -2856,6 +2866,8 @@ impl Simulation {
                 let (text, scale) = self.tile_label(index, format!("{}/", dir.name()));
                 Label {
                     repository: Some(dir.repository),
+                    target: Some(Target::Dir(index)),
+                    changed_by: None,
                     position: ground(centroids[index] / count(subtree[index].max(1))),
                     text,
                     kind: LabelKind::Landmark,
@@ -2865,24 +2877,27 @@ impl Simulation {
                 }
             })
             .collect();
-        for pulse in &self.state.pulses {
-            if pulse.targets.len() > 8 && !pulse.aggregated {
+        let named = self
+            .state
+            .pulses
+            .iter()
+            .filter(|pulse| pulse.targets.len() <= 8 || pulse.aggregated)
+            .flat_map(|pulse| pulse.targets.iter().map(|&(target, ..)| target));
+        let changing = self.changing();
+        for target in named.chain(lingering) {
+            if permanent.contains(&target) {
                 continue;
             }
-            for &(target, ..) in &pulse.targets {
-                if permanent.contains(&target) {
-                    continue;
-                }
-                let shown = match target {
-                    Target::Dir(index) => presence[index],
-                    Target::File(_) => 1.0,
-                };
-                let label = self.activity_label(target).filter(|_| shown > 0.0);
-                labels.extend(label.map(|label| Label {
-                    opacity: label.opacity * shown,
-                    ..label
-                }));
-            }
+            let shown = match target {
+                Target::Dir(index) => presence[index],
+                Target::File(_) => 1.0,
+            };
+            let label = self.activity_label(target).filter(|_| shown > 0.0);
+            labels.extend(label.map(|label| Label {
+                changed_by: changing.get(&target).copied(),
+                opacity: label.opacity * shown,
+                ..label
+            }));
         }
         for avatar in &self.state.avatars {
             if avatar.presence > 0.0 {
@@ -2912,7 +2927,9 @@ impl Simulation {
         let position = self.surface_target(target)?;
         Some(Label {
             repository: Some(dir.repository),
-            position: position + Vec3::new(-0.2, 0.0, 0.45) * dir.scale,
+            target: Some(target),
+            changed_by: None,
+            position: position + Vec3::new(-0.2, 0.0, 0.45) * dir.drawn_scale(),
             text,
             kind: LabelKind::Activity,
             scale,
@@ -3005,6 +3022,20 @@ impl State {
             if let Some((from, _)) = avatar.settle.as_mut() {
                 *from += slots::spot_carry(*from, before, after);
             }
+        }
+    }
+
+    /// A member who leaves a casting ring gives up its seat, so it casts from wherever it
+    /// lands rather than jumping back.
+    fn release_departed_seats(&mut self) {
+        for lead in 0..self.avatars.len() {
+            let Some(mut ring) = self.avatars[lead].casting_ring else {
+                continue;
+            };
+            for seat in &mut ring.seats {
+                *seat = seat.filter(|&(member, _)| !self.avatars[member].travelling);
+            }
+            self.avatars[lead].casting_ring = Some(ring);
         }
     }
 
@@ -3172,6 +3203,7 @@ impl State {
         }
         self.update_rings(dt);
         if visuals {
+            self.release_departed_seats();
             self.hold_transmitters(now, plan);
             self.update_ray_sources(now);
         }
@@ -4621,6 +4653,46 @@ mod tests {
             }
         }
         panic!("the pair never formed a casting circle");
+    }
+
+    #[test]
+    fn a_member_who_leaves_a_casting_circle_never_jumps_back_to_its_seat() {
+        let mut event = crate::timeline::synthetic().remove(0);
+        event.co_authors.push(crate::timeline::Identity {
+            name: b"Pair".to_vec(),
+            email: b"pair@example.invalid".to_vec(),
+        });
+        let mut sim = Simulation::new(
+            vec![event],
+            &Options::default(),
+            &Theme::neon(),
+            &Mappings::default(),
+        );
+        let casting = (0..sim.frames(60).unwrap()).any(|frame| {
+            sim.advance_to(frame, 60);
+            let lead = sim.avatars().first();
+            lead.is_some_and(|author| author.casting_ring.is_some())
+        });
+        assert!(casting, "the pair never formed a casting circle");
+        let now = sim.seconds();
+        let state = &mut *sim.state;
+        let dt = tick_seconds();
+        let limit = state.avatar_max_speed
+            * super::framing::WORLD_UNITS_PER_REFERENCE_PIXEL
+            * dt;
+        let away = Vec3::X * 2.0 * state.settle_reach();
+        let member = &mut state.avatars[1];
+        member.position += away;
+        member.transmitting = false;
+        member.travelling = true;
+        for _ in 0..60 {
+            let before = state.avatars[1].position;
+            state.advance_avatars(now, dt, &travel::Plan::default(), true);
+            let step = state.avatars[1].position.distance(before);
+            assert!(step <= limit + 1e-3, "stepped {step}, limit {limit}");
+        }
+        assert!(state.casting_ring_seat(0).is_some());
+        assert!(state.casting_ring_seat(1).is_none());
     }
 
     #[test]
@@ -6953,6 +7025,40 @@ mod tests {
                 .iter()
                 .any(|label| label.text.ends_with("fixtures/"))
         );
+    }
+
+    #[test]
+    fn every_file_in_a_crowded_commit_counts_as_changing() {
+        let mut sim = simulation();
+        let crowded = sim.schedule.starts[7] + 0.5;
+        sim.advance_to(frame_at(crowded.lossy_secs_f32()), 30);
+        let pulse = sim
+            .state
+            .pulses
+            .iter()
+            .find(|pulse| pulse.aggregated)
+            .unwrap();
+        let changing = sim.changing();
+        for &id in &pulse.touched {
+            assert!(changing[&Target::File(id)] >= pulse.commit);
+        }
+    }
+
+    #[test]
+    fn a_lingering_name_follows_a_later_change_too_big_to_name() {
+        let paths: Vec<_> = (0..12).map(|index| format!("f{index}.rs")).collect();
+        let mut sim = paths_simulation(&paths);
+        sim.advance_to(frame_at(sim.schedule.starts[0].lossy_secs_f32() + 0.5), 30);
+        let (id, _) = sim.layout().files().next().unwrap();
+        let lingering = [Target::File(id)].into_iter();
+        let labels =
+            sim.labels_with_names(&std::collections::BTreeSet::new(), lingering);
+        let changes: Vec<_> = labels
+            .iter()
+            .filter(|label| matches!(label.target, Some(Target::File(_))))
+            .map(|label| label.changed_by)
+            .collect();
+        assert_eq!(changes, [Some(0)]);
     }
 
     fn paths_simulation(paths: &[String]) -> Simulation {

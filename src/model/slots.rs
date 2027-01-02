@@ -1228,16 +1228,11 @@ impl State {
                 && let Some(tile) = self.layout.repositories[avatar.repository].gutter
             {
                 let from = field_point(avatar.position);
-                let old_centre = previous.centre();
                 let gutter = super::travel::field_rect(tile);
-                let dock = if super::travel::on_network(old_centre, cells) {
-                    old_centre
-                } else {
-                    previous.dock.on_network(tile)
-                };
+                let entrance = super::travel::gutter_entrance(from, gutter, cells);
                 avatar.dock_walk = super::travel::DockWalk::new(
                     self.tick,
-                    [from, dock],
+                    [from, entrance],
                     [chosen.point, place.point],
                     cells,
                     gutter,
@@ -2437,6 +2432,8 @@ impl State {
                 / (framing::DISTANCE - MIN_AVATAR_HEIGHT);
             return super::Label {
                 repository: None,
+                target: None,
+                changed_by: None,
                 position: world(leaving.unwrap_or(name).point * reference) + focus,
                 text: leaving.unwrap_or(name).text.clone(),
                 kind: super::LabelKind::Avatar,
@@ -2447,6 +2444,8 @@ impl State {
         }
         super::Label {
             repository: None,
+            target: None,
+            changed_by: None,
             position: avatar.position,
             text: avatar
                 .slot

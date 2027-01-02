@@ -1,5 +1,5 @@
 use super::{
-    Options, Schedule, Simulation, State, Time, TravelCap, caption, schedule,
+    Options, Schedule, Simulation, State, Time, TravelCap, schedule,
     trace::{Counter, Phase, Scope},
     travel,
 };
@@ -81,15 +81,6 @@ impl Simulation {
 
     fn finish_window(&mut self, end: Time, complete: bool) -> anyhow::Result<u64> {
         let begin = self.window.as_ref().expect("planning window").state.tick;
-        {
-            let _phase = self.trace.phase(Phase::Caption);
-            caption::extend(
-                &self.schedule,
-                &self.events,
-                begin + u64::from(begin > 0),
-                &mut self.caption_plan,
-            );
-        }
         let mut rounds = 0;
         let (boundary, shown) = loop {
             self.restart();
@@ -403,7 +394,6 @@ impl Simulation {
             repository_ends: self.repository_ends.clone(),
             repository_exits: self.repository_exits.clone(),
             caption_style: self.caption_style,
-            caption_plan: self.caption_plan.clone(),
             packing: self.packing.clone(),
             envelopes: self.envelopes.clone(),
             pulse_until: Vec::new(),
@@ -456,7 +446,6 @@ impl Simulation {
                 *envelope = super::slots::Envelope::default();
             }
         }
-        caption::discard_before(&mut self.caption_plan, boundary);
         let window = self.window.as_mut().expect("planning window");
         let mut last = std::collections::BTreeMap::new();
         for service in window.services.drain(..) {
@@ -1170,13 +1159,12 @@ mod tests {
                     .cloned()
                     .collect::<Vec<_>>();
                 frozen.push(format!(
-                    "{:?}{:?}{:?}{:?}{:?}{}",
+                    "{:?}{:?}{:?}{:?}{:?}",
                     boundary.avatars,
                     boundary.pulses,
                     &sim.schedule.starts[..count],
                     sim.travel.docks.range(..(count, 0)).collect::<Vec<_>>(),
-                    trips,
-                    caption::frozen(&sim.caption_plan, boundary.tick)
+                    trips
                 ));
             }
             assert_eq!(frozen.len(), 8);

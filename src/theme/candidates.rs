@@ -1,5 +1,4 @@
 use super::{Theme, ThemeName};
-use bevy::color::Luminance;
 use bevy::prelude::*;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -65,7 +64,6 @@ pub(crate) enum LabelStyle {
     #[default]
     Plain,
     Leader,
-    Bevelled,
     SmallCaps,
 }
 
@@ -119,7 +117,6 @@ pub(super) fn build(name: ThemeName) -> Theme {
             t.glyph_style = GlyphStyle::Page;
             t.beam_style = BeamStyle::Ants;
             t.avatar_style = AvatarStyle::Pointer;
-            t.label_style = LabelStyle::Bevelled;
             (
                 0x000f_7b7b,
                 0x0000_0000,
@@ -189,10 +186,17 @@ fn apply_palette(
     t.heading = color(ink);
     t.label_emphasis = color(ink);
     t.label_landmark = color(ink);
-    t.label_shadow.color = color(ground).with_alpha(0.8);
-    if t.name == ThemeName::Atlas || t.name == ThemeName::RetroDesktop {
-        t.label_shadow.color = Color::NONE;
-    }
+    let (shadow, alpha, offset) = match t.name {
+        ThemeName::Blueprint => (0x0004_142b, 1.0, 2.5),
+        ThemeName::Forge => (0x0000_0000, 1.0, 2.5),
+        ThemeName::RetroDesktop => (0x00ff_ffff, 0.6, 1.5),
+        ThemeName::Atlas => (0x00ff_fdf4, 1.0, 1.5),
+        _ => (ground, 0.8, 1.5),
+    };
+    t.label_shadow = TextShadow {
+        offset: Vec2::splat(offset),
+        color: color(shadow).with_alpha(alpha),
+    };
     t.descending = solid(fragment);
     t.rising = solid(fragment);
     for (i, (avatar, glass)) in t.avatars.iter_mut().zip(&mut t.glass).enumerate() {
@@ -262,25 +266,6 @@ impl Theme {
         }
     }
 
-    pub(crate) fn label_background(&self) -> Color {
-        if self.label_style == LabelStyle::Bevelled {
-            color(0x00c0_c0c0)
-        } else {
-            Color::NONE
-        }
-    }
-
-    pub(crate) fn detail_label_background(&self) -> Color {
-        let background = self.label_background();
-        if background.alpha() == 0.0
-            && self.label_emphasis.to_linear().luminance() > 0.5
-        {
-            Color::srgba(0.015, 0.02, 0.04, 0.85)
-        } else {
-            background
-        }
-    }
-
     pub(crate) fn diff_background(&self) -> Color {
         color(match self.name {
             ThemeName::Neon => 0x0008_1422,
@@ -291,18 +276,6 @@ impl Theme {
             ThemeName::Atlas => 0x00f0_ebdd,
             ThemeName::Forge => 0x001b_100b,
         })
-    }
-
-    pub(crate) fn label_border(&self) -> BorderColor {
-        if self.label_style != LabelStyle::Bevelled {
-            return BorderColor::all(Color::NONE);
-        }
-        BorderColor {
-            top: Color::WHITE,
-            left: Color::WHITE,
-            bottom: color(0x0050_5050),
-            right: color(0x0050_5050),
-        }
     }
 
     pub(crate) fn beam_width(&self) -> f32 {

@@ -7,7 +7,11 @@ use super::{
 use glam::{DVec2, Vec2};
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
-use std::{cmp::Reverse, f64::consts::TAU, time::Instant};
+use std::{
+    cmp::Reverse,
+    f64::consts::TAU,
+    time::{Duration, Instant},
+};
 
 /// Directory sites and the file offsets around each, at a file scale of one.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,17 +55,20 @@ impl Search {
         const PART: f64 = 0.1;
         /// One start alone is often poor on a large tree.
         const LEAST: usize = 4;
-        /// The seconds that a start is held to take four threads, fitted to trees of over
-        /// ten directories; one that takes less shortens the wait and buys no more
-        /// starts. Only roots, which every machine rounds alike.
-        const COST: f64 = 0.000_44;
-        let (dirs, files) = (count(dirs), count(files + 1));
-        let cost = COST * dirs * dirs.sqrt() / files.sqrt().sqrt();
-        let starts = (PART * attention / cost).to_usize();
+        let starts = (PART * attention / Self::cost(dirs, files)).to_usize();
         Self {
             most: starts.unwrap_or(usize::MAX).max(LEAST),
             ..self
         }
+    }
+
+    /// The seconds that a start is held to take four threads, fitted to trees of over ten
+    /// directories; one that takes less shortens the wait and buys no more starts. Only
+    /// roots, which every machine rounds alike.
+    fn cost(dirs: usize, files: usize) -> f64 {
+        const COST: f64 = 0.000_44;
+        let (dirs, files) = (count(dirs), count(files + 1));
+        COST * dirs * dirs.sqrt() / files.sqrt().sqrt()
     }
 
     pub(in crate::layout) fn batch(self) -> usize {
@@ -91,6 +98,8 @@ pub(in crate::layout) struct Branches<'a> {
     pub(in crate::layout) counts: &'a [usize],
     pub(in crate::layout) aspect: f32,
     pub(in crate::layout) deadline: Option<Instant>,
+    /// The time for all that `deadline` ends, part of which other work may have taken.
+    pub(in crate::layout) limit: Option<Duration>,
     pub(in crate::layout) search: Search,
 }
 
@@ -135,11 +144,15 @@ impl Branches<'_> {
             return best;
         }
         let tree = Topology::new(self.children);
-        let certified = |found: &Arrangement| {
+        // What is found as the time runs out is worth a check that takes a little longer.
+        let checked =
+            |end: Option<Instant>| end.zip(self.limit).map(|(end, more)| end + more);
+        let certified = |found: &Arrangement, deadline| {
             let sites: Vec<_> = found.points.iter().map(|p| p.as_dvec2()).collect();
-            tree.certified(&sites, self.deadline)
+            tree.certified(&sites, deadline)
         };
         let starts = self.starts(held.is_some());
+        let mut finished = false;
         let mut idle = 0;
         let mut turn = 0;
         while idle < patience && turn < most && !expired(self.deadline) {
@@ -148,11 +161,17 @@ impl Branches<'_> {
             let batch = (turn..end).into_par_iter().map(|turn| {
                 let start = starts.get(turn).copied().unwrap_or(Start::Best(turn));
                 let found = self.started(&tree, start, held, &best, turn);
+                let finished = found.is_some()
+                    && !matches!(start, Start::Rows)
+                    && !expired(self.deadline);
                 let found = found.unwrap_or_default().into_iter();
-                found.filter(certified).collect::<Vec<_>>()
+                let found =
+                    found.filter(|found| certified(found, checked(self.deadline)));
+                (finished, found.collect::<Vec<_>>())
             });
             let batch: Vec<_> = batch.collect();
-            best.extend(batch.into_iter().flatten());
+            finished |= batch.iter().any(|(finished, _)| *finished);
+            best.extend(batch.into_iter().flat_map(|(_, found)| found));
             sorted(&mut best);
             best.dedup_by_key(|found| self.across(found).to_bits());
             best.truncate(KEPT);
@@ -164,7 +183,25 @@ impl Branches<'_> {
                 idle + 1
             };
         }
+        if !finished && self.affordable() {
+            let late = Branches {
+                deadline: self.limit.map(|limit| Instant::now() + limit),
+                ..*self
+            };
+            let found = late.started(&tree, Start::Root, held, &best, 0);
+            let found = found.unwrap_or_default().into_iter();
+            best.extend(found.filter(|found| certified(found, checked(late.deadline))));
+            sorted(&mut best);
+        }
         best
+    }
+
+    /// Whether one more start is likely to finish within the limit.
+    fn affordable(&self) -> bool {
+        self.limit.is_some_and(|limit| {
+            let files = self.counts.iter().sum();
+            Search::cost(self.counts.len(), files) <= limit.as_secs_f64()
+        })
     }
 
     fn starts(&self, held: bool) -> Vec<Start> {
@@ -645,7 +682,6 @@ fn slots(points: &[Vec2]) -> Vec<DVec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     /// The children of each directory, from the parents of all but the first.
     fn tree(parents: impl IntoIterator<Item = usize>) -> Vec<Vec<usize>> {
@@ -663,6 +699,7 @@ mod tests {
             counts,
             aspect: 1.6,
             deadline: None,
+            limit: None,
             search: Search::FULL,
         }
     }
@@ -723,11 +760,28 @@ mod tests {
     }
 
     #[test]
+    fn a_drawing_cut_short_is_still_far_better_than_its_rows() {
+        let children = tree((0..60).map(|i| i / 3));
+        let counts: Vec<_> = (0..61).map(|i| i * 7 % 23).collect();
+        for left in [0, 1, 3, 10, 30].map(Duration::from_millis) {
+            let branches = Branches {
+                deadline: Some(Instant::now() + left),
+                limit: Some(Duration::from_secs(5)),
+                ..branches(&children, &counts)
+            };
+            let found = &branches.drawn(None)[0];
+            assert_legal(&children, found);
+            let rows = branches.across(&branches.rows());
+            assert!(3.0 * branches.across(found) < rows, "after {left:?}");
+        }
+    }
+
+    #[test]
     fn a_hostile_tree_is_drawn_legally_soon_after_its_time() {
         const MANY: usize = 10_000;
         let shapes: [(Vec<usize>, usize); 7] = [
             (Vec::new(), 100_000),
-            (vec![0], 50_000),
+            (vec![0], 500_000),
             ((0..MANY).collect(), 1),
             (vec![0; MANY], 1),
             ((0..MANY).map(|i| i / 100).collect(), 3),
@@ -741,6 +795,7 @@ mod tests {
                 let started = Instant::now();
                 let branches = Branches {
                     deadline: Some(started + limit),
+                    limit: Some(limit),
                     ..branches(&children, &counts)
                 };
                 let found = branches.drawn(None);

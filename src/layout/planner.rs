@@ -49,6 +49,7 @@ impl Layout {
             counts: &counts,
             aspect: 1.0,
             deadline: None,
+            limit: None,
             search: Search::FULL,
         }
         .rows();

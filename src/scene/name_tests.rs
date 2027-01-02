@@ -204,6 +204,8 @@ fn close_names_cannot_cover_the_caption_or_heading() {
             vec![(
                 model::Label {
                     repository: None,
+                    target: Some(model::Target::File(0)),
+                    changed_by: None,
                     position: Vec3::ZERO,
                     text: "file-ignores.md".into(),
                     kind: model::LabelKind::Detail,
@@ -214,6 +216,8 @@ fn close_names_cannot_cover_the_caption_or_heading() {
                 Vec2::new(200.0, y),
                 1.0,
             )],
+            &mut names::Places::default(),
+            model::Time::ZERO,
             20.0,
             viewport,
         );
@@ -259,7 +263,7 @@ fn view(rotation: Quat) -> names::View {
 fn collect(sim: &Simulation, view: &names::View) -> Vec<(model::Label, Vec2, f32)> {
     let mut names = names::Names::default();
     names.sample(sim, view);
-    sim.labels_with_names(&names.targets)
+    sim.labels_with_names(&names.targets, std::iter::empty())
         .into_iter()
         .chain(names.labels)
         .map(|label| {
@@ -294,11 +298,27 @@ fn close_names_survive_expired_activity_and_camera_rotation() {
 }
 
 #[test]
+fn a_changed_file_can_keep_its_name_after_its_commit() {
+    let sim = fixture();
+    let (id, file) = sim.layout().files().next().unwrap();
+    let names = |lingering: Option<model::Target>| {
+        sim.labels_with_names(&BTreeSet::new(), lingering.into_iter())
+            .iter()
+            .filter(|label| label.text == file.name())
+            .count()
+    };
+    assert_eq!(names(None), 0);
+    assert_eq!(names(Some(model::Target::File(id))), 1);
+}
+
+#[test]
 fn close_names_bypass_both_landmark_and_renderer_caps() {
     let sim = fixture();
     let view = view(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2));
     let labels = place_labels(
         collect(&sim, &view),
+        &mut names::Places::default(),
+        model::Time::ZERO,
         sim.theme().label_height,
         view.viewport,
     );
@@ -349,7 +369,7 @@ fn a_directory_has_no_name_until_its_first_file_lands() {
         let Some((index, dir)) = sim.layout().dirs().find(|(_, d)| d.depth == 2) else {
             continue;
         };
-        let (view, _) = close_view(ground(dir.position), dir.scale);
+        let (view, _) = close_view(ground(dir.position), dir.drawn_scale());
         let mut names = names::Names::default();
         names.sample(&sim, &view);
         let has_name = names.targets.contains(&model::Target::Dir(index));
@@ -403,7 +423,7 @@ fn an_emptied_directory_name_fades_with_its_edge() {
         else {
             continue;
         };
-        let (view, _) = close_view(ground(dir.position), dir.scale);
+        let (view, _) = close_view(ground(dir.position), dir.drawn_scale());
         let mut names = names::Names::default();
         names.sample(&sim, &view);
         if !dir.has_landed_file {
@@ -426,8 +446,8 @@ fn review_directory_bounds_include_visible_sides() {
     let sim = fixture();
     let (index, dir) = sim.layout().dirs().find(|(_, d)| d.depth > 0).unwrap();
     let center = ground(dir.position) - Vec3::Y * 0.05;
-    let (view, eye) = close_view(center, dir.scale);
-    let half = sim.theme().directory_label_box * dir.scale * 0.5;
+    let (view, eye) = close_view(center, dir.drawn_scale());
+    let half = sim.theme().directory_label_box * dir.drawn_scale() * 0.5;
     let mut low = Vec2::splat(f32::INFINITY);
     let mut high = Vec2::splat(f32::NEG_INFINITY);
     for x in [-half.x, half.x] {
@@ -454,7 +474,7 @@ fn review_directory_bounds_include_visible_sides() {
     println!(
         "directory={} scale={} eye={eye:?} cube_footprint={pixels}px permanent={}",
         dir.name(),
-        dir.scale,
+        dir.drawn_scale(),
         names.targets.contains(&model::Target::Dir(index))
     );
     assert!(pixels > 48.0);
@@ -655,6 +675,8 @@ fn shaped_contributor_label_wider_than_its_estimate_fits_the_planned_box() {
     grow_labels(world, 1, &theme, camera);
     let chosen = model::Label {
         repository: None,
+        target: None,
+        changed_by: None,
         position: Vec3::ZERO,
         text: text.to_owned(),
         kind: model::LabelKind::Avatar,
@@ -721,4 +743,124 @@ proptest::proptest! {
         let shown = crate::display_name::contributor(&name);
         assert_bundled_label_widths(&shown, &[0.5, scale, 2.0])?;
     }
+}
+
+/// One large directory whose tree is redrawn smaller as 26 more join it, then changes.
+fn growing_tree() -> Simulation {
+    use crate::timeline::{Event, FileChange, Kind};
+    let commit = |day: i64, directories: std::ops::Range<usize>, kind: Kind| {
+        let files = directories.flat_map(|directory| {
+            let kind = kind.clone();
+            (0..4).map(move |file| FileChange {
+                path: format!("dir{directory}/{directory}-{file}.rs"),
+                kind: kind.clone(),
+                insertions: 1,
+                removals: 0,
+                samples: Vec::new(),
+            })
+        });
+        Event::at(day * 86_400, files.collect())
+    };
+    Simulation::new(
+        vec![
+            commit(0, 0..1, Kind::Added),
+            commit(1, 1..3, Kind::Added),
+            commit(2, 3..27, Kind::Added),
+            commit(3, 0..1, Kind::Modified),
+        ],
+        &model::Options {
+            seconds_per_day: 6.0,
+            max_idle_seconds: 6.0,
+            ..model::Options::default()
+        },
+        &Theme::neon(),
+        &crate::contributors::Mappings::default(),
+    )
+}
+
+#[test]
+fn overview_names_follow_drawn_directory_size_through_every_redraw() {
+    let mut sim = growing_tree();
+    let mut names = names::Names::default();
+    let mut shown = std::collections::BTreeSet::new();
+    let mut switches = std::collections::BTreeMap::<_, Vec<u32>>::new();
+    for frame in 0..=model::frames_for(sim.duration(), 60).unwrap() {
+        sim.advance_to(frame, 60);
+        let (focus, distance) = sim.planner_view();
+        let camera =
+            Transform::from_translation(focus + model::view_direction() * distance)
+                .looking_at(focus, Vec3::NEG_Z);
+        let view = names::View {
+            clip_from_world: bevy::math::proj::perspective_infinite_reverse(
+                model::framing::FOV,
+                1280.0 / 720.0,
+                0.1,
+            ) * camera.to_matrix().inverse(),
+            viewport: Vec2::new(1280.0, 720.0),
+        };
+        names.sample(&sim, &view);
+        let pixels = 360.0 / ((model::framing::FOV * 0.5).tan() * distance);
+        for (index, dir) in sim.layout().dirs().filter(|(_, dir)| dir.depth > 0) {
+            let target = model::Target::Dir(index);
+            let labelled = names.targets.contains(&target);
+            let width = 2.0 * dir.radius() * pixels;
+            assert!(
+                !labelled || width > 44.0,
+                "frame {frame}: {} is named on a {width} px node",
+                dir.path
+            );
+            if labelled != shown.contains(&target) {
+                switches.entry(target).or_default().push(frame);
+            }
+        }
+        shown.clone_from(&names.targets);
+    }
+    let switches: Vec<_> = switches.into_values().collect();
+    assert!(
+        !switches.is_empty(),
+        "no directory was large enough to name"
+    );
+    assert!(
+        switches.iter().all(|frames| frames.len() == 2),
+        "each name appears once and leaves once: {switches:?}"
+    );
+}
+
+#[test]
+fn close_file_names_sit_just_below_their_icons_after_a_redraw() {
+    let mut sim = growing_tree();
+    sim.advance_to(model::frames_for(sim.duration(), 60).unwrap(), 60);
+    let view = view(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2));
+    let mut names = names::Names::default();
+    names.sample(&sim, &view);
+    for (id, file) in sim.layout().files() {
+        let label = names.labels.iter().find(|label| label.text == file.name());
+        let offset = label.unwrap().position - sim.file_effect(id, file).0;
+        let icon = file.draw_scale(sim.layout());
+        assert!(offset.z > 0.0 && offset.length() < 0.5 * icon);
+    }
+}
+
+#[test]
+fn changed_file_names_sit_just_below_their_icons_after_a_redraw() {
+    let mut sim = growing_tree();
+    let mut checked = 0;
+    for frame in 0..=model::frames_for(sim.duration(), 60).unwrap() {
+        sim.advance_to(frame, 60);
+        if sim.commit() < 4 {
+            continue;
+        }
+        for label in sim.labels() {
+            let mut files = sim.layout().files();
+            let Some((id, file)) = files.find(|(_, file)| file.name() == label.text)
+            else {
+                continue;
+            };
+            let offset = label.position - sim.file_effect(id, file).0;
+            let icon = file.draw_scale(sim.layout());
+            assert!(offset.z > 0.0 && offset.length() < 0.5 * icon);
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no changed file was named");
 }

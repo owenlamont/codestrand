@@ -13,16 +13,16 @@ focus = { directory = "tests" }
 
 [[key]]
 frame = 150
-eye = { avatar = "Owen Lamont", offset = [4.0, 1.4, 7.5] }
-focus = { directory = "src" }
+eye = { avatar = "Owen Lamont", offset = [-2.500, 1.400, 8.000] }
+focus = { point = [-28.000, -0.050, -22.000] }
 up = [0.0, 1.0, 0.0]
 
 [[key]]
 frame = 151
-eye = { point = [-1.492094, 4.6, 28.275791] }
-focus = { point = [-14.433971, -0.05, -9.056826] }
+eye = { point = [-42.931, 4.600, 11.088] }
+focus = { point = [-28.000, -0.050, -22.000] }
 
 [[key]]
 frame = 227
-eye = { point = [-6.850124, 4.443032, 28.478685] }
-focus = { point = [-15.982212, -0.05, -9.413008] }
+eye = { point = [-40.431, 4.450, 11.288] }
+focus = { point = [-26.500, -0.050, -22.000] }

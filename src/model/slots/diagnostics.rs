@@ -31,7 +31,7 @@ pub(crate) struct MovingBeams {
     avatar_overlap_max_px: f32,
     worst_overlap_tick: u64,
     travelling_centre_interior: u64,
-    seated_centre_interior: u64,
+    own_centre_interior: u64,
     first_interior: Option<serde_json::Value>,
     travelling_off_network: u64,
     maximum_travel_speed_world_per_second: f32,
@@ -75,8 +75,8 @@ impl MovingBeams {
             self.first_interior
         );
         assert_eq!(
-            self.seated_centre_interior, 0,
-            "seated avatar inside its own tile: {:?}",
+            self.own_centre_interior, 0,
+            "avatar inside its own tile: {:?}",
             self.first_interior
         );
         assert_eq!(
@@ -397,8 +397,8 @@ impl MovingBeams {
         self.observe_interiors(simulation, &planner, radius, units_per_pixel);
     }
 
-    /// Counts avatars centred inside a tile: any tile on a trip, their own while in
-    /// their seat.
+    /// Counts avatars centred inside a tile, drawn or not: any tile on a trip, otherwise
+    /// deeper into their own than a seat reaches.
     fn observe_interiors(
         &mut self,
         simulation: &Simulation,
@@ -417,10 +417,13 @@ impl MovingBeams {
                 continue;
             };
             let travelling = simulation.travel.travelling(author, state.tick);
-            let seated = avatar
-                .slot
-                .as_ref()
-                .is_some_and(|slot| avatar.position.distance(slot.world()) < 1e-4);
+            // A circle's rim starts one radius outside its dock, and a held circle keeps
+            // the size it had before the avatars shrank.
+            let reach = avatar.group.map_or(0.0, |group| {
+                let full = (radius - 1.0) / state.avatar_scale + 1.0;
+                let seats = state.avatars[group.lead].ring_capacity;
+                2.0 * super::group_radius(seats, full) - full
+            });
             for (index, tile) in state
                 .layout
                 .repositories
@@ -429,19 +432,16 @@ impl MovingBeams {
                 .filter_map(|(i, r)| r.tile.map(|t| (i, t)))
             {
                 let own = index == avatar.repository;
-                // A seat counts only where the tile is deep enough to hold the disc.
-                let deep =
-                    crate::model::travel::field_rect(tile).inflate(-2.0 * radius - 0.2);
+                let deep = crate::model::travel::field_rect(tile)
+                    .inflate(-reach.max(2.0 * radius) - 0.2);
                 let inside = if travelling {
                     crate::model::travel::in_guard(tile, radius + 0.05, point)
                 } else {
-                    own && seated
-                        && deep.min.cmplt(deep.max).all()
-                        && deep.contains(point)
+                    own && deep.min.cmplt(deep.max).all() && deep.contains(point)
                 };
                 if inside {
                     self.travelling_centre_interior += u64::from(travelling);
-                    self.seated_centre_interior += u64::from(!travelling);
+                    self.own_centre_interior += u64::from(!travelling);
                     self.first_interior.get_or_insert_with(|| serde_json::json!({
                         "tick": state.tick, "author": author, "commit": avatar.commit,
                         "point": point.to_array(), "radius": radius, "tile": index,
