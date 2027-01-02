@@ -71,10 +71,11 @@ Diff snippets appear in close views, including scripted camera paths. Their text
 Moving translucent surfaces overlap using their current positions. Halos and glyphs
 can look different from older builds.
 
-Repeated PNG exports produce byte-identical frames and `frames.csv` manifests on the
-same machine, graphics driver and build, with the same graphics backend, repository
-history, options and portrait assets. Overlapping solid shapes of different colours
-keep a stable draw order.
+For repeatable PNG exports, keep the machine, graphics driver, build, graphics
+backend, repository history, options and portrait assets the same. Check the
+[planning limits](configuration.md#advanced-settings) too. When planning runs out
+of time, the layout can differ between runs. Overlapping solid shapes of different
+colours keep a stable draw order.
 Use cached or local portraits offline: leave `--fetch github` off and keep the avatar
 cache unchanged between exports. Live fetching can change portraits with network
 availability, deadlines and cache expiry. Fetch portraits before making repeatable captures.

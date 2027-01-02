@@ -65,9 +65,12 @@ def parse(log: str, allowed: frozenset[str] = ALLOWED_UNIX_PATHS) -> Trace:
             executed = executed or line.endswith(" = 0")
         elif name == "socket" and _IP_FAMILY.match(args):
             violations.append(f"IP socket: {line}")
-        elif name == "connect" and (path := _UNIX_PATH.search(args)):
-            if path["path"].replace('"', "") not in allowed:
-                violations.append(f"Unix connect outside the allow-list: {line}")
+        elif (
+            name == "connect"
+            and (path := _UNIX_PATH.search(args))
+            and path["path"].replace('"', "") not in allowed
+        ):
+            violations.append(f"Unix connect outside the allow-list: {line}")
     return Trace(executed=executed, calls=calls, violations=tuple(violations))
 
 

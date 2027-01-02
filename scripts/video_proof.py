@@ -7,12 +7,12 @@ import csv
 import math
 import shutil
 import subprocess
-from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, Final, TypedDict
 
 import orjson
 import typer
+from render_log import run_logged
 
 _FRAME_COUNT: Final = 300
 _FPS: Final = 30
@@ -53,19 +53,6 @@ class _Probe(TypedDict):
 app = typer.Typer(
     add_completion=False, context_settings={"help_option_names": ["-h", "--help"]}
 )
-
-
-def _run(*, command: Sequence[str | Path], log: Path, timeout_seconds: int) -> None:
-    typer.echo(f"Running {log.stem}; output: {log}")
-    with log.open("wb") as stream:
-        subprocess.run(
-            command,
-            check=True,
-            timeout=timeout_seconds,
-            stdin=subprocess.DEVNULL,
-            stdout=stream,
-            stderr=subprocess.STDOUT,
-        )
 
 
 def _verify_frames(frames: Path) -> None:
@@ -140,17 +127,17 @@ def main(
     output.mkdir()
     frames = output / "frames"
     video = output / "codestrand.mp4"
-    _run(
+    run_logged(
         command=[ffmpeg, "-version"],
         log=output / "ffmpeg-version.txt",
         timeout_seconds=30,
     )
-    _run(
+    run_logged(
         command=[ffprobe, "-version"],
         log=output / "ffprobe-version.txt",
         timeout_seconds=30,
     )
-    _run(
+    run_logged(
         command=[
             binary,
             "export",
@@ -166,7 +153,7 @@ def main(
         timeout_seconds=1800,
     )
     _verify_frames(frames)
-    _run(
+    run_logged(
         command=[
             ffmpeg,
             "-hide_banner",
@@ -230,7 +217,7 @@ def main(
             stderr=log,
         )
     _verify_probe(output / "probe.json")
-    _run(
+    run_logged(
         command=[
             ffmpeg,
             "-hide_banner",

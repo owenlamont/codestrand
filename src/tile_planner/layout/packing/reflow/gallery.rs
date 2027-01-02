@@ -854,14 +854,8 @@ fn write_transition_gallery() {
     std::fs::create_dir_all(&directory).unwrap();
     let scenarios: Vec<_> = scenarios().iter().map(export).collect();
     let assets = [
-        (
-            "index.html",
-            include_str!("../../../../../crates/tile-planner-tests/gallery/index.html"),
-        ),
-        (
-            "gallery.js",
-            include_str!("../../../../../crates/tile-planner-tests/gallery/gallery.js"),
-        ),
+        ("index.html", include_str!("gallery/index.html")),
+        ("gallery.js", include_str!("gallery/gallery.js")),
     ];
     for (name, contents) in assets {
         std::fs::write(directory.join(name), contents).unwrap();

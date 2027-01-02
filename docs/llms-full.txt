@@ -10,16 +10,17 @@ Source: https://codestrand.pages.dev/
 
 ![Codestrand logo](assets/codestrand.svg)
 
-Watch a Git repository take shape over time. Files keep persistent positions while
-contributors glide above the directory graph. Each commit connects a contributor to
-all affected files; diff fragments show additions and removals.
+Watch a Git repository take shape over time. Contributors glide above the directory
+tree and send changes to files. The tree rearranges as it grows or shrinks to keep
+files easy to see. Animated diff fragments show additions and removals.
 
 ![Codestrand playing Git histories in seven themes: repositories appear, grow and are archived, contributors send beams to changed files, and the camera flies in behind an avatar](assets/montage.webp)
 
 Watch the [feature tour on YouTube](https://youtu.be/gmueXAHnvAE).
 
-Codestrand has seven themes, contributor portraits and a shared field that grows to
-fit multiple repositories. Repository titles lie on their tiles beneath the files.
+Repositories share a fixed field. Their tiles resize as the number of files and
+directories changes. Titles lie on the tiles beneath the files. Codestrand offers
+seven themes and contributor portraits.
 Preview and export share a repeatable simulation. Export writes PNG frames or streams
 video to your installed FFmpeg.
 
@@ -49,7 +50,7 @@ Source: https://codestrand.pages.dev/getting-started/installation/
 # Installation
 
 Codestrand ships as a native binary. Choose a channel matching your tools.
-The guides describe 0.4.1. Check `codestrand --version` and the command's `--help`
+The guides describe 0.4.2. Check `codestrand --version` and the command's `--help`
 after installing. To try the latest changes from source:
 
 ```sh
@@ -135,7 +136,8 @@ codestrand preview
 
 Run the command inside a Git working tree or one of its subdirectories. Codestrand
 searches upward for the repository. Outside a repository, pass `--repository PATH`.
-Escape closes the window.
+Escape releases the mouse if captured. Press Escape with the mouse free to close
+the window.
 
 ## Play a local repository
 
@@ -284,7 +286,7 @@ during replanning pauses. Export renders the same launch timeline at explicit fr
 times at 1x speed.
 Export uses a static overview that fits the scene by default. Use `--camera-path`
 for a scripted camera.
-New tiles grow before their first commit, over a nominal 1.5 seconds.
+New tiles grow into place before their first commit.
 
 Preview renders at the window's physical resolution, including on HiDPI displays.
 Resizing or maximising keeps a 720-logical-pixel-high UI: text scales with height,
@@ -536,8 +538,9 @@ The ending tile greys and fades in place, both from the start, over 2.5 playback
 seconds. Files and directories grey, rise and fade over the same interval.
 The glass and title fade too, so the background shows through the tile's rectangle
 during the fade and until the gap has closed.
-Nothing moves until the fade completes. Neighbours then close the gap at the tile edge
-speed, so closing takes longer across a larger tile. Text fades in place.
+Other tiles can move during the fade. Neighbours start closing the gap when the
+fade finishes. At the default tile speed, closure takes a third of a second
+regardless of tile size. Text fades in place.
 
 ### Correct playback dates
 
@@ -677,7 +680,8 @@ contributors, show their start and end around an ellipsis, in labels and the cap
 logs and errors keep the full name.
 
 The opening shows every repository still active from before the selected range.
-Columns aim to descend in width from the left, and tiles in size within each column.
+Columns tend to get narrower from left to right. Tile sizes follow the same route
+as the ranks, down the first column, up the second and so on.
 A new tile usually joins a column rather than opening one.
 If none are active, the first repository has a lead-in tile.
 New tiles use a nominal 1.5 seconds of lead-in and settle before their first commit.
@@ -750,8 +754,9 @@ codestrand export frames --repositories-file repositories.toml \
 With positive lag, a repository can appear or close during the hold if the tiles
 only need to resize. Tile shares can change too. A departing tile stays still for
 its 2.5-second fade. The hold can overlap the fade, and other tiles can still move.
-With a zero pause budget, a discretionary reorder never makes a commit
-wait. It can run during an uninterrupted sequence of casts at another repository.
+With a zero pause budget, Codestrand tries to fit reorders between commits or
+while another repository receives commits. If holding moves back still leaves a
+commit waiting, for example beside an archive, Codestrand logs the wait.
 At finite lag the planner checks whether the hold would push a resize past the
 next commit.
 
@@ -832,7 +837,7 @@ nearest the target on screen, subject to the checks for crossing other tiles.
 
 A contributor can depart once its previous commit's last fragment has arrived and the
 moving gutter route can meet the speed limit. Travel overlaps other contributors'
-animations; commits remain strictly chronological. Routes stop at corners and accelerate
+animations. Commits keep their merged history order. Routes stop at corners and accelerate
 toward `--avatar-max-speed` world units per second (default `31.4`, range `0.1` through
 `86400`, inclusive).
 Moving junctions follow the gutter network, with every canonical sample checked against
@@ -1011,7 +1016,7 @@ Visible text stays between 14 and 20 logical pixels high, inclusive, making clos
 oblique shots readable while the overview keeps plain fragments.
 Text holds full contrast through the first three quarters of the fragment's alpha
 fade, then fades out with the backing.
-Overlapping snippets may overlap freely without collision or viewport-edge hiding.
+Snippets can overlap each other or extend past the edge of the view.
 
 Samples come from actual changed lines: up to three per file and twelve per commit,
 preferring lines of 16–60 bytes, inclusive. Lines over 72 bytes before trimming,
@@ -1106,10 +1111,11 @@ Diff snippets appear in close views, including scripted camera paths. Their text
 Moving translucent surfaces overlap using their current positions. Halos and glyphs
 can look different from older builds.
 
-Repeated PNG exports produce byte-identical frames and `frames.csv` manifests on the
-same machine, graphics driver and build, with the same graphics backend, repository
-history, options and portrait assets. Overlapping solid shapes of different colours
-keep a stable draw order.
+For repeatable PNG exports, keep the machine, graphics driver, build, graphics
+backend, repository history, options and portrait assets the same. Check the
+[planning limits](https://codestrand.pages.dev/configuration/#advanced-settings) too. When planning runs out
+of time, the layout can differ between runs. Overlapping solid shapes of different
+colours keep a stable draw order.
 Use cached or local portraits offline: leave `--fetch github` off and keep the avatar
 cache unchanged between exports. Live fetching can change portraits with network
 availability, deadlines and cache expiry. Fetch portraits before making repeatable captures.
@@ -1292,8 +1298,9 @@ codestrand export frames --config codestrand.toml --start-date 2025-06-01
   cannot be turned off from the command line.
 - Repeatable flags take a list, such as `repository = ["../first", "../second"]`.
 - The `[[repositories]]` tables use the
-  [repositories file](https://codestrand.pages.dev/playback/#multiple-repositories) format. A file holding them
-  cannot also set `repositories-file`.
+  [repositories file](https://codestrand.pages.dev/playback/#multiple-repositories) format, including
+  [playback date corrections](https://codestrand.pages.dev/playback/#correct-playback-dates).
+  A file holding them cannot also set `repositories-file`.
 - Unknown keys and invalid values are errors that name the key.
 - The export directory is a positional argument and stays on the command line.
 
@@ -1313,8 +1320,9 @@ wait.
 `min-tile-order-hold = 0` to allow another reorder as soon as the last one finishes.
 
 For example, `overdue-tile-commits = 25`, `min-stable-rank-commits = 100` and
-`max-overdue-tile-pause = 0.5` allow a half-second pause to correct a tile after
-26 consecutive misplaced commits if its rank will hold for at least 100 more.
+`max-overdue-tile-pause = 0.5` give each overdue move half a second after 26
+consecutive misplaced commits if the new rank will hold for at least 100 more.
+At a budget of 1/60 second or more, a commit can wait longer than the budget.
 
 `tile-motion-speed` multiplies the speed of tile moves. It accepts 0.25 through 2,
 inclusive, and defaults to 1. Doubling it halves every tile move's duration while
@@ -1660,7 +1668,7 @@ Source: https://codestrand.pages.dev/troubleshooting/
 
 Open a new terminal after installing and confirm the installation directory is on
 `PATH`. Use `codestrand --version` and `codestrand --help` to check which binary
-runs. The guides describe 0.4.1. Upgrade an older release if an option is
+runs. The guides describe 0.4.2. Upgrade an older release if an option is
 missing. See [installation](https://codestrand.pages.dev/getting-started/installation/) for supported targets.
 
 ## Repository or revision cannot be read
@@ -1710,6 +1718,14 @@ Portraits stay offline unless `--fetch github` is supplied. Network errors and
 rate limits leave coloured spheres or previously cached images available.
 `--no-cache` disables portrait reuse as well as history caching. Private GitHub
 repositories need an API token with access.
+
+## A commit takes the caption back to an earlier day
+
+Codestrand keeps first-parent order even when a child has an earlier author date
+than its parent. Check the commit IDs and UTC dates in the warning. To correct a
+mistake for playback, set [`playback-dates`](https://codestrand.pages.dev/playback/#correct-playback-dates) in
+the repository list. The correction keeps the UTC time of day and leaves Git history
+unchanged.
 
 ## An archived repository stays or ends on the wrong day
 

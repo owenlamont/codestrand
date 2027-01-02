@@ -1,8 +1,7 @@
 use glam::{DVec2, Vec2};
 
 use super::{
-    Layout, Space, Tile,
-    columns::Column,
+    Layout, Space, Tile, columns,
     swap::{self, Rect, Swap},
 };
 use crate::tile_planner::model::{count, framing};
@@ -477,15 +476,7 @@ impl Builder {
     }
 
     pub fn columns(layout: &mut Layout, members: &[Vec<usize>]) {
-        layout.columns = members
-            .iter()
-            .enumerate()
-            .map(|(index, members)| Column {
-                rows: members.iter().map(|&id| vec![id]).collect(),
-                reversed: vec![false; members.len()],
-                upward: index % 2 == 1,
-            })
-            .collect();
+        layout.columns = columns::from_slots(members);
     }
 
     pub fn column(

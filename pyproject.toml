@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "codestrand"
-version = "0.4.1"
+version = "0.4.2"
 description = "A Git history visualiser with restrained 3D depth and animated diffs"
 requires-python = ">=3.11"
 readme = "README.md"

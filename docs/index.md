@@ -2,16 +2,17 @@
 
 ![Codestrand logo](assets/codestrand.svg)
 
-Watch a Git repository take shape over time. Files keep persistent positions while
-contributors glide above the directory graph. Each commit connects a contributor to
-all affected files; diff fragments show additions and removals.
+Watch a Git repository take shape over time. Contributors glide above the directory
+tree and send changes to files. The tree rearranges as it grows or shrinks to keep
+files easy to see. Animated diff fragments show additions and removals.
 
 ![Codestrand playing Git histories in seven themes: repositories appear, grow and are archived, contributors send beams to changed files, and the camera flies in behind an avatar](assets/montage.webp)
 
 Watch the [feature tour on YouTube](https://youtu.be/gmueXAHnvAE).
 
-Codestrand has seven themes, contributor portraits and a shared field that grows to
-fit multiple repositories. Repository titles lie on their tiles beneath the files.
+Repositories share a fixed field. Their tiles resize as the number of files and
+directories changes. Titles lie on the tiles beneath the files. Codestrand offers
+seven themes and contributor portraits.
 Preview and export share a repeatable simulation. Export writes PNG frames or streams
 video to your installed FFmpeg.
 

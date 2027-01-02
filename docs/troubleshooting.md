@@ -4,7 +4,7 @@
 
 Open a new terminal after installing and confirm the installation directory is on
 `PATH`. Use `codestrand --version` and `codestrand --help` to check which binary
-runs. The guides describe 0.4.1. Upgrade an older release if an option is
+runs. The guides describe 0.4.2. Upgrade an older release if an option is
 missing. See [installation](getting-started/installation.md) for supported targets.
 
 ## Repository or revision cannot be read
@@ -54,6 +54,14 @@ Portraits stay offline unless `--fetch github` is supplied. Network errors and
 rate limits leave coloured spheres or previously cached images available.
 `--no-cache` disables portrait reuse as well as history caching. Private GitHub
 repositories need an API token with access.
+
+## A commit takes the caption back to an earlier day
+
+Codestrand keeps first-parent order even when a child has an earlier author date
+than its parent. Check the commit IDs and UTC dates in the warning. To correct a
+mistake for playback, set [`playback-dates`](playback.md#correct-playback-dates) in
+the repository list. The correction keeps the UTC time of day and leaves Git history
+unchanged.
 
 ## An archived repository stays or ends on the wrong day
 
